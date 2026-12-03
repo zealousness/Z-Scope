@@ -300,8 +300,8 @@ def test_declared_only_fields_are_disclosed_as_not_enabled(tmp_path: Path) -> No
 
     assert version3["machine_flags"] == {
         "focus_wired": False,
-        "reproduction_wired": False,
-        "max_workers_wired": False,
+        "reproduction_wired": True,
+        "max_workers_wired": True,
         "platform_wired": False,
         "stop_window_scheduler_wired": True,
     }
@@ -309,16 +309,14 @@ def test_declared_only_fields_are_disclosed_as_not_enabled(tmp_path: Path) -> No
     assert set(version3["declared_not_consumed"]) == {
         "project.platform",
         "scan.focus",
-        "scan.reproduction",
-        "execution.max_workers",
     }
     states = {note["field"]: note["state"] for note in version3["wiring"]}
     assert states["scan.preset"] == "wired"
     assert states["project.targets"] == "wired"
     assert states["execution.stop_at"] == "wired"
     assert states["scan.focus"] == "declared_only"
-    assert states["scan.reproduction"] == "declared_only"
-    assert states["execution.max_workers"] == "declared_only"
+    assert states["scan.reproduction"] == "wired"
+    assert states["execution.max_workers"] == "wired"
     assert states["project.platform"] == "declared_only"
 
 

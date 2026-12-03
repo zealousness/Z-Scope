@@ -18,7 +18,7 @@ from zscope.benchmarking.replay_provider import (
     derive_builtin_execution_identity,
     load_replay_provider_spec,
 )
-from zscope.benchmarking.validator_replay import ReplayCall
+from zscope.benchmarking.validator_replay import ReplayCall, V3_INVESTIGATION_TURN
 
 
 def _spec(*, structured: bool = True, model: str = "glm-5.1") -> ReplayProviderSpec:
@@ -309,7 +309,7 @@ def test_arm_a_uses_exact_generic_loop_forced_final_bridge_and_differs_from_b() 
 def test_arm_d_bounded_turn_uses_action_schema_without_spending_query_quota_in_executor() -> None:
     call = _call(
         "D",
-        call_kind="bounded_investigation_turn",
+        call_kind=V3_INVESTIGATION_TURN,
         validation_pass="investigation_synthesis",
     )
     action = {

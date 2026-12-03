@@ -55,6 +55,7 @@ _RULE_POSITIVE_FACT_REQUIREMENTS = {
     "clang_cfg_pointer_may_be_uninitialized_before_use": {
         "uninitialized_on_reachable_path",
     },
+    "clang_cfg_unlock_without_matching_lock": {"unheld_lock_at_reported_unlock"},
     "clang_cfg_size_addition_without_overflow_guard": {
         "overflow_value_reachable",
         "overflow_reaches_security_sink",
@@ -109,6 +110,9 @@ def _fact_kinds(issue: Mapping[str, Any]) -> set[str]:
     for fact in fact_slice.get("facts") or []:
         if not isinstance(fact, Mapping):
             continue
+        if (fact.get("condition_outcome") == "refuted" or fact.get("provider_outcome") == "proven_absent"
+                or fact.get("polarity") == "negative"):
+            continue
         kind = str(fact.get("fact_kind") or fact.get("kind") or "").strip().lower()
         if kind:
             result.add(kind)
@@ -148,6 +152,8 @@ def _role_presence(issue: Mapping[str, Any]) -> set[str]:
     ):
         roles.add("path")
     if issue.get("guard") or issue.get("guards") or issue.get("path_constraints"):
+        roles.add("guard")
+    if {"guard_dominance", "safe_upper_bound_absent"} & fact_kinds:
         roles.add("guard")
     # A complete local source/sink slice plus explicit Validator discussion of
     # negative evidence can represent the absence of the required guard.  The
@@ -242,6 +248,47 @@ def _identity_checks(issue: Mapping[str, Any], val_data: Mapping[str, Any]) -> l
     return failures
 
 
+def _remaining_assumptions(issue: Mapping[str, Any], verdict: Mapping[str, Any]) -> set[str]:
+    from ...tools.read_code import current_read_line
+
+    contract = _mapping(_mapping(issue.get("evidence_pack")).get("hierarchical_contract"))
+    remaining = set(_strings(_mapping(contract.get("hypothesis")).get("assumptions")))
+    if not remaining:
+        return remaining
+    decision = _mapping(issue.get("decision_fact_slice"))
+    current = set(_strings(decision.get("fact_uids"))) & set(_strings(verdict.get("evidence_refs")))
+    dependencies = set(_strings(decision.get("dependency_code_hashes")))
+    observations = _mapping(issue.get("v3_tool_fact_catalog"))
+    build = issue_build_context_id(issue)
+    for fact in issue.get("v3_investigation_facts") or []:
+        if not isinstance(fact, Mapping) or fact.get("fact_uid") not in current:
+            continue
+        witness = _mapping(fact.get("assumption_witness"))
+        ref = str(witness.get("source_ref") or "")
+        observation = _mapping(observations.get(ref))
+        if (
+            build
+            and fact.get("producer_engine") == "validator_readonly_tool_session"
+            and fact.get("build_context_id") == build
+            and fact.get("condition_outcome") != "refuted"
+            and fact.get("dependency_code_hash") in dependencies
+            and ref in (fact.get("evidence_refs") or ())
+            and observation.get("tool_name") == "read_code"
+            and observation.get("build_context_ids") == [build]
+            and observation.get("source_revision") == observation.get("dependency_code_hash")
+            and observation.get("source_revision")
+            and witness.get("source_line_hash") in observation.get("source_line_hashes", ())
+            and current_read_line(
+                str(observation.get("read_receipt") or ""),
+                build,
+                str(observation["source_revision"]),
+                str(witness["source_line_hash"]),
+            )
+        ):
+            remaining.discard(str(witness.get("assumption") or ""))
+    return remaining
+
+
 def replay_positive_claim(
     issue: Mapping[str, Any],
     val_data: Mapping[str, Any],
@@ -271,8 +318,7 @@ def replay_positive_claim(
         failures.append("positive_claim_missing")
     if issue.get("evidence_conflict"):
         failures.append("evidence_conflict")
-    contract = _mapping(_mapping(issue.get("evidence_pack")).get("hierarchical_contract"))
-    if _mapping(contract.get("hypothesis")).get("assumptions"):
+    if _remaining_assumptions(issue, val_data):
         failures.append("unresolved_semantic_hypothesis_assumptions")
     if issue.get("build_scope_rejection"):
         failures.append("build_context_not_current")
@@ -303,8 +349,22 @@ def replay_positive_claim(
         failures.append("required_roles_not_replayable:" + ",".join(missing_roles))
 
     rule_id = str(issue.get("rule_id") or issue.get("rule") or "")
+    if binding and binding.profile.profile_id == "availability" and (
+        issue.get("cwe") in {"CWE-770", "CWE-789"} or
+        issue.get("defect_class") in {"excessive_allocation", "resource_allocation_without_limits"}
+        or rule_id == "clang_cfg_external_size_allocation_without_limit"
+    ):
+        cited_facts = [f for f in fact_slice.get("facts") or [] if isinstance(f, Mapping)
+                       and f.get("fact_uid") in cited_refs]
+        trusted = [f for f in cited_facts if f.get("external_source_observed") is True]
+        if "source_controllability" not in _fact_kinds({"decision_fact_slice": {"facts": trusted}}):
+            failures.append("quota_external_source_not_established")
     required_positive_facts = _RULE_POSITIVE_FACT_REQUIREMENTS.get(rule_id, set())
-    missing_positive_facts = sorted(required_positive_facts - _fact_kinds(issue))
+    replay_facts = issue
+    if rule_id == "clang_cfg_unlock_without_matching_lock":
+        replay_facts = {"decision_fact_slice": {"facts": [f for f in fact_slice.get("facts", ())
+                        if isinstance(f, Mapping) and f.get("fact_uid") in cited_refs]}}
+    missing_positive_facts = sorted(required_positive_facts - _fact_kinds(replay_facts))
     if missing_positive_facts:
         failures.append("rule_positive_facts_not_replayable:" + ",".join(missing_positive_facts))
 
@@ -353,8 +413,7 @@ def replay_semantic_counter_claim(
         failures.append("validator_still_requests_fact")
     if not _strings(val_data.get("negative_evidence")):
         failures.append("counter_claim_missing")
-    contract = _mapping(_mapping(issue.get("evidence_pack")).get("hierarchical_contract"))
-    if _mapping(contract.get("hypothesis")).get("assumptions"):
+    if _remaining_assumptions(issue, val_data):
         failures.append("unresolved_semantic_hypothesis_assumptions")
     if issue.get("evidence_conflict") or issue.get("build_scope_rejection"):
         failures.append("evidence_conflict_or_stale_build")

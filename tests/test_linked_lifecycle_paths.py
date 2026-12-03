@@ -1,5 +1,6 @@
 """Real linked TUs feed existing object paths and current Validator replay."""
 
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -137,6 +138,14 @@ def test_linked_candidate_replay_is_current_and_reopens_after_artifact_change(li
 
     index, root, registry, receipt, _ = linked_project
     (issue,) = candidates((index, root / "a.c", registry), "failure_unreleased")
+    (repeat,) = candidates((index, root / "a.c", registry), "cancelled_repeat")
+    pack = repeat["evidence_pack"]
+    assert Path(pack["source"]["file"]).name == "a.c"
+    assert Path(pack["sink"]["file"]).name == "b.c"
+    selected = pack["object_protocol_path"]["selected_observation"]
+    assert pack["sink"]["file"] == selected["event"]["location"]["file"]
+    assert pack["source"]["expression"] != repeat["resource_identity"]
+    assert pack["path"]["cfg_path"] == pack["object_protocol_path"]["cfg_path"]
     attach_decision_facts(issue)
     assessment = assess_protocol_candidate(issue, index, registry)
     # The dedicated obligation consumes the current linked path while keeping
@@ -154,6 +163,11 @@ def test_linked_candidate_replay_is_current_and_reopens_after_artifact_change(li
         receipt_builds := issue["evidence_pack"]["object_protocol_path"]["link_target"]["members"]
     )
     assert len(receipt_builds) == 2 and not assessment["proof_authority"]
+    old = deepcopy(issue)
+    old["evidence_pack"]["object_protocol_path"]["schema"] = "zscope.object-protocol-path.v5"
+    obsolete = assess_protocol_candidate(old, index, registry)
+    assert obsolete["state"] == "pending"
+    assert obsolete["technical_gaps"] == ["missing_or_obsolete_path_receipt"]
     output = root / "app"
     output.write_bytes(output.read_bytes() + b"\n")
     replay = assess_protocol_candidate(issue, index, registry)

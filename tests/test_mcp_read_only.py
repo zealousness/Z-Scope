@@ -200,7 +200,7 @@ def test_real_stdio_process_smoke_and_clean_stdout(tmp_path, protocol, profile):
             "tools/call",
             {"name": "zscope.code.read", "arguments": {"file_path": "demo.c", "start_line": 1}},
         ),
-        req(5, "tools/call", {"name": "zscope.semantic.context", "arguments": {"kind": "summary"}}),
+        req(5, "tools/call", {"name": "zscope.semantic.context", "arguments": {"kind": "build_contexts"}}),
         req(6, "tools/call", {"name": "zscope.scan.run", "arguments": {}}),
         {"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 100}},
         req(
@@ -238,6 +238,14 @@ def test_real_stdio_process_smoke_and_clean_stdout(tmp_path, protocol, profile):
     assert {tool["name"] for tool in tools} == expected_names
     assert ("zscope.config.prepare" in expected_names) == (profile == "read_only")
     assert ("outputSchema" in tools[0]) == (protocol == "2025-06-18")
+    semantic = next(tool for tool in tools if tool["name"] == "zscope.semantic.context")
+    kinds = ["function", "build_contexts", "program_facts"]
+    assert semantic["inputSchema"]["properties"]["kind"]["enum"] == kinds
+    if "outputSchema" in semantic:
+        fields = semantic["outputSchema"]["properties"]["data"]["anyOf"][0]["properties"]
+        assert fields["kind"]["enum"] == kinds
+        assert "security_semantics" not in fields and "query" not in fields
+        assert set(fields["provenance"]["properties"]) == {"snapshot_hash"}
 
     def body(i):
         result = by_id[i]["result"]

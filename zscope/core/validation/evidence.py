@@ -7,6 +7,7 @@ import re
 from copy import deepcopy
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, cast
 
+from ...config.function_entry import entry_root_context
 from ...common.issue_identity import (
     canonical_issue_key,
     flatten_issue_text,
@@ -294,19 +295,48 @@ def build_validation_evidence_pack(
 
     agent_context = _as_dict(state.get("agent_context"))
     analysis_entry = str(state.get("entry_func") or agent_context.get("func_name") or "").strip()
-    issue_entry = str(issue.get("entry_function") or issue.get("analyzed_from") or "").strip()
+    batch = analysis_entry == "__batch__"
     candidate_path = issue.get("call_path") or issue.get("call_paths")
     candidate_evidence = _as_dict(issue.get("evidence_pack"))
     candidate_path_evidence = _as_dict(candidate_evidence.get("path"))
+    issue_entry = str(
+        issue.get("entry_function")
+        or issue.get("entry_identity")
+        or candidate_evidence.get("entry_function")
+        or issue.get("analyzed_from")
+        or ""
+    ).strip()
+    if batch:
+        analysis_entry = issue_entry if not issue_entry.startswith("__") else ""
+    focus = _as_dict(
+        issue.get("diff_focus")
+        or candidate_evidence.get("diff_focus")
+        or agent_context.get("diff_focus")
+    )
+    origin = (
+        issue.get("entry_origin")
+        or candidate_evidence.get("entry_origin")
+        or agent_context.get("entry_origin")
+    )
+    if (
+        any(
+            src.get("is_internal_diff_root") is True
+            for src in (issue, candidate_evidence, agent_context)
+        )
+        and not origin
+    ):
+        origin = "diff_internal_root"
+    exposure = (
+        issue.get("entry_exposure")
+        or candidate_evidence.get("entry_exposure")
+        or agent_context.get("entry_exposure")
+    )
     entry_custom_prompt = str(agent_context.get("entry_custom_prompt") or "")
-    entry_exposure = _entry_exposure_from_prompt(entry_custom_prompt)
-    entry_is_external_root = entry_exposure in {
-        "api",
-        "communication",
-        "thread",
-        "callback",
-        "other_user_input",
-    }
+    upstream = [
+        {k: caller[k] for k in ("function_name", "file_path", "path") if k in caller}
+        for caller in (focus.get("context_callers") or [])[:12]
+        if isinstance(caller, dict)
+    ]
     reachability = issue.get("reachability_attribution")
     reachability = reachability if isinstance(reachability, Mapping) else {}
     reachability_status = str(reachability.get("status") or "").strip().lower()
@@ -314,15 +344,32 @@ def build_validation_evidence_pack(
         issue.get("reachable_from_entry")
         or reachability.get("reachable") is True
         or (analysis_entry and issue_func == analysis_entry)
-        or issue_entry
+        or (issue_entry and not issue_entry.startswith("__"))
         or candidate_evidence.get("entry_function")
         or (candidate_path_evidence.get("complete_to_entry"))
     )
+    if reachability_status in {"unknown", "unreachable"} and not (
+        issue.get("reachable_from_entry") is True or reachability.get("reachable") is True
+    ):
+        reachable_from_entry = False
+        if batch and not reachability.get("entries"):
+            analysis_entry = ""
     if reachable_from_entry:
         reachability_status = "reachable"
     elif not reachability_status:
         reachability_status = "unknown"
-    validation_requirements = _base_validation_requirements()
+    if not analysis_entry and not (exposure or focus.get("entry_exposure")):
+        root = entry_root_context("unknown", {"entry_origin": "unreached"})
+    else:
+        root = entry_root_context(
+            str(exposure or ""),
+            {**focus, "entry_origin": origin or focus.get("entry_origin")},
+            entry_custom_prompt,
+        )
+    internal = root["is_internal_diff_root"]
+    validation_requirements = _base_validation_requirements(
+        internal=internal, has_root=bool(analysis_entry)
+    )
     validation_requirements.extend(category_validation_requirements(issue))
     caller_lock_states: List[Dict[str, Any]] = []
     if str(issue.get("rule") or "") in _CALLER_LOCK_RULES:
@@ -390,19 +437,30 @@ def build_validation_evidence_pack(
         "entry_context": {
             "current_analysis_entry": analysis_entry,
             "entry_custom_prompt": entry_custom_prompt,
-            "entry_exposure": entry_exposure,
-            "entry_is_external_root": entry_is_external_root,
+            **root,
+            "upstream_context_callers": upstream,
+            "diff_context": _occurrence_diff_context(
+                focus, issue_func, file_path or "", candidate_path
+            ),
             "entry_is_scan_root": bool(analysis_entry),
-            "zero_callers_is_expected_for_entry": bool(analysis_entry),
+            "zero_callers_is_expected_for_entry": bool(analysis_entry) and not internal,
             "public_trigger": (
-                (
-                    "Header-declared/configured entry function is an external scan root; "
-                    "zero repository callers does not make it dead code."
-                )
-                if entry_is_external_root
+                "Internal diff root. Verify upstream caller contracts and reachability."
+                if internal
                 else (
-                    "Configured entry function is the scan root; zero repository callers above "
-                    "the selected root is not sufficient dead-code evidence."
+                    ""
+                    if not analysis_entry
+                    else (
+                        (
+                            "Header-declared/configured entry function is an external scan root; "
+                            "zero repository callers does not make it dead code."
+                        )
+                        if root["entry_is_external_root"]
+                        else (
+                            "Configured entry function is the scan root; zero repository callers above "
+                            "the selected root is not sufficient dead-code evidence."
+                        )
+                    )
                 )
             ),
             "issue_entry_function": issue_entry,
@@ -430,6 +488,54 @@ def build_validation_evidence_pack(
         },
         "validation_requirements": validation_requirements,
     }
+
+
+def _occurrence_diff_context(
+    focus: Dict[str, Any],
+    function: str,
+    file_path: str,
+    call_path: Any,
+) -> List[Dict[str, Any]]:
+    """Prefer exact function evidence; a related path can supply change context."""
+    path_names = {n for n in (call_path or []) if isinstance(n, str)}
+    changes = [c for c in focus.get("changed_functions") or [] if isinstance(c, dict)]
+    selected: List[Dict[str, Any]] = []
+    for change in changes:
+        name = change.get("function_name")
+        path = str(change.get("file_path") or "").replace("\\", "/")
+        if name == function:
+            if (
+                file_path
+                and path
+                and not (
+                    file_path == path
+                    or file_path.endswith("/" + path)
+                    or path.endswith("/" + file_path)
+                )
+            ):
+                continue
+            selected.insert(0, change)
+        elif name in path_names:
+            selected.append(change)
+    budget = 1200
+    result = []
+    for change in selected[:3]:
+        hunks = []
+        for hunk in change.get("diff_hunks") or []:
+            if budget <= 0:
+                break
+            chunk = str(hunk)[:budget]
+            hunks.append(chunk)
+            budget -= len(chunk)
+        result.append(
+            {
+                "function_name": change.get("function_name"),
+                "file_path": change.get("file_path"),
+                "changed_lines": (change.get("changed_lines") or [])[:64],
+                "diff_hunks": hunks,
+            }
+        )
+    return result
 
 
 def build_validator_evidence_slice_v2(
@@ -540,6 +646,7 @@ def build_validator_evidence_slice_v2(
         "protocol_version": VALIDATOR_PROTOCOL_VERSION,
         "obligation": {
             "candidate_uid": issue.get("candidate_uid"),
+            "rule_id": issue.get("rule_id") or issue.get("rule"),
             "validation_cluster_uid": issue.get("validation_cluster_uid"),
             "obligation_uid": issue.get("obligation_uid"),
             "defect_family": issue.get("defect_class") or issue.get("category"),
@@ -576,6 +683,16 @@ def build_validator_evidence_slice_v2(
             "coverage_gap": reachability.get("coverage_gap")
             or entry_context.get("reachability_coverage_gap"),
             "representative_call_path": representative_path,
+            "entry_exposure": entry_context.get("entry_exposure"),
+            "entry_origin": entry_context.get("entry_origin"),
+            "entry_is_external_root": bool(entry_context.get("entry_is_external_root")),
+            "is_internal_diff_root": bool(entry_context.get("is_internal_diff_root")),
+            "upstream_context_callers": _compact_validation_value(
+                (entry_context.get("upstream_context_callers") or [])[:8],
+                max_list_items=8,
+                max_string_chars=240,
+            ),
+            "diff_context": entry_context.get("diff_context") or [],
         },
         "decision_facts": {
             "version": issue.get("decision_fact_version"),
@@ -862,12 +979,7 @@ def build_validator_evidence_slice_v3(
         max_string_chars=700,
     )
 
-    semantic_claims = (
-        issue.get("security_semantic_claims")
-        or pack.get("security_semantic_claims")
-        or pack.get("semantic_overlays")
-        or []
-    )
+    semantic_claims = pack.get("semantic_overlays") or []
     if isinstance(semantic_claims, Mapping):
         semantic_claims = list(semantic_claims.values())
     if not isinstance(semantic_claims, list):
@@ -1272,27 +1384,14 @@ def _entry_root_reachable(evidence_pack: Dict[str, Any]) -> bool:
     if not isinstance(entry_context, dict):
         return False
     return bool(
-        entry_context.get("entry_is_external_root") and entry_context.get("reachable_from_entry")
+        not entry_context.get("is_internal_diff_root")
+        and entry_context.get("entry_is_external_root")
+        and entry_context.get("reachable_from_entry")
     )
 
 
-def _entry_exposure_from_prompt(entry_custom_prompt: str) -> str:
-    prompt_lower = str(entry_custom_prompt or "").lower()
-    if "registered callback entry" in prompt_lower:
-        return "callback"
-    if "public api declared" in prompt_lower or "header file" in prompt_lower:
-        return "api"
-    if "communication or ipc entry" in prompt_lower:
-        return "communication"
-    if "thread entry" in prompt_lower or "thread creator" in prompt_lower:
-        return "thread"
-    if "user-controlled input entry" in prompt_lower:
-        return "other_user_input"
-    return "configured"
-
-
-def _base_validation_requirements() -> List[str]:
-    return [
+def _base_validation_requirements(*, internal: bool = False, has_root: bool = True) -> List[str]:
+    requirements = [
         "Treat every candidate as evidence only; do not accept it solely because a regex, graph, or backend rule emitted it.",
         "Independently audit semantic overlay assumptions from user_config, including custom alloc/free/lock/macros and pointer target models.",
         "Return verdict=verified only if there is a concrete public/API or caller-controlled trigger path.",
@@ -1301,6 +1400,17 @@ def _base_validation_requirements() -> List[str]:
         "Identify source, sink, source controllability, and the missing/insufficient guard.",
         "Reject hardening/style/theoretical findings without a source-to-sink path.",
         "For integer overflow, multiplication/addition must be checked before the operation or by a proven bounded operand.",
+    ]
+    if internal:
+        return requirements + [
+            "The current_analysis_entry is an internal function selected by git diff. External reachability requires evidence.",
+            "Do not assume attacker-controlled parameters, missing caller checks, or an unlocked calling context.",
+            "Inspect upstream_context_callers and actual callers for dominating bounds/null/state guards, caller locks, paired cleanup and trusted arguments.",
+            "Reject a disproved trigger. Return uncertain when the upstream contract or trigger remains unresolved.",
+        ]
+    if not has_root:
+        return requirements
+    return requirements + [
         "When this evidence pack names a current analysis entry, treat that configured/header-discovered entry as the public trigger for internal callee findings.",
         "The current_analysis_entry is the root selected for this scan. It is normal for a header/configured root to have zero repository callers, to be absent from main, or to have no separate worker/start wrapper; do not use those facts alone as dead-code evidence.",
         "When entry_is_external_root is true and reachable_from_entry/call_path evidence connects the entry to the sink, validate triggerability from an external invocation of the entry and its parameters, task payload, received bytes, or callback contract; do not require an additional repository-internal caller above the entry.",

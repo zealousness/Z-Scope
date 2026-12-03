@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..common.scan_profile import timed
 import logging
 import shutil
 from pathlib import Path
@@ -113,6 +114,7 @@ class UnifiedBackend(CodeBackend):
         self._status = "ready"
         return True
 
+    @timed("svf_total_s")
     def run_svf(self, entry_functions: Optional[List[Any]] = None) -> bool:
         with self._clang.pause_type_references():
             return self._run_svf_exclusive(entry_functions)

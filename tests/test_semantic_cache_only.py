@@ -1,5 +1,4 @@
 import hashlib
-import json
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
@@ -141,7 +140,7 @@ def test_profile_annotations_and_explicit_refresh_rejection(tmp_path):
     assert blind["get_semantic_context"].get_contract().annotations["readOnlyHint"] is True
     assert (
         blind["get_semantic_context"].execute(
-            {"kind": "summary", "refresh_policy": "ensure_current"}
+            {"kind": "build_contexts", "refresh_policy": "ensure_current"}
         )["status"]
         == "forbidden"
     )
@@ -151,51 +150,19 @@ def test_profile_annotations_and_explicit_refresh_rejection(tmp_path):
     assert result["data"]["snapshot"]["data"] is None
     assert (
         normal["get_semantic_context"].validate_arguments(
-            {"kind": "summary", "refresh_policy": "ensure_current"}
+            {"kind": "build_contexts", "refresh_policy": "ensure_current"}
         )["status"]
         == "invalid_request"
     )
 
 
-def test_blind_map_uses_typed_fields_and_never_echoes_nested_conclusions(tmp_path):
+@pytest.mark.parametrize("kind", ["claim", "audit_unit", "summary"])
+def test_retired_semantic_kinds_are_invalid(tmp_path, kind):
     store, index, _ = fixture(tmp_path)
-    with sqlite3.connect(store.snapshot_dir / "security_map.db") as conn:
-        conn.execute("CREATE TABLE security_maps (payload_json TEXT, updated_at TEXT)")
-        conn.execute(
-            "INSERT INTO security_maps VALUES (?, ?)",
-            (
-                json.dumps(
-                    {
-                        "claims": [
-                            {
-                                "claim_id": "ok",
-                                "origin": "program",
-                                "evidence_refs": [{"findings": "NEVER_EXPOSE"}],
-                                "value": {"verdict": "NEVER_EXPOSE"},
-                            },
-                            {"claim_id": "NEVER_EXPOSE", "origin": "llm"},
-                        ],
-                        "audit_units": [
-                            {
-                                "unit_id": "u",
-                                "member_functions": ["run"],
-                                "metadata": {"findings": "NEVER_EXPOSE"},
-                            }
-                        ],
-                        "functions": [],
-                        "revision": {"verdict": "NEVER_EXPOSE"},
-                    }
-                ),
-                "now",
-            ),
-        )
-    tools = build_tool_registry(index, store, access_profile="candidate_blind")
-    before = state(tmp_path)
-    for kind in ("claim", "audit_unit", "summary"):
-        result = tools["get_semantic_context"].execute({"kind": kind})
-        assert result["status"] == "partial"
-        assert "NEVER_EXPOSE" not in str(result)
-    assert state(tmp_path) == before
+    tool = build_tool_registry(index, store)["get_semantic_context"]
+    result = tool.validate_arguments({"kind": kind})
+    assert result["status"] == "invalid_request"
+    assert result["error"]["path"] == "kind"
 
 
 def test_readonly_sqlite_rejects_active_wal_and_missing_without_creation(tmp_path):

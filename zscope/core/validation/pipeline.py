@@ -164,7 +164,10 @@ def _confirmed_evidence_gap_texts(
     gaps = []
     for failure in replay.failures:
         prefix = failure.split(":", 1)[0]
-        gaps.append(labels.get(prefix, failure))
+        if prefix == "missing_required_facts":
+            gaps.append("仍缺少验证义务要求的事实：" + failure.partition(":")[2])
+        else:
+            gaps.append(labels.get(prefix, failure))
     if not gaps:
         gaps.append("正向主张未通过当前事实重放")
     return gaps

@@ -758,7 +758,8 @@ def test_validator_window_failure_keeps_facts_but_cannot_accept_earlier_decision
         }
     )
     assert response.data["verdict"] == "uncertain"
-    assert response.data["stop_reason"] == "investigation_exhausted"
+    assert response.data["stop_reason"] == "investigation_error"
+    assert response.metadata["validator_v3_error_kind"] == "context_window_exceeded"
     assert response.metadata["validator_context_window_exceeded"] is True
     assert response.metadata["validator_api_call_count"] == 3
     assert len(response.metadata["validator_tool_fact_catalog"]) == 2

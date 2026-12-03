@@ -317,7 +317,7 @@ def test_each_public_tool_result_matches_its_output_schema(tmp_path: Path) -> No
     results = {
         "search_code": search,
         "read_code": registry["read_code"].execute({"symbol_id": symbol_id}),
-        "get_semantic_context": registry["get_semantic_context"].execute({"kind": "summary"}),
+        "get_semantic_context": registry["get_semantic_context"].execute({"kind": "build_contexts"}),
         "query_code_graph": registry["query_code_graph"].execute(
             {"symbol_id": symbol_id, "relation": "call"}
         ),
@@ -426,7 +426,7 @@ def test_semantic_context_rebuilds_and_reports_persistence(tmp_path: Path) -> No
     assert snapshot["persisted"] is True
     assert snapshot["rebuild_available"] is True
     assert result["data"]["contract"] == {"returns": "void"}
-    assert result["status"] == "partial"  # The semantic map is intentionally absent.
+    assert result["status"] == "ok"
 
 
 def test_semantic_context_without_resolver_distinguishes_current_missing_and_stale(
@@ -444,6 +444,7 @@ def test_semantic_context_without_resolver_distinguishes_current_missing_and_sta
     current = SemanticContextTool(current_store, code_index, catalog).execute(
         {"kind": "function", "symbol_id": symbol["symbol_id"]}
     )
+    assert current["status"] == "ok"
     assert current["data"]["snapshot"]["status"] == "current"
     assert current["data"]["snapshot"]["rebuild_available"] is False
 

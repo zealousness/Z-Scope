@@ -38,7 +38,8 @@ def test_cleanup_dependencies_match_cold_analysis(project):
         if stage == "root_changed":
             (contract,) = registry.find_for_call("pthread_testcancel")
             registry.add(
-                replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}])
+                replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+                replace_slot=True,
             )
         if stage == "drain_fixed":
             driver = "submit(q,p); pthread_cancel(t); pthread_join(t,0); free(p);"

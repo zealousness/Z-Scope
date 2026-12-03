@@ -19,6 +19,7 @@ Hard invariants:
 from __future__ import annotations
 
 import json
+from ...common.scan_profile import timed
 import logging
 from typing import Any, Dict, List, Optional
 
@@ -139,6 +140,7 @@ def _decision_user_prompt(payload: Dict[str, Any]) -> str:
     )
 
 
+@timed("validation_explainer_s")
 def explain_decision_with_llm(
     llm_client: Any,
     issue: Dict[str, Any],

@@ -251,10 +251,6 @@ def _unmanaged_runtime_policy(
     if effective_depth != requested_depth:
         scan.depth = effective_depth
         scan.depth_source = "rollout_unmanaged"
-    semantic_mode = str(
-        getattr(getattr(config, "analysis", None), "security_semantic_enrichment_mode", "shadow")
-        or "shadow"
-    )
     return {
         "schema_version": ROLLOUT_RUNTIME_POLICY_SCHEMA_VERSION,
         "managed": False,
@@ -271,7 +267,6 @@ def _unmanaged_runtime_policy(
         "enrolled": False,
         "enrollment_reason": enrollment_reason,
         "forced_fast": forced_fast,
-        "semantic_enrichment_mode": semantic_mode if effective_depth != "fast" else "disabled",
         "active_discovery_mode": "active" if effective_depth != "fast" else "disabled",
         "shadow_findings_visible_in_default": False,
         "state_error": state_error,
@@ -402,7 +397,6 @@ def apply_persisted_rollout_policy(
     enrolled = False
     enrollment_reason = "stage_forces_fast"
     effective_depth = "fast"
-    semantic_mode = "disabled"
     discovery_mode = "disabled"
 
     if stage in {"telemetry_only", "invalid_state"}:
@@ -422,7 +416,6 @@ def apply_persisted_rollout_policy(
         else:
             enrollment_reason = "semantic_shadow_requires_explicit_depth"
         if effective_depth != "fast":
-            semantic_mode = "shadow"
             discovery_mode = "shadow"
     elif stage in {"10", "50", "100"}:
         if explicit_depth:
@@ -439,7 +432,6 @@ def apply_persisted_rollout_policy(
         else:
             enrollment_reason = "language_gate_fast_only"
         if effective_depth != "fast":
-            semantic_mode = "active"
             discovery_mode = "active"
     elif stage == "balanced_default":
         if explicit_depth:
@@ -452,7 +444,6 @@ def apply_persisted_rollout_policy(
             enrollment_reason = "language_gate_fast_only"
         enrolled = effective_depth != "fast"
         if enrolled:
-            semantic_mode = "active"
             discovery_mode = "active"
     else:  # Strict RolloutState normally makes this unreachable.
         state_error = f"unsupported rollout stage: {stage}"
@@ -467,12 +458,6 @@ def apply_persisted_rollout_policy(
         or (not explicit_depth and stage != "balanced_default")
         or requested_depth != "fast"
     )
-    # Managed active/shadow stages own semantic application.  The disabled
-    # value stays in policy only because AnalysisConfig intentionally accepts
-    # the stable shadow|active contract.
-    if semantic_mode in {"shadow", "active"}:
-        analysis.security_semantic_enrichment_mode = semantic_mode
-
     policy = {
         "schema_version": ROLLOUT_RUNTIME_POLICY_SCHEMA_VERSION,
         "managed": True,
@@ -489,7 +474,6 @@ def apply_persisted_rollout_policy(
         "enrolled": bool(enrolled),
         "enrollment_reason": enrollment_reason,
         "forced_fast": rollout_forced_fast,
-        "semantic_enrichment_mode": semantic_mode,
         "active_discovery_mode": discovery_mode,
         "shadow_findings_visible_in_default": False,
         "state_error": state_error,

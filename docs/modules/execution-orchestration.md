@@ -14,6 +14,8 @@ sources:
   - zscope/orchestration/entry_discovery.py
   - zscope/orchestration/callback_discovery.py
   - zscope/orchestration/parallel_analyzer.py
+  - zscope/orchestration/hierarchical_discovery.py
+  - zscope/orchestration/hierarchical_reuse.py
   - zscope/orchestration/entry_instances.py
   - zscope/orchestration/jobs/session_scheduler.py
   - zscope/orchestration/jobs/scan_work.py
@@ -24,10 +26,7 @@ sources:
   - zscope/orchestration/snapshot_candidates.py
   - zscope/orchestration/snapshot_observations.py
   - zscope/orchestration/semantic_demand.py
-  - zscope/orchestration/investigation.py
-  - zscope/orchestration/bounded_investigation.py
   - zscope/orchestration/external_findings.py
-  - zscope/orchestration/external_investigation.py
   - zscope/orchestration/rollout.py
   - zscope/orchestration/workflow_runner.py
   - zscope/orchestration/workflow_executor.py
@@ -51,16 +50,11 @@ tests:
   - tests/test_signal_callback_entries.py
   - tests/test_incremental_semantic_modeling.py
   - tests/test_wiki_workflow.py
-  - tests/test_active_discovery.py
+  - tests/test_hierarchical_discovery.py
   - tests/test_parallel_shared_semantics.py
   - tests/test_mode_static_foundation.py
-  - tests/test_investigation_evidence.py
-  - tests/test_bounded_investigation.py
   - tests/test_investigation_runtime.py
-  - tests/test_single_entry_active_discovery.py
   - tests/test_external_findings_import.py
-  - tests/test_external_investigation.py
-  - tests/test_audit_coverage.py
   - tests/test_snapshot_observation_shadow.py
   - tests/test_semantic_demand.py
   - tests/test_balanced_rollout.py
@@ -98,9 +92,9 @@ tests:
 - C/C++ 既有非实例分析路径在入口与索引/Wiki 就绪后，先对可达并集进行增量语义建模、合并并重读 user_config，再启动规则；直接 Analyzer、单入口、批量、diff、resume、maintain 共用此阶段。独立建模池以 `llm_max_inflight` 为上限，复用 modeling profile 和全局/endpoint 限流，不受 entry_workers 限制。依赖完成即调度父函数，递归组件冻结上一轮契约并最多迭代 RuntimeSpec 的 `semantic_model_max_rounds`（默认 3）轮，失败或未收敛标为 partial；取消仍传播中断。
 - 建模任务先尝试由已验证 callee 或人工契约静态生成透明封装快照；无法确定的底层资源协议仍进入 LLM 发现和实现校验。静态快照与模型快照共用依赖调度、发布屏障和缓存；释放端提议可驱动不可达对应接口的补建。普通重扫输入不变时不调用模型也不改写工作簿。
 - 模型请求归因包含稳定符号 `audit_unit_uid` 和 `semantic_modeling_attempt_N`，可与发布快照及 `.attempts.json` 中成功/失败的尝试记录关联；位置移动不改变符号 UID。旧用量事件缺少符号身份时，只能按阶段汇总，不能把线程活动次数当成逐符号 token 成本。
-- 批量任务经 scheduler/parallel analyzer 分发。C/C++ 三档共用精确 BuildContext/USR 静态清单：fast 静态验证，balanced 增加自主 Validator，deep 在全局验证队列冻结前核对实例当前性并执行分层契约发现；所有候选通过 CandidateRegistrar 登记，最后按 validation cluster 验证和装配报告。Security Semantic Map / coverage-gap planner 的旧盲发现仅保留为显式离线对照。非实例批量路径缺少精确静态清单时保留发现不可用缺口，不回退旧导航发现；该路径的内部快照观察 shadow 仍在冻结前登记，不能补成已完成的发现覆盖。默认快照怀疑点只作为已有候选的验证背景。
+- 批量任务经 scheduler/parallel analyzer 分发。C/C++ 三档共用精确 BuildContext/USR 静态清单：fast 静态验证，balanced 增加自主 Validator，deep 在全局验证队列冻结前核对实例当前性并执行分层契约发现；所有候选通过 CandidateRegistrar 登记，最后按 validation cluster 验证和装配报告。非实例批量路径缺少精确静态清单时保留发现不可用缺口；该路径的内部快照观察 shadow 仍在冻结前登记，不能补成已完成的发现覆盖。默认快照怀疑点只作为已有候选的验证背景。
 - `semantic_snapshot_candidate_mode` 仅为 RuntimeSpec 的 `off|shadow` 实验项。shadow schema 单独收集具有对象或 source/sink、源码位置、违反性质、成立条件和缺失事实的条件观察；当前发布会话绑定及源码校验通过后才生成未确认义务。旧 JSON、模糊说明、过期版本或无入口路径不能获得登记资格。观察独立归因为建模来源，走统一裁决但不晋升默认结果；不得进入 candidate-blind 初始提示。
-- `semantic_model_demand_mode` 同样默认 `off`，shadow planner 在候选生成前读取调用图和建模上下文，记录选择、推迟、未知以及依赖闭包。类型化缺口和 D03 覆盖键只补充需求，不能作为唯一需求来源。shadow 不跳过原调度、不改变 SCC、单任务所有权或发布屏障；计划与实际执行分开进入报告，未知和推迟不缓存为安全，也不声称节省调用或 tokens。
+- `semantic_model_demand_mode` 同样默认 `off`，shadow planner 在候选生成前读取调用图和建模上下文，记录选择、推迟、未知以及依赖闭包。规划器按源码事实、带源码身份的提示和 SCC 依赖计算需求。shadow 不跳过原调度、不改变 SCC、单任务所有权或发布屏障；计划与实际执行分开进入报告，未知和推迟不缓存为安全，也不声称节省调用或 tokens。
 
 ## 必须保持的不变量
 
@@ -108,15 +102,7 @@ deep 分层契约发现的模型投影由 `hierarchical_context.py` 管理。完
 
 单个调查单位达到 RuntimeSpec 期限时记录 `unit_deadline_exceeded`，不缓存部分摘要、不提交未完成候选，继续其他单位；父级取消仍向上传播。父组合收到缺失子摘要的明确诊断。中断调用成本继续保存在扫描 usage ledger，分层摘要的 `tokens_complete=false` 表示其局部求和不完整，完整成本与 provider 覆盖率必须读取总账。
 
-- 动态调查证据由 `InvestigationSession` 登记，绑定项目、源码、构建范围、工具、策略和模型输入身份；读取前后重新验证源码及 artifact。模型只能请求获准取证，不能自签引用或 proof。缺少构建身份时仅形成源码观察，may/partial 不提升为完整证明。
-- 扩展调查范围保存在独立清单，原 AuditUnit 和 Ledger 身份不变。动态报告通过同一 CandidateRegistrar 进入未确认义务；其进程内引用不写入旧 AuditUnit 报告缓存，持久化 JSON 不能恢复授权。工具和语义刷新权限继续受只读边界约束。
-- `bounded_investigation.py` 复用 JsonToolAgent 的结构化输出和取消机制，在一次式发现之外按风险、证据缺口和可查询性准入。内部 RuntimeSpec 的 `active_investigation_mode` 默认 `off`，仅允许 `shadow`；单任务最多四轮、一次范围扩展及有限 deadline，单轮失败和重复无增益查询均停止并保留未覆盖状态。阶段单元预算复用 `max_subagent_tickets`，不改变 token 计量账本或 public Config v2。
-- 调查使用候选盲投影和只读工具，缺少可验证的语义、图或流仍返回 unavailable/unknown。shadow 经同一 Registrar 登记，保留 canonical obligation，但使用独立验证策略分组及 `active_investigation` 来源；不得晋升已有 active 候选、改变主 Ledger 冻结或把重叠发现计作独占 TP。工具尝试、决策调用与物理模型尝试分别计量，无法取得的物理用量明确为 unknown。
 - `ExternalFindingsImporter` 仅被动解析有界 JSON/SARIF，要求显式项目、源码、构建/规则身份及获准工具版本；注册前重验源码摘要和语料权限。输出经 CandidateRegistrar 成为未确认的 `external_offline` 信号，保留外部来源、证据和来源自报覆盖。同源重复与跨工具重叠分别计数；外部 verdict、任意 metadata 或内容摘要均不授予 proof，主 Ledger 冻结规则保持。
-- `ExternalInvestigationTask.from_session` 从调用方拥有的 D01 会话构造不可变任务；`run_external_investigation` 首版只消费严格离线 JSON 意图，程序调用允许的五个事实工具并登记本轮引用。它不加载 provider callback、SDK、CLI、命令、环境或凭据；真实 provider 返回 unsupported。路径/工具权限不能扩展，无写入、网络、扫描或递归 adapter；最多四步和有限 deadline，取消只作用于本次子令牌，借用会话由调用方关闭。输出明确为 external/offline 与 partial，未知 usage 不作估计，序列化任务摘要不恢复权限，也不冒充原生独立发现。
-- Security Semantic Map / AuditUnit v2 对资源生命周期与回调两类单元使用对象、操作位点及构建上下文覆盖键；源码 token 提取的对象只是观测，不是别名或效果证明。构建身份不明时按稳定源码记录隔离，不按同名或同文件合并；其他家族保留现有粒度。入口根与单元分离，等价调查可共享，occurrence 保留各入口路径及其事件引用。
-- 已有候选只能由程序映射到精确覆盖位点，候选自报构建或覆盖键不获得权限；同文件、同对象的一项候选不代表其他位点已检查。风险分数只控制调度，不能进入盲调查提示。计划、尝试、报告完成、真正覆盖完成、预算 deferred、阈值未选与未覆盖分别记账；仍有 unknown 或 unresolved facts 的报告保留 partial。
-- v1 地图与单元可以读取迁移，但必须保留 `legacy_unverifiable`，使旧调查缓存失效；重规划、合并或缺失可选覆盖字段不能恢复 current。动态调查工厂拒绝用迁移旧地图拼接当前源码证据。
 
 - Review 关联发现使用独立冻结的追加 Ledger，不能重新打开主 Ledger 的发现阶段。主 Ledger 的最终 lifecycle snapshot 和 summary 合并追加区；子候选走正常验证，最多一代，中断时保留未完成义务。追加区参与报告去重和计数，不应仅停留在入口报告的原始 observations 中。
 
@@ -129,7 +115,7 @@ deep 分层契约发现的模型投影由 `hierarchical_context.py` 管理。完
 - 批量完整性检查必须以实际物化并调度的入口身份对齐结果，不能用签名不完整的原始入口把已完成任务误判为中断。
 - Workflow 文件和 handler 名称必须一一对应，未知 step 应明确失败。
 - 启用 Wiki 时，每个 scan session 只能编译并固定一次 `ProjectKnowledgeService`；所有入口和 scan-level Validator 共享该只读实例，入口 Analyzer 不得再次编译或提前关闭它，session 结束后统一释放。
-- `fast` 不运行语义补全或主动发现；它们未启用时不能误标 partial。balanced/deep 中已启用阶段因预算跳过审计单元时必须保存已得结果、标记 `completeness=partial`，CLI 退出码为 2。
+- 单入口报告以 `coordinator_owned` 标明分层发现由扫描协调器负责。deep 分层发现留下覆盖缺口时，汇总报告标为 `partial`。
 - scan-wide token manager 必须在配置生效边界创建一次并注入所有入口、Agent 和 LLM profile，不能为并行入口各建一份预算。
 
 ## 持久扫描时间计划
@@ -167,7 +153,7 @@ Web 请求由 `ScanJobsHttpService` 提供 `/api/schedules` GET/POST 与 `/api/s
 ```bash
 python -m pytest -q tests/test_cli_output.py tests/test_workflow_runner.py tests/test_workflow_specs.py
 python -m pytest -q tests/test_entry_discovery.py tests/test_diff_impact.py tests/test_scan_scheduler.py
-python -m pytest -q tests/test_active_discovery.py
+python -m pytest -q tests/test_hierarchical_discovery.py
 python -m pytest -q tests/test_balanced_rollout.py tests/test_balanced_rollout_operator.py
 ```
 
@@ -258,3 +244,15 @@ owner 按当前 job/run 的 `session_scheduler_started` SQL 事件选择实际�
 v3 execution.stop_at 的时区与本轮绝对边界只解析一次。CLI 把剩余窗口收紧到 ScanSessionRunner 已共享的同一个 CancellationToken，供 HTTP 等消费者读取真实剩余预算；已有更早期限、父取消及其原因保留，自身窗口先到才转为该窗口取消。release 停止 watcher，预算不因释放而延长。新建持久作业在未显式传入非空 stop_at 时保存配置窗口，显式请求优先；同 request_id 返回原作业及原窗口。已解析的绝对窗口到期后不滚到明天；初次解析 HH:MM 配置仍按配置时区选择下一次该时刻。新建持久作业（Web `/api/jobs`、MCP `zscope.scan.run`）在配置窗口解析后若该时刻已过，直接以 `stop_window_closed`（400）拒绝创建，不产生开局即停的作业；显式请求窗口不经过该检查。resume 仍开新 attempt 且不重新套用配置窗口。owner 启动的 CLI 核对当前作业、run、owner、输入版本和运行目录后，从持久窗口收紧同一共享令牌；SQL 空窗口不回退配置，部分环境或失效绑定拒绝启动。独立 CLI 保留配置窗口。逐实例部分恢复、完整扫描调度、其余 U01 字段及真实项目效果仍未完成。
 
 共享 CancellationToken 在任何公开观察首次确认期限已生效时记录原因，不依赖 watcher 调度。原生父链的期限与显式取消按已知单调发生时刻选择，原因一旦记录便不被后来事件改写；后注册的过去期限只在注册时生效。自定义父令牌通过公开接口观察，未知发生时刻保留原有父公开原因优先，不能以观察时刻伪造取消顺序，已记录的子原因仍保持不变。父链剩余预算取最小值，期限只可收紧。
+
+### 扫描耗时与调度
+
+扫描启动时记录生效的并发配置。报告的 `metadata.phase_timings_seconds` 用单调时钟分配顶层墙钟。重叠的验证阶段按当时活跃的 worker 数分摊，嵌套的 SVF 时间单列。顶层加上 `unaccounted_gap_s` 等于采样时的墙钟。子阶段和外部命令可同时运行，只用于定位热点。`project_semantics_ready_s` 和 `instance_input_checks_s` 分别计量项目语义就绪和实例输入核验。`entry_instance_orchestration_s` 仅计实例协调器内尚未归给其他顶层阶段的墙钟。报告旁的 `.timings.json` 另含写完 JSON、落盘后的采样值。
+
+Deep 分层发现先处理函数，再处理同层 feature，最后按序处理 module。函数层和 feature 层最多同时运行配置数量的单元，任一单元完成就补交下一个。提交和接收结果时检查取消及输入变化。等待模型响应期间也监听取消，取消后调度器可以先行返回，在途单元无法发布本层结果。整层汇合后强制复核输入，再按稳定单元 ID 写缓存并发布结果。候选准备复用 `evidence_completion_workers`，按原候选顺序记入终态。子进程耗时、缓存命中和每秒并发采样随本次扫描结束。
+
+### 增量入口与报告归因
+
+差异规划器从 Git hunk 的增删行识别变更意图。只涉及注释或可确认无副作用日志的函数记入 `triage_only`。全部改动均已映射且均为此类时，扫描会保存零入口报告。含校验、读取或加锁的近距外部调用方可作为入口，高扇出内部 helper 则保留上游调用者列表。入口来源随编译实例、候选和批量验证传递。
+
+合并报告在取得台账的最终结果后，对确认项和待复核项分别计算 `diff_relevance_granularity`。直接命中改动行、同函数未改动行和调用链上的其他位置仍共享兼容标签 `incremental`。判断缺陷是否由这次提交引入，还需比较前后版本。

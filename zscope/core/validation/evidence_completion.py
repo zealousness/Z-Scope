@@ -8,6 +8,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from copy import deepcopy
 from dataclasses import dataclass
+from ...common.scan_profile import bind_profile, current_profile
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, cast
 
 from ...rules.validation_obligations import binding_for_issue
@@ -598,6 +599,9 @@ class EvidenceCompletionQueue:
         # A bound profile is authoritative even when a legacy candidate did
         # not serialize an explicit missing list.
         if binding is not None:
+            if binding.profile.profile_id == "retained_slot" and any(str(k).startswith("event:") for k in missing):
+                for value in binding.profile.allowed_missing_fact_kinds:
+                    add(value)
             for value in binding.profile.required_fact_kinds:
                 if value in allowed and value in missing:
                     add(value)
@@ -735,8 +739,9 @@ class EvidenceCompletionQueue:
         frozen_issue: Any = deepcopy(issue)
         frozen_evidence: Any = deepcopy(validation_evidence)
 
+        profile = current_profile()
         def provider_task() -> list[Dict[str, Any]]:
-            with rebound_execution_context(context):
+            with bind_profile(profile), rebound_execution_context(context):
                 return list(
                     self._requested_completion_proofs(
                         fact_kind,

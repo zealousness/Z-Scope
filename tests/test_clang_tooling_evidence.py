@@ -12,6 +12,7 @@ from zscope.semantics.models import LocalPatternSemantics
 def _native_release_event(line: int, resource_usr: str, *, callee_usr: str = "c:@F@free"):
     return {
         "event_id": f"release:{line}",
+        "block": 1,
         "event_kind": "call",
         "location": {"file": "demo.c", "line": line, "column": 5, "offset": line * 10},
         "callee": {
@@ -34,6 +35,7 @@ def _native_release_event(line: int, resource_usr: str, *, callee_usr: str = "c:
 
 def test_native_matcher_uses_current_contract_and_exact_object_identity_for_double_free() -> None:
     facts = {
+        "complete": True,
         "functions": [
             {
                 "events": [
@@ -48,6 +50,9 @@ def test_native_matcher_uses_current_contract_and_exact_object_identity_for_doub
         "demo", "demo.c", facts, default_local_pattern_semantics()
     )
 
+    assert not clang_native_matcher_candidates_from_program_facts(
+        "demo", "demo.c", {**facts, "complete": False}, default_local_pattern_semantics()
+    )
     assert [issue["rule"] for issue in issues] == [
         "clang_ast_same_argument_released_twice"
     ]
@@ -62,6 +67,7 @@ def test_native_matcher_uses_current_contract_and_exact_object_identity_for_doub
 
 def test_native_matcher_rejects_unconfigured_same_name_release_and_distinct_objects() -> None:
     same_object = {
+        "complete": True,
         "functions": [
             {
                 "events": [

@@ -71,7 +71,7 @@ def test_restricted_generator_accepts_only_native_proven_compiler_intrinsic() ->
 def _native_call_event(line: int, name: str, signature: str) -> dict:
     return {
         "event_kind": "call",
-        "location": {"line": line},
+        "location": {"line": line, "offset": line * 10},
         "assignment_target": "",
         "callee": {
             "name": name,
@@ -80,6 +80,15 @@ def _native_call_event(line: int, name: str, signature: str) -> dict:
             "is_system_header": False,
         },
     }
+
+
+def _status_memory_facts(events, discarded):
+    return {"schema": "zscope.memory-bounds-facts.v1", "calls": [
+        {"callee": e["callee"]["name"], "callee_usr": e["callee"]["usr"], "location": e["location"],
+         "block": 1, "discarded_statement": discarded and i == 0,
+         "result": {"type": "int", "bits": 0 if e["callee"]["canonical_signature"].startswith("void") else 32},
+         "context": {"kind": "return"} if i else {}} for i, e in enumerate(events)],
+        "returns": [{"block": 1, "location": {"line": 12, "offset": 119}, "value": {"kind": "CallExpr"}}]}
 
 
 def test_regex_detects_exact_nonvoid_status_masked_by_later_return() -> None:
@@ -100,6 +109,8 @@ def test_regex_detects_exact_nonvoid_status_masked_by_later_return() -> None:
         ]
     }
 
+    row = facts["functions"][0]
+    row["memory_bounds"] = _status_memory_facts(row["events"], True)
     issues = RegexCandidateGenerator(
         configured_test_semantics(),
         program_facts_provider=lambda *_args: facts,
@@ -138,6 +149,8 @@ def test_regex_does_not_infer_masked_status_without_unchecked_nonvoid_receipt(
         ]
     }
 
+    row = facts["functions"][0]
+    row["memory_bounds"] = _status_memory_facts(row["events"], not statement.startswith("(void)"))
     issues = RegexCandidateGenerator(
         configured_test_semantics(),
         program_facts_provider=lambda *_args: facts,
@@ -166,6 +179,8 @@ def test_regex_does_not_treat_condition_call_as_discarded_status() -> None:
         ]
     }
 
+    row = facts["functions"][0]
+    row["memory_bounds"] = _status_memory_facts(row["events"], False)
     issues = RegexCandidateGenerator(
         configured_test_semantics(), program_facts_provider=lambda *_args: facts
     ).generate_issues("demo", code, "demo.cc")

@@ -8,6 +8,7 @@ These observations carry no proof authority and do not invent business ownership
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
 import re
 from typing import Any, Callable, Generator, cast
@@ -17,7 +18,8 @@ from ....semantics.contracts import ApiContract, ContractRegistry, code_tokens, 
 from ....semantics.resource_identity import HandleValue, ObjectRef
 from .handle_paths import HandleTracker
 
-PATH_VERSION = "zscope.object-protocol-path.v5"
+PATH_VERSION = "zscope.object-protocol-path.v6"
+_COMPARISON_PRECEDENCE = {"||": 1, "&&": 2, "==": 3, "!=": 3, "<": 4, ">": 4, "<=": 4, ">=": 4}
 
 
 def observation_facts(
@@ -81,7 +83,7 @@ class Frame:
 
 
 def compact(value: Any) -> str:
-    return "".join(code_tokens(str(value or "")))
+    return "".join(code_tokens(str(value or ""), numbered_lines=False))
 
 
 def address(value: Value) -> Any:
@@ -159,11 +161,7 @@ class LifecyclePaths:
                             "effect": "still_live_at_entry_exit",
                         }
                     )
-                if (
-                    resource["state"] == "released"
-                    and resource["holders_at_exit"]
-                    and not any(o["resource_id"] == resource["id"] for o in self.observations)
-                ):
+                if resource["state"] == "released" and resource["holders_at_exit"]:
                     self.observations.append(
                         {
                             "kind": "released_reference_retained",
@@ -414,50 +412,53 @@ class LifecyclePaths:
         return location
 
     def _value(self, text: str, frame: Frame) -> Value:
-        text = compact(text)
+        tokens = code_tokens(text, numbered_lines=False)
+        text = "".join(tokens)
         if text == "((void*)0)":
             return 0
         if text.startswith("(void)"):
             self._value(text[6:], frame)
             return 0
-        # Split only outside parentheses, retaining C short circuit semantics.
-        for operators in (("||",), ("&&",), ("==", "!="), ("<=", ">=", "<", ">")):
-            depth = 0
-            for i, char in enumerate(text):
-                if char == "(":
-                    depth += 1
-                if char == ")":
-                    depth -= 1
-                if depth:
-                    continue
-                op = next((op for op in operators if text.startswith(op, i)), "")
-                if not op:
-                    continue
-                if op == ">" and i and text[i - 1] == "-":
-                    continue  # A member arrow is not a relational operator.
-                left = self._value(text[:i], frame)
-                if op == "||" and left:
-                    return 1
-                if op == "&&" and not left:
-                    return 0
-                right = self._value(text[i + len(op) :], frame)
-                if op in {"&&", "||"}:
-                    return int(bool(right))
-                if op in {"<", ">", "<=", ">="}:
-                    left = left.value if isinstance(left, HandleValue) else left
-                    right = right.value if isinstance(right, HandleValue) else right
-                    if not isinstance(left, int) or not isinstance(right, int):
-                        raise Unclosed("pointer_order_unclosed")
-                    return int(
-                        {
-                            "<": left < right,
-                            ">": left > right,
-                            "<=": left <= right,
-                            ">=": left >= right,
-                        }[op]
-                    )
-                return int((address(left) == address(right)) == (op == "=="))
-        if text.startswith("(") and text.endswith(")"):
+        depth = 0
+        first_close = split = -1
+        for i, token in enumerate(tokens):
+            if token == "(":
+                depth += 1
+            elif token == ")":
+                depth -= 1
+                if depth < 0:
+                    raise Unclosed("unsupported_object_expression")
+                if depth == 0 and first_close < 0:
+                    first_close = i
+            elif depth == 0:
+                # Unsupported lower-precedence operators must not be swallowed by short circuit.
+                if token in {"?", ":", ",", "=", "|", "^", "<<=", ">>="}:
+                    raise Unclosed("unsupported_object_expression")
+                if token in _COMPARISON_PRECEDENCE and (
+                    split < 0
+                    or _COMPARISON_PRECEDENCE[token] <= _COMPARISON_PRECEDENCE[tokens[split]]
+                ):
+                    split = i  # Rightmost at equal precedence gives C left associativity.
+        if depth:
+            raise Unclosed("unsupported_object_expression")
+        if split >= 0:
+            op = tokens[split]
+            left = address(self._value("".join(tokens[:split]), frame))
+            if op == "||" and left:
+                return 1
+            if op == "&&" and not left:
+                return 0
+            right = address(self._value("".join(tokens[split + 1 :]), frame))
+            if op in {"&&", "||"}:
+                return int(bool(right))
+            if op in {"==", "!="}:
+                return int((left == right) == (op == "=="))
+            if not isinstance(left, int) or not isinstance(right, int):
+                raise Unclosed("pointer_order_unclosed")
+            return int(
+                {"<": left < right, ">": left > right, "<=": left <= right, ">=": left >= right}[op]
+            )
+        if tokens and tokens[0] == "(" and first_close == len(tokens) - 1:
             return self._value(text[1:-1], frame)
         if re.fullmatch(r"-?\d+", text):
             number = int(text)
@@ -465,7 +466,7 @@ class LifecyclePaths:
                 raise Unclosed("integer_range_unclosed")
             return number
         if text.startswith("!"):
-            return int(not self._value(text[1:], frame))
+            return int(not address(self._value(text[1:], frame)))
         if text.startswith("&"):
             return Pointer(self._location(text[1:], frame))
         if text in frame.calls:
@@ -482,6 +483,7 @@ class LifecyclePaths:
             "event_id": event["event_id"],
             "location": event.get("location"),
             "expression": event.get("expression"),
+            "event_ordinal": event.get("ordinal"),
             "call_path": list(self.stack),
         }
 
@@ -582,9 +584,12 @@ class LifecyclePaths:
             slot = self._binding(contract, body, frame, identity["slot_path"])
             live = self._binding(contract, body, frame, identity["live_path"])
             return {"slot": slot, "live": live, "was_live": self._read(live)}
-        action = contract.protocol["transitions"][0]["actions"][0]
-        slot = self._binding(contract, body, frame, action["new"]["member_path"])
-        return {"slot": slot, "previous": self._read(slot)}
+        slot_path = contract.protocol.get("slot_path")
+        success = contract.protocol.get("success_value")
+        if not isinstance(slot_path, str) or type(success) is not int:
+            raise Unclosed("retention_protocol_fields_unavailable")
+        slot = self._binding(contract, body, frame, slot_path)
+        return {"slot": slot, "previous": self._read(slot), "success": success}
 
     def _resource(self, pointer: Pointer) -> dict[str, Any] | None:
         return self.resources.get(self.object_ids.get(pointer, ""))
@@ -702,8 +707,7 @@ class LifecyclePaths:
                 actual["state"] = "released"
                 actual["released_by"] = event
         elif contract.role == "reference_retention":
-            success = contract.protocol["transitions"][0]["when"]["right"]["value"]
-            retained = result == success
+            retained = result == before["success"]
             if retained and self._read(slot) != pointer:
                 raise Unclosed("retention_effect_mismatch")
             if not retained and self._read(slot) != before["previous"]:
@@ -719,7 +723,8 @@ class LifecyclePaths:
             self.trace.append(event)
             resource["events"].append(event)
             if retained:
-                resource["holders"].append(list(slot))
+                if list(slot) not in resource["holders"]:
+                    resource["holders"].append(list(slot))
             else:
                 resource["retention_failed"] = event
                 resource["responsibility_observation"] = "no_transfer_on_failure"
@@ -784,6 +789,33 @@ class LifecyclePaths:
             except StopIteration as done:
                 return cast(Value, done.value)
 
+    def _block_events(self, events: list[dict[str, Any]]) -> Generator[dict[str, Any], None, None]:
+        """Keep native order and execute the unique non-macro copy at each call site."""
+
+        def call_key(event: dict[str, Any]) -> tuple[Any, Any]:
+            return (event.get("location") or {}).get("offset"), (event.get("callee") or {}).get(
+                "usr"
+            )
+
+        primary: dict[tuple[Any, Any], list[dict[str, Any]]] = defaultdict(list)
+        for event in events:
+            if event.get("event_kind") == "call" and event.get("contains_macro") is False:
+                primary[call_key(event)].append(event)
+        seen: set[tuple[Any, Any]] = set()
+        for event in sorted(events, key=lambda e: e["ordinal"]):
+            self.steps += 1
+            if self.steps > self.max_steps:
+                raise Unclosed("path_step_bound")
+            if event.get("event_kind") == "call":
+                key = call_key(event)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if len(primary[key]) != 1:
+                    raise Unclosed("ambiguous_call_site")
+                event = primary[key][0]
+            yield event
+
     def _execution(
         self,
         body: dict[str, Any],
@@ -792,10 +824,16 @@ class LifecyclePaths:
         site: dict[str, Any] | None = None,
     ) -> Generator[tuple[Frame, dict[str, Any]], None, Value]:
         """Retain a native frame across bounded scheduler cut points."""
-        if len(self.stack) >= self.max_depth or any(
-            s["callee_usr"] == body["owner"]["usr"] for s in self.stack[:-1]
-        ):
+        if len(self.stack) >= self.max_depth:
             raise Unclosed("call_depth_or_recursion_bound")
+        for edge in reversed(self.stack):
+            if str(edge.get("edge_kind", "")).startswith("scheduled_"):
+                break  # The scheduling thread is not a caller in the worker's C stack.
+            if (
+                edge["caller_usr"] == body["owner"]["usr"]
+                and edge["caller_build_context_id"] == body["_build_context_id"]
+            ):
+                raise Unclosed("call_depth_or_recursion_bound")
         parameters = body.get("parameters") or []
         if len(parameters) != len(args):
             raise Unclosed("entry_inputs_unresolved")
@@ -826,39 +864,28 @@ class LifecyclePaths:
             {e["event_id"] for e in events}
         ) != len(events):
             raise Unclosed("incomplete_event_identity")
+        events_by_block: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        pure_targets: dict[int, set[str]] = defaultdict(set)
+        for event in events:
+            events_by_block[event["block"]].append(event)
+            target = (event.get("callee") or {}).get("closed_targets") or {}
+            if (
+                body.get("linkage_facts_version") == "zscope.c-linkage.v1"
+                and target.get("schema") == "zscope.const-call-targets.v1"
+            ):
+                pure_targets[event["block"]].update(
+                    compact(target.get(k)) for k in ("base", "expression")
+                )
+        edges_by_block: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for edge in edges:
+            edges_by_block[edge["from"]].append(edge)
         while block != exit_block:
             if visited.get(block, 0) >= self._block_visit_limit(frame):
                 raise Unclosed("loop_path_unclosed")
             visited[block] = visited.get(block, 0) + 1
             frame.calls.clear()
-            seen: set[tuple[Any, ...]] = set()
-            for event in sorted(
-                (e for e in events if e["block"] == block), key=lambda e: e["ordinal"]
-            ):
-                self.steps += 1
-                if self.steps > self.max_steps:
-                    raise Unclosed("path_step_bound")
+            for event in self._block_events(events_by_block[block]):
                 kind = event.get("event_kind")
-                if kind == "call":
-                    key = (
-                        event.get("location", {}).get("offset"),
-                        event.get("callee", {}).get("usr"),
-                    )
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    copies = [
-                        e
-                        for e in events
-                        if e["block"] == block
-                        and e.get("event_kind") == "call"
-                        and (e.get("location", {}).get("offset"), e.get("callee", {}).get("usr"))
-                        == key
-                    ]
-                    primary = [e for e in copies if e.get("contains_macro") is False]
-                    if len(primary) != 1:
-                        raise Unclosed("ambiguous_call_site")
-                    event = primary[0]
                 null_store = (
                     kind == "assignment"
                     and compact(event.get("assignment_value")) == "((void*)0)"
@@ -893,6 +920,9 @@ class LifecyclePaths:
                     location = self._location(event["assignment_target"], frame)
                     value_text = compact(event["assignment_value"])
                     if value_text == "{0}":
+                        for member in list(self.memory):
+                            if member[: len(location)] == location:
+                                del self.memory[member]
                         self.zeroed.add(location)
                     else:
                         value = self._value(value_text, frame)
@@ -906,18 +936,22 @@ class LifecyclePaths:
                         self.memory[location] = value
                 elif kind == "increment_decrement":
                     expression = compact(event["expression"])
-                    if not expression.endswith(("++", "--")):
+                    if expression.startswith(("++", "--")):
+                        operator, operand = expression[:2], expression[2:]
+                    elif expression.endswith(("++", "--")):
+                        operator, operand = expression[-2:], expression[:-2]
+                    else:
                         raise Unclosed("unsupported_integer_operation")
-                    location = self._location(expression[:-2], frame)
+                    location = self._location(operand, frame)
                     old = self._read(location)
-                    integer_type = frame.integer_types.get(expression[:-2])
+                    integer_type = frame.integer_types.get(operand)
                     if not isinstance(old, int) or integer_type is None:
                         raise Unclosed("integer_type_unclosed")
                     bits, unsigned = integer_type
                     lower, upper = (
                         (0, 2**bits - 1) if unsigned else (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)
                     )
-                    new = old + (1 if expression.endswith("++") else -1)
+                    new = old + (1 if operator == "++" else -1)
                     if (
                         not 32 <= bits <= 64
                         or not lower <= old <= upper
@@ -933,32 +967,20 @@ class LifecyclePaths:
                     )
                 elif kind == "statement":
                     # Validate pure guard expression; do not ignore hidden effects.
-                    pure_targets = (
-                        {
-                            compact(target.get(key))
-                            for call in events
-                            if call.get("block") == block
-                            if (target := (call.get("callee") or {}).get("closed_targets"))
-                            and target.get("schema") == "zscope.const-call-targets.v1"
-                            for key in ("base", "expression")
-                        }
-                        if body.get("linkage_facts_version") == "zscope.c-linkage.v1"
-                        else set()
-                    )
-                    if compact(event["expression"]) not in pure_targets:
+                    if compact(event["expression"]) not in pure_targets[block]:
                         self._value(event["expression"], frame)
                 else:
                     raise Unclosed("unsupported_native_event:" + str(kind))
                 self._after_event(frame, event)
                 yield frame, event
-            outgoing = [e for e in edges if e["from"] == block]
+            outgoing = edges_by_block[block]
             selected = []
             for edge in outgoing:
                 condition = edge.get("condition")
                 if not condition and len(outgoing) == 1:
                     selected.append(edge)
                 elif condition and edge.get("branch") in {"true", "false"}:
-                    if bool(self._value(condition, frame)) == (edge["branch"] == "true"):
+                    if bool(address(self._value(condition, frame))) == (edge["branch"] == "true"):
                         selected.append(edge)
                 else:
                     raise Unclosed("unknown_cfg_branch")

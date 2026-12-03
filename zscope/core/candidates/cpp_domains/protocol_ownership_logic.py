@@ -702,12 +702,64 @@ class RegexProtocolOwnershipLogicRules:
                 rf"\b(?:pipe|socketpair)\s*\([^;]*\b{re.escape(peer_fd)}\b", text
             )
         )
+        write_sites = []
         if (
             write_line
             and peer_evidence
             and "SIGPIPE" not in text
             and "MSG_NOSIGNAL" not in text
         ):
+            write_sites.append(write_line)
+        bodies = self.program_facts.get("functions") or []
+        if len(bodies) == 1 and self.program_facts.get("complete") is not False:
+            body = bodies[0]
+            events = body.get("events") or []
+            system_calls = {e["callee"]["usr"] for e in events if e.get("event_kind") == "call"
+                            and (e.get("callee") or {}).get("is_system_header")}
+            calls = [c for c in (body.get("memory_bounds") or {}).get("calls", [])
+                     if c.get("callee_usr") in system_calls]
+            target = body.get("target_values") or {}
+            mask = target.get("MSG_NOSIGNAL")
+            def signal_policy_before(site):
+                if not calls:
+                    return False
+                from .native_memory import NativeMemoryFacts
+
+                cfg = NativeMemoryFacts(body)
+                previous = [
+                    c
+                    for c in calls
+                    if c["callee"] in {"signal", "__sysv_signal", "sigaction"}
+                    and len(c["arguments"]) >= 2
+                    and c["arguments"][0].get("constant") == str(target.get("SIGPIPE"))
+                    and c["location"]["offset"] < site["location"]["offset"]
+                    and cfg.reachable(c["block"], site["block"])
+                ]
+                if not previous:
+                    return False
+                last = max(previous, key=lambda c: c["location"]["offset"])
+                if last["block"] != site["block"] and cfg.reachable(
+                    body["cfg_entry"], site["block"], blocked={last["block"]}
+                ):
+                    return False
+                handler = last["arguments"][1]
+                return last["callee"] != "sigaction" and (
+                    handler.get("signal_handler_macro") == "SIG_IGN"
+                    or handler.get("function_reference") is True
+                )
+
+            by_line = {line.number: line for line in lines}
+            for call in calls:
+                slot = {"send": 3, "sendto": 3, "sendmsg": 2}.get(call["callee"])
+                if slot is None or len(call["arguments"]) <= slot or signal_policy_before(call):
+                    continue
+                flag = call["arguments"][slot].get("constant")
+                if flag is None or (int(flag) and (not isinstance(mask, int) or int(flag) & mask)):
+                    continue
+                site = by_line.get(call["location"]["line"])
+                if site and site not in write_sites:
+                    write_sites.append(site)
+        for write_line in write_sites:
             emit(
                 defect_class="sigpipe_unhandled",
                 rule="write_without_sigpipe_handling",
@@ -979,88 +1031,57 @@ class RegexProtocolOwnershipLogicRules:
         canonical non-void signature before producing this candidate.
         """
 
-        bodies = [
-            value
-            for value in (self.program_facts.get("functions") or [])
-            if isinstance(value, Mapping)
-        ]
-        if len(bodies) != 1:
+        bodies = self.program_facts.get("functions") or []
+        if len(bodies) != 1 or self.program_facts.get("complete") is False:
             return
-        events_by_line: Dict[int, List[Mapping[str, Any]]] = {}
-        for event in bodies[0].get("events") or []:
-            if not isinstance(event, Mapping) or event.get("event_kind") != "call":
-                continue
-            location = event.get("location")
-            if not isinstance(location, Mapping):
-                continue
-            line_number = int(location.get("line") or 0)
-            if line_number > 0:
-                events_by_line.setdefault(line_number, []).append(event)
-
-        def nonvoid_project_call(event: Mapping[str, Any]) -> tuple[str, str] | None:
-            callee = event.get("callee")
-            if not isinstance(callee, Mapping):
-                return None
-            name = str(callee.get("name") or event.get("callee_name") or "")
-            signature = str(
-                callee.get("canonical_signature") or callee.get("signature") or ""
-            ).strip()
-            result = signature.split("(", 1)[0].strip().lower()
+        body = bodies[0]
+        memory = body.get("memory_bounds") or {}
+        if memory.get("schema") != "zscope.memory-bounds-facts.v1":
+            return
+        line_map = {line.number: line for line in lines}
+        native_callees = {
+            (e["callee"].get("usr"), e["location"].get("offset")): e["callee"]
+            for e in body.get("events", ())
+            if e.get("event_kind") == "call" and e.get("callee")
+        }
+        for call in memory["calls"]:
+            pos = call["location"]
+            callee = native_callees.get((call["callee_usr"], pos.get("offset")), {})
             if (
-                not name
-                or not signature
-                or result in {"", "void"}
-                or bool(callee.get("is_system_header"))
-                or not str(callee.get("usr") or callee.get("referenced_usr") or "")
-            ):
-                return None
-            return name, signature
-
-        for line in lines:
-            stripped = line.text.strip()
-            standalone = re.fullmatch(r"(?P<callee>[A-Za-z_]\w*)\s*\([^;]*\)\s*;", stripped)
-            if (
-                standalone is None
-                or stripped.startswith("(void)")
-                or re.match(r"(?:return|if|while|for|switch)\b", stripped)
-                or "=" in stripped.split("(", 1)[0]
+                not call["discarded_statement"]
+                or call["block"] < 0
+                or callee.get("is_system_header")
+                or not callee.get("usr")
+                or not call["result"].get("bits")
             ):
                 continue
-            native = next(
-                (
-                    details
-                    for event in events_by_line.get(line.number, [])
-                    if (details := nonvoid_project_call(event)) is not None
-                    and details[0] == standalone.group("callee")
-                    and not str(event.get("assignment_target") or "")
-                ),
-                None,
-            )
-            if native is None:
+            native = (call["callee"], callee["canonical_signature"])
+            line = line_map.get(pos["line"])
+            if line is None:
                 continue
             returned_line = None
             returned_native = None
-            for later in lines[line.index + 1 : line.index + 8]:
-                if re.search(r"\b(?:if|while|switch)\s*\(", later.text):
-                    break
-                returned = re.search(r"\breturn\s+(?P<callee>[A-Za-z_]\w*)\s*\(", later.text)
-                if returned:
-                    returned_native = next(
+            for ret in memory["returns"]:
+                where = ret["location"]
+                if ret["block"] != call["block"] or where["offset"] <= pos["offset"]:
+                    continue
+                if ret["value"].get("constant") == "0":
+                    returned_native = ("0", "int")
+                elif ret["value"].get("kind") == "CallExpr":
+                    tail = next(
                         (
-                            details
-                            for event in events_by_line.get(later.number, [])
-                            if (details := nonvoid_project_call(event)) is not None
-                            and details[0] == returned.group("callee")
+                            c
+                            for c in memory["calls"]
+                            if c["block"] == ret["block"]
+                            and c["context"].get("kind") == "return"
+                            and c["location"]["offset"] >= where["offset"]
                         ),
                         None,
                     )
-                    if returned_native is not None:
-                        returned_line = later
-                    break
-                if re.search(r"\breturn\s+(?:0|true)\s*;", later.text):
-                    returned_line = later
-                    returned_native = ("success_literal", "int")
-                    break
+                    if tail:
+                        returned_native = (tail["callee"], tail["result"]["type"])
+                returned_line = line_map.get(where["line"])
+                break
             if returned_line is None or returned_native is None:
                 continue
             emit(
@@ -1822,6 +1843,7 @@ class ClangProtocolOwnershipLogicRules:
         lines: Sequence[ClangCfgLine],
         allowed_skills: Optional[Set[str]],
     ) -> None:
+        self._run_native_memory_sinks(issues, func_name, file_path, lines, allowed_skills)
         length_fields: Dict[str, Tuple[ClangCfgLine, str]] = {}
         permission_check_line: Optional[ClangCfgLine] = None
         unaligned_ptrs: Dict[str, ClangCfgLine] = {}

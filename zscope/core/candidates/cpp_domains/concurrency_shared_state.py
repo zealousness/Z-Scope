@@ -113,7 +113,7 @@ STAGES = (
         "concurrency_shared_state",
         "lock_order_inversion",
         "_rule_lock_order_inversion",
-        ("views", "issues"),
+        ("instance_views", "issues"),
     ),
 )
 
@@ -127,7 +127,7 @@ class RegexConcurrencySharedStateRules:
                 held.append((api, obj, line))
             for api, obj in self._bound_api_calls(line.text, {"unlock"}):
                 for index in range(len(held) - 1, -1, -1):
-                    if held[index][1] == obj and self.semantics.contracts.allows(
+                    if held[index][1] == obj and self.semantics.contracts.allows_call(
                         held[index][0], api
                     ):
                         status = self.semantics.contracts.release_possibility_in_text(
@@ -462,11 +462,12 @@ class GraphConcurrencySharedStateRules:
             possible = [item for item in held if item[0] not in uncertain]
             if not possible:
                 continue
-            for call_name in self._call_targets_for_line(view.name, line):
-                callee = by_name.get(call_name) or self._view_for(call_name)
+            for call_name in self._call_targets_for_line(view, line):
+                callee = self._callee_view(call_name, by_name)
                 if not callee:
                     continue
-                callee_locks = [(self._lock_arg(item.text), item) for item in callee.lines]
+                with self._bound_view(self._view_context(callee)):
+                    callee_locks = [(self._lock_arg(item.text), item) for item in callee.lines]
                 callee_locks = [(lock_id, item) for lock_id, item in callee_locks if lock_id]
                 if not callee_locks:
                     continue
@@ -481,7 +482,7 @@ class GraphConcurrencySharedStateRules:
                 )
                 if not same_lock:
                     continue
-                call_evidence = self._callee_evidence.get((view.name, call_name), {})
+                call_evidence = view.callee_evidence.get(call_name, {})
                 reachability = self._callee_reachability_text(call_name, call_evidence)
                 issues.append(
                     self._issue(
@@ -1570,7 +1571,7 @@ class GraphConcurrencySharedStateRules:
         edges = self._lock_order_edges(views)
         seen_pairs = set()
         buckets: Dict[Tuple[str, str], List[LockOrderEdge]] = {}
-        by_name = {view.name: view for view in views}
+        by_identity = {view.identity: view for view in views}
 
         def key(lock: str) -> str:
             return self._normalize_lock(lock).split(".")[-1]
@@ -1586,13 +1587,13 @@ class GraphConcurrencySharedStateRules:
                     and self._locks_may_match(left.second_lock, right.first_lock)
                 ):
                     continue
-                pair_key = tuple(sorted([left.function, right.function])) + tuple(
+                pair_key = tuple(sorted([left.view_identity, right.view_identity])) + tuple(
                     sorted([left.first_lock, left.second_lock])
                 )
                 if pair_key in seen_pairs:
                     continue
                 seen_pairs.add(pair_key)
-                view = by_name.get(right.function)
+                view = by_identity.get(right.view_identity)
                 if not view:
                     continue
                 line = self._line_by_number(view, right.second_line) or view.lines[0]
@@ -1634,17 +1635,7 @@ class GraphConcurrencySharedStateRules:
                 local_edges: List[LockOrderEdge] = []
                 held: List[Tuple[str, GraphLine]] = []
                 uncertain: Set[str] = set()
-                from ....semantics.call_context import bind_call_context
-
-                program_facts = self._program_facts_for_view(view)
-                context = {
-                    "func_name": view.name,
-                    "file_path": view.file_path,
-                    "signature": view.signature,
-                    "code": "\n".join(line.text for line in view.lines),
-                    "program_facts": program_facts,
-                }
-                with bind_call_context(context, self.semantics.contracts):
+                with self._bound_view(self._view_context(view)):
                     for line in view.lines:
                         lock = self._lock_arg(line.text)
                         if lock:
@@ -1658,6 +1649,7 @@ class GraphConcurrencySharedStateRules:
                                             second_lock=lock,
                                             first_line=prior_line.number,
                                             second_line=line.number,
+                                            view_identity=view.identity,
                                         )
                                     )
                             held.append((lock, line))
@@ -1670,13 +1662,18 @@ class GraphConcurrencySharedStateRules:
             if cache is None:
                 edges.extend(build())
             else:
-                edges.extend(cache.compute((self.fact_context, "lock-edges", view), build))
+                from ....semantics.contracts import digest
+
+                fact_version = digest(self._program_facts_for_view(view))
+                edges.extend(
+                    cache.compute((self.fact_context, "lock-edges", view, fact_version), build)
+                )
         return edges
 
-    def _call_targets_for_line(self, caller: str, line: GraphLine) -> List[str]:
+    def _call_targets_for_line(self, view: FunctionView, line: GraphLine) -> List[str]:
         targets = list(self._called_names(line.text))
-        for (source_func, callee), evidence in self._callee_evidence.items():
-            if source_func != caller or callee in targets:
+        for callee, evidence in view.callee_evidence.items():
+            if callee in targets:
                 continue
             pointer_location = str(evidence.get("pointer_location") or "")
             call_line = evidence.get("call_line")
@@ -1684,7 +1681,7 @@ class GraphConcurrencySharedStateRules:
                 targets.append(callee)
             elif call_line and str(call_line).isdigit() and int(call_line) == line.number:
                 targets.append(callee)
-            elif evidence.get("dispatcher_name") == caller:
+            elif evidence.get("dispatcher_name") == view.name:
                 targets.append(callee)
         return targets
 
@@ -1883,7 +1880,7 @@ class ClangConcurrencySharedStateRules:
                         idx
                         for idx in range(len(held) - 1, -1, -1)
                         if held[idx].lock_id == lock_id
-                        and self.semantics.contracts.allows(held[idx].api, release_api)
+                        and self.semantics.contracts.allows_call(held[idx].api, release_api)
                     ),
                     None,
                 )
@@ -2202,7 +2199,7 @@ class ClangConcurrencySharedStateRules:
                         if release
                         and any(
                             lock_id == release[1]
-                            and self.semantics.contracts.allows(acquire_api, release[0])
+                            and self.semantics.contracts.allows_call(acquire_api, release[0])
                             and self.semantics.contracts.release_possibility_in_text(
                                 acquire_api, release[0], item.text, release[1]
                             )

@@ -14,11 +14,15 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Tuple, cast
 
 from ..common.utils import matches_interface_path, normalize_path
-from ..config.function_entry import FunctionEntry
+from ..config.function_entry import FunctionEntry, entry_root_context
 from ..retrieval.code_index import CodeIndex
 from .entry_discovery import API_PROMPT, COMM_PROMPT, INPUT_PROMPT, THREAD_PROMPT, EntryDiscovery
 
 logger = logging.getLogger(__name__)
+
+
+def _strip_change_comment(match: re.Match[str]) -> str:
+    return " " if match[0].startswith("/") else match[0]
 
 
 SOURCE_EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".ph", ".inc", ".inl"}
@@ -38,28 +42,29 @@ THREAD_RE = re.compile(
     re.IGNORECASE,
 )
 DISPATCH_RE = re.compile(
-    r"\b(?:dispatch|dispatcher|handler|opcode|message|msg|cmd|command|event|state|switch|case)\b",
+    r"\b(?:dispatch|dispatcher|handler|opcode|message|msg|cmd|command|event|switch|case)\b",
     re.IGNORECASE,
 )
 ACQUIRE_RE = re.compile(
-    r"\b(?:malloc|calloc|realloc|alloc|create|new|init|open|acquire|get|ref|register|insert|add|attach|publish)\b",
+    r"\b(?:malloc|calloc|realloc|alloc|create|new|init|open|acquire|ref|register|insert|attach|publish)\b",
     re.IGNORECASE,
 )
 RELEASE_RE = re.compile(
-    r"\b(?:free|dealloc|release|destroy|close|unregister|remove|delete|cleanup|put|unref|detach|drop)\b",
+    r"\b(?:free|dealloc|release|destroy|close|fclose|unregister|remove|delete|cleanup|put|unref|detach|drop)\b",
     re.IGNORECASE,
 )
-LOCK_RE = re.compile(r"\b(?:lock|mutex_lock|spin_lock|rwlock)\b", re.IGNORECASE)
-UNLOCK_RE = re.compile(r"\b(?:unlock|mutex_unlock|spin_unlock|rwlock_unlock)\b", re.IGNORECASE)
+LOCK_RE = re.compile(r"\b(?:lock|(?:pthread_)?mutex_lock|spin_lock|rwlock)\b", re.IGNORECASE)
+UNLOCK_RE = re.compile(
+    r"\b(?:unlock|(?:pthread_)?mutex_unlock|spin_unlock|rwlock_unlock)\b", re.IGNORECASE
+)
 SINK_RE = re.compile(
     r"\b(?:memcpy|memmove|strcpy|strncpy|snprintf|sprintf|copy|parse|decode|index|offset|length|size)\b",
     re.IGNORECASE,
 )
 TRANSFER_RE = re.compile(
-    r"\b(?:out|owner|ownership|transfer|handoff|register|insert|add|attach|publish|store|global|list|map|table)\b",
+    r"\b(?:ownership|transfer|handoff|register|insert|attach|publish)\b",
     re.IGNORECASE,
 )
-TRIVIAL_LINE_RE = re.compile(r"^\s*(?:\d+\s*\|\s*)?(?:[{};]|return\s+[-A-Za-z_0-9]+;?)\s*$")
 
 FORWARD_INTENTS = {
     "new_external_api",
@@ -90,6 +95,8 @@ class ChangedLineRange:
     end_line: int
     change_kind: str = "implementation"
 
+    diff_hunks: Tuple[str, ...] = ()
+
     def overlaps(self, start_line: int, end_line: int) -> bool:
         if self.change_kind == "deleted_file":
             return False
@@ -109,6 +116,9 @@ class ChangedFunction:
     changed_lines: List[int] = field(default_factory=list)
     change_kind: str = "implementation"
 
+    diff_hunks: List[str] = field(default_factory=list)
+    hunks_truncated: bool = False
+
     def to_dict(self) -> Dict[str, Any]:
         return {
             "function_name": self.function_name,
@@ -116,6 +126,8 @@ class ChangedFunction:
             "start_line": self.start_line,
             "end_line": self.end_line,
             "changed_lines": list(self.changed_lines),
+            "diff_hunks": list(self.diff_hunks),
+            "hunks_truncated": self.hunks_truncated,
             "change_kind": self.change_kind,
         }
 
@@ -444,55 +456,75 @@ class DiffImpactPlanner:
         current_file = ""
         old_file = ""
         deleted = False
-        for raw_line in diff_text.splitlines():
-            line = raw_line.rstrip("\n")
+        lines = iter(diff_text.strip("\n").splitlines())
+        line = next(lines, "")
+        while line:
+            match = HUNK_RE.match(line)
+            if match and current_file:
+                header = line
+                body: List[str] = []
+                line = next(lines, "")
+                while line and line[0] in "+- \\\\":
+                    body.append(line)
+                    line = next(lines, "")
+                start = int(match["start"])
+                count = int(match["count"] or 1)
+                if deleted:
+                    old_start = int(match["old_start"])
+                    ranges.append(
+                        ChangedLineRange(
+                            current_file,
+                            old_start,
+                            old_start + int(match["old_count"] or 1) - 1,
+                            "deleted_file",
+                        )
+                    )
+                else:
+                    # Each run of +/- lines has its own precise head coordinates.
+                    # With -U0 git's header also covers incomplete legacy payloads.
+                    cursor = start
+                    has_context = any(row.startswith(" ") for row in body)
+                    block: List[str] = []
+                    for row in [*body, " "]:
+                        if row.startswith(("+", "-")):
+                            block.append(row)
+                            continue
+                        if row.startswith("\\"):
+                            continue
+                        if block:
+                            added = sum(r.startswith("+") for r in block)
+                            if not has_context:
+                                added = count
+                            lo = cursor if added or count == 0 else cursor - 1
+                            hi = lo + (added - 1 if added else 1)
+                            ranges.append(
+                                ChangedLineRange(
+                                    current_file,
+                                    max(1, lo),
+                                    max(1, hi),
+                                    "implementation" if added else "deletion",
+                                    ("\n".join([header, *block]),),
+                                )
+                            )
+                            cursor += added
+                            block = []
+                        cursor += 1
+                    if not body and count:
+                        ranges.append(ChangedLineRange(current_file, start, start + count - 1))
+                continue
             if line.startswith("diff --git "):
                 current_file = old_file = ""
                 deleted = False
-            if line.startswith("rename to "):
+            elif line.startswith("rename to "):
                 current_file = line[len("rename to ") :]
                 ranges.append(ChangedLineRange(current_file, 1, 1, "rename"))
-                continue
-            if line.startswith("--- "):
-                marker = line[4:].strip()
-                old_file = marker[2:] if marker.startswith("a/") else marker
-                continue
-            if line.startswith("+++ "):
+            elif line.startswith("--- "):
+                old_file = line[4:].strip().removeprefix("a/")
+            elif line.startswith("+++ "):
                 marker = line[4:].strip()
                 deleted = marker == "/dev/null"
-                if marker == "/dev/null":
-                    current_file = old_file
-                elif marker.startswith("b/"):
-                    current_file = marker[2:]
-                else:
-                    current_file = marker
-                continue
-            match = HUNK_RE.match(line)
-            if not match or not current_file:
-                continue
-            count = int(match.group("count") or "1")
-            if deleted:
-                start = int(match.group("old_start"))
-                old_count = int(match.group("old_count") or "1")
-                ranges.append(
-                    ChangedLineRange(current_file, start, start + old_count - 1, "deleted_file")
-                )
-                continue
-            start = int(match.group("start"))
-            if count == 0:
-                # The new-side position is the line BEFORE the removed text.
-                # Include both surviving neighbours, including a deletion at EOF.
-                ranges.append(
-                    ChangedLineRange(current_file, max(1, start), max(1, start + 1), "deletion")
-                )
-                continue
-            ranges.append(
-                ChangedLineRange(
-                    file_path=current_file,
-                    start_line=start,
-                    end_line=start + count - 1,
-                )
-            )
+                current_file = old_file if deleted else marker.removeprefix("b/")
+            line = next(lines, "")
         return ranges
 
     def _map_changed_functions(
@@ -521,10 +553,12 @@ class DiffImpactPlanner:
             if not file_ranges:
                 continue
             changed_lines: List[int] = []
+            hunks: List[str] = []
             for item in file_ranges:
                 if item.overlaps(start_line, end_line):
                     if mapped_ranges is not None:
                         mapped_ranges.add(item)
+                    hunks.extend(item.diff_hunks)
                     changed_lines.extend(
                         range(start_line, end_line + 1)
                         if item.change_kind == "rename"
@@ -535,12 +569,15 @@ class DiffImpactPlanner:
             if not changed_lines:
                 continue
             rel_file = self._normalize_file(resolved_file)
+            bounded_hunks, truncated = self._bounded_hunks(hunks)
             by_key[(display_name, rel_file)] = ChangedFunction(
                 function_name=display_name,
                 file_path=rel_file,
                 start_line=start_line,
                 end_line=end_line,
                 changed_lines=sorted(set(changed_lines)),
+                diff_hunks=bounded_hunks,
+                hunks_truncated=truncated,
             )
 
         for header_change in self._map_changed_header_declarations(
@@ -596,6 +633,12 @@ class DiffImpactPlanner:
                         end_line=int(impl.get("end_line") or decl_line),
                         changed_lines=[decl_line],
                         change_kind="header_declaration",
+                        diff_hunks=self._bounded_hunks(
+                            h
+                            for r in file_ranges
+                            if r.overlaps(decl_line, decl_line)
+                            for h in r.diff_hunks
+                        )[0],
                     )
                 )
         return changed
@@ -710,6 +753,62 @@ class DiffImpactPlanner:
         entries = self._build_semantic_selection(changed_functions)["entries"]
         return cast(List[FunctionEntry], entries)
 
+    @staticmethod
+    def _bounded_hunks(hunks: Iterable[str]) -> Tuple[List[str], bool]:
+        result: List[str] = []
+        budget = 1600
+        for hunk in dict.fromkeys(hunks):
+            if len(result) >= 6 or not budget:
+                return result, True
+            result.append(hunk[:budget])
+            budget -= len(result[-1])
+            if len(result[-1]) < len(hunk):
+                return result, True
+        return result, False
+
+    def _changed_semantic_snippet(self, changed: ChangedFunction) -> str:
+        if changed.diff_hunks:
+            # Strip comments independently on each side. A changed return, guard,
+            # assertion or a log with effectful arguments remains a real edit.
+            sides = []
+            for hunk in changed.diff_hunks:
+                pair = []
+                for sign in "-+":
+                    lines = [row[1:] for row in hunk.splitlines() if row.startswith(sign)]
+                    code = "\n".join(lines)
+                    code = re.sub(
+                        r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/)',
+                        _strip_change_comment,
+                        code,
+                    )
+                    code = re.sub(
+                        r'^\s*(?:puts|printf|LOG_(?:DEBUG|INFO|TRACE))\s*\(\s*"(?:\\.|[^"\\])*"\s*\)\s*;\s*$',
+                        "",
+                        code,
+                        flags=re.M,
+                    )
+                    pair.append(code.strip())
+                if not any("#" in side or "\\" in side for side in pair):
+                    tokens = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\w+|<<=|>>=|\+\+|--|->|&&|\|\||<<|>>|[+\-*/%&|^!=<>]=|[^\s]'
+                    if re.findall(tokens, pair[0]) == re.findall(tokens, pair[1]):
+                        continue
+                if pair[0] != pair[1]:
+                    sides.extend(pair)
+            return "\n".join(sides).strip()
+        impl = self._get_impl(changed.function_name, changed.file_path) or {}
+        code = EntryDiscovery._strip_code_for_call_search(str(impl.get("code") or ""))
+        lines = code.splitlines()
+        # Some index providers return compact single-line definitions.
+        if len(lines) == 1:
+            return lines[0]
+        selected = {
+            i
+            for n in changed.changed_lines
+            for i in range(n - changed.start_line - 1, n - changed.start_line + 2)
+            if 0 <= i < len(lines)
+        }
+        return "\n".join(lines[i] for i in sorted(selected))
+
     def _classify_change_intent(self, changed: ChangedFunction) -> str:
         if changed.change_kind == "header_declaration":
             declaration = self._first_header_declaration(changed.function_name)
@@ -717,13 +816,8 @@ class DiffImpactPlanner:
                 return "new_external_api"
             return "declaration_or_contract_change"
 
-        impl = self._get_impl(changed.function_name, changed.file_path) or {}
-        code = str(impl.get("code") or "")
-        name = changed.function_name
-        stripped = EntryDiscovery._strip_code_for_call_search(code)
-        semantic_text = f"{name}\n{stripped}"
-
-        if self._looks_trivial_code(stripped):
+        semantic_text = self._changed_semantic_snippet(changed)
+        if not semantic_text.strip() and changed.diff_hunks and not changed.hunks_truncated:
             return "comment_or_trivial_change"
         if INPUT_RE.search(semantic_text):
             return "input_boundary_change"
@@ -764,7 +858,8 @@ class DiffImpactPlanner:
             }
 
         external_paths = self._find_external_entry_paths(changed)
-        if intent in FORWARD_INTENTS or intent in BIDIRECTIONAL_INTENTS:
+        preferred = self._preferred_external_root(changed, intent, external_paths)
+        if not preferred and (intent in FORWARD_INTENTS or intent in BIDIRECTIONAL_INTENTS):
             candidate = self._external_or_synthetic_candidate(changed, intent)
             primary_path, primary_path_refs = self._candidate_changed_path(candidate, changed)
             context_callers = self._context_callers_for_candidate(
@@ -796,8 +891,12 @@ class DiffImpactPlanner:
                 "context_functions": self._context_function_names(context_callers),
             }
 
-        root = self._find_best_upstream_root(changed, intent)
-        triage_meta = self._run_llm_triage_if_needed(changed, intent, external_paths, root)
+        root = preferred or self._find_best_upstream_root(changed, intent)
+        triage_meta = (
+            {}
+            if preferred
+            else self._run_llm_triage_if_needed(changed, intent, external_paths, root)
+        )
         triage_selection = self._selection_from_llm_triage(
             changed,
             intent,
@@ -876,6 +975,35 @@ class DiffImpactPlanner:
                 "status": "not_invoked",
             },
         }
+
+    def _preferred_external_root(
+        self, changed: ChangedFunction, intent: str, paths: Sequence[ExternalPath]
+    ) -> Optional[Dict[str, Any]]:
+        if len(paths) > 3 or self._classify_external_entry(
+            changed.function_name, changed.file_path
+        ):
+            return None
+        for candidate, path, refs in sorted(paths, key=lambda row: (len(row[1]), row[1])):
+            name = candidate["function_name"]
+            impl = self._get_impl(name, candidate.get("file_path", "")) or {}
+            code = str(impl.get("code") or "")
+            if len(path) > 4 or not (
+                candidate["exposure"] == "thread"
+                or re.search(r"\b(?:if|assert)\s*\(", code)
+                or LOCK_RE.search(code)
+                or INPUT_RE.search(code)
+            ):
+                continue
+            return {
+                "candidate": candidate,
+                "path": path,
+                "path_refs": refs,
+                "root_kind": candidate["exposure"],
+                "reason": self._coverage_reason_for_root(candidate, intent),
+                "selection_reason": "Nearby external entry supplies caller context.",
+                "stop_reason": "external_caller_context",
+            }
+        return None
 
     def _find_best_upstream_root(
         self, changed: ChangedFunction, intent: str
@@ -1315,9 +1443,9 @@ class DiffImpactPlanner:
         impl = impl if impl is not None else (self._get_impl(func_name) or {})
         text = f"{func_name}\n{EntryDiscovery._strip_code_for_call_search(str(impl.get('code') or ''))}"
         if INPUT_RE.search(text):
-            return "communication"
+            return "input_or_sink_root"
         if THREAD_RE.search(text):
-            return "thread"
+            return "concurrency_root"
         if DISPATCH_RE.search(text):
             return "dispatcher"
         if ACQUIRE_RE.search(text):
@@ -1627,19 +1755,6 @@ class DiffImpactPlanner:
             )
         )
 
-    @staticmethod
-    def _looks_trivial_code(code: str) -> bool:
-        lines = [
-            line.strip()
-            for line in EntryDiscovery._strip_code_for_call_search(code).splitlines()
-            if line.strip() and not line.strip().startswith(("/*", "*", "//"))
-        ]
-        if not lines:
-            return True
-        if len(lines) <= 3 and all(TRIVIAL_LINE_RE.match(line) for line in lines):
-            return True
-        return False
-
     def _find_external_entry_paths(
         self,
         changed: ChangedFunction,
@@ -1737,6 +1852,9 @@ class DiffImpactPlanner:
             return None
         code = str(impl.get("code") or "")
         stripped = EntryDiscovery._strip_code_for_call_search(code)
+        stripped = re.sub(
+            r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', " ", stripped
+        )
         exposure_parts: List[str] = []
         reasons: List[str] = []
         prompts: List[str] = []
@@ -1835,7 +1953,7 @@ class DiffImpactPlanner:
                 "head_ref": self.head_ref,
                 "entry_function": function_name,
                 "entry_file_path": file_path,
-                "entry_exposure": candidate.get("exposure", ""),
+                **entry_root_context(str(candidate.get("exposure") or ""), {"mode": "diff_impact"}),
                 "entry_reasons": list(candidate.get("reasons") or []),
                 "fallback_reasons": [],
                 "analysis_obligation_ids": [],
@@ -1941,8 +2059,9 @@ class DiffImpactPlanner:
         diff_prompt = (
             "Diff impact scan. The entry was selected from git diff impact analysis, not full-project "
             "entry discovery. You must inspect the supplied diff_focus changed_functions and "
-            "entry-to-change affected_paths before concluding. Keep all findings, but distinguish "
-            "incremental, existing, or unknown diff relevance in the reasoning when possible. "
+            "entry-to-change affected_paths. Compare before and after code and distinguish changes "
+            "introduced or exposed here from pre-existing behavior. For internal roots verify upstream "
+            "contracts and external reachability before confirming a defect. "
             f"Changed functions: {changed_names or 'none'}. Affected path count: {path_count}."
         )
         if fallback:

@@ -638,8 +638,6 @@ class IncrementalSemanticModeling:
                 registry=registry,
                 spec=self.spec,
                 hints=self.modeler.demand_hints,
-                security_map=self.modeler.demand_security_map,
-                audit_units=self.modeler.demand_audit_units,
                 unavailable=[
                     self._identity(key).key
                     for key in sorted(set(graph.impls) | graph.unresolved)

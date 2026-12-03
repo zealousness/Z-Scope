@@ -659,3 +659,44 @@ def test_exact_macro_reference_is_observed_when_path_parser_stops_at_switch() ->
         }
     ]
     assert _semantic_contract_trace_status(context, registry) == "source_parser_incomplete"
+
+
+def test_graph_resolves_same_file_overloads_only_with_native_call_receipts(
+    native_index, monkeypatch
+):
+    from zscope.core.candidates import graph as graph_module
+    from zscope.core.candidates.graph import GraphCandidateGenerator
+
+    index, _ = native_index
+    build = _build_for(index, "log.cpp")
+    lookup = lambda name: index.get_function_program_facts(name, "log.cpp", build_context_id=build)
+    choices = sorted(lookup("log_msg")["function_choices"], key=lambda row: row["line"])
+    generator = GraphCandidateGenerator(index)
+    prepared = []
+    for name, facts, code in [
+        ("log_msg", lookup(choices[0]["usr"]), LOG_CPP.splitlines()[0]),
+        ("log_msg", lookup(choices[1]["usr"]), LOG_CPP.splitlines()[1]),
+        ("only_int", lookup("only_int"), LOG_CPP.splitlines()[2]),
+        ("mixed", lookup("mixed"), LOG_CPP.splitlines()[3]),
+    ]:
+        assert facts["complete"]
+        impl = {"file": "log.cpp", "code": code, "signature": code.split("{")[0].strip()}
+        view = generator.prepare_function_view(name, impl, program_facts=facts)
+        assert view is not None
+        prepared.append((view, facts))
+    selections = {}
+
+    def inspect(engine, phase, context):
+        if phase == "view" and context.view.name in {"only_int", "mixed"}:
+            callee = generator._view_for("log_msg")
+            selections[context.view.name] = callee.usr if callee is not None else None
+
+    monkeypatch.setattr(graph_module, "run_detector_plan", inspect)
+    generator.generate_for_prepared_views(
+        prepared, include_batch_rules=False, collect_semantic_events=False
+    )
+    assert selections == {"only_int": choices[0]["usr"], "mixed": None}
+    generator.generate_for_prepared_views(
+        prepared[1:], include_batch_rules=False, collect_semantic_events=False
+    )
+    assert selections == {"only_int": None, "mixed": None}

@@ -264,11 +264,11 @@ def callee_usr_map(context: Mapping[str, Any]) -> dict[str, str]:
 
 
 @contextmanager
-def bind_call_context(context: Mapping[str, Any], registry: Any):
+def bind_call_context(context: Mapping[str, Any], registry: Any, *, source_facts: Any = None):
     from .contract_compiler import read_source_facts
     from .build_scope import bind_build_scope
 
-    source = read_source_facts(context, registry.for_context(context))
+    source = source_facts if source_facts is not None else read_source_facts(context, registry)
     target: dict[str, Any] = {}
     for body in (context.get("program_facts") or {}).get("functions", []):
         target.update(body.get("target_values") or {})

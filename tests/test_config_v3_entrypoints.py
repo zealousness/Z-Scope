@@ -261,8 +261,9 @@ def test_cli_validate_v3_single_target_reports_execution_and_unconsumed_fields(
     assert "Execution: composes into the current single-target chain" in result.output
     declared = [line for line in result.output.splitlines() if "Declared, not yet consumed" in line]
     assert declared
-    for field in ("scan.focus", "scan.reproduction", "project.platform", "execution.max_workers"):
+    for field in ("scan.focus", "project.platform"):
         assert field in declared[0]
+    assert "scan.reproduction" not in declared[0]
 
 
 def test_cli_validate_rejects_v2(tmp_path: Path) -> None:

@@ -343,7 +343,7 @@ C/C++ 首次扫描固定使用以下流程；正常扫描不会现场发现接�
 旧 XLSX 只允许一次性迁移：`zscope-config migrate-semantics --config zscope.yaml --from-xlsx legacy.xlsx --output zscope.semantics.yaml`。命令保留原 XLSX，输出迁移报告；dispatcher 和 pointer target 必须重新绑定 native 身份，`module_lifecycle` 与 `function_intents` 只列入删除报告，其中函数意图改由 LLM Wiki 承载。
 
 `zscope-config validate` 区分文档有效性与执行能力；多个 target 可完整校验、保存和逐项准备，
-当前执行链一次只支持一个 target。focus、reproduction、platform 和 max_workers
+当前执行链一次只支持一个 target。focus、reproduction 和 platform
 仍是未消费的声明。配置 execution.stop_at 已由 CLI 和新建持久作业消费；显式作业窗口优先，
 同 request_id 重放保留原窗口，resume 不重新套用配置窗口。作业启动的 CLI 采用该 attempt 保存的窗口；恢复后保存的空窗口表示本轮没有停止窗口。身份或输入已失效时拒绝启动。独立 CLI 仍使用配置窗口。这不表示完整 U01/S08 已完成。
 
@@ -353,7 +353,7 @@ CLI 的 `--scan-depth fast|balanced|deep` 覆盖本次 `scan.preset`，优先级
 
 #### 配置字段参考
 
-v3 的 CLI prepare/validate、初始化器和语言模板使用当前正式模型；结构化配置接口按正式 parser 校验文档，允许保存全部 targets，执行组合仍明确拒绝多目标。工程根目录固定为 YAML 所在目录；时窗解析为一次绝对边界。focus、reproduction、max_workers 和平台意图尚未消费，配置时窗已由 CLI 和新建持久作业消费，resume 不重新套用配置窗口；MCP 与其他消费端迁移仍有剩余，不能把其他已解析意图当作已执行能力。模型与接线边界见[配置模块](docs/modules/configuration-state.md)。
+v3 的 CLI prepare/validate、初始化器和语言模板使用当前正式模型；结构化配置接口按正式 parser 校验文档，允许保存全部 targets，执行组合仍明确拒绝多目标。工程根目录固定为 YAML 所在目录；时窗解析为一次绝对边界。focus、reproduction 和平台意图尚未消费，配置时窗已由 CLI 和新建持久作业消费，resume 不重新套用配置窗口；MCP 与其他消费端迁移仍有剩余，不能把其他已解析意图当作已执行能力。模型与接线边界见[配置模块](docs/modules/configuration-state.md)。
 
 唯一公共格式为 `config_version: 3`。顶层允许 `config_version`、`llms`、`project`、`scan`、`execution`、`indexing`、`concurrency`、`rules`。除版本、模型和 project 的必填字段外，其余均可省略；未知键、重复 YAML 键、错误类型和跨语言字段严格报错。
 所有字符串值支持 `${VAR}` / `$VAR` 环境变量展开，缺失变量在加载时即报错；
@@ -472,7 +472,7 @@ advisory projection，不会启动 benchmark 扫描，也不会改变 finding ve
 |---|---|---|
 | `timezone` | 无 | IANA 时区，如 `Asia/Shanghai`；填写 stop_at 时必填 |
 | `stop_at` | 无 | 本地 `HH:MM`，解析为下一个实际停止时间；DST 不存在或重复时间报错，不代表每日计划 |
-| `max_workers` | 无 | 正整数，目前仅保存声明；实际并发请使用 concurrency |
+| `max_workers` | 无 | 正整数。为入口和 Validator 提供默认 worker 数，证据准备默认最多 4 个；LLM 使用验证 profile 的端点上限，省略时使用此值。显式 concurrency 子项优先 |
 
 **`indexing`**
 
@@ -507,7 +507,8 @@ advisory projection，不会启动 benchmark 扫描，也不会改变 finding ve
 | `entry_workers` | 4 | 并行分析的入口数，每个入口一套建模+分析会话 |
 | `validator_workers` | 2 | Validator 并发验证线程数 |
 | `investigator_workers` | 1 | deep_worker 子代理调查并发（默认由 RuntimeSpec 关闭） |
-| `evidence_completion_workers` | 2 | 确定性事实补全 worker 数（不调用 LLM） |
+| `evidence_completion_workers` | 2 | 并行准备候选证据和补全确定性事实的 worker 数 |
+| `hierarchical_workers` | `min(validator_workers, 8)` | C/C++ 分层发现中独立函数和同层 feature 的并发上限 |
 | `index_workers` | 4 | 索引阶段并行度；C/C++ 同时决定 clangd 线程数 |
 | `wiki_compiler_workers` | 4（可省略） | Wiki 编译并行度，仅 `project.wiki` 启用时使用 |
 | `svf_workers` | 自动 | 仅 C/C++；SVF 分析组并发数，实际按内存预算收缩 |
@@ -703,8 +704,6 @@ zscope --build-index -c zscope.yaml
 | `entry_functions_list.json` | `--discover-entries` 或 `project.entry_discovery.enabled` 生成的候选入口列表 |
 | `entry_functions_diff.json` | `--diff-base` 生成的差异影响入口列表，包含 `diff_impact.path_filters`、`analysis_obligations`、`coverage_summary`、`function_coverage` 和每个入口的 `diff_focus` |
 | `.zscope_snapshots/` | 语义快照缓存（加速重复扫描） |
-| `.zscope_snapshots/security_map.db` | 历史或显式离线对照的 Security Semantic Map sidecar；当前默认分层发现不依赖该文件 |
-| `.zscope_snapshots/security_semantic_map.json` | 旧地图路径的 coverage、unknown/conflict 与 audit unit 导出；文件存在不代表本轮启用了主动发现 |
 | `zscope.semantics.yaml` | 人工维护的唯一 C/C++ 原语与项目接口权威；discovery 合并 pending/stale 候选，正常扫描只读 |
 | `.zscope_snapshots/semantics/` | native/LLM 原始发现证据与 receipt；不构成第二份配置，不能直接授权规则 |
 | `.zscope_snapshots/user_config.state.db` | finding suppression、baseline 与版本化业务前提回答；与项目语义授权相互独立 |
@@ -741,7 +740,7 @@ Dashboard 当前作业入口为 `GET/POST /api/jobs`，复用工程侧持久 `Sc
 
 持久作业使用 `GET/POST /api/jobs` 与 detail/events/result/cancel/resume，SQLite 状态和独立 owner 支持页面断开后重新读取真实作业。结果核对每次运行绑定的报告，未知分母/覆盖保持未测；重新尝试会重核输入，不保证只运行剩余队列，也不沿用旧停止时间。截止时先停止新增工作并有界收尾，必要时由 owner 终止扫描进程组；完整恢复与公平剩余队列的能力以实际报告为准。
 
-v3 配置页可编辑工程、全部 targets、模型 profiles、preset 和执行意图；保存保留相对路径、环境变量引用及未编辑字段，空密码保留已有设置。保存失败时保留草稿，保存后重新检查配置。准备视图完整列出 targets、preset 映射与未消费设置；多目标可保存但禁止启动。单目标启动默认沿用保存的 preset。配置中的 execution.stop_at 作用于 CLI 和新建持久作业，任务的显式 stop_at 优先；同 request_id 重放保留原窗口，resume 不重新套用配置窗口。focus/reproduction/max_workers/platform 尚不代表已执行。
+v3 配置页可编辑工程、全部 targets、模型 profiles、preset 和执行意图；保存保留相对路径、环境变量引用及未编辑字段，空密码保留已有设置。保存失败时保留草稿，保存后重新检查配置。准备视图完整列出 targets、preset 映射与未消费设置；多目标可保存但禁止启动。单目标启动默认沿用保存的 preset。配置中的 execution.stop_at 作用于 CLI 和新建持久作业，任务的显式 stop_at 优先；同 request_id 重放保留原窗口，resume 不重新套用配置窗口。focus/reproduction/platform 尚不代表已执行。
 
 仪表盘默认打开项目概览，提供五个主要入口：
 
@@ -792,7 +791,7 @@ v3 配置页可编辑工程、全部 targets、模型 profiles、preset 和执�
 |---|---|---|
 | `search_code` | `zscope.code.search` | 默认搜索符号并返回稳定 `symbol_id`；`scope=text/files` 独立检索字面内容或文件路径 |
 | `read_code` | `zscope.code.read` | 按 `symbol_id` 或明确的项目相对文件行范围读取带绝对行号的源码 |
-| `get_semantic_context` | `zscope.semantic.context` | 读取或按需重建函数快照；`refresh_policy=cache_only` 禁止刷新；也可查询 Claim、Audit Unit、Semantic Map 摘要、编译实例及对应程序事实 |
+| `get_semantic_context` | `zscope.semantic.context` | 读取或按需重建函数快照；`refresh_policy=cache_only` 禁止刷新；也可列出编译实例，查询对应函数的程序事实 |
 | `query_code_graph` | `zscope.graph.query` | 查询 call、reference、callback 和 resolved indirect-call 关系 |
 | `trace_data_flow` | `zscope.flow.trace` | 基于真实 def-use/CFG 或 Joern 证据追踪有界 source-to-sink 路径 |
 | `query_static_findings` | `zscope.findings.query` | 查询 frozen CandidateLedger 和已持久化 backend signal，不启动新扫描 |
@@ -910,7 +909,7 @@ Agent 实施计划的开发评测准备使用 `python scripts/agent_plan_evaluat
 
 以下记录版本早期能力；2026-11-02 主线的配置迁移、项目原语、分层发现和扫描计划变化见[主线同步说明](docs/releases/v1.3.2.md#2026-11-02-主线同步)，当前行为以上方使用指南与模块文档为准。
 - **LLM Wiki 项目知识层**：新增 `zscope/wiki` 子系统与 `zscope-wiki` CLI。扫描 workflow 在入口分析前执行一次 session 级 `wiki_compile`，把项目说明性 Markdown 确定性分类、按 heading 切分为稳定 source section，经不可变 revision 与原子 active pointer 发布；批量入口、Validator、Web 与 MCP 共享同一只读 `ProjectKnowledgeService`，Compiler 不可用或 Wiki 损坏时回退带路径、行号与 digest 的原文摘录查询。
-- **自适应语义发现与 Validator v3**：balanced/deep 构建 Security Semantic Map，coverage-gap worker 在 candidate-blind 约束下主动提出 hypothesis；验证收敛为 V0 确定性 proof、V1 单次结构化判定、V2 定向补证复判与高风险 V3 有界调查（每 cluster 一个最长 50 次模型迭代的连续会话，仅白名单只读工具）。验证结论保留完整 reasoning，并新增 `user_rebuttal` 人工复议字段。
+- **自适应语义发现与 Validator v3**：该版本在 balanced/deep 中通过候选盲调查提出待验证的假设。验证收敛为 V0 确定性 proof、V1 单次结构化判定、V2 定向补证复判与高风险 V3 有界调查（每 cluster 一个最长 50 次模型迭代的连续会话，仅白名单只读工具）。验证结论保留完整 reasoning，并新增 `user_rebuttal` 人工复议字段。
 - **规则治理与 public config v2**：`zscope.yaml` 收敛为最小公共结构，Agent 拓扑、预算与稳定算法默认值移入可审计 RuntimeSpec；`rules.disabled_ids` 统一覆盖 Java local、C/C++ Regex/Clang/Graph、YAML pack 与 Python provider，且不抑制 backend signal 或 LLM 独立发现。
 - **Clang 索引与 SVF 链路性能**：新增源码构建的 `zscope-clang-indexer` 批量前端（portable 包内随 LLVM 18 安装）与可选多实例 clangd 分片池；include-closure 作用域的部分派生重建、按 use-site 身份解析派生引用显著降低重复索引成本。SVF 支持可选懒 scope-first bitcode 构建、heap 预算内并行 Saber 分组执行，并跳过无法放进预算的 wpa 组。
 - **Linux Portable 四包发布**：按架构（x86_64/aarch64）× 语言（cpp/java）交付四个解压即用的 portable 包，锁定 Ubuntu 23.10/glibc 2.38 构建基线，逐包附带 ABI 报告、SPDX SBOM、smoke 证据与签名校验和；旧 `install.sh` 分体资产仅保留兼容回滚。

@@ -1,6 +1,5 @@
 """Regression coverage for public compatibility tools outside the six-tool registry."""
 
-import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -11,7 +10,6 @@ from zscope.tools.file_snippet import GetFileSnippetTool
 from zscope.tools.function_info import GetFunctionInfoTool
 from zscope.tools.list_functions import ListFunctionsTool
 from zscope.tools.pointer_alias import QueryPointerAliasTool
-from zscope.tools.security_semantics import GetSecuritySemanticsTool
 from zscope.tools.snapshot_tool import GetFunctionSnapshotTool
 from zscope.tools.taint_reachability import VerifyTaintReachabilityTool
 from zscope.tools.taint_tool import FollowTaintTool
@@ -219,46 +217,3 @@ def test_project_snippet_uses_physical_source_lines(tmp_path, separator):
     assert first["data"]["code"] == f"1 | {first_line}"
     second = tool.execute({"file_path": "normal.c", "start_line": 2})
     assert second["data"]["code"] == "2 | second\n"
-
-
-def test_private_security_map_loader_preserves_missing_database_semantics(tmp_path):
-    tool = GetSecuritySemanticsTool(tmp_path / "missing.db")
-    assert tool._load_latest_map(project_id="", revision="") is None
-
-
-@pytest.mark.parametrize("payload", [None, "SYNTHETIC_PRIVATE_INVALID_JSON", "{}"])
-def test_security_map_distinguishes_missing_from_corrupt_content(tmp_path, payload):
-    path = tmp_path / "map.db"
-    with sqlite3.connect(path) as conn:
-        conn.execute("CREATE TABLE security_maps(payload_json TEXT, updated_at TEXT)")
-        if payload is not None:
-            conn.execute("INSERT INTO security_maps VALUES (?, 'today')", (payload,))
-    result = GetSecuritySemanticsTool(path).execute({"kind": "summary"})
-    if payload is None:
-        assert result["success"] and result["status"] == "missing"
-    else:
-        assert not result["success"] and result["status"] == "error"
-        assert "SYNTHETIC_PRIVATE" not in str(result)
-
-
-def test_security_map_closes_connection_even_when_query_fails(tmp_path, monkeypatch):
-    path = tmp_path / "map.db"
-    path.touch()
-
-    class Connection:
-        closed = False
-
-        def execute(self, *args):
-            raise sqlite3.DatabaseError("SYNTHETIC_PRIVATE_DATABASE_BODY")
-
-        def close(self):
-            self.closed = True
-
-    connection = Connection()
-    monkeypatch.setattr(
-        "zscope.tools.security_semantics.sqlite3.connect", lambda *a, **k: connection
-    )
-    result = GetSecuritySemanticsTool(path).execute({"kind": "summary"})
-    assert result["success"] is False and result["error_type"] == "DatabaseError"
-    assert connection.closed
-    assert "SYNTHETIC_PRIVATE" not in str(result)

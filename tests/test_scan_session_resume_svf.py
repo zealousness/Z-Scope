@@ -202,6 +202,7 @@ def test_empty_diff_path_result_stops_before_single_entry_fallback(
     class FakePlan:
         changed_functions = []
         entries = []
+        function_coverage = []
 
         def to_entry_functions_payload(self):
             return {"diff_impact": {"entry_count": 0}, "functions": []}

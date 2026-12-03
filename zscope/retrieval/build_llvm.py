@@ -9,6 +9,7 @@ LLVM Bitcode builder — wraps gllvm/wllvm to produce whole-program .bc from com
 """
 
 import json
+from ..common.scan_profile import current_profile
 import logging
 import os
 import hashlib
@@ -1453,6 +1454,8 @@ class BitcodeBuilder:
             and resolved_merged.exists()
             and entry.get("bitcode_hash") == self._file_hash(resolved_merged)
         ):
+            if profile := current_profile():
+                profile.tool("llvm_link", 0.0, hit=True)
             self.reused_linked_groups.add(group_name)
             logger.info("Reusing unchanged merged bitcode %s", resolved_merged)
             return True

@@ -2,9 +2,10 @@
 
 from copy import deepcopy
 import json
-import shutil
 
 import pytest
+
+from cpp_memory_tools import compiler as native_compiler
 
 from test_single_slot_pool import native_index
 from test_review_fact_checks import issue
@@ -27,8 +28,7 @@ def cpp_project(tmp_path):
         path.write_text(
             PRELUDE + extra + guard + "void f(bool flag) {\n" + body + "\n}\n", encoding="utf-8"
         )
-        compiler = shutil.which("clang++")
-        assert compiler
+        compiler = native_compiler(cxx=True)
         cdb = tmp_path / "compile_commands.json"
         cdb.write_text(
             json.dumps(
@@ -240,16 +240,16 @@ def test_deleted_technical_evidence_or_model_score_cannot_authorize_raii(cpp_pro
     assert not deterministic_decision_proof(project[1], outcome="reject")
 
 
-def test_real_candidate_consumes_raii_without_enabling_experimental_default(cpp_project):
+def test_default_native_leak_candidate_consumes_raii(cpp_project):
     from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
     from zscope.rules.catalog import RuleCatalog, EffectiveRuleSet
 
     checker, _, index, path = cpp_project("void *p=malloc(8);\nGuard g(p);")
     code = index.get_function_impl("f", file_path=str(path), include_context=False)["code"]
     descriptor = RuleCatalog.builtin().require("clang_cfg_acquire_without_release_on_exit")
-    assert not descriptor.default_enabled and descriptor.status == "experimental"
+    assert descriptor.default_enabled and descriptor.status == "stable"
     policy = EffectiveRuleSet.build(
-        RuleCatalog.builtin(), language="c_cpp", backend="clang", enabled_ids=[descriptor.id]
+        RuleCatalog.builtin(), language="c_cpp", backend="clang"
     ).policy
     generated = ClangAstCfgCandidateGenerator(
         rule_policy=policy, program_facts_provider=index.get_function_program_facts
@@ -259,7 +259,7 @@ def test_real_candidate_consumes_raii_without_enabling_experimental_default(cpp_
     for candidate in candidates:
         candidate = policy.enrich_issue(candidate)
         assert candidate["build_context_id"]
-        assert candidate["rule_revision"] == 11
+        assert candidate["rule_revision"] == 16
         checker.prepare(candidate)
         result = checker.check(candidate)
         assert result["status"] == "supported", (result, candidate.get("lifecycle_analysis"))

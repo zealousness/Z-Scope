@@ -71,7 +71,7 @@ window.ZScopeConfigEditor = {
     this.v3Form = {
       project: {language: project.language, platform: project.platform ?? 'linux_user', semantics_file: project.semantics_file || ''},
       targets: (project.targets || []).map(target => ({...target, _key: this.workbenchId()})),
-      scan: {preset: scan.preset ?? 'fast', focus: this.configLines(scan.focus ?? ['memory', 'resources', 'async_lifecycle']), reproduction: scan.reproduction ?? 'auto'},
+      scan: {preset: scan.preset ?? 'fast', focus: this.configLines(scan.focus ?? ['memory', 'resources', 'async_lifecycle']), reproduction: scan.reproduction ?? 'off'},
       execution: {timezone: execution.timezone ?? '', stop_at: execution.stop_at ?? '', max_workers: String(execution.max_workers ?? '')},
       profiles: Object.entries(cfg.llms || {}).map(([name, profile]) => {
         const row = {name, base_urls: this.configLines(profile.base_urls), models: this.configLines(profile.models), api_key: ''};

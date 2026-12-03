@@ -256,18 +256,6 @@ def test_proposal_is_draft_until_matching_candidate_confirmed():
     assert proposal["status"] == "ready_for_review" and proposal["auto_enable"] is False
 
 
-@pytest.mark.parametrize("depth", ["fast", "balanced", "deep"])
-def test_old_finder_is_offline_only(tmp_path, depth):
-    from test_single_entry_active_discovery import _analyzer, _state
-
-    analyzer = _analyzer(tmp_path, depth)
-    analyzer._legacy_discovery_offline = False
-    state = _state(tmp_path)
-    analyzer._run_single_entry_active_discovery(state)
-    assert state["active_discovery"]["status"] == "coordinator_owned"
-    assert state["pending_new_issues"] == []
-
-
 def test_operational_funnel_separates_static_recovery_from_deep_novelty():
     from zscope.orchestration.hierarchical_discovery import mode_outcomes
 
@@ -679,3 +667,239 @@ def test_cross_build_reuse_preserves_currentness_before_rebinding(monkeypatch, t
     with pytest.raises(ValueError, match="current dependency changed"):
         discovery.run(build_hierarchy([new], [], EMPTY_LIFECYCLE), EMPTY_LIFECYCLE, compose=False)
     assert len(calls) == 1
+
+
+def test_parallel_layers_match_serial_and_cancel(monkeypatch, tmp_path):
+    import json
+    import threading
+    import time
+    from zscope.common.cancellation import (
+        CancellationError,
+        CancellationToken,
+        current_cancellation_token,
+    )
+
+    functions = [function(f"leaf{i}") for i in range(8)]
+    tree = build_hierarchy(functions, [], EMPTY_LIFECYCLE)
+    ids = sorted(tree["functions"])
+    tree["units"] = [
+        {"id": "feature", "level": "feature", "members": ids},
+        {"id": "module", "level": "module", "members": ids},
+    ]
+    lock = threading.Lock()
+    active = peak = 0
+
+    def model(agent, request):
+        nonlocal active, peak
+        unit = request["unit"]
+        if unit["level"] == "function":
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.20)
+            with lock:
+                active -= 1
+        else:
+            assert set(ids) <= request["children"].keys()
+            if unit["level"] == "module":
+                assert "feature" in request["children"]
+        return AgentResponse(
+            success=True, data=summary(unit), metadata={"cumulative_total_tokens": 7}
+        )
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", model)
+
+    def run(width):
+        executor = HierarchicalDiscovery(
+            client=object(),
+            cache_dir=tmp_path / str(width),
+            require_current=lambda: None,
+            hierarchical_workers=width,
+        )
+        return executor.run(tree, EMPTY_LIFECYCLE)
+
+    serial, parallel = run(1), run(4)
+    speed = serial["elapsed_seconds"] / parallel["elapsed_seconds"]
+    print(
+        f"hierarchy serial={serial['elapsed_seconds']}s parallel={parallel['elapsed_seconds']}s speedup={speed:.2f}x"
+    )
+    assert peak == 4 and speed > 3.0
+    serial.pop("elapsed_seconds")
+    parallel.pop("elapsed_seconds")
+    assert json.dumps(serial) == json.dumps(parallel)
+    token = CancellationToken()
+    seen = []
+
+    def cancel(agent, request):
+        seen.append(request["unit"]["id"])
+        token.cancel("test")
+        current_cancellation_token().raise_if_cancelled()
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", cancel)
+    executor = HierarchicalDiscovery(
+        client=object(),
+        cache_dir=tmp_path / "cancel",
+        require_current=lambda: None,
+        hierarchical_workers=4,
+        cancellation_token=token,
+    )
+    with pytest.raises(CancellationError):
+        executor.run(tree, EMPTY_LIFECYCLE)
+    assert 1 <= len(seen) <= 4 and not list((tmp_path / "cancel").glob("*.json"))
+
+
+def test_deadline_retains_usage_settled_before_interruption(monkeypatch, tmp_path):
+    from zscope.common.cancellation import current_cancellation_token
+    from zscope.framework.llm_usage import ScanTokenUsageLedger
+
+    ledger = ScanTokenUsageLedger()
+
+    def interrupted(agent, request):
+        ledger.settle(ledger.reserve(5, 3), prompt_tokens=5, completion_tokens=2)
+        token = current_cancellation_token()
+        token.cancel("deadline_exceeded")
+        token.raise_if_cancelled()
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", interrupted)
+    discovery = HierarchicalDiscovery(
+        client=object(), cache_dir=tmp_path, require_current=lambda: None
+    )
+    report = discovery.run(
+        build_hierarchy([function()], [], EMPTY_LIFECYCLE), EMPTY_LIFECYCLE, compose=False
+    )
+    assert report["ledger_total_tokens"] == ledger.snapshot()["consumed_tokens"] == 7
+    assert report["completed_unit_tokens"] == 0 and not report["tokens_complete"]
+    assert report["gaps"][0]["reason"] == "unit_deadline_exceeded"
+
+
+def test_slow_leaf_does_not_delay_later_fast_leaves(monkeypatch, tmp_path):
+    import json
+    import time
+    from threading import Lock
+
+    tree = build_hierarchy([function(f"leaf{i}") for i in range(8)], [], EMPTY_LIFECYCLE)
+    slow = min(tree["functions"])
+    finished = {}
+    lock = Lock()
+
+    def run_unit(agent, request):
+        unit = request["unit"]
+        time.sleep(0.30 if unit["id"] == slow else 0.04)
+        with lock:
+            finished[unit["id"]] = time.monotonic()
+        return AgentResponse(success=True, data=summary(unit), metadata={})
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", run_unit)
+
+    def run(width):
+        worker = HierarchicalDiscovery(
+            client=object(),
+            cache_dir=tmp_path / str(width),
+            hierarchical_workers=width,
+            require_current=lambda: None,
+        )
+        return worker.run(tree, EMPTY_LIFECYCLE, compose=False)
+
+    serial = run(1)
+    finished.clear()
+    parallel = run(4)
+    # All seven short leaves, including the second wave, finish before the first slow leaf.
+    assert set(finished) == set(tree["functions"])
+    assert all(end < finished[slow] for uid, end in finished.items() if uid != slow)
+    print(
+        "slow-leaf serial/parallel seconds",
+        serial.pop("elapsed_seconds"),
+        parallel.pop("elapsed_seconds"),
+    )
+    assert json.dumps(serial) == json.dumps(parallel)
+
+
+def test_cache_refresh_failure_keeps_reused_summary_complete(monkeypatch, tmp_path):
+    from zscope.orchestration import hierarchical_discovery as discovery_module
+
+    install_view_agent(monkeypatch, [])
+    worker = HierarchicalDiscovery(
+        client=object(), cache_dir=tmp_path, require_current=lambda: None
+    )
+
+    def run(unit):
+        return worker.run(
+            build_hierarchy([unit], [], EMPTY_LIFECYCLE), EMPTY_LIFECYCLE, compose=False
+        )
+
+    run(reusable_function())
+
+    def fail_write(*args):
+        raise OSError("cache unavailable")
+
+    monkeypatch.setattr(discovery_module, "write_json", fail_write)
+    hot = run(reusable_function(build="new"))
+    assert hot["reuse"]["cache_refresh_unavailable"] == hot["reuse"]["cross_build_hits"] == 1
+    assert hot["status"] == "complete" and hot["model_calls"] == 0
+    cold = run(reusable_function("other"))
+    assert cold["reuse"]["cache_refresh_unavailable"] == 0
+    assert any(g["reason"] == "cache_write_unavailable" for g in cold["gaps"])
+
+
+def test_invalidated_layer_does_not_publish_completed_leaves(monkeypatch, tmp_path):
+    from threading import Lock
+
+    tree = build_hierarchy([function(f"leaf{i}") for i in range(8)], [], EMPTY_LIFECYCLE)
+    finished = set()
+    lock = Lock()
+
+    def require_current():
+        with lock:
+            if len(finished) == 8:
+                raise ValueError("input changed during layer")
+
+    def run_unit(agent, request):
+        unit = request["unit"]
+        with lock:
+            finished.add(unit["id"])
+        return AgentResponse(success=True, data=summary(unit), metadata={})
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", run_unit)
+    worker = HierarchicalDiscovery(
+        client=object(), cache_dir=tmp_path, require_current=require_current, hierarchical_workers=2
+    )
+    with pytest.raises(ValueError, match="input changed during layer"):
+        worker.run(tree, EMPTY_LIFECYCLE, compose=False)
+    assert not list(tmp_path.rglob("*.json"))
+
+
+def test_cancellation_returns_while_a_leaf_request_is_blocked(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from zscope.common.cancellation import CancellationError, CancellationToken
+
+    token = CancellationToken()
+    started, release = Event(), Event()
+    requests = []
+    tree = build_hierarchy([function(f"leaf{i}") for i in range(3)], [], EMPTY_LIFECYCLE)
+
+    def blocked(agent, request):
+        requests.append(request["unit"]["id"])
+        started.set()
+        assert release.wait(timeout=10)
+        return AgentResponse(success=True, data=summary(request["unit"]), metadata={})
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", blocked)
+    worker = HierarchicalDiscovery(
+        client=object(),
+        cache_dir=tmp_path,
+        hierarchical_workers=1,
+        require_current=lambda: None,
+        cancellation_token=token,
+    )
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        run = caller.submit(worker.run, tree, EMPTY_LIFECYCLE, compose=False)
+        try:
+            assert started.wait(timeout=5)
+            token.cancel("scan cancelled")
+            with pytest.raises(CancellationError, match="scan cancelled"):
+                run.result(timeout=2)
+            assert len(requests) == 1 and not list(tmp_path.rglob("*.json"))
+        finally:
+            release.set()

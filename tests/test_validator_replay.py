@@ -14,6 +14,7 @@ from zscope.benchmarking.replay_bundle import (
     validate_validator_replay_bundle,
 )
 from zscope.benchmarking.validator_replay import (
+    V3_INVESTIGATION_TURN,
     ValidatorReplayError,
     _selected_investigation_clusters,
     load_validator_arm_catalog,
@@ -468,8 +469,8 @@ def test_arm_b_repair_and_arm_d_investigation_are_bounded() -> None:
     assert seen_d == [
         "direct",
         "fact_recheck",
-        "bounded_investigation_turn",
-        "bounded_investigation_turn",
+        V3_INVESTIGATION_TURN,
+        V3_INVESTIGATION_TURN,
     ]
     assert investigated["complete"] is True
 

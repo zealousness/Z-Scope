@@ -223,7 +223,10 @@ def test_clock_acceptance_current_contract_and_retraction(clock_project, tmp_pat
     assert not candidates(project, "timeout_uaf", policy)
     registry = default_local_pattern_semantics().contracts
     (root,) = registry.find_for_call("pthread_cond_clockwait")
-    registry.add(replace(root, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(root, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     assert analyze((*project[:2], registry), "timeout_uaf")["gaps"] == [
         "async_standard_contract_unverified"
     ]

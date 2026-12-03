@@ -278,6 +278,17 @@ def deterministic_decision_proof(
     expected = str(outcome or "").lower()
     if issue.get("analysis_scope") == "conditional_source_branch":
         return None
+    if expected == "confirm" and issue.get("native_memory_confirmation"):
+        from .review_checks import checked_receipt
+
+        native = checked_receipt(dict(issue), confirmation=True)
+        if native:
+            return DecisionProof(outcome="confirm", proof_kind=native["native_proof_kind"],
+                                 producer_engine=native["checker_version"], fact_ids=(native["fact_store_id"],),
+                                 code_hash=native["source_hash"], assumptions=(),
+                                 contradiction_or_obligation=native["native_proof_kind"],
+                                 scope="candidate_obligation_in_current_build", completeness="complete",
+                                 subject_identity=native["subject_usr"], cfg_nodes=(str(native["cfg_block"]),))
     if (
         str(issue.get("rule_id") or issue.get("rule") or "")
         == "zscope.c_cpp.cpp_clang_cfg.object_protocol_path"

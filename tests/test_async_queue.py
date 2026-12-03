@@ -106,6 +106,19 @@ def queue_project(tmp_path_factory):
     source = root / "queue.c"
     source.write_text(
         QUEUE_SOURCE
+        + """
+static void *reset_worker(void *raw) {
+    int i=0;
+    while(i<2) {
+        struct Item local={0};
+        if(local.value) return 0;
+        local.value=1;
+        i++;
+    }
+    return 0;
+}
+"""
+        + queue_driver("reset_local", "pthread_join(t,0); free(p);", "reset_worker")
         + "\n".join(
             queue_driver(
                 name,
@@ -146,6 +159,13 @@ def queue_project(tmp_path_factory):
         yield index, source, default_local_pattern_semantics().contracts
     finally:
         backend.close()
+
+
+def test_worker_reinitializes_local_fields_on_each_loop_iteration(queue_project):
+    result = analyze(queue_project, "reset_local")
+    assert result["complete"], result["gaps"]
+    branches = [e["branch"] for e in result["cfg_path"] if e["condition"] == "local.value"]
+    assert branches == ["false", "false"]
 
 
 @pytest.mark.parametrize("name", ["cancel_active", "stop_only", "same_mutex_uaf", "replacement"])
@@ -215,6 +235,8 @@ def test_queue_candidate_current_replay_and_default_off(queue_project):
     from zscope.rules.catalog import EffectiveRuleSet, RuleCatalog
 
     (issue,) = candidates(queue_project, "cancel_active")
+    assert issue["impact_level"] == "high"
+    assert issue["priority_score"] > round(issue["rule_confidence"] * 100)
     assert (
         assess_protocol_candidate(issue, queue_project[0], queue_project[2])["state"]
         == "conditional"
@@ -231,7 +253,10 @@ def test_queue_candidate_current_replay_and_default_off(queue_project):
 def test_sync_contract_change_cannot_keep_effect(queue_project):
     registry = default_local_pattern_semantics().contracts
     (contract,) = registry.find_for_call("pthread_mutex_lock")
-    registry.add(replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     result = analyze((*queue_project[:2], registry), "cancel_active")
     assert result["gaps"] == ["async_standard_contract_unverified"]
 

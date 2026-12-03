@@ -436,13 +436,6 @@ class ToolsRuntime:
                 result["warnings"].append(
                     "Snapshot payload was omitted at the tool result size limit."
                 )
-            semantics = data.get("security_semantics")
-            if (
-                not fits()
-                and isinstance(semantics, dict)
-                and isinstance(semantics.get("records"), list)
-            ):
-                fit_prefix(semantics["records"], lambda items: semantics.update(records=items))
             if not fits() and isinstance(data.get("contract"), dict):
                 data["contract"] = {}
         return (

@@ -12,6 +12,7 @@ import re
 from types import MappingProxyType
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
+
 VALIDATOR_RESULT_VERSION = "zscope.validator-result.v3"
 VALIDATOR_PROTOCOL_VERSION = "zscope.validator-protocol.v3"
 # 程序更改判断规则时，可以单独更新这个版本号。
@@ -38,6 +39,59 @@ VALIDATOR_MISSING_FACT_KINDS = frozenset(
         "type_layout",
     }
 )
+def current_input_fact_records(
+    catalog: Mapping[str, Any],
+    decision: Mapping[str, Any],
+    build_context_id: str,
+) -> Dict[str, Dict[str, Any]]:
+    """Select input facts whose ID, source digest and build match the frozen slice."""
+    records = {}
+    current = set(decision.get("fact_uids") or ())
+    hashes = set(decision.get("dependency_code_hashes") or ())
+    for fact in decision.get("facts") or ():
+        if not isinstance(fact, Mapping):
+            continue
+        uid = str(fact.get("fact_uid") or "")
+        entry = catalog.get(uid)
+        if (
+            uid not in current
+            or not isinstance(entry, Mapping)
+            or entry.get("kind") != "decision_fact"
+        ):
+            continue
+        dependency = fact.get("code_hash") or fact.get("dependency_code_hash")
+        if not dependency or dependency not in hashes or not build_context_id:
+            continue
+        if (
+            fact.get("build_context_id") != build_context_id
+            or fact.get("completeness") == "failed"
+            or fact.get("provider_outcome") == "proven_absent"
+            or fact.get("polarity") == "negative"
+            or fact.get("condition_outcome") == "refuted"
+        ):
+            continue
+        location = {"function": fact.get("function_uid") or ""}
+        for anchor in (fact.get("location"), *(fact.get("locations") or ()), fact):
+            if not isinstance(anchor, Mapping):
+                continue
+            file = anchor.get("file") or anchor.get("file_path")
+            line = anchor.get("start_line") or anchor.get("line")
+            if isinstance(file, str) and file and isinstance(line, int) and line > 0:
+                location = {**location, "file": file, "start_line": line,
+                            "end_line": anchor.get("end_line") or line}
+                break
+        if not location.get("function") and not location.get("file"):
+            continue
+        records[uid] = {
+            "dependency_code_hash": dependency,
+            "location": location,
+            "fact_kind": fact.get("fact_kind"),
+            "build_context_ids": [build_context_id],
+            "external_source_observed": fact.get("external_source_observed") is True,
+        }
+    return records
+
+
 VALIDATOR_UNCERTAIN_TERMINAL_REASONS = frozenset(
     {
         "unsupported_fact",
@@ -47,6 +101,7 @@ VALIDATOR_UNCERTAIN_TERMINAL_REASONS = frozenset(
         "output_truncated",
         "malformed_output",
         "investigation_exhausted",
+        "investigation_error",
     }
 )
 # 告诉模型怎样填，以及收到答案后怎样查，都用这张表。用尽轮数而没有结论时，只能填“待查”。

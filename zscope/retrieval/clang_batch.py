@@ -21,6 +21,8 @@ from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from types import SimpleNamespace
+from contextvars import copy_context
+from ..common.scan_profile import current_profile
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, cast
 
 from .indexing_identity import (
@@ -278,6 +280,8 @@ class BatchIndexer:
     def _extract(self, job: Dict[str, Any]) -> Dict[str, Any]:
         cached = self._cached(job)
         if cached:
+            if profile := current_profile():
+                profile.tool("zscope_clang_indexer", 0.0, hit=True)
             return cached
         job_path = self.cache / (job["key"] + ".job.json")
         atomic_json(job_path, job)
@@ -590,7 +594,7 @@ class BatchIndexer:
                 FAILURE_LOG_SAMPLES,
             )
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ClangBatch") as pool:
-                futures = {pool.submit(self._extract, job): job for job in jobs}
+                futures = {pool.submit(copy_context().run, self._extract, job): job for job in jobs}
                 try:
                     for future in as_completed(futures):
                         job = futures[future]

@@ -19,8 +19,6 @@ sources:
   - scripts/replay_review_experiment.py
   - scripts/score_review_experiment.py
   - scripts/pilot_review_claims.py
-  - zscope/benchmarking/discovery_ablation.py
-  - zscope/benchmarking/discovery_ablation_experiment.py
   - zscope/cli/benchmark.py
   - scripts/external_benchmark.py
   - scripts/evaluate_range_regression.py
@@ -32,9 +30,6 @@ sources:
   - scripts/run_validator_replay.py
   - scripts/describe_validator_replay_provider.py
   - scripts/score_validator_replay_experiment.py
-  - scripts/plan_discovery_ablation.py
-  - scripts/run_discovery_ablation_request.py
-  - scripts/score_discovery_ablation_experiment.py
   - docs/benchmarks/range.md
   - test/range/benchmark/check_entry_coverage.py
 tests:
@@ -54,8 +49,6 @@ tests:
   - tests/test_validator_experiment.py
   - tests/test_external_benchmark_oci.py
   - tests/test_agent_plan_evaluation.py
-  - tests/test_discovery_ablation.py
-  - tests/test_discovery_ablation_experiment.py
 ---
 
 # Benchmark
@@ -105,9 +98,6 @@ tests:
 - balanced/deep 产品分档召回实验与历史 A–E arm 分开解释：生产 V3 已移除 top-5%/top-20% 截断，balanced 调查 high/critical 或外部可达且有可闭合证据缺口的未决 cluster，deep 调查全部无完整反证的非 shadow 未决 cluster；每个 cluster 使用一个最多 50 次模型迭代的只读工具会话。实验必须先做 cold pilot 的 eligible→entered→promotion 链路检查，通过后才运行每档五轮，并同时归档双视图、V3 fact/transition 与逐 agent/stage token。
 - 打包的 `validator_arms.v1.json` 固定 A–D 的 pass、repair、事实补充和调查轨迹，并把 E 定义为冻结旧多轮 Validator 的 17M 预期成本/召回上界；E 不是 bounded v3 调查的别名。A 冻结当前 generic loop 的精确 forced-final 指令和 terminal-tool bridge，与 B 的直接结构化 V1 严格分离；D 只对 high/critical、外部可达、达到 balanced 风险阈值并位于 top 5% 的 V2 未决 cluster 开放一条、最多两次冻结只读查询的轨迹。`scripts/run_validator_replay.py` 只接受已验哈希的 answer-free bundle、可选 post-run cost expectation 和 executor/model/prompt 身份，按 cluster 顺序生成 `zscope.validator-replay-run.v1` 调用与 token ledger。A–D 可用 `--builtin-provider-config` 从严格的 answer-free provider JSON 构造 fresh `LLMClient`，每次 executor 调用只允许一个 HTTP attempt且必须返回 provider usage；失败/中断或不合法 usage 按请求投影保守计量，但仍可继续既定 repair。`scripts/describe_validator_replay_provider.py` 离线派生实际配置、Prompt模板与加载代码的三个哈希，run CLI 再与调度方外部冻结的 expected hashes 核对。当前 legacy Validator 缺少 replay-safe 的逐 attempt usage/session 接口，内置 E 因而 fail closed，并保留显式 external adapter；外部 E 的一次调用仍必须是完整旧多轮 session并聚合所有 provider usage 与 `api_attempt_count`。普通 CLI 中的 `package.module` adapter 一律标为 non-formal，不接受自报 OCI evidence；在 host-side RootlessOciExecutor 实际执行/inspect 并受保护地签入 evidence 之前，formal E 实验 fail closed。truth 匹配必须由执行完成后的独立 scorer 完成。
 - `scripts/score_validator_replay_experiment.py` 是 A–E 正式实验的独立 scorer。它要求每个 arm 恰好五轮 cold ledger、25 个外部预期 run SHA、统一 executor/model/prompt 身份和外部预期 bundle/catalog/truth SHA；先完成全部 answer-free ledger 的 schema、hash、身份、顺序与守恒校验，之后才首次读取 truth。输出 `zscope.validator-replay-experiment.v1`，绑定所有输入文件与内容哈希，计算 TP/recall/actionable FDR、五轮 TP Jaccard/recall 极差、token 中位数/最大值、provider usage、队列、协议和守恒门禁，并在 passing arms 的 recall 相差严格小于 1pp 时选择 token 中位数最低者。Arm E 可用 17M 作为执行上界，但其实际每轮 token 仍须通过统一的 12M 默认门禁。
-- Validator arm 冻结后，`discovery_ablation_arms.v1.json` 与 `scripts/plan_discovery_ablation.py` 定义 D0–D4 语义/主动发现消融。五个 arm 共用显式 balanced 档、同一 12M post-run 成本预期、同一 Validator selected arm/spec/catalog/model/prompt、rules/scanner 身份和各五轮 isolated-cold 运行；plan 与 25 份 request 均绑定外部期望 SHA，且生成阶段递归拒绝 truth、历史 finding、候选 Ledger 和 scorer/score 字段。D0 不建语义地图也不发现，D1 只建图并补语义（包括禁止读取缓存 discovery report），D2 在零 LLM 骨架上 candidate-blind 发现，D3 同时启用二者。`scripts/run_discovery_ablation_request.py --execution-mode non-formal-in-process` 的 `package.module` adapter 只是开发执行入口：它必须绑定全套 Validator 与每轮独立 cold snapshot/cache identity，禁止 resume/maintain，并以和 report 同一 artifact 目录中的原始 usage JSONL 实际 SHA、call/stage/run token 守恒和 100% provider usage 复核 report；输出固定 `answer_free_attested=false`、`formal_eligible=false`、`release_eligible=false`，不能作为 formal 隔离证据。
-- D4 是 `zscope.discovery-ablation-legacy-full-entry-executor.v1` 外部协议：独立 legacy adapter 必须实际运行冻结的全入口 semantic-modeler/vulnerability-analyzer 路径并接受同一 12M cap。生产 bounded pipeline 会拒绝把 D4 runtime override 当作自身模式执行；没有外部 executor/artifact 时不得伪造 D4 成本上界。任意 Python adapter 与 scanner 同进程，技术上可访问其进程权限范围内的文件，因此不能自行证明 answer-free；formal/sealed 消融只能由中央控制面通过 digest-pinned `RootlessOciExecutor` 在只挂载 answer-free input、fresh cache 和 artifact output 的 rootless OCI 中执行，隔离能力或固定协议缺失时 fail closed。所有 D0–D4 artifact 都带 `benchmark_ablation` 标记，formal Release 会无条件拒绝，独立 scorer 只能在 25 份 scanner report 全部冻结后读取 truth。
-- `scripts/score_discovery_ablation_experiment.py` 是 D0–D4 的独立后置 scorer。它要求每个 arm 恰好五轮、25 份 execution、对应 report 与 raw usage JSONL，并分别接受外部冻结的 canonical/file/sidecar SHA；先校验 plan/dataset/config/Validator/arm/cold/12M、execution→report→usage 交叉哈希、complete 状态、双视图和 provider usage/token/by-stage 守恒，再首次打开 truth。输出 `zscope.discovery-ablation-experiment.v1`，按 confirmed/with-review 汇总 TP、recall、raw FP、actionable precision/FDR、发现来源独占/交集、tokens/独占 TP，以及五轮 median/p50/p95/Jaccard/range。当前协议只有 isolated-cold run，因此热缓存收益必须显式为 `N/A`，不能由 cached prompt token 推断；D4 只标记为成本上界，不参与质量 arm 选择，整个实验永久 `release_eligible=false`。
 - `zscope/benchmarking/runner.py` 在 WSL 原生文件系统运行 C/C++ scan/state，再导出 artifact；`--work-directory` 使用新建的固定目录并始终保留现场，默认仍使用临时目录。持久现场归档不删除构建或状态文件。大报告通过 `benchmark` 附加依赖流式解析，避免文本副本和重复对象同时驻留；评分口径与报告字段不变。它分别记录 scan wall 与 end-to-end wall、验证队列/API call telemetry、双质量视图、命令哈希、Git tree、输入文件清单和 provenance。正式 Release 按 workflow run ID 下载不可变 artifact，并由 `scripts/evaluate_release_candidate.py` 校验 SHA、输入清单、truth 隔离和门禁。仓库归档只用于历史基线。
 
 ## 必须保持的不变量
@@ -139,7 +129,7 @@ tests:
 - confirmed 与 with-review 的 recall/precision 必须同时展示，旧顶层 `recall` 只能解释为 confirmed 兼容视图。
 - 正式成本账本必须归档去重后的逐 HTTP attempt `llm_usage_events.jsonl`，绑定 SHA 与 call count，并逐项校验 provider usage、finish reason、cached/reasoning 子项、retry/repair、工具数和新增事实数；Prompt、响应与 reasoning 正文不得进入该 sidecar。报告还应给出 tokens/KLOC、tokens/TP，以及绑定 Arm A 后的 marginal tokens/新增 TP。
 - `validator-replay-bundle.v1` 与打包的 `validator_arms.v1.json` 构成 A–E 隔离实验输入；replay CLI 不得读 truth，scorer 只能在结果 ledger 冻结后独立运行。Arm E 只定义可复现的旧多轮执行契约和不超过 17M 的 run cap，不能在没有实际 replay artifact 时宣称已有 GLM-5.1 结果。
-- D0–D4 消融 plan/request 只描述 answer-free scanner 输入，不是评分结果；所有 arm 每轮都使用同一 12M post-run 成本预期、固定 Validator 和冷缓存，且 scanner report 必须显式携带 plan/arm/config/Validator SHA。消融 artifact 永远不能进入 formal Release，D4 也不能由 D3 或生产流水线别名代替。
+- Release 一律拒绝带有 `metadata.benchmark_ablation` 标记的实验报告。
 - A–E 严格实验 scorer 不接受调用方传入的 truth object、自报 hash 或少于五轮的 arm；`--cold-trials-attested` 只是外部调度对独立 cold run 的操作员声明，不是签名，也不替代 OCI/CI attestation。其输出固定 `release_eligible=false`，胜出 arm 必须在后续受保护 formal 扫描中重新满足发布门禁。E 的 17M 只放宽 replay 执行实验上界，不改变所有 arm 共用的 12M `per_run_tokens` 发布门禁。
 - 不在通用规则、Agent prompt 或源码注释中嵌入 truth id、专用函数名或答案描述。
 - 正式 benchmark 结果不得通过提交到发布 SHA 自身来完成绑定；Release 必须消费受保护 Environment 产生、名称和内部 `git_sha` 均匹配发布 SHA 的不可变 workflow artifact。
@@ -162,8 +152,6 @@ python -m pytest -q tests/test_benchmark_v4_contract.py
 python -m pytest -q tests/test_validator_replay.py
 python -m pytest -q tests/test_replay_provider_executor.py
 python -m pytest -q tests/test_validator_experiment.py
-python -m pytest -q tests/test_discovery_ablation.py
-python -m pytest -q tests/test_discovery_ablation_experiment.py
 python -m pytest -q tests/test_external_benchmark_oci.py
 python scripts/check_benchmark_hygiene.py
 python scripts/evaluate_range_regression.py --regex-candidates
@@ -185,3 +173,9 @@ Review 实验由 `replay_review_experiment.py` 读取无答案的完整检查点
 ## Portable 发行验证
 
 `scripts/portable_release.py` 负责四个语言/架构发行件，`scripts/portable/abi.py` 分开审计运行 ELF、当前架构的 JAR 原生资源和编译 sysroot。manifest v2 校验要求四包、哈希、逐包 SPDX 与实际离线 smoke；正式发布另要求干净源码、匹配 tag 和签名，旧 v1 资产校验继续兼容。兼容性 smoke 使用普通用户、只读发布目录和断网容器，ARM 证据注明 QEMU。该证据验证发行可用性，不替代本模块的正式 benchmark、源码隔离和受保护 attestation 门禁。具体命令统一维护在根 `AGENTS.md`。
+
+## 已有扫描产物的离线诊断
+
+在仓库根运行 `python scripts/diagnose_scan_profile.py --report report.json`。可用 `--usage usage.jsonl` 计算每个 agent 和调用类型的延迟分位数及候选成本排名。用 `--truth ground_truth.json` 调用现有评分器统计各 CWE 的召回和重复报告。默认输出 JSON 到标准输出、Markdown 到标准错误；`--format markdown` 单独输出摘要。归档目录模式读取同目录的 metrics.json 和 usage-breakdown.json，逐次分位数和历史未归因时间在原始数据缺失时保留为空。
+
+诊断按候选终态统计 V3 的停止原因。新报告直接读取终态字段，旧报告从该候选最后一轮调查汇总（`investigation_synthesis`）读取原因。每个候选只计一次。

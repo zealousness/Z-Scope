@@ -29,7 +29,10 @@ def test_effects_preserve_status_and_distinct_objects(name, kind):
             assert action["object"] != action["context"]
     (contract,) = registry.find_for_call(name)
     assert "not_all_schedules" in consumer_support(contract)["async_callback"]
-    registry.add(replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     assert registry.resolved_transitions(name, args, "0")[0]["applicability"] == "unknown"
 
 

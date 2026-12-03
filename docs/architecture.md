@@ -149,7 +149,7 @@ finding 的 verdict。Review Memory 按项目、规则和类别隔离，并在�
 proposal。只有 `active` 才将合格 proposal 作为 `authority=advisory` 的
 Validator 上下文使用。
 
-总体架构由事实、证据、验证和反馈四个主平面组成。事实平面负责代码索引和程序事实沉淀；证据平面共享项目级静态 pass，并在 deep 中用分层契约摘要与 candidate-blind 探索扩展主动发现；所有来源统一进入全局 Candidate Ledger。验证平面只让完整 proof 或分层 Validator 改变终态，模型 hypothesis 不能直接确认漏洞。反馈平面通过 SnapshotStore、项目语义 YAML、状态库与 ReviewMemory 分别保留中间产物、人工契约、最终报告和人工决策；旧 Security Semantic Map finder 仅用于离线对照。LLMClient 的所有 profile 共享 scan-wide token 账本；ToolsRuntime 向调查和受控发现开放白名单内的只读查询。
+总体架构由事实、证据、验证和反馈四个主平面组成。事实平面负责代码索引和程序事实沉淀；证据平面共享项目级静态 pass，并在 deep 中用分层契约摘要与 candidate-blind 探索扩展主动发现；所有来源统一进入全局 Candidate Ledger。验证平面只让完整 proof 或分层 Validator 改变终态，模型 hypothesis 不能直接确认漏洞。反馈平面通过 SnapshotStore、项目语义 YAML、状态库与 ReviewMemory 分别保留中间产物、人工契约、最终报告和人工决策。LLMClient 的所有 profile 共享 scan-wide token 账本；ToolsRuntime 向调查和受控发现开放白名单内的只读查询。
 
 跨语言规则治理在既有候选生命周期上增加严格预检：`project.language` 决定 C/C++ 与 Java 后端、规则、Skill 和语义 schema；包内目录、YAML pack、指定 provider、Skill 契约和 disabled IDs 组合为不可变 `EffectiveRuleSet`。重复 ID/alias、未知字段、语言错配、缺失 Skill 或能力错配在任何外部工具/LLM 启动前失败。`zscope.candidate.v3.5` 仍是内部候选协议，规则 provenance 以兼容字段追加，不改变稳定候选身份算法。
 
@@ -190,7 +190,7 @@ v1.2 没有替换 v1.1 的主平面；该版本的架构增量集中在性能、
 1. `discover_entries`：当 `--discover-entries` 或 `project.entry_discovery.enabled` 启用时，发现公共 API、通信/IPC、线程入口、已解析的信号/退出注册回调和用户输入点，并把候选入口列表写入项目根目录 `entry_functions_list.json`。注册回调使用 `callback` exposure，信号回调保留异步执行上下文；入口线索不代表注册必然成功。
 2. `prepare_semantics`：C/C++ 在扫描开始前只读加载 `zscope.semantics.yaml`，要求 pending/stale/unresolved/跨构建冲突为零，并把当前证据支持的 confirmed contract 编译为实例级 Registry；扫描不执行接口发现、不调用相关 LLM，也不写回 YAML。
 3. `collect_candidates`：各入口收集规则、图与 backend signal。快照怀疑点仅供 Validator 验证已有候选时参考，不独立登记到 Candidate Ledger；发现层不得因 token 预算静默丢候选。
-4. `semantic_and_gap_discovery`：fast/balanced 不做独立发现；deep 从共同静态 pass 的精确 BuildContext/USR 与真实 link record 建立函数→功能→模块契约摘要，主动查询已准入函数事实，提交无规则 hypothesis 并向已有候选补充待验证语义。旧 Security Semantic Map finder 仅保留离线对照，不默认双跑。缺少精确静态输入时明确记录 gap。
+4. `semantic_and_gap_discovery`：fast/balanced 不做独立发现；deep 从共同静态 pass 的精确 BuildContext/USR 与真实 link record 建立函数→功能→模块契约摘要，主动查询已准入函数事实，提交无规则 hypothesis 并向已有候选补充待验证语义。缺少精确静态输入时明确记录 gap。
 5. `freeze_ledger`：全部入口与主动发现结束后冻结全局 Ledger，按同一安全义务跨入口合并。
 6. `validate_findings`：三模式共享 V0 proof 与 V1 低成本裁决；balanced/deep 对非 shadow 未闭合义务运行同一自主 Validator。provider 作为取证加速手段，调查可组合只读工具、正反解释和新事实；中风险内部候选不再被风险阈值排除。程序核对身份与引用，模型作语义判断；确定性拒绝和有证据 LLM 拒绝分别记录为 `rejected_with_proof` 与 `rejected_with_evidence`。缺少范围覆盖、业务假设或关键证据时保持未决。
 7. `persist_report`：无论完整或部分完成都保存报告、地图、usage 与未覆盖区域；已启用阶段不完整时标记 partial。
@@ -284,7 +284,7 @@ v1.2 继续沿用证据候选层，并把候选收集、合并、统计和 IR �
 
 Skill trigger 是主动发现/调查的路由依据，不是漏洞规则；finding suppression 是 ReviewMemory 中的人工决策，也不是规则开关。`disabled_ids` 优先于 `enabled_ids`，只停止指定确定性检测器，其他规则、backend signal 或 LLM 仍可独立发现等价问题。中央候选门禁会在 merge/ledger 前再校验 descriptor 一致性并丢弃已禁用候选，防止实现绕过引擎内部门禁。
 
-目录原始字节与规范化内容、qualification、相关引擎源码、enabled/disabled IDs、pack/provider 内容与版本、当前语言/backend capability 共同形成 effective SHA-256。该哈希进入规则候选、gap plan、Validator environment fingerprint 和报告 provenance，但不参与既有 candidate/finding 稳定身份算法，也不会使独立程序事实或 Security Map 骨架缓存失效。
+目录原始字节与规范化内容、qualification、相关引擎源码、enabled/disabled IDs、pack/provider 内容与版本、当前语言/backend capability 共同形成 effective SHA-256。该哈希进入规则候选、Validator environment fingerprint 和报告 provenance，但不参与既有 candidate/finding 稳定身份算法，也不会使独立程序事实缓存失效。
 
 C/C++ 确定性引擎对外保留 `RegexCandidateGenerator`、`ClangAstCfgCandidateGenerator` 和 `GraphCandidateGenerator` 稳定 facade，内部按资源/生命周期、内存/边界/整数、并发/锁/共享状态、协议/所有权/逻辑四个领域调度 detector。每个 facade 只解析一次源码/图事实，共享只读 `RuleContext` 和 `CandidateEmitter`，并保持原规则顺序、候选身份、dedup key、evidence 与置信度。Graph 查询缓存/错误记录仍归 facade；旧模块路径仅作 re-export 兼容层。Worker 中的 `SKILL_TRIGGERS`/`JAVA_SKILL_TRIGGERS` 只是路由启发式，不参与规则目录。
 
@@ -320,11 +320,9 @@ C/C++ 确定性引擎对外保留 `RegexCandidateGenerator`、`ClangAstCfgCandid
 | `evidence_refs` | 指向 `ir_path_slices`、资源/锁/共享状态事件等 IR 表 |
 | `validation_required` | 默认要求候选进入 Validator / ValidationPipeline，而不是由规则层直接报告 |
 
-主动发现继续使用档位风险阈值、同 Skill 合并和 generated/vendor/test 排除，但 balanced/deep 不再用 audit unit 数量截断召回。单元函数数和初始上下文仍有界；无法执行的 audit unit 必须作为未覆盖区域留痕，已有候选仍保留在 Ledger。
-
 ### 5.4 Scan-wide token 计量
 
-public v3 提供 `fast / balanced / deep`，档位决定启用的分析阶段、规划风险阈值和 V3 调查范围。产品运行时没有 scan-wide token 硬上限，也没有 `scan.max_llm_tokens`；2M/12M/30M 等数值只属于 Range Benchmark policy，在完整扫描结束后评价成本是否符合预期，绝不参与请求准入或提前终止。
+public v3 提供 `fast / balanced / deep`，档位决定启用的分析阶段和 V3 调查范围。产品运行时没有 scan-wide token 硬上限，也没有 `scan.max_llm_tokens`；2M/12M/30M 等数值只属于 Range Benchmark policy，在完整扫描结束后评价成本是否符合预期，绝不参与请求准入或提前终止。
 
 `ScanTokenUsageLedger` 在每次真实 HTTP attempt 前登记安全估算，仅用于连接中断且 provider usage 缺失时保守计量。provider 返回后按原始 prompt+completion 结算，cached/reasoning 只作子项统计；重试、repair 和 fallback 分别计量。它不会缩短 completion allowance、拒绝新调用或取消在途请求。
 
@@ -381,7 +379,7 @@ Z-SCOPE 使用五类主要持久化区域：
 |------|------|------|
 | `.zscope_knowledge/code_knowledge.db` | 代码事实、SVF 信号、Inspection IR | 全局代码知识图谱和候选证据审计 |
 | `.zscope_snapshots/snapshots.db` | 语义快照索引、final report 索引 | `--resume`、`--maintain` 和函数级缓存 |
-| `.zscope_snapshots/security_map.db` | 程序安全事实、semantic claim、unknown/conflict、audit unit | balanced/deep 的只读 Security Semantic Map sidecar |
+| `.zscope_snapshots/hierarchical_contracts.json` | deep 扫描的分层契约摘要、调用边和覆盖缺口 | 复核本轮发现范围 |
 | `zscope.semantics.yaml` | 精确 selector、条件、effect、pair、构建变体和人工状态 | C/C++ 项目语义的唯一人工权威 |
 | `.zscope_snapshots/semantics/` | native/CFG/LLM 原始发现证据与 receipt | 机器审计材料，不是第二份配置 |
 | `.zscope_snapshots/user_config.state.db` 或 `user_config.db` | 抑制、baseline、业务前提回答和历史兼容数据 | 误报反馈；与语义授权分离 |
@@ -415,7 +413,7 @@ Z-SCOPE 的优势更适合放在同类工具架构取向中理解。开源工具
 
 ### 6.2 静态证据驱动的智能体分析
 
-Z-SCOPE 将 LLM 放在“选择性语义补全、候选盲主动发现、证据闭合”三个受控位置，而非事实抽取的起点。Clang、Joern、SVF/Saber、确定性规则和 KnowledgeDB 先提供可定位、可复核的程序事实；LLM 在规则前对入口可达函数进行可缓存的接口建模，再为带风险和 coverage gap 的审计单元补语义或提出 hypothesis，再由统一 Ledger 与 Validator 收敛。这样既不把召回上限锁死在既有规则，也不恢复逐入口全量多 Agent 的重复上下文成本。
+Z-SCOPE 将 LLM 放在“选择性语义补全、候选盲主动发现、证据闭合”三个受控位置，而非事实抽取的起点。Clang、Joern、SVF/Saber、确定性规则和 KnowledgeDB 先提供可定位、可复核的程序事实；LLM 在规则前对入口可达函数进行可缓存的接口建模，deep 扫描根据精确函数实例与调用关系组合契约摘要并提出 hypothesis，再由统一 Ledger 与 Validator 收敛。这样既不把召回上限锁死在既有规则，也不恢复逐入口全量多 Agent 的重复上下文成本。
 
 ### 6.3 多源候选提高召回上限
 
@@ -492,12 +490,8 @@ Z-SCOPE 的差异化不在单个算法，而在“程序事实、候选证据、
 
 ### 8.5 分析覆盖
 
-生产默认的覆盖链路是共同静态发现 → balanced 自主 Validator → deep 分层契约发现。deep 的函数 inventory、调用边、功能/模块组合及未知项输出到 `hierarchical_contracts.json`；叶摘要按精确实例增量复用，父摘要绑定成员和子摘要，验证沿用同一候选 Ledger。规则提案记录待评审分类、正反例、适用/排除条件、对象身份与需要的事实；旧输入的提案保留为 stale，不自动安装。以下 Security Semantic Map / coverage-gap planner 描述的是保留的离线旧方案对照，不再默认参与 balanced/deep。
+生产默认的覆盖链路是共同静态发现 → balanced 自主 Validator → deep 分层契约发现。deep 的函数 inventory、调用边、功能/模块组合及未知项输出到 `hierarchical_contracts.json`；叶摘要按精确实例增量复用，父摘要绑定成员和子摘要，验证沿用同一候选 Ledger。规则提案记录待评审分类、正反例、适用/排除条件、对象身份与需要的事实；旧输入的提案保留为 stale，不自动安装。
 
-- Security Semantic Map 先以零 LLM 骨架覆盖入口、调用边、危险事件、globals/types 与 backend coverage，只在高风险 audit unit 补语义。
-- Coverage-gap planner 按 known variant、diff、外部可达敏感路径、candidate desert、动态边/alias 缺口、backend 降级、跨模块协议和 semantic unknown/conflict 打分。其中 candidate desert 只消费事件家族级的覆盖 presence/count，不读取候选 ID、source/sink、位置、规则名或结论；这些候选内容也不会进入主动发现 Prompt。
-- Balanced/deep 不再按 audit unit 数量截断；风险阈值继续分别过滤规划结果。每单元最多 16 个函数、24K 初始上下文，重合至少 60% 且同 Skill 的单元合并。
-- Active worker 看不到 candidate/rule/truth/verdict，只能提出有位置、路径、正反证据和缺失事实的 hypothesis；缺证据内容保留为 observation。
 - SARIF 和 ruledriven 模式复用统一 Ledger、归因、token 账本和分层 Validator。
 
 ## 9. 低误报如何实现
@@ -517,7 +511,7 @@ Z-SCOPE 的差异化不在单个算法，而在“程序事实、候选证据、
 
 ### 9.2 候选证据结构化
 
-候选需要尽量提供 source、sink、路径完整性、对象/锁身份、正向证据和反向证据。证据会被写入 `evidence_pack` 和 KnowledgeDB IR，供 Security Map、Validator、报告和人工复查复用。结构化证据使误报控制可以基于事实判断，减少对告警文本或模型解释的单点依赖。
+候选需要尽量提供 source、sink、路径完整性、对象/锁身份、正向证据和反向证据。证据会被写入 `evidence_pack` 和 KnowledgeDB IR，供 Validator、报告和人工复查复用。结构化证据使误报控制可以基于事实判断，减少对告警文本或模型解释的单点依赖。
 
 ### 9.3 三态 Validator
 
@@ -570,7 +564,7 @@ WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后�
 | 变更审计 | `DiffImpactPlanner` 从 git diff 映射变更函数、语义义务、路径过滤和覆盖计划，报告保留 diff relevance 与 coverage |
 | 中断恢复 | `--resume` 基于 final report 和 pending 状态跳过已完成项 |
 | 增量维护 | `--maintain` 比较 code/semantic hash，未变更函数零 Token 复用 |
-| Token 控制 | call-level usage 计量、稳定 system/schema 前缀、选择性 semantic delta、candidate-blind audit unit、V1 单次、V2 delta-only、V3 证据缺口驱动的最长 50 轮会话；成本阈值由 Benchmark 后置评价 |
+| Token 控制 | call-level usage 计量、稳定 system/schema 前缀、分层摘要的增量复用、V1 单次、V2 delta-only、V3 证据缺口驱动的最长 50 轮会话；成本阈值由 Benchmark 后置评价 |
 | SVF 伸缩 | 入口裁剪 bitcode、入口聚类、符号闭包补齐、互斥/共享 pool、分组 link variant、manifest 缓存和 full/skip 回退 |
 | 报告安全 | 覆盖批量 JSON 前自动备份，标准 SARIF 导出不改写主报告 |
 | Benchmark v4 / formal v3 | 记录双视图、候选漏斗、发现×决策归因、raw/effective FP、usage 守恒、隔离 evidence、成本和五轮稳定性；policy v1 是唯一门禁源 |
@@ -711,7 +705,7 @@ Z-SCOPE 已经具备证据优先、多后端、自适应语义发现、分层三
 
 1. **文档摄取**：支持 Markdown、HTML、PDF、Word、纯文本等内部资料，按项目、模块、版本、来源和适用范围建立索引。
 2. **契约归一化**：从自然语言文档中抽取 API 契约、状态机、资源所有权、并发约束、输入边界和禁止用法，形成结构化 `domain_contracts`。
-3. **检索注入**：在 Security Map enrichment、coverage-gap discovery、候选生成和 V3 调查阶段，按函数名、类型名、文件路径、模块标签和调用关系检索相关领域契约。
+3. **检索注入**：在分层契约发现、候选生成和 V3 调查阶段，按函数名、类型名、文件路径、模块标签和调用关系检索相关领域契约。
 4. **证据治理**：每条领域契约保留来源文档、章节、版本、适用范围、更新时间和置信度。文档知识作为可解释证据参与判断，但不直接覆盖源码事实。
 
 在实现上，领域知识层应避免把整份手册直接塞入 LLM 上下文，而是将文档约束切分为可检索、可引用、可评分的最小契约单元。这样既能让 Agent 获得项目内部语义，又能保证报告中的判断可以追溯到具体文档来源。

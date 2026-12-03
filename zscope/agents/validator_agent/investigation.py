@@ -4,11 +4,15 @@
 """
 
 import hashlib
+import os
 import json
+import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping
 
 from ...common.cancellation import current_cancellation_token
-from ...common.validator_protocol import VALIDATOR_MISSING_FACT_KINDS, bind_validator_decision
+from ...common.validator_protocol import (
+    VALIDATOR_MISSING_FACT_KINDS, bind_validator_decision, current_input_fact_records,
+)
 from ...framework.base import validate_function_arguments
 from .output import DecisionOutput
 
@@ -78,10 +82,6 @@ def _evidence_records(name: str, data: Mapping[str, Any]) -> Iterable[tuple[str,
         if snapshot.get("status") == "current":
             yield "snapshot", snapshot.get("data")
             yield "contract", data.get("contract")
-        semantics = data.get("security_semantics") or {}
-        if semantics.get("status") == "current":
-            for record in semantics.get("records", []):
-                yield "security_semantics", record
     else:
         for key in _RECORD_COLLECTIONS.get(name, ("records",)):
             collection = data.get(key)
@@ -174,6 +174,9 @@ class InvestigationSession:
         self.allowed_refs = set(catalog) if isinstance(catalog, dict) else set()
         decision_facts = self.evidence_slice.get("decision_facts")
         decision_facts = decision_facts if isinstance(decision_facts, dict) else {}
+        self.input_fact_records = current_input_fact_records(
+            catalog or {}, decision_facts, self.build_context_id
+        )
         raw_missing = self.evidence_slice.get("allowed_missing_fact_kinds")
         candidate_policy_present = isinstance(raw_missing, list)
         if not candidate_policy_present:
@@ -197,6 +200,8 @@ class InvestigationSession:
                 "runtime_bound_controllable",
                 "safe_upper_bound_absent",
             }
+            if obligation.get("rule_id") == "clang_cfg_unlock_without_matching_lock":
+                self.allowed_fact_kinds.add("unheld_lock_at_reported_unlock")
         self.review_enabled = self.input_data.get("review_protocol_enabled") is True
         self.review_session = self.input_data.get("_review_session")
         self.review_schemas = (
@@ -210,6 +215,8 @@ class InvestigationSession:
         self.tool_call_signatures: set[str] = set()
         self.evidence_atoms: set[str] = set()
         self.tool_fact_catalog: Dict[str, Dict[str, Any]] = {}
+        hypothesis = (self.evidence_slice.get("hierarchical_contract") or {}).get("hypothesis") or {}
+        self.assumptions = [a for a in hypothesis.get("assumptions", []) if isinstance(a, str) and a]
         self.review_tool_results: List[Dict[str, Any]] = []
         self.investigation_facts: List[Dict[str, Any]] = []
         self.fact_progress: set[tuple[str, ...]] = set()
@@ -241,8 +248,7 @@ class InvestigationSession:
                 "maxItems": 8,
                 "items": {"type": "string"},
                 "description": (
-                    "Only current TOOLFACT refs from successful reads; "
-                    "no input-catalog or FACT_V3 refs."
+                    "Cite current TOOLFACT refs or source-bound decision facts from this input."
                 ),
             },
             "summary": {
@@ -270,6 +276,15 @@ class InvestigationSession:
         if "counterexample" not in self.allowed_fact_kinds:
             del properties["claim_scope"]
             del properties["subject_uid"]
+        if self.assumptions:
+            properties["discharge_assumption"] = {
+                "type": "string", "enum": self.assumptions,
+                "description": "Identify the exact assumption established by this source-backed fact.",
+            }
+            properties["source_line"] = {
+                "type": "string", "minLength": 1,
+                "description": "Quote the complete source line establishing the named assumption.",
+            }
         if self.conditions is not None:
             properties["condition_ids"] = {
                 "type": "array",
@@ -391,7 +406,9 @@ class InvestigationSession:
         def locate(value: Any) -> Dict[str, Any]:
             children: Iterable[Any]
             if isinstance(value, dict):
-                if value.get("file") or value.get("file_path"):
+                if (value.get("file") or value.get("file_path")) and (
+                    value.get("line") or value.get("start_line")
+                ):
                     return value
                 preferred = (
                     "site",
@@ -418,16 +435,22 @@ class InvestigationSession:
             return {}
 
         location = locate(data) or arguments
+        source = data.get("source", data)
+        start = location.get("start_line") or location.get("line")
+        if not start and isinstance(source, dict) and source.get("code") and arguments.get("file_path"):
+            # A direct file read without a range starts at the beginning of the file.
+            start = arguments.get("start_line", 1)
         return {
             "file": str(location.get("file") or location.get("file_path") or ""),
             "function": str(
                 symbol.get("qualified_name")
                 or symbol.get("name")
                 or data.get("function")
+                or location.get("function")
                 or arguments.get("func_name")
                 or ""
             ),
-            "start_line": location.get("start_line") or location.get("line"),
+            "start_line": start,
             "end_line": location.get("end_line") or location.get("line"),
         }
 
@@ -452,10 +475,11 @@ class InvestigationSession:
         if error:
             return {"success": False, "error": error}
         fact_kind, refs = args["fact_kind"], sorted(set(args["evidence_refs"]))
-        if any(ref not in self.tool_fact_catalog for ref in refs):
+        catalog = {**self.input_fact_records, **self.tool_fact_catalog}
+        if any(ref not in catalog for ref in refs):
             return {
                 "success": False,
-                "error": "investigation facts must cite prior TOOLFACT refs",
+                "error": "investigation facts must cite prior TOOLFACT refs or current input facts",
             }
         summary = args["summary"].strip()
         if not summary:
@@ -476,13 +500,17 @@ class InvestigationSession:
                 "success": False,
                 "error": "counterclaim requires the current exact object, build and claim scope",
             }
-        backing = [self.tool_fact_catalog[ref] for ref in refs]
+        backing = [catalog[ref] for ref in refs]
         if self.build_context_id and any(
             observed != self.build_context_id
             for value in backing
             for observed in value["build_context_ids"]
         ):
             return {"success": False, "error": "fact evidence belongs to a different build"}
+        if not any(ref in self.tool_fact_catalog for ref in refs) and not any(
+            row.get("fact_kind") == fact_kind for row in backing
+        ):
+            return {"success": False, "error": "a new fact kind needs a current tool read"}
         fact = {
             "fact_kind": fact_kind,
             "evidence_refs": refs,
@@ -491,11 +519,79 @@ class InvestigationSession:
             "subject_uid": subject_uid,
             "build_context_id": self.build_context_id,
         }
+        if fact_kind == "source_controllability":
+            fact["external_source_observed"] = any(
+                record.get("external_source_observed") for record in backing
+            )
         condition_ids = sorted(set(args.get("condition_ids") or []))
+        assumption = args.get("discharge_assumption")
+        if assumption or args.get("source_line"):
+            quote = re.sub(r"^[ \t]*\d+[ \t]*\| ?", "", str(args.get("source_line") or "")).strip()
+            line_hash = hashlib.sha256(quote.encode("utf-8")).hexdigest()
+            from ...tools.read_code import current_read_line
+
+            witnesses = [
+                ref
+                for ref in refs
+                if ref in self.tool_fact_catalog
+                and self.tool_fact_catalog[ref].get("source_revision")
+                and self.tool_fact_catalog[ref]["build_context_ids"] == [self.build_context_id]
+                and line_hash in self.tool_fact_catalog[ref].get("source_line_hashes", ())
+                and current_read_line(
+                    self.tool_fact_catalog[ref].get("read_receipt") or "",
+                    self.build_context_id,
+                    self.tool_fact_catalog[ref]["source_revision"],
+                    line_hash,
+                )
+            ]
+            if (
+                assumption not in self.assumptions
+                or not witnesses
+                or not quote
+                or args.get("condition_outcome") == "refuted"
+            ):
+                return {
+                    "success": False,
+                    "error": "assumption requires a current build-bound source line",
+                }
+            fact["assumption_witness"] = {
+                "assumption": assumption,
+                "source_line_hash": line_hash,
+                "source_ref": witnesses[0],
+            }
         if condition_ids:
             fact["condition_ids"] = condition_ids
             fact["condition_outcome"] = args.get("condition_outcome") or "supported"
-        dependencies = sorted({str(value.get("dependency_code_hash") or "") for value in backing})
+        dependencies = sorted({value["dependency_code_hash"] for value in backing})
+        locations = [
+            value["location"]
+            for value in backing
+            if value["location"].get("function")
+            or (value["location"].get("file") and value["location"].get("start_line"))
+        ]
+        if not locations or not all(dependencies):
+            return {"success": False, "error": "source dependency or location missing"}
+        if fact_kind == "unheld_lock_at_reported_unlock":
+            file, _, line = str(self.evidence_slice["obligation"].get("location") or "").rpartition(
+                ":"
+            )
+            if not line.isdecimal() or not any(
+                (
+                    os.path.normpath(loc.get("file") or "") == os.path.normpath(file)
+                    or loc.get("absolute_path_hash")
+                    == hashlib.sha256(os.fsencode(os.path.normpath(file))).hexdigest()
+                )
+                and isinstance(loc.get("start_line"), int)
+                and loc["start_line"] <= int(line) <= (loc.get("end_line") or loc["start_line"])
+                for loc in locations
+            ):
+                return {
+                    "success": False,
+                    "error": "read the reported unlock site to establish its lock state",
+                }
+        fact["satisfies_fact_kinds"] = (
+            [] if fact.get("condition_outcome") == "refuted" else [fact_kind]
+        )
         identity = {
             **fact,
             "candidate": self.candidate_uid,
@@ -508,7 +604,7 @@ class InvestigationSession:
             dependency_code_hash=hashlib.sha256(
                 "\n".join(dependencies).encode("utf-8")
             ).hexdigest(),
-            locations=[value.get("location") for value in backing],
+            locations=locations,
             origin="validator_tool_evidence",
         )
         return {"success": True, "fact": fact}
@@ -589,7 +685,15 @@ class InvestigationSession:
                 }
             tool_result = self.review_session.execute(name, args)
         else:
-            tool_result = self.execute_tool(name, args)
+            request = args
+            if (
+                name == "read_code"
+                and self.build_context_id
+                and isinstance(args, dict)
+                and args.get("build_context_id") is None
+            ):
+                request = {**args, "build_context_id": self.build_context_id}
+            tool_result = self.execute_tool(name, request)
         if token is not None:
             token.raise_if_cancelled()
         succeeded = self.query_plans.query_succeeded(tool_result)
@@ -643,16 +747,73 @@ class InvestigationSession:
             fingerprint,
         ]
         ref = "TOOLFACT_" + _digest(identity)[:32]
-        record = {
+        source = tool_result["data"].get("source", tool_result["data"])
+        code = source.get("code") if isinstance(source, Mapping) else None
+        if isinstance(code, str) and code:
+            if name == "read_code":
+                code = re.sub(r"(?m)^\s*\d+\s*\| ?", "", code)
+            dependency = source.get("revision") or hashlib.sha256(code.encode("utf-8")).hexdigest()
+            dependency_basis = "source_text"
+        else:
+            data = tool_result["data"]
+            indexed = [data, data.get("source"), data.get("symbol"), data.get("subject"),
+                       *(row for _, row in _evidence_records(name, data))]
+            hashes = sorted({digest for row in indexed if isinstance(row, Mapping)
+                             for digest in [row.get("dependency_code_hash") or row.get("code_hash")]
+                             if isinstance(digest, str) and digest})
+            if hashes:
+                dependency = hashes[0] if len(hashes) == 1 else _digest(hashes)
+                dependency_basis = "indexed_source_hash"
+            else:
+                dependency = _digest(sorted(_tool_result_evidence_atoms(name, tool_result)))
+                dependency_basis = "indexed_observation"
+        record: dict[str, Any] = {
             "evidence_ref": ref,
             "tool_name": name,
             "arguments_hash": _digest(args),
             "result_hash": fingerprint,
-            "dependency_code_hash": fingerprint,
-            "build_context_ids": sorted(set(_build_context_ids([args, tool_result.get("data")]))),
+            "dependency_code_hash": dependency,
+            "dependency_basis": dependency_basis,
+            "build_context_ids": sorted(
+                set(
+                    _build_context_ids(
+                        tool_result.get("data")
+                        if name == "read_code"
+                        else [args, tool_result.get("data")]
+                    )
+                )
+            ),
             "location": self.evidence_location(args, tool_result),
         }
         self.evidence_atoms.update(new_atoms)
+        if name == "read_code" and isinstance(source, Mapping):
+            record["source_revision"] = source.get("revision")
+            record["read_receipt"] = source.get("read_receipt")
+            if source.get("absolute_path_hash"):
+                record["location"]["absolute_path_hash"] = source["absolute_path_hash"]
+            if isinstance(args, dict) and args.get("build_context_id") not in {
+                None,
+                self.build_context_id,
+            }:
+                record["build_context_ids"] = sorted(
+                    set(record["build_context_ids"]) | {args["build_context_id"]}
+                )
+        if name == "read_code" and isinstance(code, str) and code:
+            from ...tools.source_access import has_external_input_call
+
+            record["external_source_observed"] = (
+                source["external_input_call"]
+                if "external_input_call" in source
+                else has_external_input_call(code)
+            )
+            if self.assumptions:
+                record["source_line_hashes"] = sorted(
+                    {
+                        hashlib.sha256(line.strip().encode("utf-8")).hexdigest()
+                        for line in code.splitlines()
+                        if line.strip()
+                    }
+                )
         self.tool_fact_catalog[ref] = record
         if self.conditions is not None:
             record["query_id"] = qid

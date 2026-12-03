@@ -1658,8 +1658,8 @@ def materialize_effect_semantics(
             raise ValueError("effect payload project contract did not compile")
         if contract.symbol.build_context_id != snapshot.scope.build_context_id:
             raise ValueError("effect payload project contract crossed build contexts")
-        semantics.contracts.add(contract)
         project_contracts.append(contract)
+    semantics.contracts.replace_slots(project_contracts)
     for attr, names in payload["roles"].items():
         for name, sources in names.items():
             if name in shadowed:

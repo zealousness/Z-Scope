@@ -44,7 +44,8 @@ def test_explicit_clock_changes_match_cold_replay(project):
         if stage == "root_changed":
             (contract,) = registry.find_for_call("pthread_cond_clockwait")
             registry.add(
-                replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}])
+                replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+                replace_slot=True,
             )
         if stage == "drain_fixed":
             driver = "cancel_pending(q); pthread_join(t,0); free(p);"

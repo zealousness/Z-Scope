@@ -8,44 +8,10 @@ import pytest
 from test_global_modeler import FakeCodeIndex
 from test_incremental_semantic_modeling import modeler_for
 from test_json_output_agents import _semantic_model_input, _snapshot_payload
-from test_security_semantic_map import FakeSecurityIndex
 from zscope.agents.semantic_modeler.agent import SemanticModeler
 from zscope.config.function_entry import FunctionEntry
 from zscope.framework.llm_client import LLMClient
-from zscope.semantics.security_map import ZeroLLMSecurityMapBuilder
 from zscope.snapshots.modeling_input import build_semantic_model_input
-
-
-@pytest.mark.parametrize(
-    "exposure, external",
-    [
-        ("api", True),
-        ("communication", True),
-        ("other_user_input", True),
-        ("thread+communication", True),
-        ("thread", False),
-        (None, False),
-    ],
-)
-def test_entry_metadata_reaches_security_map_without_index_annotation(exposure, external):
-    index = FakeSecurityIndex()
-    index.impls["entry"].pop("entry_exposure")
-    result = ZeroLLMSecurityMapBuilder(
-        index,
-        project_id="demo",
-        revision="test",
-        profile="balanced",
-    ).build([FunctionEntry("entry", file_path="src/demo.c", exposure=exposure)])
-    boundaries = [claim for claim in result.claims if claim.kind == "trust_boundary"]
-    assert len(boundaries) == 1
-    assert boundaries[0].value["externally_exposed"] is external
-    origins = [
-        claim for claim in result.claims if claim.kind == "input_origin" and "origin" in claim.value
-    ]
-    assert [claim.value["origin"] for claim in origins] == [
-        "external" if external else "entry_unknown"
-    ]
-    assert result.coverage["llm_calls"] == 0
 
 
 def test_program_callee_prose_refresh_preserves_ordinary_scan_cache(tmp_path):

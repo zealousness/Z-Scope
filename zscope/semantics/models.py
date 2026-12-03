@@ -121,8 +121,7 @@ class LocalPatternSemantics:
         self.type_aliases.update(other.type_aliases)
         self.contracts.shadowed_symbols.update(other.contracts.shadowed_symbols)
         self._prune_shadowed_defaults()
-        for contract in other.contracts.contracts:
-            self.contracts.add(contract)
+        self.contracts.replace_slots(other.contracts.contracts)
         for pair in other.contracts.pairs:
             if pair not in self.contracts.pairs:
                 self.contracts.pairs.append(pair)
@@ -161,11 +160,14 @@ class LocalPatternSemantics:
 
         self.contracts.shadowed_symbols.update(overlay.get("shadowed_symbols", []))
         self._prune_shadowed_defaults()
+        contracts = []
         for row in overlay.get("api_contracts", []):
             contract = ApiContract.from_row({"contract": row, "kind": row.get("role")})
             if contract:
-                self.contracts.add(contract)
-                self.add_api(contract.role, contract.symbol.name, contract.source)
+                contracts.append(contract)
+        self.contracts.replace_slots(contracts)
+        for published in contracts:
+            self.add_api(published.role, published.symbol.name, published.source)
         for row in [
             *overlay.get("resource_models", []),
             *overlay.get("lock_models", []),

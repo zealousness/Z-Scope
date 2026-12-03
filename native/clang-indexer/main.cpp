@@ -268,6 +268,11 @@ class Declarations : public RecursiveASTVisitor<Declarations> {
   State &state;
 public:
   explicit Declarations(State &state) : state(state) {}
+  bool VisitEnumConstantDecl(EnumConstantDecl *decl) {
+    if (decl->getName() == "MSG_NOSIGNAL" && state.sm->isInSystemHeader(decl->getLocation()))
+      state.targetConstants["MSG_NOSIGNAL"] = decl->getInitVal().getExtValue();
+    return true;
+  }
   bool shouldVisitTemplateInstantiations() const { return true; }
   bool VisitFunctionDecl(FunctionDecl *decl) {
     const auto loc = state.location(decl->getLocation());
@@ -732,7 +737,7 @@ public:
     auto &pp = compiler.getPreprocessor();
     if (pp.getMacroDefinition(pp.getIdentifierInfo("__GLIBC__")).getMacroInfo())
       state.targetLibc = "glibc";
-    for (const auto *name : {"EOWNERDEAD", "ETIMEDOUT", "CLOCK_REALTIME", "CLOCK_MONOTONIC"}) {
+    for (const auto *name : {"EOWNERDEAD", "ETIMEDOUT", "CLOCK_REALTIME", "CLOCK_MONOTONIC", "SIGPIPE", "MSG_NOSIGNAL"}) {
       auto *macro = pp.getMacroDefinition(pp.getIdentifierInfo(name)).getMacroInfo();
       if (macro && macro->getNumTokens() == 1 && macro->tokens_begin()->is(tok::numeric_constant)) {
         int64_t value;
@@ -873,6 +878,7 @@ int main(int argc, char **argv) {
     llvm::outs() << Value(Object{{"protocol", "zscope.clang-facts.v2"}, {"version", 4}, {"type_identity_version", 1},
       {"target_origin_version", 1},
       {"include_lookup_version", 1},
+      {"memory_bounds_facts", "zscope.memory-bounds-facts.v1"},
       {"clang_version", CLANG_VERSION_STRING}, {"position_encoding", "utf-8"},
       {"argument_policy_version", argumentPolicyVersion()},
       {"argument_check_protocol", "zscope.clang-arguments.v1"},

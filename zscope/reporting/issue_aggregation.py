@@ -22,7 +22,10 @@ from pathlib import PurePosixPath
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from ..common.defect_cwe_map import merge_cwes
-from ..common.issue_identity import issue_build_context_id, semantic_category_family
+from ..common.issue_identity import (
+    issue_build_context_id, merge_duplicate_issue, semantic_category_family,
+    _issue_endpoint_location,
+)
 from .finding_roots import _occurrence_uids, _structured_sink_anchor, _unique_strings
 
 ISSUE_AGGREGATION_VERSION = "zscope.issue-aggregation.v1"
@@ -51,6 +54,7 @@ def project_issue_aggregation(
     ]
     copied = [item for item in copied if item.get("analysis_scope") != "conditional_source_branch"]
 
+    wrapper_aliases = _fold_wrapper_evidence(copied)
     buckets: Dict[Tuple[str, str, str, str, str, str], List[Dict[str, Any]]] = {}
     passthrough: List[Dict[str, Any]] = []
     for item in copied:
@@ -64,7 +68,7 @@ def project_issue_aggregation(
         buckets.setdefault(key, []).append(item)
 
     projected: List[Dict[str, Any]] = list(passthrough) + conditional
-    alias_count = 0
+    alias_count = wrapper_aliases
     for key in sorted(buckets):
         for group in _cluster_by_sink_line(buckets[key]):
             if len(group) < 2:
@@ -114,6 +118,96 @@ def project_issue_aggregation(
         if str(item.get("candidate_disposition") or "").lower() in _AGGREGATION_DISPOSITIONS
     )
     return AggregationProjection(tuple(projected), aggregation_count, alias_count)
+
+
+def _fold_wrapper_evidence(items: List[Dict[str, Any]]) -> int:
+    buckets: Dict[tuple, List[Dict[str, Any]]] = {}
+    for item in items:
+        build = issue_build_context_id(item)
+        family = semantic_category_family(item.get("defect_class") or item.get("category"))
+        source = _issue_endpoint_location(item, "source")
+        if (
+            build
+            and source
+            and family in {"format_string", "memory_leak"}
+            and item.get("candidate_disposition") in _AGGREGATION_DISPOSITIONS
+        ):
+            buckets.setdefault((build, family, source), []).append(item)
+    count = 0
+    for group in buckets.values():
+        for wrapper in group:
+            name = wrapper.get("function")
+            sink = _issue_endpoint_location(wrapper, "sink")
+            if not name or not sink or wrapper["candidate_disposition"] == "deduplicated_alias":
+                continue
+            parents = []
+            for caller in group:
+                function = caller.get("function")
+                if (
+                    function == name
+                    or caller["candidate_disposition"] not in _AGGREGATION_DISPOSITIONS
+                ):
+                    continue
+                if (
+                    caller["candidate_disposition"] == "needs_review"
+                    and wrapper["candidate_disposition"] == "confirmed"
+                ):
+                    continue
+                if not any(
+                    (function, name) in zip(path, path[1:])
+                    for path in (caller.get("call_path") or (), wrapper.get("call_path") or ())
+                ):
+                    continue
+                pack = caller.get("evidence_pack") or {}
+                pair = caller.get("resource_pair") or pack.get("resource_pair") or {}
+                events = (pack.get("ast_cfg") or {}).get("events") or []
+                if pair.get("acquire") != name and not any(
+                    e.get("kind") == "format_sink" and e.get("api") == name for e in events
+                ):
+                    continue
+                caller_site = _issue_endpoint_location(caller, "sink")
+                if caller_site != sink:
+                    location = _issue_endpoint_location(
+                        {"sink_location": caller.get("location")}, "sink"
+                    )
+                    same_call = any(
+                        e.get("api") == name
+                        and _issue_endpoint_location(
+                            {
+                                "sink_location": {
+                                    "file": e.get("file")
+                                    or caller.get("file_path")
+                                    or caller.get("file"),
+                                    "line": e.get("line"),
+                                }
+                            },
+                            "sink",
+                        )
+                        == caller_site
+                        for e in events
+                    )
+                    if not caller_site or (caller_site != location and not same_call):
+                        continue
+                parents.append(caller)
+            if parents:
+                parents.sort(
+                    key=lambda i: (
+                        i["candidate_disposition"] != "confirmed",
+                        str(i.get("candidate_uid")),
+                    )
+                )
+                for parent in parents:
+                    merge_duplicate_issue(
+                        parent, wrapper, decision={"method": "wrapper_call_site", "wrapper": name}
+                    )
+                wrapper.update(
+                    candidate_disposition="deduplicated_alias",
+                    status="deduplicated_alias",
+                    validation_status="deduplicated_alias",
+                    aggregation_primary_candidate_uid=parents[0].get("candidate_uid"),
+                )
+                count += 1
+    return count
 
 
 def _sink_anchor(item: Mapping[str, Any]) -> Dict[str, Any]:

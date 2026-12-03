@@ -508,7 +508,12 @@ class NativeWrapper:
             if resource not in self.resources or resource in state.releases:
                 raise Unsupported("unknown_or_repeated_internal_release")
             acquire = self.resources[resource]["root"]
-            if not self.registry.allows(acquire.symbol.name, root.symbol.name):
+            if not self.registry.allows_call(
+                acquire.symbol.name,
+                root.symbol.name,
+                acquire_usr=acquire.symbol.usr,
+                release_usr=root.symbol.usr,
+            ):
                 raise Unsupported("release_pair_unclosed")
             state.releases.add(resource)
             return
@@ -1037,8 +1042,21 @@ def _infer_returned_standard_operation(
 def infer_native_wrapper(context: Mapping[str, Any], registry: ContractRegistry) -> NativeInference:
     """Claim bounded native resource and transparent standard wrappers."""
     facts = context.get("program_facts") or {}
+    scoped_contracts = registry.for_context(context).contracts
+    tokens = code_tokens(str(context.get("code") or ""))
+    standard_names = {
+        c.symbol.name
+        for c in scoped_contracts
+        if c.role == "standard_operation"
+        and c.effects_trusted
+        and c.symbol.name in DISCOVERABLE_STANDARD_OPERATION_ROOTS
+    }
+    standard_applicable = bool(facts) and any(
+        token in standard_names and tokens[index + 1] == "("
+        for index, token in enumerate(tokens[:-1])
+    )
     standard_error = ""
-    if facts:
+    if standard_applicable:
         try:
             standard_contracts = _infer_returned_standard_operation(context, registry)
         except Unsupported as exc:
@@ -1050,21 +1068,20 @@ def infer_native_wrapper(context: Mapping[str, Any], registry: ContractRegistry)
             return {"attempted": True, "contracts": standard_contracts, "reasons": []}
     rows = [
         c
-        for c in registry.for_context(context).contracts
+        for c in scoped_contracts
         if c.role in {"allocator", "calloc", "reallocator", "deallocator"}
         and (not c.protocol or c.protocol.get("kind") == "standard_api_effects")
         and (c.role == "reallocator" or not c.protocol.get("transitions"))
         and not c.resource_domain
     ]
     names = {c.symbol.name for c in rows}
-    tokens = code_tokens(str(context.get("code") or ""))
     applicable = bool(facts) and any(
         t in names and tokens[i + 1] == "(" for i, t in enumerate(tokens[:-1])
     )
     if not applicable:
         lock_names = {
             c.symbol.name
-            for c in registry.for_context(context).contracts
+            for c in scoped_contracts
             if c.role in {"lock", "unlock"} and c.effects_trusted
         }
         lock_applicable = bool(facts) and any(

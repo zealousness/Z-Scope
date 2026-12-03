@@ -37,9 +37,6 @@ def _public_config(tmp_path: Path) -> dict:
 def test_shipped_runtime_keeps_investigation_off(monkeypatch):
     monkeypatch.delenv("Z_SCOPE_RUNTIME_SPEC", raising=False)
     config = load_runtime_spec().analysis
-    assert config.active_investigation_mode == "off"
-    assert config.active_investigation_max_rounds == 4
-    assert config.active_investigation_max_scope_extensions == 1
     assert config.active_investigation_timeout_seconds == 120
     assert config.semantic_snapshot_candidate_mode == "off"
     assert config.semantic_model_demand_mode == "off"
@@ -92,12 +89,6 @@ def test_dynamic_reproduction_is_internal_runtime_only(tmp_path, monkeypatch):
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("active_investigation_mode", "active"),
-        ("active_investigation_max_rounds", 0),
-        ("active_investigation_max_rounds", 5),
-        ("active_investigation_max_rounds", True),
-        ("active_investigation_max_scope_extensions", 2),
-        ("active_investigation_max_scope_extensions", -1),
         ("active_investigation_timeout_seconds", None),
         ("active_investigation_timeout_seconds", 0),
         ("active_investigation_timeout_seconds", float("inf")),
@@ -121,9 +112,6 @@ def test_developer_override_and_public_config_boundary(tmp_path, monkeypatch):
             {
                 "runtime_spec_version": 1,
                 "analysis": {
-                    "active_investigation_mode": "shadow",
-                    "active_investigation_max_rounds": 2,
-                    "active_investigation_max_scope_extensions": 0,
                     "active_investigation_timeout_seconds": 3.5,
                 },
             }
@@ -136,18 +124,15 @@ def test_developer_override_and_public_config_boundary(tmp_path, monkeypatch):
         load_runtime_spec()
     monkeypatch.setenv("Z_SCOPE_DEVELOPER_MODE", "1")
     runtime = load_runtime_spec()
-    assert runtime.analysis.active_investigation_mode == "shadow"
-    assert runtime.analysis.active_investigation_max_rounds == 2
-    assert runtime.analysis.active_investigation_max_scope_extensions == 0
     assert runtime.analysis.active_investigation_timeout_seconds == 3.5
     monkeypatch.delenv("Z_SCOPE_RUNTIME_SPEC")
     payload = _public_config(tmp_path)
     path = tmp_path / "zscope.yaml"
     path.write_text(json.dumps(payload), encoding="utf-8")
     assert ConfigLoader.load(str(path), read_only=True).scan.depth == "fast"
-    payload["scan"]["active_investigation_mode"] = "shadow"
+    payload["scan"]["active_investigation_timeout_seconds"] = 3.5
     path.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(ValueError, match="active_investigation_mode"):
+    with pytest.raises(ValueError, match="active_investigation_timeout_seconds"):
         ConfigLoader.load(str(path), read_only=True)
 
 

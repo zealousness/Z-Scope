@@ -6,6 +6,8 @@ shared release endpoint does not make two acquisition protocols interchangeable.
 
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import cached_property
 import hashlib
 import json
 import re
@@ -23,7 +25,9 @@ CONTRACT_SCHEMA_VERSION = "zscope.api-contract.v5"
 # that substituted a slot's stored value cannot authorize derived contracts.
 # v31: A reviewed MAY effect remains possible under a satisfied guard; it
 # cannot discharge obligations through call applicability or transitions.
-CONTRACT_COMPILER_VERSION = "zscope.contract-compiler.v31"
+# v32: Paired call effects require both endpoint identities in the active build.
+# v33: Single-slot retention requires a native receiver and representable return statuses.
+CONTRACT_COMPILER_VERSION = "zscope.contract-compiler.v33"
 ROLES = frozenset(
     {
         "allocator",
@@ -56,6 +60,12 @@ ROLES = frozenset(
 )
 ACQUIRE_ROLES = frozenset({"allocator", "calloc", "reallocator", "lock", "io_acquire"})
 RELEASE_ROLES = frozenset({"deallocator", "unlock", "io_release"})
+
+
+def _origin(source: str) -> str:
+    if source.startswith("inferred"):
+        return "inferred"
+    return "builtin" if source == "builtin_defaults" else "manual"
 
 
 def digest(value: Any) -> str:
@@ -123,9 +133,10 @@ def return_acquisition_names(semantics: Any, names: Iterable[str], role: str) ->
 _CODE_TOKEN_PATTERN = r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|//[^\n]*|/\*[\s\S]*?\*/|[A-Za-z_$]\w*|\d+(?:\.\d+)?|>>=|<<=|->\*|::|->|\+\+|--|&&|\|\||==|!=|<=|>=|<<|>>|\S'
 
 
-def code_tokens(code: str) -> list[str]:
+def code_tokens(code: str, *, numbered_lines: bool = True) -> list[str]:
     """Ignore whitespace/comments without modifying string literals or tokens."""
-    code = re.sub(r"(?m)^\s*\d+\s*\| ?", "", code)
+    if numbered_lines:
+        code = re.sub(r"(?m)^\s*\d+\s*\| ?", "", code)
     code = re.sub(r"\\\r?\n", "", code)
     return [
         token
@@ -271,8 +282,8 @@ class ApiPair:
 
     def structural(self) -> dict[str, Any]:
         return {
-            "acquire": asdict(self.acquire),
-            "release": asdict(self.release),
+            "acquire": vars(self.acquire).copy(),
+            "release": vars(self.release).copy(),
             "conditions": self.conditions,
         }
 
@@ -339,17 +350,17 @@ class ApiContract:
 
     def structural(self) -> dict[str, Any]:
         return {
-            "symbol": asdict(self.symbol),
+            "symbol": vars(self.symbol).copy(),
             "role": self.role,
-            "carrier": asdict(self.carrier),
+            "carrier": vars(self.carrier).copy(),
             "conditions": self.conditions,
-            "pairs": sorted((asdict(p) for p in self.pairs), key=digest),
+            "pairs": sorted((vars(p).copy() for p in self.pairs), key=digest),
             "resource_family": self.resource_family,
             "status": self.status,
             "preconditions": self.preconditions,
             "effect_cases": self.effect_cases,
             "delegates": self.delegates,
-            "resource_domain": asdict(self.resource_domain) if self.resource_domain else None,
+            "resource_domain": vars(self.resource_domain).copy() if self.resource_domain else None,
             "protocol": self.protocol,
             "effect_authority": (
                 self.verification.get("effect_strength", "must_under_guard")
@@ -440,6 +451,23 @@ class ApiContract:
         prerequisite = evaluate(self.preconditions, arguments, returned, facts)
         if prerequisite == "does_not_apply":
             return prerequisite
+        matched, possible = self._case_effects(arguments, returned, facts)
+        # A matching case is not a priority rule. An overlapping contrary or
+        # unresolved effect must not discharge an obligation by list order.
+        if "unknown" in possible or {"applies", "no_effect"} <= possible:
+            return "unknown"
+        if "applies" in matched and prerequisite == "applies":
+            return "unknown" if self.verification.get("effect_strength") == "may" else "applies"
+        if "applies" in possible:
+            return "unknown"
+        return "does_not_apply"
+
+    def _case_effects(
+        self,
+        arguments: list[str],
+        returned: str,
+        facts: Mapping[str, Any] | None,
+    ) -> tuple[set[str], set[str]]:
         cases = self.effect_cases or [
             {"when": legacy_predicate(self.conditions), "effect": "applies"}
         ]
@@ -451,21 +479,13 @@ class ApiContract:
                 "no_effect",
                 "unknown",
             }:
-                return "unknown"
+                return set(), {"unknown"}
             status = evaluate(case.get("when"), arguments, returned, facts)
             if status != "does_not_apply":
                 possible.add(case["effect"])
                 if status == "applies":
                     matched.add(case["effect"])
-        # A matching case is not a priority rule. An overlapping contrary or
-        # unresolved effect must not discharge an obligation by list order.
-        if "unknown" in possible or {"applies", "no_effect"} <= possible:
-            return "unknown"
-        if "applies" in matched and prerequisite == "applies":
-            return "unknown" if self.verification.get("effect_strength") == "may" else "applies"
-        if "applies" in possible:
-            return "unknown"
-        return "does_not_apply"
+        return matched, possible
 
 
 @dataclass(frozen=True)
@@ -585,6 +605,9 @@ class ContractRegistry:
     shadowed_symbols: set[str] = field(default_factory=set)
     build_context_id: str = ""
 
+    def __post_init__(self) -> None:
+        self._version_cache: tuple[str, str] | None = None
+
     def for_context(self, context: Mapping[str, Any]) -> "ContractRegistry":
         from .build_scope import context_build_id
 
@@ -607,49 +630,67 @@ class ContractRegistry:
 
     @property
     def version(self) -> str:
-        values = [
-            {
-                **c.structural(),
-                "origin": (
-                    "inferred"
-                    if c.source.startswith("inferred")
-                    else "builtin" if c.source == "builtin_defaults" else "manual"
-                ),
-            }
-            for c in self.contracts
-        ]
-        contracts = {digest(c): c for c in values}
-        pairs = {digest(p.structural()): p.structural() for p in self.pairs}
-        return digest(
+        values = [{**c.structural(), "origin": _origin(c.source)} for c in self.contracts]
+        edges = [{**p.structural(), "origin": _origin(p.source)} for p in self.pairs]
+        shadows = sorted(self.shadowed_symbols)
+        # Containers and nested JSON are public and can change outside add().
+        # Compare their current semantic contents before reusing a digest.
+        material = json.dumps([values, edges, shadows], separators=(",", ":"), default=str)
+        cached = self._version_cache
+        if cached is not None and cached[0] == material:
+            return cached[1]
+        version = digest(
             {
                 "schema": CONTRACT_SCHEMA_VERSION,
                 "compiler": CONTRACT_COMPILER_VERSION,
-                "shadowed_symbols": sorted(self.shadowed_symbols),
-                "contracts": [contracts[k] for k in sorted(contracts)],
-                "pairs": [pairs[k] for k in sorted(pairs)],
+                "pair_resolution": "matched-release-variant.v1",
+                "shadowed_symbols": shadows,
+                "contracts": sorted({digest(row) for row in values}),
+                "pairs": sorted({digest(row) for row in edges}),
             }
         )
+        self._version_cache = material, version
+        return version
 
-    def add(self, contract: ApiContract) -> None:
-        replaced = [
-            c
-            for c in self.contracts
-            if (c.symbol, c.role, c.carrier, c.conditions)
-            == (contract.symbol, contract.role, contract.carrier, contract.conditions)
-        ]
-        self.contracts = [
-            c
-            for c in self.contracts
-            if (c.symbol, c.role, c.carrier, c.conditions)
-            != (contract.symbol, contract.role, contract.carrier, contract.conditions)
-        ]
-        old_edges = [p for c in replaced for p in self._edges(c)]
-        supported = [p for c in self.contracts for p in self._edges(c)]
-        self.pairs = [p for p in self.pairs if p not in old_edges or p in supported]
+    def add(self, contract: ApiContract, *, replace_slot: bool = False) -> None:
+        """Publish a guarded variant, or explicitly refresh the whole effect slot."""
+        kept = []
+        removed_edges: list[ApiPair] = []
+        for previous in self.contracts:
+            same_slot = (
+                previous.symbol == contract.symbol
+                and previous.role == contract.role
+                and previous.carrier == contract.carrier
+                and previous.conditions == contract.conditions
+            )
+            if same_slot and (
+                replace_slot
+                or (
+                    previous.preconditions == contract.preconditions
+                    and previous.effect_cases == contract.effect_cases
+                    and previous.resource_domain == contract.resource_domain
+                    and previous.resource_family == contract.resource_family
+                )
+            ):
+                removed_edges.extend(self._edges(previous))
+            else:
+                kept.append(previous)
+        self.contracts = kept
+        if removed_edges:
+            supported = [edge for c in kept for edge in self._edges(c)]
+            self.pairs = [p for p in self.pairs if p not in removed_edges or p in supported]
         self.contracts.append(contract)
         for pair in self._edges(contract):
             if pair not in self.pairs:
                 self.pairs.append(pair)
+
+    def replace_slots(self, contracts: Iterable[ApiContract]) -> None:
+        """Refresh each incoming slot once, retaining all variants in this publication."""
+        replaced = set()
+        for contract in contracts:
+            slot = (contract.symbol, contract.role, contract.carrier, digest(contract.conditions))
+            self.add(contract, replace_slot=slot not in replaced)
+            replaced.add(slot)
 
     @staticmethod
     def _edges(contract: ApiContract) -> Iterable[ApiPair]:
@@ -674,6 +715,9 @@ class ContractRegistry:
                     contract.pair_evidence or contract.evidence,
                 )
 
+    def _named_contracts(self, name: str) -> Iterable[ApiContract]:
+        return (c for c in self.contracts if c.symbol.name == name)
+
     def find(
         self,
         name: str,
@@ -684,15 +728,25 @@ class ContractRegistry:
         build_context_id: str | None = None,
         usr: str | None = None,
     ) -> list[ApiContract]:
-        scoped = [
-            c for c in self.contracts if c.symbol.name == name and c.source != "builtin_defaults"
+        from .build_scope import current_build_id
+
+        scope = (
+            (self.build_context_id or current_build_id())
+            if build_context_id is None
+            else build_context_id
+        )
+        named = list(self._named_contracts(name))
+        candidates = [
+            c for c in named if not c.symbol.build_context_id or c.symbol.build_context_id == scope
         ]
+        # Without a build receipt, a known project homonym still blocks the builtin.
+        shadowed = name in self.shadowed_symbols or any(
+            c.source != "builtin_defaults" for c in (candidates if scope else named)
+        )
         return [
             c
-            for c in self.contracts
-            if c.symbol.name == name
-            and self._in_scope(c.symbol, build_context_id)
-            and not ((scoped or name in self.shadowed_symbols) and c.source == "builtin_defaults")
+            for c in candidates
+            if not (shadowed and c.source == "builtin_defaults")
             and (not role or c.role == role)
             and (
                 not file_path
@@ -714,6 +768,7 @@ class ContractRegistry:
         signature: str = "",
         *,
         usr: str | None = None,
+        build_context_id: str | None = None,
     ) -> list[ApiContract]:
         """Resolve the symbol before filtering its effects by role.
 
@@ -735,7 +790,13 @@ class ContractRegistry:
             from .call_context import current_callee_usr
 
             usr = current_callee_usr(self, name)
-        contracts = self.find(name, file_path=file_path, signature=signature, usr=usr)
+        contracts = self.find(
+            name,
+            file_path=file_path,
+            signature=signature,
+            usr=usr,
+            build_context_id=build_context_id,
+        )
         contracts = [c for c in contracts if self._usr_authorized(c, usr)]
         if len({contract.symbol for contract in contracts}) > 1:
             return []
@@ -772,21 +833,84 @@ class ContractRegistry:
         }
 
     def allows(self, acquire: str, release: str) -> bool:
-        # A source-only detector cannot distinguish overloads or file-local
-        # homonyms. Ambiguous identities must not discharge an obligation.
-        for name in (acquire, release):
-            declared = [c for c in self.find(name) if c.role in ACQUIRE_ROLES | RELEASE_ROLES]
+        """Name-level compatibility query for inventory and protocol discovery."""
+        return self._allows_pair(acquire, release, None)
+
+    def allows_call(
+        self,
+        acquire: str,
+        release: str,
+        *,
+        acquire_usr: str | None = None,
+        release_usr: str | None = None,
+    ) -> bool:
+        """Authorize each endpoint using the identities observed for this call pair."""
+        from .call_context import current_callee_usr
+
+        usrs = (
+            current_callee_usr(self, acquire) if acquire_usr is None else acquire_usr,
+            current_callee_usr(self, release) if release_usr is None else release_usr,
+        )
+        return self._allows_pair(acquire, release, usrs)
+
+    def _allows_pair(
+        self,
+        acquire: str,
+        release: str,
+        usrs: tuple[str, str] | None,
+        *,
+        release_variant: ApiContract | None = None,
+    ) -> bool:
+        endpoints = []
+        pairs = self.pairs
+        builtin_shadowed = bool({acquire, release} & self.shadowed_symbols)
+        for index, name in enumerate((acquire, release)):
+            rows = self.find(name)
+            usr = usrs[index] if usrs is not None else ""
+            if any(c.source != "builtin_defaults" for c in rows):
+                builtin_shadowed = True
+            selected = [c for c in rows if usrs is None or self._usr_authorized(c, usr)]
+            if rows and not selected:
+                return False
+            if len({c.symbol for c in selected}) > 1:
+                return False
+            declared = [c for c in selected if c.role in ACQUIRE_ROLES | RELEASE_ROLES]
+            if usrs is not None and rows:
+                roles = ACQUIRE_ROLES if index == 0 else RELEASE_ROLES
+                active = [c for c in selected if c.role in roles and c.effects_trusted]
+                if not active:
+                    return False
+                if index == 1 and release_variant is not None and any(c.pairs for c in active):
+                    # A release that declares its peers must supply its own registered
+                    # edge, including both endpoints, the conditions and the source.
+                    own_edges = {
+                        (edge.acquire, edge.release, _origin(edge.source))
+                        for edge in self._edges(release_variant)
+                        if not edge.conditions
+                    }
+                    pairs = [
+                        pair
+                        for pair in pairs
+                        if (pair.acquire, pair.release, _origin(pair.source)) in own_edges
+                    ]
+                elif len({frozenset(c.pairs) for c in active}) > 1:
+                    # Without arguments, only edges shared by all possible variants count.
+                    common = set.intersection(*(set(c.pairs) for c in active))
+                    pairs = [p for p in pairs if (p.release if index == 0 else p.acquire) in common]
             if declared and not any(c.effects_trusted for c in declared):
                 return False
-            scoped = {c.symbol for c in self.find(name) if c.symbol.file_path or c.symbol.signature}
-            if len(scoped) > 1:
-                return False
-        for pair in self.pairs:
+            endpoints.append((usr, selected, len({c.symbol for c in rows}) > 1))
+        for pair in pairs:
             if not self._in_scope(pair.acquire) or not self._in_scope(pair.release):
                 continue
-            if pair.source == "builtin_defaults" and ({acquire, release} & self.shadowed_symbols):
+            if pair.source == "builtin_defaults" and builtin_shadowed:
                 continue
             if pair.acquire.name != acquire or pair.release.name != release or pair.conditions:
+                continue
+            if usrs is not None and not all(
+                self._pair_endpoint_matches(symbol, *endpoint, pair.source)
+                for symbol, endpoint in zip((pair.acquire, pair.release), endpoints)
+            ):
                 continue
             if not pair.source.startswith("inferred"):
                 return True
@@ -794,12 +918,73 @@ class ContractRegistry:
             # implementation-supported contracts can authorize their use.
             if any(
                 contract.effects_trusted
-                and any(edge.structural() == pair.structural() for edge in self._edges(contract))
+                and any(
+                    edge.acquire == pair.acquire
+                    and edge.release == pair.release
+                    and edge.conditions == pair.conditions
+                    for edge in self._edges(contract)
+                )
                 for contract in self.contracts
                 if contract.symbol in {pair.acquire, pair.release}
             ):
                 return True
         return False
+
+    @staticmethod
+    def _pair_endpoint_matches(
+        endpoint: SymbolIdentity, usr: str, rows: list[ApiContract], ambiguous: bool, source: str
+    ) -> bool:
+        if endpoint.usr:
+            return endpoint.usr == usr
+        if not rows:
+            return not usr or source == "builtin_defaults"
+        symbol = rows[0].symbol
+        if endpoint.signature and endpoint.signature != symbol.signature:
+            return False
+        if endpoint.file_path and endpoint.file_path != symbol.file_path:
+            return False
+        # A bare edge cannot choose one of multiple native overloads.
+        return not ambiguous
+
+    @staticmethod
+    def _call_statuses(
+        contracts: list[ApiContract],
+        arguments: list[str],
+        returned: str,
+        facts: Mapping[str, Any],
+    ) -> dict[int, str]:
+        statuses = {id(c): c.applicability(arguments, returned, facts) for c in contracts}
+        if len(contracts) < 2:
+            return statuses
+        # A contrary branch in a sibling variant has the same meaning as a
+        # contrary branch in one contract. Scope it to the actual object/pool.
+        blocked = set()
+        for c in contracts:
+            if statuses[id(c)] == "applies" or not c.effects_trusted:
+                continue
+            if evaluate(c.preconditions, arguments, returned, facts) == "does_not_apply":
+                continue
+            _, possible = c._case_effects(arguments, returned, facts)
+            if {"unknown", "no_effect"} & possible:
+                blocked.add(
+                    (
+                        c.role,
+                        c.carrier.resolve(arguments, returned),
+                        c.resource_family,
+                        c.resource_domain.resolve(arguments) if c.resource_domain else "",
+                    )
+                )
+        if blocked:
+            for c in contracts:
+                target = (
+                    c.role,
+                    c.carrier.resolve(arguments, returned),
+                    c.resource_family,
+                    c.resource_domain.resolve(arguments) if c.resource_domain else "",
+                )
+                if target in blocked and statuses[id(c)] == "applies":
+                    statuses[id(c)] = "unknown"
+        return statuses
 
     def match_call(
         self,
@@ -823,39 +1008,36 @@ class ContractRegistry:
             # records exactly like an explicit empty usr; the number of
             # published records never proves which symbol this call selects.
             usr = current_callee_usr(self, name)
-        matches = self.find_for_call(name, role, file_path, signature, usr=usr)
-        return [
-            CallSemanticMatch(
-                c.role,
-                c.carrier.resolve(arguments, returned),
-                c.applicability(arguments, returned, facts),
-                c.symbol,
-                self.version,
-                c.effect_cases or c.conditions,
-                c.source,
-                c.verification,
-                c.resource_domain.resolve(arguments) if c.resource_domain else "",
-                c.resource_family,
-                c.effects_trusted,
-                (
-                    unknown_reason(c)
-                    if c.applicability(arguments, returned, facts) == "unknown"
-                    else ""
-                ),
-                dict(facts or {}),
-                self.resolved_transitions(
-                    name,
-                    arguments,
-                    returned,
-                    facts=facts,
-                    file_path=file_path,
-                    signature=signature,
-                    usr=usr,
-                ),
-                c.lock_mode,
+        contracts = self.find_for_call(name, file_path=file_path, signature=signature, usr=usr)
+        matches = [c for c in contracts if not role or c.role == role]
+        if not matches:
+            return []
+        version = self.version
+        statuses = self._call_statuses(contracts, arguments, returned, facts)
+        transitions = self._transitions(contracts, arguments, returned, facts, statuses, version)
+        results: list[CallSemanticMatch] = []
+        for c in matches:
+            status = statuses[id(c)]
+            results.append(
+                CallSemanticMatch(
+                    c.role,
+                    c.carrier.resolve(arguments, returned),
+                    status,
+                    c.symbol,
+                    version,
+                    c.effect_cases or c.conditions,
+                    c.source,
+                    c.verification,
+                    c.resource_domain.resolve(arguments) if c.resource_domain else "",
+                    c.resource_family,
+                    c.effects_trusted,
+                    unknown_reason(c) if status == "unknown" else "",
+                    dict(facts),
+                    deepcopy(transitions) if results else transitions,
+                    c.lock_mode,
+                )
             )
-            for c in matches
-        ]
+        return results
 
     def resolved_transitions(
         self,
@@ -868,14 +1050,26 @@ class ContractRegistry:
         signature: str = "",
         usr: str | None = None,
     ) -> list[dict[str, Any]]:
-        from .contract_conditions import evaluate
         from .call_context import current_call_values, current_callee_usr
 
         known = {**current_call_values(self, name, arguments, returned), **dict(facts or {})}
         if usr is None:
             usr = current_callee_usr(self, name)
+        contracts = self.find_for_call(name, file_path=file_path, signature=signature, usr=usr)
+        statuses = self._call_statuses(contracts, arguments, returned, known)
+        return self._transitions(contracts, arguments, returned, known, statuses)
+
+    def _transitions(
+        self,
+        contracts: list[ApiContract],
+        arguments: list[str],
+        returned: str,
+        known: Mapping[str, Any],
+        statuses: dict[int, str],
+        version: str | None = None,
+    ) -> list[dict[str, Any]]:
         result = []
-        for contract in self.find_for_call(name, file_path=file_path, signature=signature, usr=usr):
+        for contract in contracts:
             if contract.protocol.get("kind") != "standard_api_effects":
                 continue
             for transition in contract.protocol.get("transitions", []):
@@ -896,11 +1090,16 @@ class ContractRegistry:
                     for a in transition.get("actions", [])
                 )
                 if (
-                    contract.role in {"lock", "unlock"} or async_effect
+                    contract.role in {"lock", "unlock"}
+                    or async_effect
+                    or sum(
+                        c.role == contract.role and c.carrier == contract.carrier for c in contracts
+                    )
+                    > 1
                 ) and status != "does_not_apply":
                     # A partially verified recovery branch cannot regain
                     # authority through an inherited standard transition.
-                    effect = contract.applicability(arguments, returned, known)
+                    effect = statuses[id(contract)]
                     if effect != "applies":
                         status = effect
                 actions = []
@@ -920,6 +1119,8 @@ class ContractRegistry:
                             binding = ObjectBinding.from_value(action[key])
                             resolved[key] = binding.resolve(arguments, returned)
                     actions.append(resolved)
+                if version is None:
+                    version = self.version
                 result.append(
                     {
                         "when": transition["when"],
@@ -927,7 +1128,7 @@ class ContractRegistry:
                         "actions": actions,
                         "source": contract.source,
                         "verification": contract.verification,
-                        "contract_version": self.version,
+                        "contract_version": version,
                     }
                 )
         return result
@@ -1003,9 +1204,45 @@ class ContractRegistry:
         acquired_domain: str = "",
         acquired_family: str = "",
         object_resolver: Any = None,
+        acquire_usr: str | None = None,
+        release_usr: str | None = None,
     ) -> str:
-        if not self.allows(acquire, release):
-            return "unknown"
+        return self._release_effect(
+            acquire,
+            release,
+            arguments,
+            acquired_object,
+            facts,
+            acquired_domain,
+            acquired_family,
+            object_resolver,
+            possible=False,
+            acquire_usr=acquire_usr,
+            release_usr=release_usr,
+        )
+
+    def _release_effect(
+        self,
+        acquire: str,
+        release: str,
+        arguments: list[str],
+        acquired_object: str,
+        facts: Mapping[str, Any] | None,
+        acquired_domain: str,
+        acquired_family: str,
+        object_resolver: Any,
+        *,
+        possible: bool,
+        acquire_usr: str | None = None,
+        release_usr: str | None = None,
+    ) -> str:
+        from .call_context import current_call_values, current_callee_usr
+
+        usrs = (
+            current_callee_usr(self, acquire) if acquire_usr is None else acquire_usr,
+            current_callee_usr(self, release) if release_usr is None else release_usr,
+        )
+        contracts = self.find_for_call(release, usr=usrs[1])
         known = dict(facts or {})
         # This query is made for an acquired object, so a null-tolerant release
         # can be evaluated without guessing the value of unrelated arguments.
@@ -1014,89 +1251,140 @@ class ContractRegistry:
         for argument in arguments:
             if resolve(argument) == acquired_object:
                 known.setdefault(re.sub(r"\s+", "", argument), object())
-        results = [
-            m
-            for role in RELEASE_ROLES
-            for m in self.match_call(release, role, arguments, facts=known)
-            if resolve(m.object) == acquired_object
-            and (
-                not m.resource_family or not acquired_family or m.resource_family == acquired_family
-            )
-        ]
-        # A pool is part of the resource instance, not merely an API family.
-        # Legacy consumers without an acquisition domain must remain unknown.
-        domain_results = [
-            m
-            for m in results
-            if not m.resource_domain
-            and not acquired_domain
-            or m.resource_domain
-            and acquired_domain
-            and resolve(m.resource_domain) == acquired_domain
-        ]
-        if results and not domain_results:
-            return (
-                "does_not_apply"
-                if acquired_domain and all(m.resource_domain for m in results)
-                else "unknown"
-            )
-        results = domain_results
-        if any(m.applicability == "applies" for m in results):
+        known = {**current_call_values(self, release, arguments, ""), **known}
+        statuses = self._call_statuses(contracts, arguments, "", known)
+        matches = []
+        domain_mismatches = set()
+        for contract in contracts:
+            if (
+                contract.role not in RELEASE_ROLES
+                or resolve(contract.carrier.resolve(arguments, "")) != acquired_object
+            ):
+                continue
+            if (
+                contract.resource_family
+                and acquired_family
+                and contract.resource_family != acquired_family
+            ):
+                continue
+            domain = contract.resource_domain.resolve(arguments) if contract.resource_domain else ""
+            actual_domain = resolve(domain) if domain else ""
+            if (contract.resource_domain and not domain) or actual_domain != acquired_domain:
+                if self._allows_pair(acquire, release, usrs, release_variant=contract):
+                    domain_mismatches.add(
+                        "does_not_apply" if acquired_domain and domain else "unknown"
+                    )
+                continue
+            status = statuses[id(contract)]
+            if self._allows_pair(acquire, release, usrs, release_variant=contract):
+                matches.append((status, contract.effects_trusted))
+            elif contract.effects_trusted and status != "does_not_apply":
+                # The actual arguments also fit a variant that does not authorize this pair.
+                return "unknown"
+            else:
+                matches.append(("unknown", False))
+        if not matches and domain_mismatches == {"does_not_apply"}:
+            return "does_not_apply"
+        return self._effect_result(matches, possible=possible)
+
+    @staticmethod
+    def _effect_result(matches: list[tuple[str, bool]], *, possible: bool) -> str:
+        if any(status == "applies" for status, _ in matches):
             return "applies"
-        if results and all(m.applicability == "does_not_apply" for m in results):
+        if possible and ("unknown", True) in matches:
+            return "possible"
+        if matches and all(status == "does_not_apply" for status, _ in matches):
             return "does_not_apply"
         return "unknown"
 
     @staticmethod
-    def call_arguments(name: str, text: str) -> list[str] | None:
-        """Read actual arguments, including parenthesized macro arguments."""
+    def calls_in_text(names: set[str], text: str) -> list[tuple[str, list[str]]]:
+        """Read one call in context, or a straight sequence of complete call statements."""
         from .contract_compiler import closing, split_tokens
 
         tokens = code_tokens(text)
-        for i, token in enumerate(tokens[:-1]):
-            if token == name and tokens[i + 1] == "(":
+        spans = []
+        for i in range(len(tokens) - 1):
+            if tokens[i] in names and tokens[i + 1] == "(":
                 end = closing(tokens, i + 1)
-                return ["".join(part) for part in split_tokens(tokens[i + 2 : end])]
-        return None
+                if tokens[end] != ")":
+                    return []
+                spans.append((i, end))
+        if len(spans) > 1:
+            # A text fragment cannot establish that both sides of a branch,
+            # nested expression, or short circuit will execute.
+            cursor = 0
+            for start, end in spans:
+                if start != cursor:
+                    return []
+                cursor = end + 1
+                if tokens[cursor : cursor + 1] == [";"]:
+                    cursor += 1
+                elif cursor != len(tokens):
+                    return []
+            if cursor != len(tokens):
+                return []
+        return [
+            (tokens[start], ["".join(part) for part in split_tokens(tokens[start + 2 : end])])
+            for start, end in spans
+        ]
+
+    @classmethod
+    def call_arguments(cls, name: str, text: str) -> list[str] | None:
+        calls = cls.calls_in_text({name}, text)
+        return calls[0][1] if len(calls) == 1 else None
+
+    def _text_effect(
+        self, name: str, role: str, text: str, object_name: str, acquired: bool, *, possible: bool
+    ) -> str:
+        facts = {re.sub(r"\s+", "", object_name): object()} if acquired and object_name else {}
+        matches = [
+            (m.applicability, m.effects_trusted)
+            for _, args in self.calls_in_text({name}, text)
+            for m in self.match_call(name, role, args, facts=facts)
+            if not object_name or m.object == object_name
+        ]
+        return self._effect_result(matches, possible=possible)
 
     def effect_status(
         self, name: str, role: str, text: str, *, object_name: str = "", acquired: bool = False
     ) -> str:
-        arguments = self.call_arguments(name, text)
-        if arguments is None:
-            return "unknown"
-        facts = {re.sub(r"\s+", "", object_name): object()} if acquired and object_name else {}
-        matches = self.match_call(name, role, arguments, facts=facts)
-        matches = [m for m in matches if not object_name or m.object == object_name]
-        if any(m.applicability == "applies" for m in matches):
-            return "applies"
-        if matches and all(m.applicability == "does_not_apply" for m in matches):
-            return "does_not_apply"
-        return "unknown"
+        return self._text_effect(name, role, text, object_name, acquired, possible=False)
 
     def effect_possibility(
         self, name: str, role: str, text: str, *, object_name: str = "", acquired: bool = False
     ) -> str:
-        """Return ``applies``/``possible`` without promoting may-effects to proof.
+        return self._text_effect(name, role, text, object_name, acquired, possible=True)
 
-        Candidate construction needs to know that an exact, trusted operation
-        can occur even when a void wrapper hides the native return status.
-        Proof consumers continue to use :meth:`effect_status`; only current
-        trusted contracts may yield ``possible`` here.
-        """
-
-        arguments = self.call_arguments(name, text)
-        if arguments is None:
-            return "unknown"
-        facts = {re.sub(r"\s+", "", object_name): object()} if acquired and object_name else {}
-        matches = self.match_call(name, role, arguments, facts=facts)
-        matches = [m for m in matches if not object_name or m.object == object_name]
-        if any(m.applicability == "applies" for m in matches):
-            return "applies"
-        if any(m.effects_trusted and m.applicability == "unknown" for m in matches):
-            return "possible"
-        if matches and all(m.applicability == "does_not_apply" for m in matches):
-            return "does_not_apply"
+    def _text_release(
+        self,
+        acquire: str,
+        release: str,
+        text: str,
+        object_name: str,
+        acquired_domain: str,
+        acquired_family: str,
+        object_resolver: Any,
+        *,
+        possible: bool,
+    ) -> str:
+        statuses = {
+            self._release_effect(
+                acquire,
+                release,
+                args,
+                object_name,
+                None,
+                acquired_domain,
+                acquired_family,
+                object_resolver,
+                possible=possible,
+            )
+            for _, args in self.calls_in_text({release}, text)
+        }
+        for status in ("applies", "possible", "unknown", "does_not_apply"):
+            if status in statuses:
+                return status
         return "unknown"
 
     def release_possibility_in_text(
@@ -1110,37 +1398,16 @@ class ContractRegistry:
         acquired_family: str = "",
         object_resolver: Any = None,
     ) -> str:
-        arguments = self.call_arguments(release, text)
-        if arguments is None or not self.allows(acquire, release):
-            return "unknown"
-        resolve = object_resolver or (lambda value: value)
-        known = {re.sub(r"\s+", "", object_name): object()} if object_name else {}
-        matches = [
-            match
-            for role in RELEASE_ROLES
-            for match in self.match_call(release, role, arguments, facts=known)
-            if resolve(match.object) == object_name
-            and (
-                not match.resource_family
-                or not acquired_family
-                or match.resource_family == acquired_family
-            )
-            and (
-                (not match.resource_domain and not acquired_domain)
-                or (
-                    match.resource_domain
-                    and acquired_domain
-                    and resolve(match.resource_domain) == acquired_domain
-                )
-            )
-        ]
-        if any(match.applicability == "applies" for match in matches):
-            return "applies"
-        if any(match.effects_trusted and match.applicability == "unknown" for match in matches):
-            return "possible"
-        if matches and all(match.applicability == "does_not_apply" for match in matches):
-            return "does_not_apply"
-        return "unknown"
+        return self._text_release(
+            acquire,
+            release,
+            text,
+            object_name,
+            acquired_domain,
+            acquired_family,
+            object_resolver,
+            possible=True,
+        )
 
     def release_in_text(
         self,
@@ -1153,17 +1420,15 @@ class ContractRegistry:
         acquired_family: str = "",
         object_resolver: Any = None,
     ) -> str:
-        arguments = self.call_arguments(release, text)
-        if arguments is None:
-            return "unknown"
-        return self.release_status(
+        return self._text_release(
             acquire,
             release,
-            arguments,
-            acquired_object=object_name,
-            acquired_domain=acquired_domain,
-            acquired_family=acquired_family,
-            object_resolver=object_resolver,
+            text,
+            object_name,
+            acquired_domain,
+            acquired_family,
+            object_resolver,
+            possible=False,
         )
 
     def acquisition_domain(self, name: str, text: str) -> tuple[str, str]:
@@ -1190,13 +1455,22 @@ class ContractRegistry:
         """
         from .contract_compiler import read_source_facts
 
-        registry = self.for_context(context)
+        from .build_scope import context_build_id, context_symbol_usr
+
+        registry = _TraceRegistry(
+            list(self.contracts),
+            list(self.pairs),
+            set(self.shadowed_symbols),
+            context_build_id(context),
+        )
         if source_facts is None:
             source_facts = read_source_facts(context, registry)
         events = []
         from .call_context import bind_call_context, call_values
 
-        with bind_call_context(context, registry):
+        caller_usr = context_symbol_usr(context)
+        source_hash = digest(code_tokens(str(context.get("code") or "")))
+        with bind_call_context(context, registry, source_facts=source_facts):
             for ordinal, call in enumerate(source_facts.calls):
                 known = call_values(source_facts, call)
                 for role in sorted({c.role for c in registry.find(call.name)}):
@@ -1207,17 +1481,43 @@ class ContractRegistry:
                             {
                                 **match.to_dict(),
                                 "call_ordinal": ordinal,
+                                "caller_usr": caller_usr,
                                 "caller": context.get("index_name") or context.get("func_name"),
                                 "file_path": context.get("file_path"),
                                 "build_context_id": registry.build_context_id,
                                 "arguments": call.arguments,
                                 "returned": call.result,
-                                "source_hash": digest(code_tokens(str(context.get("code") or ""))),
+                                "source_hash": source_hash,
                                 "guard": call.guard,
                                 "source_facts_complete": source_facts.complete,
                             }
                         )
         return events
+
+
+class _TraceRegistry(ContractRegistry):
+    """A private read view for one synchronous trace over a published registry."""
+
+    @cached_property
+    def version(self) -> str:
+        return super().version
+
+    @cached_property
+    def by_name(self) -> dict[str, list[ApiContract]]:
+        index: dict[str, list[ApiContract]] = {}
+        for contract in self.contracts:
+            index.setdefault(contract.symbol.name, []).append(contract)
+        return index
+
+    def _named_contracts(self, name: str) -> Iterable[ApiContract]:
+        return self.by_name.get(name, ())
+
+    def for_context(self, context: Mapping[str, Any]) -> ContractRegistry:
+        from .build_scope import context_build_id
+
+        if self.build_context_id == context_build_id(context):
+            return self
+        return super().for_context(context)
 
 
 def outward_contract(snapshot: Mapping[str, Any]) -> dict[str, Any]:

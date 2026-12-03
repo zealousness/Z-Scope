@@ -1,8 +1,5 @@
 """Tool evidence must retain identity constraints and incomplete query scope."""
 
-from dataclasses import replace
-import hashlib
-import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +12,6 @@ from test_evidence_tools import (
     _prepare_project,
     _value,
 )
-from test_security_semantics_tool import _semantic_map
-from zscope.semantics.security_map import SQLiteSecurityMapStore
 from zscope.tools.code_graph_query import QueryCodeGraphTool
 from zscope.tools.flow_query import FlowQueryService, _PathBudget
 from zscope.tools.data_flow_trace import TraceDataFlowTool
@@ -420,11 +415,10 @@ def test_static_nonfinite_numbers_do_not_become_confident_evidence(number):
     assert QueryStaticFindingsTool._positive_coordinate(number) is None
 
 
-def test_semantic_corrupt_store_is_not_reported_as_missing(tmp_path):
+def test_current_function_snapshot_completes_semantic_context(tmp_path):
     index = _prepare_project(tmp_path)
     catalog = SymbolCatalog(index)
     subject = catalog.search("root", ["function"], "exact", None)[0]
-    (tmp_path / "security_map.db").write_bytes(b"not a sqlite database")
     store = MutableSnapshotStore(tmp_path, {"contract": {}}, stale=False)
     store.snapshot_dir = tmp_path
     result = SemanticContextTool(
@@ -435,94 +429,9 @@ def test_semantic_corrupt_store_is_not_reported_as_missing(tmp_path):
             "symbol_id": subject["symbol_id"],
         }
     )
-    assert "security_semantic_map_unreadable" in result["coverage"]["missing"]
-    assert "security_semantic_map" not in result["coverage"]["missing"]
-
-
-@pytest.mark.parametrize("state", ["missing", "empty", "corrupt", "deep"])
-def test_cached_semantic_map_distinguishes_missing_and_unreadable(tmp_path, state):
-    index = _prepare_project(tmp_path)
-    path = tmp_path / "security_map.db"
-    if state == "corrupt":
-        path.write_bytes(b"not a sqlite database")
-    elif state != "missing":
-        conn = sqlite3.connect(path)
-        try:
-            conn.execute("CREATE TABLE security_maps (payload_json TEXT, updated_at TEXT)")
-            if state == "deep":
-                conn.execute(
-                    "INSERT INTO security_maps VALUES (?, '')", ("[" * 10_000 + "0" + "]" * 10_000,)
-                )
-            conn.commit()
-        finally:
-            conn.close()
-    store = MutableSnapshotStore(tmp_path, {"contract": {}}, stale=False)
-    store.snapshot_dir = tmp_path
-    result = SemanticContextTool(store, index, SymbolCatalog(index), cache_only=True).execute(
-        {"kind": "summary"}
-    )
-    gap = (
-        "security_semantic_map"
-        if state in {"missing", "empty"}
-        else "security_semantic_map_unreadable"
-    )
-    assert result["status"] == "unavailable" and result["coverage"]["missing"] == [gap]
-
-
-@pytest.mark.parametrize(
-    "changed,build,stored_build",
-    [
-        (False, "", ""),
-        (True, "", ""),
-        (False, "BUILD_A", ""),
-        (False, "BUILD_A", "BUILD_B"),
-        (False, "BUILD_A", "BUILD_A"),
-    ],
-)
-def test_semantic_map_checks_source_hash_before_marking_function_current(
-    tmp_path, changed, build, stored_build
-):
-    index = _prepare_project(tmp_path)
-    index.pinned_build_context_id = build
-    catalog = SymbolCatalog(index)
-    subject = catalog.search("root", ["function"], "exact", None)[0]
-    code = index.get_file_snippet("src/demo.c", 5, 10)["code"]
-    index.get_function_impl = lambda *_args, **_kwargs: {
-        "code": code + (" changed" if changed else ""),
-        "file": "src/demo.c",
-        "start_line": 5,
-        "end_line": 10,
-        "index_name": "root",
-    }
-    original = _semantic_map()
-    record = replace(
-        original.functions[0],
-        index_name="root",
-        function_name="root",
-        file_path="src/demo.c",
-        start_line=5,
-        end_line=10,
-        signature=subject["signature"],
-        code_hash=hashlib.sha256(code.encode()).hexdigest(),
-        backend_coverage={"build_context_id": stored_build},
-    )
-    SQLiteSecurityMapStore(tmp_path / "security_map.db").save_map(
-        replace(original, functions=(record,))
-    )
-    store = MutableSnapshotStore(tmp_path, {"contract": {}}, stale=False)
-    store.snapshot_dir = tmp_path
-    result = SemanticContextTool(
-        store, index, catalog, resolver=lambda *_: {"success": True, "data": store.snapshot}
-    ).execute(
-        {
-            "kind": "function",
-            "symbol_id": subject["symbol_id"],
-        }
-    )
-    if changed or build != stored_build:
-        assert result["data"]["security_semantics"]["status"] == "unavailable"
-        assert result["data"]["security_semantics"]["records"] == []
-        assert "security_map_source_changed" in result["coverage"]["missing"]
-    else:
-        assert result["data"]["security_semantics"]["status"] == "current"
-        assert len(result["data"]["security_semantics"]["records"]) == 1
+    assert result["status"] == "ok"
+    assert result["data"]["snapshot"]["status"] == "current"
+    assert result["coverage"]["missing"] == []
+    assert result["coverage"]["providers"] == ["snapshot_store"]
+    assert "security_semantics" not in result["data"]
+    assert set(result["data"]["provenance"]) == {"snapshot_hash"}

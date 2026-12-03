@@ -17,6 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from ..common.scan_profile import ScanProfile
 from typing import Any, Dict, Iterator, Mapping, Optional, Union
 
 USAGE_EVENT_SCHEMA_VERSION = "zscope.llm-usage-event.v1"
@@ -130,7 +131,9 @@ class LLMUsageAttribution:
             agent=_clean(data.get("agent")),
             skill=_clean(data.get("skill")),
             entry_identity=_clean(data.get("entry_identity") or data.get("entry")),
-            audit_unit_uid=_clean(data.get("audit_unit_uid") or data.get("unit")),
+            audit_unit_uid=_clean(
+                data.get("audit_unit_uid") or data.get("unit_id") or data.get("unit")
+            ),
             candidate_uid=_clean(data.get("candidate_uid") or data.get("candidate")),
             finding_uid=_clean(data.get("finding_uid") or data.get("finding")),
             validation_cluster_uid=_clean(
@@ -197,10 +200,15 @@ class LLMUsageAttribution:
                 data.get("entry_identity") or data.get("entry") or capture("entry")
             ),
             audit_unit_uid=_clean(
-                data.get("audit_unit_uid") or data.get("unit") or capture("audit_unit_uid", "unit")
+                data.get("audit_unit_uid")
+                or data.get("unit_id")
+                or data.get("unit")
+                or capture("audit_unit_uid", "unit_id", "unit")
             ),
             candidate_uid=_clean(
-                data.get("candidate_uid") or data.get("candidate") or capture("candidate")
+                data.get("candidate_uid")
+                or data.get("candidate")
+                or capture("candidate_uid", "candidate")
             ),
             finding_uid=_clean(
                 data.get("finding_uid") or data.get("finding") or capture("finding")
@@ -268,6 +276,9 @@ class LLMUsageEvent:
     tool_call_count: int = 0
     new_fact_count: int = 0
     duration_ms: int = 0
+    attempt: int = 1
+    error_category: str = ""
+    http_status: Optional[int] = None
     escalation_rung: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -284,6 +295,10 @@ class LLMUsageEvent:
             "agent": attribution["agent"],
             "stage": self.budget_stage,
             "candidate_uid": attribution["candidate_uid"],
+            "unit_id": attribution["audit_unit_uid"],
+            "attempt": self.attempt,
+            "error_category": self.error_category,
+            "http_status": self.http_status,
             "audit_unit_uid": attribution["audit_unit_uid"],
             "validation_cluster_uid": attribution["validation_cluster_uid"],
             "llm_ref": attribution["llm_ref"],
@@ -466,6 +481,17 @@ class ScanTokenUsageLedger:
         self._persisted_event_count = 0
         self._event_sink_error = ""
         self._aggregator = LLMUsageEventAggregator()
+        self.profile: Optional[ScanProfile] = None
+        self._wait_ms = {
+            f"total_{kind}_ms": 0.0 for kind in ("backoff_sleep", "cooldown_wait", "semaphore_wait")
+        }
+        self._http_status_counts: dict[int, int] = {}
+        self._http_errors: dict[str, int] = {}
+        self._provider_tokens = self._failed_tokens = self._duration_ms = 0
+
+    def record_wait(self, kind: str, seconds: float) -> None:
+        with self._lock:
+            self._wait_ms[f"total_{kind}_ms"] += seconds * 1000
 
     def reserve(
         self,
@@ -515,6 +541,9 @@ class ScanTokenUsageLedger:
         tool_call_count: int = 0,
         new_fact_count: int = 0,
         duration_ms: int = 0,
+        attempt: int = 1,
+        error_category: str = "",
+        http_status: Optional[int] = None,
     ) -> LLMUsageEvent:
         prompt = _token_count(prompt_tokens)
         completion = _token_count(completion_tokens)
@@ -551,6 +580,9 @@ class ScanTokenUsageLedger:
                 repair=bool(repair),
                 tool_call_count=_token_count(tool_call_count),
                 new_fact_count=_token_count(new_fact_count),
+                attempt=max(1, attempt),
+                error_category=error_category,
+                http_status=http_status,
                 duration_ms=_token_count(duration_ms),
             )
 
@@ -562,6 +594,9 @@ class ScanTokenUsageLedger:
         retry: bool = False,
         repair: bool = False,
         duration_ms: int = 0,
+        attempt: int = 1,
+        error_category: str = "",
+        http_status: Optional[int] = None,
     ) -> LLMUsageEvent:
         """Conservatively charge a dispatched request with unknown usage."""
 
@@ -577,6 +612,9 @@ class ScanTokenUsageLedger:
             retry=retry,
             repair=repair,
             duration_ms=duration_ms,
+            attempt=attempt,
+            error_category=error_category,
+            http_status=http_status,
         )
 
     def snapshot(self, *, include_events: bool = False) -> Dict[str, Any]:
@@ -611,6 +649,19 @@ class ScanTokenUsageLedger:
         self._sequence += 1
         event = LLMUsageEvent(sequence=self._sequence, **values)
         self._events.append(event)
+        self._duration_ms += event.duration_ms
+        if event.provider_reported:
+            self._provider_tokens += event.total_tokens
+        if event.conservative_charge:
+            self._failed_tokens += event.total_tokens
+        if event.http_status is not None and event.http_status >= 400:
+            self._http_status_counts[event.http_status] = (
+                self._http_status_counts.get(event.http_status, 0) + 1
+            )
+        if event.error_category:
+            self._http_errors[event.error_category] = (
+                self._http_errors.get(event.error_category, 0) + 1
+            )
         task_events = _TASK_EVENTS.get()
         if task_events is not None:
             task_events.append(event)
@@ -629,6 +680,22 @@ class ScanTokenUsageLedger:
                 self._event_sink_error = f"{type(exc).__name__}: {exc}"
         return event
 
+    def _profile_totals_locked(self) -> Dict[str, Any]:
+        return {
+            **self._wait_ms,
+            "http_error_breakdown": dict(self._http_errors),
+            "http_status_counts": dict(self._http_status_counts),
+            "provider_reported_tokens": self._provider_tokens,
+            "estimated_failed_tokens": self._failed_tokens,
+            "total_duration_ms": self._duration_ms,
+            "conservation_passed": self._consumed_tokens
+            == sum(self._stage_consumed_tokens.values()),
+        }
+
+    def profile_totals(self) -> Dict[str, Any]:
+        with self._lock:
+            return self._profile_totals_locked()
+
     def _snapshot_locked(self, *, include_events: bool) -> Dict[str, Any]:
         stages: Dict[str, Dict[str, int]] = {}
         for stage in TOKEN_USAGE_STAGES:
@@ -639,6 +706,7 @@ class ScanTokenUsageLedger:
         result: Dict[str, Any] = {
             "schema_version": TOKEN_USAGE_SCHEMA_VERSION,
             "depth": self.depth,
+            **self._profile_totals_locked(),
             "consumed_tokens": self._consumed_tokens,
             "reserved_tokens": self._reserved_tokens,
             "active_reservation_count": len(self._reservations),

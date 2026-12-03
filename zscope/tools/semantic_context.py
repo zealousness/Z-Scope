@@ -1,18 +1,15 @@
-"""Bounded semantic snapshot and Security Semantic Map access."""
+"""Access function snapshots, contracts and compilation facts."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from ..snapshots.modeling_input import SemanticModelInputError, build_semantic_model_input
 from ..snapshots.readonly import ReadonlySnapshotStore
-from ..common.readonly import ReadonlyStateError, readonly_database
-from ..semantics.build_scope import current_build_id
 from .source_access import ProjectSourceAccess
 from .contracts import (
     ContractTool,
@@ -23,12 +20,9 @@ from .contracts import (
     page_result,
     tool_result,
 )
-from .security_semantics import GetSecuritySemanticsTool
 from .symbols import SYMBOL_SCHEMA, SymbolCatalog, public_symbol, valid_symbol_id
 
-DESCRIPTION = """Read semantics or build_contexts/program_facts.
-program_facts needs name/USR query+build_context_id; only function may rebuild.
-cache_only never refreshes."""
+DESCRIPTION = "Read snapshots/contracts or build facts. program_facts needs query + build_context_id."
 
 
 SEMANTIC_CONTRACT = ToolContract(
@@ -38,14 +32,7 @@ SEMANTIC_CONTRACT = ToolContract(
         {
             "kind": {
                 "type": "string",
-                "enum": [
-                    "function",
-                    "claim",
-                    "audit_unit",
-                    "summary",
-                    "build_contexts",
-                    "program_facts",
-                ],
+                "enum": ["function", "build_contexts", "program_facts"],
             },
             "refresh_policy": {"type": "string", "enum": ["cache_only", "ensure_current"]},
             "symbol_id": {
@@ -64,14 +51,7 @@ SEMANTIC_CONTRACT = ToolContract(
             {
                 "kind": {
                     "type": "string",
-                    "enum": [
-                        "function",
-                        "claim",
-                        "audit_unit",
-                        "summary",
-                        "build_contexts",
-                        "program_facts",
-                    ],
+                    "enum": ["function", "build_contexts", "program_facts"],
                 },
                 "subject": SYMBOL_SCHEMA,
                 "snapshot": object_schema(
@@ -102,21 +82,11 @@ SEMANTIC_CONTRACT = ToolContract(
                     ],
                 ),
                 "contract": {"type": "object"},
-                "security_semantics": object_schema(
-                    {
-                        "status": {"type": "string", "enum": ["current", "unavailable"]},
-                        "records": {"type": "array", "items": {"type": "object"}},
-                    },
-                    required=["status", "records"],
-                ),
-                "query": {"type": "string"},
                 "records": {"type": "array", "items": {"type": "object"}},
                 "summary": {"type": "object"},
                 "provenance": object_schema(
                     {
-                        "revision": {"type": ["string", "null"]},
                         "snapshot_hash": {"type": ["string", "null"]},
-                        "map_fingerprint": {"type": ["string", "null"]},
                     }
                 ),
             },
@@ -162,9 +132,6 @@ class SemanticContextTool(ContractTool):
         self.code_index = code_index
         self.catalog = catalog
         self.resolver = resolver
-        self.semantic_map = GetSecuritySemanticsTool(
-            Path(getattr(snapshot_store, "snapshot_dir", ".zscope_snapshots")) / "security_map.db"
-        )
 
     def validate_cross_fields(self, arguments: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if arguments.get("kind") == "program_facts" and (
@@ -223,26 +190,16 @@ class SemanticContextTool(ContractTool):
 
     def execute(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         # Enforce here too: direct Python callers must not bypass the profile.
-        error = self.validate_cross_fields(arguments)
+        error = self.validate_arguments(arguments)
         if error:
             return error
         kind = str(arguments["kind"])
         if kind in {"build_contexts", "program_facts"}:
             return self._compilation_context(arguments)
+        identifier = str(arguments["symbol_id"])
         if self.cache_only or arguments.get("refresh_policy") == "cache_only":
-            return (
-                self._cached_function(str(arguments.get("symbol_id") or ""))
-                if kind == "function"
-                else self._cached_map(arguments)
-            )
-        if kind == "function":
-            return self._function_context(str(arguments.get("symbol_id") or ""))
-        return self._map_context(
-            kind,
-            str(arguments.get("query") or ""),
-            int(arguments.get("limit", 20)),
-            int(arguments.get("offset", 0)),
-        )
+            return self._cached_function(identifier)
+        return self._function_context(identifier)
 
     def _compilation_context(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         """Only query already initialized facts; never invoke the model resolver."""
@@ -405,7 +362,6 @@ class SemanticContextTool(ContractTool):
                     "data": None if self.candidate_blind else cached["data"],
                 },
                 "contract": {},
-                "security_semantics": {"status": "unavailable", "records": []},
                 "provenance": {"snapshot_hash": cached["hash"]},
             },
             providers=["snapshot_store"],
@@ -416,104 +372,6 @@ class SemanticContextTool(ContractTool):
             next_actions=[
                 "Use read_code for current source. Refresh only in a separate authorized normal session."
             ],
-        )
-
-    def _cached_map(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
-        kind = str(arguments["kind"])
-        try:
-            source_access = ProjectSourceAccess.for_index(self.code_index)
-            root = (
-                source_access.root
-                if source_access is not None
-                else self.semantic_map.db_path.parent
-            )
-            relative = self.semantic_map.db_path.absolute().relative_to(root.absolute()).as_posix()
-            with readonly_database(root, relative) as conn:
-                row = conn.execute(
-                    "SELECT CASE WHEN length(payload_json) <= 16777216 THEN payload_json ELSE NULL END FROM security_maps ORDER BY updated_at DESC LIMIT 1"
-                ).fetchone()
-                if row is None:
-                    return tool_result(
-                        status="unavailable",
-                        data={"kind": kind, "records": []},
-                        missing=["security_semantic_map"],
-                    )
-                payload = json.loads(row[0])
-            if not isinstance(payload, dict) or any(
-                not isinstance(payload.get(k, []), list)
-                for k in ("claims", "audit_units", "functions")
-            ):
-                raise ValueError("no map")
-        except (OSError, sqlite3.Error, ReadonlyStateError, ValueError, TypeError, RecursionError):
-            return tool_result(
-                status="unavailable",
-                data={"kind": kind, "records": []},
-                missing=[
-                    (
-                        "security_semantic_map_unreadable"
-                        if self.semantic_map.db_path.exists()
-                        else "security_semantic_map"
-                    )
-                ],
-            )
-        key = "claims" if kind == "claim" else "audit_units"
-        records = (
-            [x for x in payload.get(key, []) if isinstance(x, dict)] if kind != "summary" else []
-        )
-        if self.candidate_blind:
-
-            def typed_record(item: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
-                result: dict[str, Any] = {}
-                for field in fields:
-                    value = item.get(field)
-                    if isinstance(value, str):
-                        result[field] = value
-                    elif isinstance(value, list) and all(isinstance(x, str) for x in value):
-                        result[field] = list(value)
-                return result
-
-            if kind == "claim":
-                records = [
-                    typed_record(item, ("claim_id", "origin", "evidence_refs"))
-                    for item in records
-                    if item.get("origin") in {"program", "user"}
-                ]
-            else:
-                records = [
-                    typed_record(
-                        item,
-                        ("unit_id", "unit_kind", "member_functions", "event_refs", "unknown_refs"),
-                    )
-                    for item in records
-                ]
-        query = str(arguments.get("query") or "")
-        if query:
-            records = [
-                r for r in records if query.lower() in json.dumps(r, ensure_ascii=False).lower()
-            ]
-        offset, limit = int(arguments.get("offset", 0)), int(arguments.get("limit", 20))
-        selected = records[offset : offset + limit]
-        data: Dict[str, Any] = {
-            "kind": kind,
-            "query": query,
-            "records": selected,
-            "provenance": {
-                k: payload[k]
-                for k in ("revision", "map_fingerprint")
-                if isinstance(payload.get(k), str)
-            },
-        }
-        if kind == "summary":
-            data["summary"] = {
-                "functions": len(payload.get("functions", [])),
-                "audit_units": len(payload.get("audit_units", [])),
-            }
-        return tool_result(
-            status="partial",
-            data=data,
-            providers=["security_map"],
-            missing=["map_freshness_unverified"],
-            page=page_result(offset, limit, len(selected), len(records)),
         )
 
     def _function_context(self, identifier: str) -> Dict[str, Any]:
@@ -580,9 +438,6 @@ class SemanticContextTool(ContractTool):
                 warnings.append(str(exc))
                 missing.append(str(exc.reason))
 
-        map_records, map_meta, map_gap = self._load_map_records(record, index_name)
-        if not map_meta:
-            missing.append(map_gap)
         snapshot_hash = (
             hashlib.sha256(
                 json.dumps(snapshot, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -601,152 +456,16 @@ class SemanticContextTool(ContractTool):
                 "data": snapshot,
             },
             "contract": self._contract(snapshot),
-            "security_semantics": {
-                "status": "current" if map_meta else "unavailable",
-                "records": map_records,
-            },
-            "provenance": {
-                "revision": map_meta.get("revision") if map_meta else None,
-                "snapshot_hash": snapshot_hash,
-                "map_fingerprint": map_meta.get("map_fingerprint") if map_meta else None,
-            },
+            "provenance": {"snapshot_hash": snapshot_hash},
         }
-        complete = snapshot is not None and snapshot_status == "current" and bool(map_meta)
+        complete = snapshot is not None and snapshot_status == "current"
         return tool_result(
             status="ok" if complete else "partial",
             data=data,
-            providers=["snapshot_store"] + (["security_map"] if map_meta else []),
+            providers=["snapshot_store"],
             missing=list(dict.fromkeys(missing)),
             warnings=warnings,
             next_actions=(["Use read_code for primary source evidence."] if not complete else []),
-        )
-
-    def _map_context(self, kind: str, query: str, limit: int, offset: int) -> Dict[str, Any]:
-        map_kind = "unit" if kind == "audit_unit" else kind
-        semantic_map, map_gap = self._load_semantic_map()
-        if semantic_map is None:
-            return tool_result(
-                status="unavailable",
-                data={"kind": kind, "records": []},
-                providers=[],
-                missing=[map_gap],
-            )
-        if map_kind == "claim":
-            records = [item.to_dict() for item in semantic_map.claims]
-        elif map_kind == "unit":
-            records = [item.to_dict() for item in semantic_map.audit_units]
-        else:
-            records = []
-        if query:
-            needle = query.lower()
-            records = [
-                item
-                for item in records
-                if needle in json.dumps(item, ensure_ascii=False, sort_keys=True).lower()
-            ]
-        total = len(records)
-        selected = records[offset : offset + limit]
-        data: Dict[str, Any] = {
-            "kind": kind,
-            "query": query,
-            "records": selected,
-            "provenance": {
-                "revision": semantic_map.revision,
-                "map_fingerprint": semantic_map.map_fingerprint,
-            },
-        }
-        if kind == "summary":
-            data["summary"] = {
-                "schema_version": semantic_map.schema_version,
-                "project_id": semantic_map.project_id,
-                "profile": semantic_map.profile,
-                "coverage": dict(semantic_map.coverage),
-                "functions": len(semantic_map.functions),
-                "claims": len(semantic_map.claims),
-                "audit_units": len(semantic_map.audit_units),
-            }
-        return tool_result(
-            status="partial",
-            data=data,
-            providers=["security_map"],
-            missing=["map_freshness_unverified"],
-            page=page_result(offset, limit, len(selected), total),
-        )
-
-    def _load_semantic_map(self) -> tuple[Any, str]:
-        if not self.semantic_map.db_path.is_file():
-            return None, "security_semantic_map"
-        try:
-            value = self.semantic_map._load_latest_map(project_id="", revision="")
-        except (OSError, sqlite3.Error, ValueError, TypeError, RecursionError):
-            return None, "security_semantic_map_unreadable"
-        return value, "" if value is not None else "security_semantic_map"
-
-    def _load_map_records(
-        self, record: Dict[str, Any], index_name: str
-    ) -> tuple[List[Dict[str, Any]], Dict[str, Any], str]:
-        semantic_map, map_gap = self._load_semantic_map()
-        if semantic_map is None:
-            return [], {}, map_gap
-        file_path = str(record.get("file") or "")
-        start_line = int(record.get("start_line") or 0)
-        signature = str(record.get("signature") or "")
-        matched = [
-            item
-            for item in semantic_map.functions
-            if (
-                item.index_name == index_name
-                or item.function_name
-                in {str(record.get("qualified_name") or ""), str(record.get("name") or "")}
-            )
-            and self.catalog._file(item.file_path) == file_path
-            and item.start_line == start_line
-            and (not signature or item.signature == signature)
-        ]
-        if not matched:
-            return [], {}, "function_semantic_record"
-        getter = getattr(self.code_index, "get_function_impl", None)
-        if not callable(getter):
-            return [], {}, "security_map_source_unavailable"
-        try:
-            impl = getter(
-                index_name,
-                max_lines=None,
-                warn_missing=False,
-                include_context=False,
-                file_path=file_path,
-            )
-        except (OSError, ValueError, TypeError):
-            return [], {}, "security_map_source_unavailable"
-        if (
-            not impl
-            or not impl.get("code")
-            or impl.get("truncated")
-            or self.catalog._file(impl.get("file") or impl.get("file_path")) != file_path
-            or impl.get("start_line") != start_line
-        ):
-            return [], {}, "security_map_source_unavailable"
-        code_hash = hashlib.sha256(str(impl["code"]).encode("utf-8")).hexdigest()
-        pinned = str(getattr(self.code_index, "pinned_build_context_id", "") or "")
-        active = current_build_id()
-        if pinned and active and pinned != active:
-            return [], {}, "conflicting_build_context"
-        build = pinned or active
-        records = [
-            item.to_dict()
-            for item in matched
-            if item.code_hash == code_hash
-            and str(item.backend_coverage.get("build_context_id") or "") == build
-        ]
-        if not records:
-            return [], {}, "security_map_source_changed"
-        return (
-            records,
-            {
-                "revision": semantic_map.revision,
-                "map_fingerprint": semantic_map.map_fingerprint,
-            },
-            "",
         )
 
     @staticmethod

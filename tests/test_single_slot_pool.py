@@ -138,15 +138,32 @@ def test_pair_has_logical_effects_without_heap_free_or_ownership_authority():
         )
         assert registry.release_status("pool_take", "pool_give", ["a", "p"], **query) == "unknown"
         # pool_take has no native call selecting pool_give. Bind its own
-        # deallocator body for the release query; keep the unknown case above.
+        # deallocator body and pass the exact acquiring USR; missing either
+        # endpoint identity must stay unknown.
         with bind_build_scope(context("deallocator")):
             assert (
                 registry.release_status("pool_take", "pool_give", ["a", "p"], facts=values, **query)
+                == "unknown"
+            )
+            assert (
+                registry.release_status(
+                    "pool_take",
+                    "pool_give",
+                    ["a", "p"],
+                    facts=values,
+                    acquire_usr=acquire.symbol.usr,
+                    **query,
+                )
                 == "applies"
             )
             assert (
                 registry.release_status(
-                    "pool_take", "pool_give", ["a", "p"], facts={**values, "a->live": 0}, **query
+                    "pool_take",
+                    "pool_give",
+                    ["a", "p"],
+                    facts={**values, "a->live": 0},
+                    acquire_usr=acquire.symbol.usr,
+                    **query,
                 )
                 == "does_not_apply"
             )
@@ -156,12 +173,20 @@ def test_pair_has_logical_effects_without_heap_free_or_ownership_authority():
                     "pool_give",
                     ["a", "p"],
                     facts={**values, "&a->slot": object()},
+                    acquire_usr=acquire.symbol.usr,
                     **query,
                 )
                 == "does_not_apply"
             )
             assert (
-                registry.release_status("pool_take", "pool_give", ["b", "p"], facts=values, **query)
+                registry.release_status(
+                    "pool_take",
+                    "pool_give",
+                    ["b", "p"],
+                    facts=values,
+                    acquire_usr=acquire.symbol.usr,
+                    **query,
+                )
                 == "does_not_apply"
             )
         transitions = registry.resolved_transitions(
@@ -317,10 +342,43 @@ def native_context(index, source, name):
     return {**implementation, "func_name": name, "file_path": str(source), "program_facts": facts}
 
 
+def test_equivalent_pool_spelling_and_tag_named_allocator(protocol_project):
+    from test_lifecycle_paths import analyze
+
+    root, source, _, database = protocol_project
+    code = source.read_text().replace("typedef struct {", "typedef struct pool_take {", 1)
+    code = code.replace("static Node *pool_take(", "static struct pool_take *pool_take(")
+    code = (
+        code.replace("if (pool->live)", "if (pool->live != 0)")
+        .replace("pool->slot.generation++;", "++pool->slot.generation;")
+        .replace("return &pool->slot;", "return (&pool->slot);")
+    )
+    code = code.replace(
+        "node != &pool->slot || !pool->live", "!pool->live || node != &pool->slot"
+    ).replace("{\n        pool->duplicate_returns++;\n        return;\n    }", "return;")
+    source.write_text(
+        code + "\nvoid spelling(void) { Pool p={0}; Node *n=pool_take(&p); pool_give(&p,n); }\n"
+    )
+    backend, index = native_index(root, source, database)
+    try:
+        registry = ContractRegistry()
+        for name, role in (("pool_take", "allocator"), ("pool_give", "deallocator")):
+            raw = proposal(role)
+            if role == "deallocator":
+                raw["protocol"].pop("invalid_return_path", None)
+            row = verify_single_slot_pool(raw, native_context(index, source, name))
+            assert row is not None
+            registry.add(ApiContract.from_row({"contract": row}))
+        result = analyze((index, source, registry), "spelling")
+        assert result["complete"], result["gaps"]
+        (resource,) = result["resources"]
+        assert resource["state"] == "released" and not result["observations"]
+    finally:
+        backend.close()
+
+
 def test_real_s00_pool_publication_workbook_and_candidate_consumers(protocol_project):
     from test_retention_protocols import proposal as retention_proposal
-    from zscope.config.function_entry import FunctionEntry
-    from zscope.semantics.security_map import ZeroLLMSecurityMapBuilder
 
     root, source, _, database = protocol_project
     backend, index = native_index(root, source, database)
@@ -346,7 +404,7 @@ def test_real_s00_pool_publication_workbook_and_candidate_consumers(protocol_pro
         compile_snapshot(snapshot, ctx, registry)
         assert snapshot["interface_contracts"][0]["role"] == "reference_retention"
         snapshots.append(snapshot)
-        _, semantics, overlay = publish(root, snapshots)
+        _, semantics, _ = publish(root, snapshots)
         ctx = native_context(index, source, "submit_c")
         with bind_build_scope(ctx):
             assert semantics.contracts.allows("pool_take", "pool_give")
@@ -362,27 +420,6 @@ def test_real_s00_pool_publication_workbook_and_candidate_consumers(protocol_pro
                 issue["build_context_id"] == ctx["program_facts"]["build_context_id"]
                 for issue in leaks
             )
-        semantic_map = ZeroLLMSecurityMapBuilder(
-            index,
-            project_id="native-protocol",
-            revision="fixture",
-            profile="balanced",
-            semantic_overlay=overlay,
-        ).build([FunctionEntry("submit_c", file_path=str(source))])
-        retained = [
-            claim
-            for claim in semantic_map.claims
-            if claim.value.get("call_semantics", {}).get("role") == "reference_retention"
-        ]
-        assert retained
-        assert all(
-            claim.kind == "resource_transition" and claim.status == "unknown" for claim in retained
-        )
-        assert all(
-            claim.value["call_semantics"]["symbol"]["build_context_id"]
-            == ctx["program_facts"]["build_context_id"]
-            for claim in retained
-        )
     finally:
         backend.close()
 

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from ..common.scan_profile import ScanProfile, current_profile, effective_concurrency, measure, timed
+from ..framework.llm_usage import ensure_scan_token_usage_ledger
+
 import logging
 import json
 import os
@@ -16,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, cast
 
-from ..config.config import ZScopeConfig
+from ..config.config import ZScopeConfig, resolve_scan_depth
 from ..config.function_entry import FunctionEntry, FunctionListLoader
 from ..common.cancellation import CancellationToken
 from ..core.analysis.analyzer import Analyzer
@@ -43,8 +46,6 @@ from .diff_impact import DiffImpactPlanner
 from .specs import SpecRegistry, WorkflowStep
 from .workflow_executor import WorkflowExecutor, WorkflowStepHandler
 from ..rules.extensions import preflight_rules
-from ..benchmarking.discovery_ablation import DiscoveryAblationRuntimeOverride
-from .active_discovery import resolve_discovery_profile
 
 logger = logging.getLogger(__name__)
 
@@ -89,21 +90,12 @@ class ScanSessionRunner:
         emit: Optional[Callable[[str], None]] = None,
         exit_policy: str = "review",
         task_id: str = "",
-        benchmark_ablation_override: Optional[DiscoveryAblationRuntimeOverride] = None,
     ) -> None:
-        if benchmark_ablation_override is not None:
-            benchmark_ablation_override.require_in_process_supported()
-            benchmark_ablation_override.attest_cold_runtime(
-                config,
-                resume=resume,
-                maintain=maintain,
-            )
         self.spec_registry = SpecRegistry(project_root=config.project.project_root)
         preflight_rules(config, spec_registry=self.spec_registry)
         self.config = config
         self.task_id = str(task_id or "").strip()
         self.task_slug = _task_slug(self.task_id)
-        self._benchmark_ablation_override = benchmark_ablation_override
         self.resume = resume
         self.maintain = maintain
         self.discover_entries = discover_entries
@@ -150,13 +142,55 @@ class ScanSessionRunner:
         from ..config.semantics_workflow import project_activity
 
         with project_activity(self.config.project.project_root):
-            return self._run_locked()
+            ledger = ensure_scan_token_usage_ledger(self.config)
+            profile = ScanProfile()
+            ledger.profile = profile
+            self._profile_usage_start = ledger.profile_totals()
+            logger.info("Effective concurrency %s", effective_concurrency(self.config))
+            try:
+                with profile.sampling():
+                    return self._run_locked()
+            finally:
+                ledger.profile = None
+
+    def _attach_profile(self, report: dict[str, Any]) -> None:
+        profile = current_profile()
+        if profile is None:
+            return
+        usage = ensure_scan_token_usage_ledger(self.config).profile_totals()
+        for key, baseline in self._profile_usage_start.items():
+            if isinstance(baseline, dict):
+                usage[key] = {
+                    kind: value - baseline.get(kind, 0)
+                    for kind, value in usage[key].items()
+                    if value != baseline.get(kind, 0)
+                }
+            elif key != "conservation_passed":
+                usage[key] -= baseline
+        metadata = report.setdefault("metadata", {})
+        metadata.update(profile.snapshot(usage))
+        metadata["llm_duration_ms"] = usage["total_duration_ms"]
+        metadata["effective_concurrency"] = effective_concurrency(self.config)
+        metadata["llm_wait_and_errors"] = {
+            key: usage[key]
+            for key in (
+                "total_backoff_sleep_ms",
+                "total_cooldown_wait_ms",
+                "total_semaphore_wait_ms",
+                "http_error_breakdown",
+                "http_status_counts",
+                "provider_reported_tokens",
+                "estimated_failed_tokens",
+                "conservation_passed",
+            )
+        }
 
     def _run_locked(self) -> ScanSessionResult:
         if str(getattr(self.config.project, "language", "")) != "java":
             from ..config.project_semantics import require_project_semantics_ready
 
-            readiness = require_project_semantics_ready(self.config)
+            with measure("project_semantics_ready_s"):
+                readiness = require_project_semantics_ready(self.config)
             self.emit(
                 "Project semantics ready: "
                 f"confirmed={readiness.confirmed}, rejected={readiness.rejected}, "
@@ -165,6 +199,8 @@ class ScanSessionRunner:
         state = self._create_state()
         try:
             self._plan_diff_impact_entries(state)
+            if state.get("trivial_diff_only"):
+                return self._report_trivial_diff(state)
             steps = self._selected_workflow_steps()
             self.session_executor.execute(state, steps)
             self._ensure_batch_entries(state)
@@ -183,10 +219,6 @@ class ScanSessionRunner:
 
             if state.get("batch_mode"):
                 return self._run_batch(state, steps)
-            if self._benchmark_ablation_override is not None:
-                raise ValueError(
-                    "discovery ablation execution requires a frozen batch Candidate Ledger"
-                )
             return self._run_single(state)
         finally:
             parallel_analyzer = state.get("parallel_analyzer")
@@ -371,6 +403,15 @@ class ScanSessionRunner:
         )
         self.emit(f"Diff impact entry function list written to: {entry_list_path}")
         if not plan.entries:
+            if (
+                plan.function_coverage
+                and not plan.coverage_summary.get("unmapped_change_count")
+                and all(
+                    row.get("coverage_status") == "triage_only" for row in plan.function_coverage
+                )
+            ):
+                state["trivial_diff_only"] = True
+                return
             filter_text = ", ".join(self.diff_paths) if self.diff_paths else "none"
             raise RuntimeError(
                 "Diff impact planning produced no scan entries "
@@ -378,6 +419,40 @@ class ScanSessionRunner:
                 f"(path filters: {filter_text}). "
                 f"Entry function list was written to: {entry_list_path}"
             )
+
+    def _report_trivial_diff(self, state: Dict[str, Any]) -> ScanSessionResult:
+        report = {
+            "issues": [],
+            "audit_observations": [],
+            "overall_verdict": "clean",
+            "finding_status": "clean",
+            "completeness": "complete",
+            "scan_outcome": "clean",
+            "summary": {"total_issues": 0, "needs_review_issues": 0, "functions_analyzed": 0},
+            "metadata": {
+                "diff_impact": state["diff_impact_result"],
+                "stop_reason": "all_mapped_changes_triage_only",
+            },
+        }
+        self._annotate_task_report(report)
+        self._attach_profile(report)
+        path = self._report_path("zscope_batch_report", ".json")
+        self._backup_existing_batch_report(path)
+        write_report_atomic(path, report)
+        markdown = self._report_path("zscope_batch_report", ".md")
+        markdown.write_text(
+            "# Incremental scan\n\nAll mapped changes were triaged as trivial. No scan roots selected.\n",
+            encoding="utf-8",
+        )
+        return ScanSessionResult(
+            is_batch=True,
+            exit_code=exit_code_for_report(report, policy=self.exit_policy, legacy_issue_count=0),
+            reports=[path, markdown],
+            verdict="clean",
+            project_root=self.config.project.project_root,
+            task_id=self.task_id,
+            task_slug=self.task_slug,
+        )
 
     def _write_discovered_entry_functions_list(
         self,
@@ -769,6 +844,7 @@ class ScanSessionRunner:
         state["entries_loaded"] = True
         state["batch_mode"] = batch_mode
 
+    @timed("indexing_and_clang_s")
     def _ensure_code_index(
         self,
         state: Dict[str, Any],
@@ -864,19 +940,11 @@ class ScanSessionRunner:
         entry_names = self._entry_names(entries) or self._entry_names(svf_entries)
         logger.info("Building shared code index...")
         if state.get("code_index") is None:
-            state["code_index"] = CodeIndex(
-                self.config.project.project_root,
-                self.config.project.compile_commands_path,
-                source_root=self.config.project.project_root,
-                indexing_config=self.config.indexing,
+            self._ensure_code_index(
+                state,
                 priority_functions=entry_names,
-                include_paths=self.config.project.include_paths,
-                exclude_paths=self.config.project.exclude_paths,
                 svf_entry_functions=svf_entries,
                 defer_svf=self.resume and not entries,
-                svf_parallel_workers=(
-                    self.config.concurrency.svf_workers or self.config.concurrency.index_workers
-                ),
             )
             if self.resume and not entries:
                 logger.info("Resume has no remaining entries; SVF initialization deferred.")
@@ -895,7 +963,6 @@ class ScanSessionRunner:
             force_ignore_history=not (self.resume or self.maintain),
             maintain_mode=self.maintain,
             cancellation_token=self._cancellation_token,
-            benchmark_ablation_override=self._benchmark_ablation_override,
             **parallel_kwargs,
         )
         state["parallel_analyzer"] = parallel_analyzer
@@ -935,6 +1002,7 @@ class ScanSessionRunner:
             self._attach_entry_instance_coverage(combined_report, state)
             combined_report.setdefault("summary", {})["report_tail_seconds"] = report_tail_seconds
             combined_report.setdefault("metadata", {})["report_tail_seconds"] = report_tail_seconds
+            self._attach_profile(combined_report)
             write_report_atomic(json_report_path, combined_report)
 
             total_issues = combined_report["summary"]["total_issues"]
@@ -1053,19 +1121,14 @@ class ScanSessionRunner:
         # elapsed budget is known.  Rewrite the JSON projection so the
         # observable overrun is not lost on disk.
         persisted_report_path = self.config.project.project_root / "report.json"
+        self._attach_profile(result)
         self._annotate_task_report(result)
-        persisted_report_path.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        write_report_atomic(persisted_report_path, result, shared=False)
         markdown_report_path = self.config.project.project_root / "report.md"
         report_paths: List[Path] = [persisted_report_path, markdown_report_path]
         if self.task_slug:
             persisted_report_path = self._report_path("report", ".json")
-            persisted_report_path.write_text(
-                json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            write_report_atomic(persisted_report_path, result, shared=False)
             task_markdown_path = self._report_path("report", ".md")
             if markdown_report_path.is_file():
                 shutil.copy2(markdown_report_path, task_markdown_path)
@@ -1115,7 +1178,6 @@ class ScanSessionRunner:
             force_ignore_history=not (self.resume or self.maintain),
             maintain_mode=self.maintain,
             cancellation_token=self._cancellation_token,
-            benchmark_ablation_override=self._benchmark_ablation_override,
             reproduction_service=self.reproduction_service,
         )
         try:
@@ -1197,7 +1259,7 @@ class ScanSessionRunner:
         code_index = self._ensure_code_index(state, defer_svf=True)
         if (
             self.config.project.language != "java"
-            and resolve_discovery_profile(self.config).name == "fast"
+            and resolve_scan_depth(self.config) == "fast"
         ):
             code_index.settle_native_facts()
         if batch:
@@ -1564,6 +1626,7 @@ class ScanSessionRunner:
                 analyzer.generate_combined_markdown_report(results, md_report_path)
             elif restored_markdown:
                 md_report_path.write_text(restored_markdown, encoding="utf-8")
+            self._attach_profile(combined)
             write_report_atomic(json_report_path, combined)
             report_paths = [json_report_path, md_report_path]
         else:
@@ -1573,6 +1636,7 @@ class ScanSessionRunner:
                 analyzer.generate_combined_markdown_report(results, md_report_path)
             elif restored_markdown:
                 md_report_path.write_text(restored_markdown, encoding="utf-8")
+            self._attach_profile(combined)
             write_report_atomic(json_report_path, combined)
             report_paths = [json_report_path, md_report_path]
             if self.task_slug:
@@ -1608,6 +1672,7 @@ class ScanSessionRunner:
                 state["results"], markdown_report_path
             )
             persisted_report_path = self.config.project.project_root / "report.json"
+            self._attach_profile(combined_report)
             write_report_atomic(persisted_report_path, combined_report)
             report_paths: List[Path] = [persisted_report_path, markdown_report_path]
             if self.task_slug:
@@ -1650,6 +1715,7 @@ class ScanSessionRunner:
     def _run_single_instance_gap(self, state: Dict[str, Any]) -> ScanSessionResult:
         report = self._write_instance_gap_report(state)
         json_path = self.config.project.project_root / "report.json"
+        self._attach_profile(report)
         write_report_atomic(json_path, report)
         markdown_path = self.config.project.project_root / "report.md"
         markdown_path.write_text(self._instance_gap_markdown(report), encoding="utf-8")
@@ -1680,6 +1746,7 @@ class ScanSessionRunner:
         json_report_path = self._report_path("zscope_batch_report", ".json")
         md_report_path = self._report_path("zscope_batch_report", ".md")
         self._backup_existing_batch_report(json_report_path)
+        self._attach_profile(report)
         write_report_atomic(json_report_path, report)
         md_report_path.write_text(self._instance_gap_markdown(report), encoding="utf-8")
         return ScanSessionResult(

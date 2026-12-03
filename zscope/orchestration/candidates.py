@@ -347,6 +347,15 @@ class CandidateRegistrar:
                 )
                 issue["candidate_promotion_terminal_status"] = "shadow_observation"
             evidence = dict(issue.get("evidence_pack") or {})
+            for key in (
+                "entry_exposure",
+                "entry_origin",
+                "entry_is_external_root",
+                "is_internal_diff_root",
+                "diff_focus",
+            ):
+                if key in issue:
+                    evidence[key] = issue[key]
             evidence.update(
                 {
                     "candidate_id": str(issue.get("candidate_id") or issue.get("id") or ""),

@@ -1400,3 +1400,82 @@ concurrency:
 
     with pytest.raises(ValueError, match="project.diff_impact"):
         ConfigLoader.load(str(config_path))
+
+
+@pytest.mark.parametrize(
+    ("text", "intent"),
+    [
+        ("-// malloc old\n+// malloc new", "comment_or_trivial_change"),
+        ('+printf("refresh");', "comment_or_trivial_change"),
+        ("-x = x + 1;\n+x=x+1;", "comment_or_trivial_change"),
+        ("-return 1;\n+return 0;", "local_logic_change"),
+        ("-check();\n+free(p);", "resource_release_change"),
+        ("+pthread_mutex_lock(&lock);", "lifecycle_contract_change"),
+        ('+printf("%d", acquire());', "resource_acquire_change"),
+    ],
+)
+def test_hunk_intent_uses_changed_statements(tmp_path, text, intent):
+    index = FakeCodeIndex(
+        tmp_path,
+        {
+            "helper": {
+                "file": "a.c",
+                "start_line": 1,
+                "end_line": 50,
+                "code": "void helper() { malloc(12); switch(get()) {} }",
+            }
+        },
+    )
+    planner = DiffImpactPlanner(index, repo_root=tmp_path, base_ref="base")
+    change = ChangedFunction("helper", "a.c", 1, 50, [24], diff_hunks=["@@ -24 +24 @@\n" + text])
+    assert planner._classify_change_intent(change) == intent
+    if intent == "comment_or_trivial_change":
+        assert planner._build_entries([change]) == []
+
+
+def test_hunks_keep_head_coordinates_and_both_sides():
+    rows = DiffImpactPlanner._parse_git_diff(
+        "--- a/X.c\n+++ b/X.c\n@@ -8,5 +8,5 @@\n context\n-before\n+after\n context\n-old\n+new\n context\n"
+    )
+    assert [(r.start_line, r.end_line) for r in rows] == [(9, 9), (11, 11)]
+    assert rows[0].diff_hunks[0].splitlines()[1:] == ["-before", "+after"]
+
+
+def test_internal_root_lexical_hints_and_neutral_prompt(tmp_path):
+    index = FakeCodeIndex(
+        tmp_path,
+        {
+            "helper": {
+                "file": "X.c",
+                "start_line": 1,
+                "end_line": 6,
+                "code": 'void helper() { const char *s = "recv()"; worker(); }',
+            }
+        },
+    )
+    planner = DiffImpactPlanner(index, repo_root=tmp_path, base_ref="base")
+    change = ChangedFunction("helper", "X.c", 1, 6, [4], diff_hunks=["+worker();"])
+    (entry,) = planner._build_entries([change])
+    assert entry.diff_focus["entry_origin"] == "diff_internal_root"
+    assert (
+        entry.diff_focus["is_internal_diff_root"] and not entry.diff_focus["entry_is_external_root"]
+    )
+    assert entry.exposure not in {"thread", "communication", "configured"}
+    assert "Keep all findings" not in entry.custom_prompt
+    analyzer = object.__new__(Analyzer)
+    analyzer.config = SimpleNamespace(analysis=SimpleNamespace(max_function_lines=80))
+    analyzer.code_index = index
+    context = analyzer._build_diff_focus_agent_context(entry.diff_focus)
+    assert context["changed_function_snippets"][0]["diff_hunks"] == ["+worker();"]
+    assert "Keep findings even" not in " ".join(context["analysis_requirements"])
+
+
+def test_saved_semantic_root_reason_overrides_legacy_lexical_exposure():
+    from zscope.config.function_entry import entry_root_context
+    legacy = {"mode": "diff_impact", "entry_reasons": ["semantic_root:local_logic_change"]}
+    guessed = entry_root_context("communication", legacy)
+    assert guessed["entry_origin"] == "diff_internal_root"
+    assert guessed["entry_exposure"] == "internal_diff_root"
+    assert not guessed["entry_is_external_root"]
+    verified = entry_root_context("api + communication", {"mode": "diff_impact", "entry_reasons": ["declared_in_header"]})
+    assert verified["entry_is_external_root"] and not verified["is_internal_diff_root"]

@@ -642,7 +642,6 @@ def test_semantic_cache_diagnostics_without_payload_are_not_evidence():
                 "subject": {"name": args["symbol_id"]},
                 "snapshot": {"status": "stale", "data": {"value": 8}, "reason": "changed"},
                 "contract": {},
-                "security_semantics": {"status": "unavailable", "records": []},
             },
         )
     )
@@ -653,9 +652,8 @@ def test_semantic_record_reordering_is_not_progress():
     session = _session(
         lambda name, args: tool_result(
             data={
-                "subject": {"name": "f"},
-                "snapshot": {"status": "missing", "data": None},
-                "security_semantics": {"status": "current", "records": args["records"]},
+                "kind": "program_facts",
+                "records": args["records"],
             }
         )
     )
@@ -768,9 +766,294 @@ def test_fact_cannot_relabel_evidence_from_another_build():
     assert not session.fact_progress
 
 
+@pytest.fixture
+def compiled_read_tool(tmp_path):
+    import json
+    from cpp_memory_tools import compiler
+    from test_single_slot_pool import native_index
+    from zscope.tools.read_code import ReadCodeTool
+    from zscope.tools.source_access import ProjectSourceAccess
+    from zscope.tools.symbols import SymbolCatalog
+
+    source = tmp_path / "demo.c"
+    source.write_text(
+        """#include <unistd.h>
+#include <stdio.h>
+#include <stdlib.h>
+void f(unsigned n,int fd) {
+    if (n >= 8) return;
+    read(fd,&n,sizeof(n));
+    n = (unsigned long)read(fd,&n,sizeof(n));
+    while (read(fd,&n,sizeof(n)) > 0) break;
+    scanf("%u",&n);
+    /* read(fd,&n,sizeof(n)); */
+    const char *message="read(fd,&n,sizeof(n))";
+    int exposed(unsigned long n);
+    n = strtoul("10",0,10);
+    if (fd < 0) return;
+    pread(fd,&n,sizeof(n),0);
+    fscanf(stdin,"%u",&n);
+    /* example:
+       read(fd,&n,sizeof(n));
+    */
+}
+extern ssize_t
+read(int,void *,size_t);
+void compound(int fd) {
+    char b[8];
+    if (!fgets(b, sizeof b, stdin)) return;
+    if (fd >= 0 && read(fd,b,1) > 0) return;
+    if (fd < 0 || read(fd,b,1) <= 0) return;
+    /* if (!fgets(b,sizeof b,stdin)) return; */
+    const char *msg = "ok && read(fd,b,1)";
+}
+"""
+    )
+    db = tmp_path / "compile_commands.json"
+    db.write_text(
+        json.dumps(
+            [
+                {
+                    "file": str(source),
+                    "directory": str(tmp_path),
+                    "arguments": [compiler(), "-c", str(source)],
+                }
+            ]
+        )
+    )
+    backend, index = native_index(tmp_path, source, db)
+    try:
+        build = index.get_function_program_facts("f", str(source))["build_context_id"]
+        tool = ReadCodeTool(index, SymbolCatalog(index), ProjectSourceAccess(tmp_path))
+
+        def execute(name, args):
+            assert name == "read_code" and not tool.validate_arguments(args)
+            result = tool.execute(args)
+            assert not tool.validate_result(result)
+            return result
+
+        yield execute, build, source
+    finally:
+        backend.close()
+
+
+def test_read_code_explicit_null_build(compiled_read_tool):
+    execute, build, _ = compiled_read_tool
+    args = {"file_path": "demo.c", "start_line": 5, "end_line": 5, "build_context_id": None}
+    direct = execute("read_code", args)["data"]["source"]
+    assert "read_receipt" not in direct
+    session = _session(execute, candidate_build_context_id=build, autonomous_validation=True)
+    observation = session("read_code", args)
+    record = session.tool_fact_catalog[observation["evidence_ref"]]
+    assert record["build_context_ids"] == [build] and record["read_receipt"]
+
+
+def test_source_bound_input_fact_and_tool_read_survive_runner_replay(compiled_read_tool):
+    from zscope.core.validation.claims import replay_positive_claim
+    from zscope.core.validation.runner import ValidationRunner
+
+    execute, build, source = compiled_read_tool
+    decision = {
+        "fact_uids": ["base"],
+        "dependency_code_hashes": ["source-hash"],
+        "facts": [
+            {
+                "fact_uid": "base",
+                "code_hash": "source-hash",
+                "function_uid": "f",
+                "build_context_id": build,
+                "fact_kind": "sink",
+            }
+        ],
+    }
+    catalog = {"base": {"kind": "decision_fact", "summary": "call at f"}}
+    assumption = "the caller checks the bound"
+    contract = {
+        "hypothesis": {"assumptions": [assumption, "the caller rejects a negative descriptor"]}
+    }
+    session = _session(
+        execute,
+        candidate_build_context_id=build,
+        autonomous_validation=True,
+        evidence_slice={
+            "obligation": {"candidate_uid": "candidate", "validation_cluster_uid": "cluster"},
+            "hierarchical_contract": contract,
+            "decision_facts": decision,
+            "evidence_ref_catalog": catalog,
+        },
+    )
+    observed = session("read_code", {"file_path": "demo.c", "start_line": 5})
+    args = {"summary": "caller checks range", "evidence_refs": [observed["evidence_ref"]]}
+    args.update(fact_kind="caller_contract", evidence_refs=["base", *args["evidence_refs"]])
+    args.update(discharge_assumption=assumption, source_line="unobserved line")
+    assert not session.record_fact(args)["success"]
+    args["source_line"] = "5 |     if (n >= 8) return;"
+    fact = session.record_fact(args)["fact"]
+    raw = {
+        "candidate_uid": "candidate",
+        "validation_cluster_uid": "cluster",
+        "validator_evidence_ref_catalog": catalog,
+        "build_context_id": build,
+        "decision_fact_slice": decision,
+        "source": "result",
+        "sink": "use",
+        "evidence_pack": {"hierarchical_contract": contract},
+        "rule_id": "clang_cfg_out_param_used_before_success_check",
+    }
+    verdict = {
+        "schema_version": "zscope.validator-result.v3",
+        "candidate_uid": "candidate",
+        "validation_cluster_uid": "cluster",
+        "verdict": "verified",
+        "pass": "investigation_synthesis",
+        "stop_reason": "investigation_complete",
+        "evidence_refs": [fact["fact_uid"]],
+        "positive_evidence": ["checked contract"],
+        "blocking_negative_evidence": False,
+    }
+    invalid = {
+        **fact,
+        "fact_uid": "FACT_V3_invalid",
+        "evidence_refs": ["absent"],
+        "build_context_id": "other",
+    }
+    ValidationRunner._apply_v3_investigation_facts(
+        raw,
+        verdict,
+        {
+            "validator_investigation_facts": [fact, invalid],
+            "validator_tool_fact_catalog": session.tool_fact_catalog,
+        },
+    )
+    assert raw["v3_fact_rejection_reasons"] == [
+        {
+            "fact_uid": "FACT_V3_invalid",
+            "reasons": ["unknown_backing_ref:absent", "build_context_mismatch"],
+        }
+    ]
+    assert fact["fact_uid"] in raw["decision_fact_slice"]["fact_uids"]
+    contract["hypothesis"]["assumptions"] = [assumption]
+    result = replay_positive_claim(raw, verdict)
+    assert result.accepted, result.failures
+    contract["hypothesis"]["assumptions"].append("the caller rejects a negative descriptor")
+    assert (
+        "unresolved_semantic_hypothesis_assumptions" in replay_positive_claim(raw, verdict).failures
+    )
+
+    other = "the caller rejects a negative descriptor"
+    args.update(
+        discharge_assumption=other, source_line="if (fd < 0) return;", summary="second check"
+    )
+    second = session.record_fact(args)["fact"]
+    verdict["evidence_refs"].append(second["fact_uid"])
+    ValidationRunner._apply_v3_investigation_facts(
+        raw,
+        verdict,
+        {
+            "validator_investigation_facts": [fact, second],
+            "validator_tool_fact_catalog": session.tool_fact_catalog,
+        },
+    )
+    assert replay_positive_claim(raw, verdict).accepted
+    foreign = _session(
+        execute,
+        candidate_build_context_id="other",
+        autonomous_validation=True,
+        evidence_slice={"hierarchical_contract": contract, "obligation": {}},
+    )
+    result = foreign("read_code", {"file_path": "demo.c", "start_line": 5})
+    assert not foreign.record_fact({**args, "evidence_refs": [result["evidence_ref"]]})["success"]
+    forged = dict(verdict, evidence_refs=[second["fact_uid"]])
+    assert not replay_positive_claim(raw, forged).accepted
+    observation = raw["v3_tool_fact_catalog"][observed["evidence_ref"]]
+    original_receipt = observation["read_receipt"]
+    observation["read_receipt"] = "unissued"
+    assert not replay_positive_claim(raw, verdict).accepted
+    observation["read_receipt"] = original_receipt
+    source.write_text(source.read_text().replace("n >= 8", "n >= 9"))
+    assert not replay_positive_claim(raw, verdict).accepted
+
+
+def test_real_read_source_calls_and_unlock_site(compiled_read_tool):
+    execute, build, source = compiled_read_tool
+    for line, expected in [
+        (6, True),
+        (7, True),
+        (8, True),
+        (9, True),
+        (10, False),
+        (11, False),
+        (12, False),
+        (13, False),
+        (15, True),
+        (16, True),
+        (18, False),
+        (22, False),
+        (25, True),
+        (26, True),
+        (27, True),
+        (28, False),
+        (29, False),
+    ]:
+        session = _session(execute, candidate_build_context_id=build, autonomous_validation=True)
+        result = session("read_code", {"file_path": "demo.c", "start_line": line, "end_line": line})
+        assert (
+            session.tool_fact_catalog[result["evidence_ref"]]["external_source_observed"]
+            is expected
+        ), line
+    for target, allowed in [
+        (str(source), True),
+        ("demo.c", True),
+        (str(source.parent / "other" / "demo.c"), False),
+    ]:
+        session = _session(
+            execute,
+            candidate_build_context_id=build,
+            autonomous_validation=True,
+            evidence_slice={
+                "obligation": {
+                    "rule_id": "clang_cfg_unlock_without_matching_lock",
+                    "location": f"{target}:14",
+                }
+            },
+        )
+        read = session("read_code", {"file_path": "demo.c", "start_line": 14})
+        result = session.record_fact(
+            {
+                "fact_kind": "unheld_lock_at_reported_unlock",
+                "summary": "check at the candidate anchor",
+                "evidence_refs": [read["evidence_ref"]],
+            }
+        )
+        assert result["success"] is allowed, result
+
+
 def test_raw_evidence_identity_is_bound_to_the_current_candidate_build():
     first, second = _session(), _session(candidate_build_context_id="BUILD_2")
     assert _fact(first)["evidence_refs"] != _fact(second)["evidence_refs"]
+
+
+@pytest.mark.parametrize("code,external", [
+    ("int exposed(unsigned long n);", False),
+    ("/* return recv(fd, buf, n, 0); */\nint exposed(unsigned long n);", False),
+    ("ssize_t count = recv(fd, buf, n, 0);", True),
+])
+def test_quota_requires_a_cited_external_source(code, external):
+    from zscope.core.validation.claims import replay_positive_claim
+    from zscope.core.validation.runner import ValidationRunner
+
+    session = _session(lambda name, args: tool_result(data={"code": code}), autonomous_validation=True)
+    args = _fact(session)
+    args["fact_kind"] = "source_controllability"
+    fact = session.record_fact(args)["fact"]
+    issue = {"rule_id": "clang_cfg_external_size_allocation_without_limit", "cwe": "CWE-770",
+             "build_context_id": "BUILD_1", "decision_fact_slice": {}}
+    decision = {"evidence_refs": [fact["fact_uid"]], "verdict": "verified"}
+    ValidationRunner._apply_v3_investigation_facts(issue, decision, {
+        "validator_investigation_facts": [fact], "validator_tool_fact_catalog": session.tool_fact_catalog})
+    assert ("quota_external_source_not_established" in replay_positive_claim(issue, decision).failures) != external
+    issue["decision_fact_slice"]["facts"][0]["provider_outcome"] = "proven_absent"
+    assert "quota_external_source_not_established" in replay_positive_claim(issue, decision).failures
 
 
 def test_fact_can_use_current_build_evidence():
@@ -831,3 +1114,15 @@ def test_exception_does_not_lock_query_or_publish_evidence():
     assert not session.tool_fact_catalog
     assert not session.observed_queries
     assert session("read_code", {"file_path": "demo.c"})["validator_new_evidence"]
+
+def test_input_fact_can_be_bound_by_file_and_line_without_a_function_uid():
+    from zscope.common.validator_protocol import current_input_fact_records
+
+    base = {"fact_uid": "src", "code_hash": "current-digest", "build_context_id": "current"}
+    decision = {"fact_uids": ["src"], "dependency_code_hashes": ["current-digest"],
+                "facts": [{**base, "locations": [{"file": "module.c", "line": 17}]}]}
+    catalog = {"src": {"kind": "decision_fact"}}
+    assert current_input_fact_records(catalog, decision, "current")["src"]["location"]["start_line"] == 17
+    assert current_input_fact_records(catalog, decision, "stale") == {}
+    decision["facts"] = [base]
+    assert current_input_fact_records(catalog, decision, "current") == {}

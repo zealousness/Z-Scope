@@ -103,106 +103,11 @@
     },
     {
       "context_fingerprint": "396edd2422f827f24c7f0a076747fdcb7a6340a4975c533e30a199192985a57e",
-      "coverage": [
-        {
-          "authority": "advisory_only",
-          "current_project_revision_build": "unverified",
-          "identity": "COVER_2d0a0514f6bf4286f2113a776efcc353474c7223378f913e9c474993e345c80c",
-          "key": {
-            "build_context": null,
-            "family": "resource_lifecycle",
-            "function_uid": "synthetic-uid-release-slot-0001",
-            "object_ref": null,
-            "operation_site": "release_slot:3",
-            "scope_discriminator": "src-release-slot-scope"
-          },
-          "map_project_id": "synthetic-project",
-          "map_revision": "synthetic-revision",
-          "migration_status": "current",
-          "occurrences": [
-            {
-              "entry_identity": "synthetic-entry-0001",
-              "entry_path": [
-                "synthetic-entry-0001",
-                "entry"
-              ],
-              "event_refs": [
-                "synthetic-event-0001"
-              ],
-              "reachability": "call_path"
-            }
-          ],
-          "unit_fingerprint": "synthetic-fingerprint-0001",
-          "unit_id": "synthetic-unit-release-slot-0001"
-        },
-        {
-          "authority": "advisory_only",
-          "current_project_revision_build": "unverified",
-          "identity": "COVER_4ff5fc58fc75c96b3d9b24236349493aff20ae18aff3bc4228900d81d47d96b9",
-          "key": {
-            "build_context": null,
-            "family": "resource_lifecycle",
-            "function_uid": "synthetic-uid-release-slot-0001",
-            "object_ref": "slot-a",
-            "operation_site": "release_slot:2",
-            "scope_discriminator": "src-release-slot-scope"
-          },
-          "map_project_id": "synthetic-project",
-          "map_revision": "synthetic-revision",
-          "migration_status": "current",
-          "occurrences": [
-            {
-              "entry_identity": "synthetic-entry-0001",
-              "entry_path": [
-                "synthetic-entry-0001",
-                "entry"
-              ],
-              "event_refs": [
-                "synthetic-event-0001"
-              ],
-              "reachability": "call_path"
-            }
-          ],
-          "unit_fingerprint": "synthetic-fingerprint-0001",
-          "unit_id": "synthetic-unit-release-slot-0001"
-        },
-        {
-          "authority": "advisory_only",
-          "current_project_revision_build": "unverified",
-          "identity": "COVER_ad2271bd3417ab3985b0133edc90aa61abbee7a5308f75cb1395d612a8e986cd",
-          "key": {
-            "build_context": "2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e",
-            "family": "resource_lifecycle",
-            "function_uid": "synthetic-uid-release-slot-0001",
-            "object_ref": "slot-a",
-            "operation_site": "release_slot:2",
-            "scope_discriminator": "src-release-slot-scope"
-          },
-          "map_project_id": "synthetic-project",
-          "map_revision": "synthetic-revision",
-          "migration_status": "current",
-          "occurrences": [
-            {
-              "entry_identity": "synthetic-entry-0001",
-              "entry_path": [
-                "synthetic-entry-0001",
-                "entry"
-              ],
-              "event_refs": [
-                "synthetic-event-0001"
-              ],
-              "reachability": "call_path"
-            }
-          ],
-          "unit_fingerprint": "synthetic-fingerprint-0001",
-          "unit_id": "synthetic-unit-release-slot-0001"
-        }
-      ],
+      "coverage": [],
       "decision": "selected",
       "execution": "unchanged_full_schedule",
       "modeling_spec": "s07-oracle-fixture-spec-v1",
       "reasons": [
-        "audit_coverage_gap",
         "document_conflict",
         "opaque_interface"
       ],
@@ -211,10 +116,7 @@
       "source_hash": "a7c4fcc48a3361ad0895d2262f6af1409a4bd7432c3a9abbf6dc05fdc7990c99",
       "symbol": "{\"build_context_id\":\"\",\"file_path\":\"src/release_slot.c\",\"name\":\"release_slot\",\"signature\":\"int release_slot ( void )\",\"symbol_type\":\"function\",\"usr\":\"\"}",
       "unknowns": [
-        "build_context_unknown",
-        "object_identity_unknown",
-        "program_coverage_unavailable",
-        "supplemental_context_unverified"
+        "program_coverage_unavailable"
       ]
     },
     {

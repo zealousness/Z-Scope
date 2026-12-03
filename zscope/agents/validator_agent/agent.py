@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+from ...framework.llm_usage import collect_task_usage_events
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from ..base import JsonOutputSpec, JsonToolAgent
@@ -238,6 +239,7 @@ class ValidatorAgent(JsonToolAgent):
             f"validator_v3; pass={scope['expected_pass']}; call_kind={scope['expected_pass']}; "
             f"candidate_uid={str(trace.get('candidate_uid') or scope['candidate_uid'])[:120]}; "
             f"validation_cluster_uid={str(trace.get('validation_cluster_uid') or scope['validation_cluster_uid'])[:120]}; "
+            f"unit_id={str(input_data.get('audit_unit_uid') or '')[:120]}; "
             f"new_fact_count={self._v3_evidence_delta_count(evidence.get('evidence_delta'))}"
         )
 
@@ -255,10 +257,16 @@ class ValidatorAgent(JsonToolAgent):
                 if repair
                 else {}
             )
+            if not repair and scope["expected_pass"] == "initial":
+                mode = input_data.get("validation_v1_thinking_mode", "default")
+                if mode == "disabled":
+                    overrides["thinking"] = {"type": "disabled"}
+                elif mode == "low":
+                    overrides["reasoning_effort"] = "low"
             metadata["validator_api_call_count"] += 1
             response, result = self._direct_v3_completion(
                 messages,
-                trace_label=trace_label + (f"; {repair}_retry=1" if repair else ""),
+                trace_label=trace_label + (f"; {repair}_retry=1; repair=true" if repair else ""),
                 allowed_missing_fact_kinds=scope["allowed_missing_fact_kinds"],
                 allowed_evidence_refs=scope["allowed_evidence_refs"],
                 **overrides,
@@ -357,6 +365,7 @@ class ValidatorAgent(JsonToolAgent):
         trace_label: str,
         max_tokens: Optional[int] = None,
         thinking: Optional[Dict[str, Any]] = None,
+        reasoning_effort: Optional[str] = None,
         allowed_missing_fact_kinds: Optional[set[str]] = None,
         allowed_evidence_refs: Optional[set[str]] = None,
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -374,6 +383,8 @@ class ValidatorAgent(JsonToolAgent):
             # 第一次提问沿用模型原有的回答长度限制。
             if max_tokens is not None:
                 kwargs["max_tokens"] = max_tokens
+            if reasoning_effort:
+                kwargs["reasoning_effort"] = reasoning_effort
             if thinking:
                 kwargs["thinking"] = dict(thinking)
         else:
@@ -495,6 +506,7 @@ class ValidatorAgent(JsonToolAgent):
         return {
             "messages": self._messages(input_data, self._validator_v3_prompt(evidence, "initial")),
             "request_options": options,
+            "thinking_mode": input_data.get("validation_v1_thinking_mode", "default"),
             "model_contract": {
                 "client_type": type(self.llm_client).__module__
                 + "."
@@ -656,6 +668,7 @@ class ValidatorAgent(JsonToolAgent):
             review_schema["properties"]["decision"] = spec.schema
             terminal_schema["function"]["parameters"] = review_schema
         messages = self._messages(input_data, session.prompt(iteration_limit))
+        attempts = []
         try:
             session.replay_queries(messages)
             trace_prefix = (
@@ -663,32 +676,44 @@ class ValidatorAgent(JsonToolAgent):
                 if session.pass_kind == "investigation_synthesis"
                 else "validator_v2b_adjudication; call_kind=v2b_adjudication; "
             )
-            result = self._run_tool_conversation(
-                messages,
-                max_iterations=iteration_limit,
-                trace_label=(
-                    trace_prefix
-                    + f"candidate_uid={session.candidate_uid[:120]}; "
-                    + f"validation_cluster_uid={session.cluster_uid[:120]}"
-                ),
-                additional_tools_schema=[
-                    session.fact_tool_schema,
-                    *session.review_schemas,
-                    terminal_schema,
-                ],
-                terminal_tool_name=spec.final_tool_name,
-                terminal_tool_handler=session.accept_result,
-                terminal_tool_json_decoder=decode_validator_json,
-                terminal_tool_required=True,
-                tool_executor=session,
-                preserve_reasoning_metadata=True,
-            )
+            with collect_task_usage_events() as attempts:
+                result = self._run_tool_conversation(
+                    messages,
+                    max_iterations=iteration_limit,
+                    trace_label=(
+                        trace_prefix
+                        + f"candidate_uid={session.candidate_uid[:120]}; "
+                        + f"validation_cluster_uid={session.cluster_uid[:120]}; "
+                        + f"unit_id={str(input_data.get('audit_unit_uid') or '')[:120]}"
+                    ),
+                    additional_tools_schema=[
+                        session.fact_tool_schema,
+                        *session.review_schemas,
+                        terminal_schema,
+                    ],
+                    terminal_tool_name=spec.final_tool_name,
+                    terminal_tool_handler=session.accept_result,
+                    terminal_tool_json_decoder=decode_validator_json,
+                    terminal_tool_required=True,
+                    tool_executor=session,
+                    preserve_reasoning_metadata=True,
+                )
         except CancellationError:
             raise
         except Exception as exc:
             logger.warning("Validator V3 investigation failed: %s", type(exc).__name__)
-            result = {"validator_error_type": type(exc).__name__, "finish_reason": "error"}
+            result = {
+                "validator_error_type": type(exc).__name__,
+                "finish_reason": "error",
+                "iterations": sum(e.outcome == "success" for e in attempts),
+                "cumulative_total_tokens": sum(e.total_tokens for e in attempts),
+            }
             aggregate["validator_error_type"] = type(exc).__name__
+        aggregate["iterations_completed"] = (
+            sum(e.outcome == "success" for e in attempts)
+            if attempts
+            else int(result.get("api_call_count", result.get("iterations")) or 0)
+        )
         return self._finish_investigation(session, result, aggregate)
 
     def _finish_investigation(
@@ -743,11 +768,28 @@ class ValidatorAgent(JsonToolAgent):
             parsed is not None, result.get("finish_reason") or ""
         )
         if parsed is None:
+            error_kind = result.get("validator_error_type") or (
+                "context_window_exceeded" if window_exceeded else ""
+            )
+            if not error_kind and result.get("finish_reason") == "error":
+                error_kind = "provider_or_tool_error"
+            if not error_kind and not aggregate.get("iterations_completed"):
+                error_kind = "empty_result"
+            if error_kind:
+                aggregate["validator_v3_error_kind"] = error_kind
+            malformed = bool(
+                result.get("terminal_invalid_call_count") or output.payload is not None
+            )
+            stop_reason = (
+                "investigation_error"
+                if error_kind
+                else ("malformed_output" if malformed else "investigation_exhausted")
+            )
             parsed = self._v3_uncertain_result(
                 session.candidate_uid,
                 session.cluster_uid,
                 session.pass_kind,
-                stop_reason="investigation_exhausted",
+                stop_reason=stop_reason,
                 reasoning=(
                     "Required context could not fit the configured model windows; "
                     "investigation evidence was retained without a terminal decision."

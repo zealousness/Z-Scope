@@ -80,7 +80,8 @@ def test_callback_target_body_and_root_changes_match_independent_full(project):
         if stage == "root_changed":
             (base,) = registry.find_for_call("free")
             registry.add(
-                replace(base, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}])
+                replace(base, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+                replace_slot=True,
             )
         (root / "a.c").write_text(CODE.replace("BODY", body).replace("TARGET", target))
         if stage == "unchanged":

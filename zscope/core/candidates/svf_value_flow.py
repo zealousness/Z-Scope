@@ -19,6 +19,7 @@ class SvfValueFlowCandidateGenerator:
 
     _CWE_BY_CLASS = {
         "memory_leak": "CWE-401",
+        "fd_leak": "CWE-775",
         "double_free": "CWE-415",
         "use_after_free": "CWE-416",
         "null_pointer_dereference": "CWE-476",
@@ -58,8 +59,8 @@ class SvfValueFlowCandidateGenerator:
         file_path = str(bug.get("file_path") or "")
         line = int(bug.get("line") or bug.get("func_start") or 0)
         func = str(bug.get("func_name") or bug.get("source_func") or entry_func or "")
-        source_func = str(bug.get("source_func") or func or "svf_source")
-        sink_func = str(bug.get("sink_func") or bug_type or "svf_sink")
+        source_func = str(bug.get("source_func") or "")
+        sink_func = str(bug.get("sink_func") or "")
         tool = str(bug.get("tool") or "saber")
         svf_group = str(bug.get("svf_group") or "default")
         svf_groups = [str(group) for group in (bug.get("svf_groups") or [svf_group]) if str(group)]
@@ -84,8 +85,9 @@ class SvfValueFlowCandidateGenerator:
         location = f"{file_path}:{line}" if file_path else f"{func}:{line}"
         positive = [
             f"{tool} reported `{bug_type}` at {location}",
-            f"SVF source `{source_func}` flows to sink `{sink_func}`",
         ]
+        if source_func and sink_func:
+            positive.append(f"SVF source `{source_func}` flows to sink `{sink_func}`")
         if bug.get("signature"):
             positive.append(f"Clang function signature: {bug.get('signature')}")
         if bug.get("func_start") or bug.get("func_end"):
@@ -116,6 +118,8 @@ class SvfValueFlowCandidateGenerator:
             "signature": str(bug.get("signature") or ""),
             "interprocedural": bool(source_func and sink_func and source_func != sink_func),
             "backend_path": backend_path,
+            "parse_completeness": bug.get("parse_completeness", "unknown"),
+            "raw_warning": bug.get("raw_warning", ""),
             "raw_backend_row": self._compact_bug(bug),
         }
         source_path = self._resolve_source_path(bug, entry_func)
@@ -149,7 +153,7 @@ class SvfValueFlowCandidateGenerator:
             "defect_class": defect_class,
             "rule": rule,
             "source": {"expression": source_func, "file": file_path, "line": line},
-            "sink": {"operation": sink_func, "file": file_path, "line": line},
+            "sink": {"operation": sink_func, "file": bug.get("sink_file", ""), "line": bug.get("sink_line", 0)},
             "path": {
                 "function": func,
                 "entry_function": entry_func,
@@ -219,6 +223,8 @@ class SvfValueFlowCandidateGenerator:
     def _class_from_bug_type(cls, bug_type: str) -> str:
         text = str(bug_type or "").replace("_", " ").replace("-", " ").lower()
         compact = re.sub(r"\s+", "", text)
+        if compact in {"fdleak", "fileneverclose", "filepartialclose"}:
+            return "fd_leak"
         if "doublefree" in compact or "dfree" in compact:
             return "double_free"
         if "useafterfree" in compact or "uaf" in compact:

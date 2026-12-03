@@ -35,6 +35,8 @@ from zscope.benchmarking.protocol import (
     score_report,
     score_report_views,
     select_validator_arm,
+    _build_release_evidence,
+    _release_trial_errors,
     _select_multi_tp_pairs,
     candidate_coverage_audit,
 )
@@ -61,6 +63,13 @@ def _range_fp_audit_classifier():
 
 
 classify_range_false_positive_record = _range_fp_audit_classifier()
+
+
+def test_formal_release_rejects_ablation_report() -> None:
+    report = {"metadata": {"benchmark_ablation": {"arm_id": "D3"}}}
+    summary = {"run_kind": "formal", "release_evidence": _build_release_evidence(report)}
+    errors = _release_trial_errors(summary)
+    assert any("ablation artifacts are not release eligible" in error for error in errors)
 
 
 def test_post_score_candidate_coverage_preserves_truth_anchor_audit_fields() -> None:

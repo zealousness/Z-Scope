@@ -214,7 +214,10 @@ def test_wake_replay_tampering_and_current_root(wake_project):
     )
     registry = default_local_pattern_semantics().contracts
     (root,) = registry.find_for_call("pthread_cond_timedwait")
-    registry.add(replace(root, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(root, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     assert analyze((*wake_project[:2], registry), "timeout_uaf")["gaps"] == [
         "async_standard_contract_unverified"
     ]

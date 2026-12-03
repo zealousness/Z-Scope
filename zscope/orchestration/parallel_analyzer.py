@@ -6,6 +6,7 @@ Supports concurrent analysis of multiple functions using thread pool.
 import concurrent.futures
 import hashlib
 import json
+from ..common.scan_profile import current_profile, timed
 import logging
 import re
 import threading
@@ -38,8 +39,8 @@ if TYPE_CHECKING:
         RecoveryMiss,
     )
 
-from ..config.config import ZScopeConfig, minimum_optional_positive_seconds
-from ..config.function_entry import FunctionEntry
+from ..config.config import ZScopeConfig, minimum_optional_positive_seconds, resolve_scan_depth
+from ..config.function_entry import FunctionEntry, entry_root_context
 from ..config.user_config_store import UserConfigStore
 from ..core.candidates.evidence import SemanticOverlayCompiler
 from ..core.candidates.decision_facts import DecisionFactGraphCache
@@ -70,7 +71,6 @@ from ..semantics.instance_semantics import (
     ORIGIN_SYSTEM_RECEIPT,
     materialize_effect_semantics,
 )
-from ..semantics.security_map import SQLiteSecurityMapStore, ZeroLLMSecurityMapBuilder
 from ..snapshots.store import SnapshotStore
 from ..retrieval.code_index import CodeIndex
 from ..retrieval.indexing_identity import atomic_json
@@ -83,19 +83,7 @@ from ..retrieval.instance_index import (
     instance_scope_from_entry_instance,
     wrap_scoped_code_index,
 )
-from ..orchestration.active_discovery import (
-    ActiveDiscoveryAgent,
-    ActiveDiscoveryCoordinator,
-    SemanticEnrichmentAgent,
-    SemanticMapEnricher,
-    candidate_coverage_keys,
-    historical_variant_keys,
-    make_agent_report_runner,
-    make_semantic_enrichment_runner,
-    resolve_discovery_profile,
-)
 from ..orchestration.candidates import CandidateLedger, CandidateRegistrar
-from ..orchestration.bounded_investigation import make_investigation_runner
 from ..orchestration.candidate_envelope import annotate_issue_identity
 from ..orchestration.global_modeler import GlobalModeler
 from ..orchestration.rollout import (
@@ -117,6 +105,7 @@ from ..common.issue_identity import (
     normalize_issue_category,
     normalize_issue_key_part,
     parse_issue_location,
+    parse_issue_location_preserving_path_case,
     semantic_category_family,
     semantic_related_cluster_keys,
     semantic_root_cause_key,
@@ -135,10 +124,6 @@ from ..reporting.schema import apply_report_schema_v2, coalesce_terminal_candida
 from ..reporting.assembler import ReportAssembler
 from ..rules.extensions import preflight_rules
 from ..rules.catalog import serialize_effective_rules
-from ..benchmarking.discovery_ablation import (
-    DiscoveryAblationError,
-    DiscoveryAblationRuntimeOverride,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -159,8 +144,8 @@ _ENTRY_EXPOSURE_WEIGHTS = {
 }
 
 _PROJECT_KNOWLEDGE_UNSET = object()
-_FAST_STATIC_CACHE_SCHEMA = "zscope.fast-static-cache.v12"
-_FAST_STATIC_CACHE_DIRECTORY = (".zscope_knowledge", "fast-static", "v12")
+_FAST_STATIC_CACHE_SCHEMA = "zscope.fast-static-cache.v13"
+_FAST_STATIC_CACHE_DIRECTORY = (".zscope_knowledge", "fast-static", "v13")
 _FAST_STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -732,7 +717,6 @@ class ParallelAnalyzer:
         force_ignore_history: bool = False,
         maintain_mode: bool = False,
         cancellation_token: Optional[CancellationToken] = None,
-        benchmark_ablation_override: Optional[DiscoveryAblationRuntimeOverride] = None,
         project_knowledge_service: Any = _PROJECT_KNOWLEDGE_UNSET,
         owns_project_knowledge_service: bool = False,
         llm_clients: Optional[Dict[str, LLMClient]] = None,
@@ -750,15 +734,6 @@ class ParallelAnalyzer:
         self.max_workers = config.concurrency.entry_workers
         self.force_ignore_history = force_ignore_history
         self.maintain_mode = maintain_mode
-        self._benchmark_ablation_override = benchmark_ablation_override
-        if benchmark_ablation_override is not None:
-            benchmark_ablation_override.require_in_process_supported()
-            benchmark_ablation_override.validate_runtime_config(config)
-            benchmark_ablation_override.require_cold_runtime_attested()
-            if not force_ignore_history or maintain_mode:
-                raise DiscoveryAblationError(
-                    "isolated-cold ablation requires ignored history and forbids maintain mode"
-                )
         self._owns_llm_clients = llm_clients is None
         self._shared_llm_clients = (
             llm_clients if llm_clients is not None else self._build_shared_llm_clients(config)
@@ -862,7 +837,7 @@ class ParallelAnalyzer:
         }
         self._active_discovery_state: Dict[str, Any] = {
             "enabled": False,
-            "profile": resolve_discovery_profile(config).name,
+            "profile": resolve_scan_depth(config),
             "status": "not_run",
         }
         self._semantic_dedup_llm_cache: Dict[str, Dict[str, Any]] = {}
@@ -900,6 +875,7 @@ class ParallelAnalyzer:
             if close_requested:
                 self.close()
 
+    @timed("entry_instance_orchestration_s")
     def analyze_entry_instances(
         self,
         plan: Any,
@@ -1290,6 +1266,7 @@ class ParallelAnalyzer:
         if not authorized_standard_headers_current(snapshot):
             raise ValueError("validation_semantics_standard_headers_not_current")
 
+    @timed("instance_input_checks_s")
     def require_current_instance_inputs(self, *, require_complete: bool = True) -> None:
         context = getattr(self, "_instance_semantics_context", None)
         if context is None:
@@ -1387,7 +1364,7 @@ class ParallelAnalyzer:
         self._shared_semantic_overlay = None
         self._active_discovery_state = {
             "enabled": False,
-            "profile": resolve_discovery_profile(self.base_config).name,
+            "profile": resolve_scan_depth(self.base_config),
             "status": "skipped",
             "reason": "instance_scope_isolated",
         }
@@ -2022,6 +1999,9 @@ class ParallelAnalyzer:
         source = str(
             getattr(instance, "source", "") or getattr(instance, "definition_file", "") or ""
         )
+        planned = getattr(instance, "planned_entry", None)
+        if isinstance(planned, FunctionEntry):
+            return replace(planned, function_name=name, file_path=source or planned.file_path)
         return FunctionEntry(name, file_path=source or None)
 
     def _instance_outcome(
@@ -2207,7 +2187,7 @@ class ParallelAnalyzer:
         }
         self._active_discovery_state = {
             "enabled": False,
-            "profile": resolve_discovery_profile(self.base_config).name,
+            "profile": resolve_scan_depth(self.base_config),
             "status": "not_run",
         }
         self._cancellation_token.raise_if_cancelled()
@@ -2250,7 +2230,7 @@ class ParallelAnalyzer:
                     }
                     self._active_discovery_state = {
                         "enabled": False,
-                        "profile": resolve_discovery_profile(self.base_config).name,
+                        "profile": resolve_scan_depth(self.base_config),
                         "status": "skipped",
                         "reason": "instance_scope_isolated",
                     }
@@ -2363,57 +2343,34 @@ class ParallelAnalyzer:
                 scheduler.shutdown(wait=False, cancel_futures=True)
                 return results
 
-            discovery_profile = resolve_discovery_profile(self.base_config)
+            depth = resolve_scan_depth(self.base_config)
             discovery_mode = rollout_active_discovery_mode(self.base_config)
-            ablation_override = self._benchmark_ablation_override
-            ablation_disables_map = bool(
-                ablation_override is not None and not ablation_override.semantic_map_enabled
-            )
             if instance_scoped:
-                # Active discovery reads the whole navigation projection; it is
-                # stopped for instance scope and stays a declared gap.
                 self._active_discovery_state = {
                     "enabled": False,
-                    "profile": discovery_profile.name,
+                    "profile": depth,
                     "status": "skipped",
                     "reason": "instance_scope_isolated",
                     "llm_semantic_model_calls": 0,
                     "llm_discovery_call_count": 0,
                 }
-            elif (
-                discovery_profile.name == "fast"
-                or (discovery_mode == "disabled" and ablation_override is None)
-                or ablation_disables_map
-            ):
-                # Fast is a true zero-work path: no semantic-map traversal,
-                # sidecar writes, or discovery-model invocation.
+            elif depth == "fast" or discovery_mode == "disabled":
                 self._active_discovery_state = {
                     "enabled": False,
-                    "profile": discovery_profile.name,
-                    "status": (
-                        "disabled_by_profile"
-                        if discovery_profile.name == "fast"
-                        else (
-                            "disabled_by_ablation"
-                            if ablation_disables_map
-                            else "disabled_by_rollout"
-                        )
-                    ),
+                    "profile": depth,
+                    "status": "disabled_by_profile" if depth == "fast" else "disabled_by_rollout",
                     "visibility_mode": discovery_mode,
                     "rollout": rollout_runtime_policy(self.base_config),
                     "llm_semantic_model_calls": 0,
                     "llm_discovery_call_count": 0,
                 }
-                if ablation_override is not None:
-                    self._active_discovery_state["benchmark_ablation"] = (
-                        ablation_override.report_metadata()
-                    )
-            elif ablation_override is not None:
-                self._run_active_discovery(entries, discovery_profile)
             else:
-                self._active_discovery_state = {"enabled": False,
-                    "profile": discovery_profile.name, "status": "unavailable",
-                    "reason": "hierarchical_discovery_requires_exact_static_inventory"}
+                self._active_discovery_state = {
+                    "enabled": False,
+                    "profile": depth,
+                    "status": "unavailable",
+                    "reason": "hierarchical_discovery_requires_exact_static_inventory",
+                }
 
             if not instance_scoped:
                 self._register_snapshot_shadow_candidates()
@@ -2601,6 +2558,10 @@ class ParallelAnalyzer:
         # obligation after queue construction has begun.
         self._candidate_ledger.freeze()
 
+        entry_by_identity = {
+            entry.identity_key(self.base_config.project.project_root): entry
+            for entry in getattr(self, "_last_materialized_entries", [])
+        }
         pending: List[Dict[str, Any]] = []
         for record in self._candidate_ledger.records():
             if record.record_role != "validation_obligation" or record.disposition:
@@ -2668,6 +2629,21 @@ class ParallelAnalyzer:
                     "context_signature": record.context_signature,
                 }
             )
+            entry = entry_by_identity.get(issue["entry_identity"])
+            if entry is not None:
+                focus = entry.diff_focus or {}
+                provenance = entry_root_context(
+                    entry.exposure or "", focus, entry.custom_prompt or ""
+                )
+                provenance["entry_function"] = entry.function_name
+                if focus:
+                    provenance["diff_focus"] = {
+                        "mode": focus.get("mode"),
+                        "context_callers": (focus.get("context_callers") or [])[:12],
+                        "changed_functions": focus.get("changed_functions") or [],
+                    }
+                issue.update(provenance)
+                evidence.update(provenance)
             pending.append(issue)
 
         if not pending:
@@ -2789,7 +2765,6 @@ class ParallelAnalyzer:
                 group_snapshot = group_helper._instance_semantics_snapshot
                 assert group_snapshot is not None
                 self._require_validation_snapshot_current(scope, group_snapshot)
-                self._bind_ablation_validator_policy(group_helper.validation_runner)
                 state["pending_new_issues"] = list(issues)
                 state["validation_queue_drained"] = False
                 group_helper._require_instance_semantics_current()
@@ -2826,7 +2801,6 @@ class ParallelAnalyzer:
             state["validation_queue_drained"] = True
         else:
             assert helper is not None
-            self._bind_ablation_validator_policy(helper.validation_runner)
             helper.validation_runner.run(state)
         if instance_scoped:
             self.require_current_instance_inputs()
@@ -2857,9 +2831,10 @@ class ParallelAnalyzer:
             self._global_validation_duration_seconds,
         )
 
+    @timed("hierarchical_discovery_s")
     def _run_hierarchical_discovery(self) -> None:
         """Deep's only default discovery path, before sealing the shared ledger."""
-        if resolve_discovery_profile(self.base_config).name != "deep":
+        if resolve_scan_depth(self.base_config) != "deep":
             return
         if getattr(self, "_hierarchical_discovery_done", False):
             return
@@ -2896,6 +2871,7 @@ class ParallelAnalyzer:
         discovery = HierarchicalDiscovery(client=client,
             cache_dir=Path(self.base_config.analysis.snapshot_dir) / "hierarchical_contracts",
             require_current=current,
+            hierarchical_workers=self.base_config.concurrency.effective_hierarchical_workers,
             max_iterations=self.base_config.analysis.max_tool_iterations,
             timeout=self.base_config.analysis.active_investigation_timeout_seconds,
             model_identity={"analysis": self._summary_model_identity(client),
@@ -3091,29 +3067,6 @@ class ParallelAnalyzer:
             grouped.setdefault(scope.identity, (scope, []))[1].append(issue)
         return [grouped[key] for key in sorted(grouped)], ungrouped
 
-    def _bind_ablation_validator_policy(self, runner: Any) -> None:
-        """Make the frozen winning Validator arm control the live queue."""
-
-        override = self._benchmark_ablation_override
-        if override is None or override.validator_selected_arm == "D":
-            return
-        if override.validator_selected_arm == "C":
-            # Arm C keeps V1+V2 but cannot inherit balanced's V3 investigation.
-            setattr(runner, "_assign_v3_investigation_budget", lambda prepared: prepared)
-            return
-        if override.validator_selected_arm == "B":
-            # Arm B is the direct structured decision arm: no fact recheck or V3.
-            setattr(
-                runner,
-                "_run_v3_evidence_recheck",
-                lambda _item, _agent, val_data, _metadata: val_data,
-            )
-            setattr(runner, "_assign_v3_investigation_budget", lambda prepared: prepared)
-            return
-        raise DiscoveryAblationError(
-            f"unsupported live ablation Validator arm: {override.validator_selected_arm}"
-        )
-
     @staticmethod
     def _validator_v3_outcome_summary(issues: List[Dict[str, Any]]) -> Dict[str, Any]:
         """Aggregate auditable fact-resolution and verdict transitions."""
@@ -3254,7 +3207,7 @@ class ParallelAnalyzer:
 
         return bool(
             self.base_config.project.language != "java"
-            and resolve_discovery_profile(self.base_config).name in {"fast", "balanced", "deep"}
+            and resolve_scan_depth(self.base_config) in {"fast", "balanced", "deep"}
         )
 
     @staticmethod
@@ -3579,6 +3532,7 @@ class ParallelAnalyzer:
         member_build_context_ids: Sequence[str],
         base_semantics: LocalPatternSemantics,
         semantics_by_build: Sequence[LocalPatternSemantics],
+        ambiguous_symbols: Iterable[Tuple[str, str]] = (),
     ) -> Tuple[LocalPatternSemantics, List[Dict[str, Any]]]:
         """Compile exact cross-TU effects for one closed native link record.
 
@@ -3592,7 +3546,9 @@ class ParallelAnalyzer:
         """
 
         members = {str(value) for value in member_build_context_ids if str(value)}
+        ambiguous = set(ambiguous_symbols)
         projected = deepcopy(base_semantics)
+        projected.contracts.shadowed_symbols.update(name for name, _ in ambiguous)
         source_contracts = [
             contract
             for semantics in semantics_by_build
@@ -3613,17 +3569,22 @@ class ParallelAnalyzer:
             contract
             for contract in projected.contracts.contracts
             if not str(contract.symbol.build_context_id or "")
+            and (contract.symbol.name, contract.symbol.usr) not in ambiguous
         ]
         projected.contracts.pairs = [
             pair
             for pair in projected.contracts.pairs
             if not str(pair.acquire.build_context_id or "")
             and not str(pair.release.build_context_id or "")
+            and (pair.acquire.name, pair.acquire.usr) not in ambiguous
+            and (pair.release.name, pair.release.usr) not in ambiguous
         ]
         records: List[Dict[str, Any]] = []
 
         def project_symbol(symbol: Any) -> Any:
             build_id = str(getattr(symbol, "build_context_id", "") or "")
+            if (symbol.name, symbol.usr) in ambiguous:
+                return None
             if not build_id:
                 return symbol
             if build_id not in members or not str(getattr(symbol, "usr", "") or ""):
@@ -3834,6 +3795,7 @@ class ParallelAnalyzer:
             "fixed_point_passes": passes,
         }
 
+    @timed("static_candidate_pass_s")
     def _run_scoped_fast_static_pass(
         self,
         scoped_entries: Sequence[Tuple[FunctionEntry, Optional[InstanceScope]]],
@@ -4484,6 +4446,8 @@ class ParallelAnalyzer:
                     )
                     if view is None:
                         raise RuntimeError(f"graph_view_unavailable:{function_scope.identity}")
+                    if view.identity != (build_context_id, function_scope.usr):
+                        raise RuntimeError(f"graph_view_owner_mismatch:{function_scope.identity}")
                     prepared_graph_views.append((view, exact_facts))
 
                 build_runtime[build_context_id] = {
@@ -4492,17 +4456,14 @@ class ParallelAnalyzer:
                     "semantics": semantics,
                     "overlay": overlay,
                     "function_names": set(function_names),
-                    "function_scopes": {
-                        str((scope.function_names or ("",))[0]): scope
-                        for scope in project_scopes
-                        if str((scope.function_names or ("",))[0])
-                    },
+                    "scopes_by_usr": {scope.usr: scope for scope in project_scopes},
                     "representative_scope": representative_scope,
                     "representative_identity": representative_identity,
                     "function_cache_keys": [],
                     "prepared_graph_views": prepared_graph_views,
                 }
 
+                summaries_by_usr = {owner.usr: summary for owner, _, _, _, summary in function_work}
                 function_cache_keys: List[str] = []
                 unit_manifest = {
                     str(row.get("analysis_unit_id") or ""): row
@@ -4555,12 +4516,16 @@ class ParallelAnalyzer:
                     if findings is None:
                         if cache_path is not None and cache_path.exists():
                             state["cache"]["invalid_entries"] += 1
+                        def current_function_facts(name: str, path: str) -> Dict[str, Any]:
+                            # The caller is looked up by its scoped name. A callee must match an
+                            # exact USR among the functions compiled for this BuildContext.
+                            summary = fact_summary if name == function else summaries_by_usr.get(name)
+                            if summary is None:
+                                return {"complete": False, "reason": "callee_not_in_build", "functions": []}
+                            return summary.facts_copy()
+
                         generator = ClangAstCfgCandidateGenerator(
-                            program_facts_provider=(
-                                lambda *_args, _summary=fact_summary, **_kwargs: (
-                                    _summary.facts_copy()
-                                )
-                            ),
+                            program_facts_provider=current_function_facts,
                             semantics=semantics,
                             semantic_overlay=overlay,
                             tooling_evidence_provider=helper._clang_tooling_evidence_for,
@@ -4614,7 +4579,8 @@ class ParallelAnalyzer:
                                 function,
                                 str(impl.get("file") or function_scope.source),
                                 fact_summary.facts_copy(),
-                                semantics,
+                                generator.semantics,
+                                restrict_to_semantics=True,
                                 rule_policy=self.base_config.effective_rules.policy,
                             )
                         )
@@ -4793,6 +4759,7 @@ class ParallelAnalyzer:
                         build_runtime[build_context_id]["prepared_graph_views"],
                         include_view_rules=True,
                         include_batch_rules=True,
+                        collect_semantic_events=False,
                     )
                     graph_findings = dedupe_rule_candidates(graph_findings)
                     state["graph_analysis_units"] += 1
@@ -4830,7 +4797,12 @@ class ParallelAnalyzer:
                     for issue in graph_findings:
                         issue["build_context_id"] = build_context_id
                         issue["analysis_unit_id"] = graph_unit_id
-                        issue["validation_scope_identity"] = representative_scope.identity
+                        owner_scope = build_runtime[build_context_id]["scopes_by_usr"].get(
+                            issue.get("function_usr")
+                        )
+                        if owner_scope is None:
+                            raise ValueError("missing graph candidate owner")
+                        issue["validation_scope_identity"] = owner_scope.identity
                         issue["reachability_attribution"] = graph_reachability
                         issue["entry_identity"] = representative_identity
                         issue["fast_static_scan_v1"] = True
@@ -5019,9 +4991,9 @@ class ParallelAnalyzer:
         for runtime_build_id, runtime in build_runtime.items():
             if runtime_build_id in linked_graph_builds:
                 continue
-            scopes_by_name = runtime.get("function_scopes") or {}
+            scopes_by_usr = runtime["scopes_by_usr"]
             for view, facts in runtime.get("prepared_graph_views") or []:
-                scope = scopes_by_name.get(str(view.name))
+                scope = scopes_by_usr.get(view.usr)
                 if not isinstance(scope, InstanceScope):
                     continue
                 occurrence_key = (str(view.name), str(view.file_path), str(view.signature))
@@ -5051,8 +5023,7 @@ class ParallelAnalyzer:
                 [(view, facts) for _build, view, facts, _scope in unique_unlinked]
             )
             unlinked_owners = {
-                (str(view.name), str(view.file_path)): (build, scope)
-                for build, view, _facts, scope in unique_unlinked
+                (build, view.usr): (build, scope) for build, view, _facts, scope in unique_unlinked
             }
             project_unit_id = self._fast_analysis_unit_id(
                 "project-unlinked", "factory-member-lifecycle"
@@ -5060,13 +5031,8 @@ class ParallelAnalyzer:
             annotated_project: List[Dict[str, Any]] = []
             for issue in project_findings:
                 sink_owner = unlinked_owners.get(
-                    (str(issue.get("function") or ""), str(issue.get("file_path") or ""))
+                    (str(issue.get("build_context_id") or ""), str(issue.get("function_usr") or ""))
                 )
-                if sink_owner is None:
-                    location_file = str(issue.get("location") or "").rsplit(":", 1)[0]
-                    sink_owner = unlinked_owners.get(
-                        (str(issue.get("function") or ""), location_file)
-                    )
                 if sink_owner is None:
                     continue
                 sink_build, sink_scope = sink_owner
@@ -5092,6 +5058,7 @@ class ParallelAnalyzer:
                             }
                             for build, view, _facts, scope in unique_unlinked
                             if str(view.name) == function_name
+                            and [build, scope.usr] == path.get(key + "_identity")
                         ]
                         participating.extend(matches)
                     evidence_pack["cross_build_contexts"] = participating
@@ -5190,24 +5157,23 @@ class ParallelAnalyzer:
                     }
                 )
                 continue
-            owners: Dict[str, List[str]] = {}
-            for member in members:
-                for function in build_runtime[member]["function_names"]:
-                    owners.setdefault(str(function), []).append(member)
-            ambiguous = {
-                function: sorted(values) for function, values in owners.items() if len(values) != 1
+            prepared_group_views: List[Tuple[Any, Dict[str, Any]]] = [
+                prepared
+                for member in members
+                for prepared in build_runtime[member]["prepared_graph_views"]
+            ]
+            # SCC and entry routes are still name-based. Limit those claims to
+            # unique names while scheduling every view by its native owner.
+            owners_by_name: Dict[str, Set[Tuple[str, str]]] = {}
+            builds_by_symbol: Dict[Tuple[str, str], Set[str]] = {}
+            for view, _ in prepared_group_views:
+                owners_by_name.setdefault(view.name, set()).add((view.build_context_id, view.usr))
+                builds_by_symbol.setdefault((view.name, view.usr), set()).add(view.build_context_id)
+            function_names = {name for name, owners in owners_by_name.items() if len(owners) == 1}
+            ambiguous_names = owners_by_name.keys() - function_names
+            ambiguous_symbols = {
+                symbol for symbol, builds in builds_by_symbol.items() if len(builds) > 1
             }
-            if ambiguous:
-                state["unsupported_capabilities"].append(
-                    {
-                        "target_id": target_id,
-                        "reason": "link_group_function_identity_ambiguous",
-                        "function_count": len(ambiguous),
-                        "functions": ambiguous,
-                    }
-                )
-                continue
-            function_names = set(owners)
             group_started = time.monotonic()
             sccs = self._fast_link_group_sccs(function_names)
             state["link_group_scc_count"] += len(sccs)
@@ -5220,6 +5186,7 @@ class ParallelAnalyzer:
                     "target_id": target_id,
                     "members": members,
                     "sccs": sccs,
+                    "view_ownership": "build-context-usr.v1",
                 },
                 function_cache_keys=[
                     str(value)
@@ -5237,11 +5204,6 @@ class ParallelAnalyzer:
             group_cache_path = (
                 cache_root / f"link-graph-{group_cache_key}.json" if cache_root else None
             )
-            prepared_group_views: List[Tuple[Any, Dict[str, Any]]] = [
-                prepared
-                for member in members
-                for prepared in build_runtime[member]["prepared_graph_views"]
-            ]
             semantics_by_build = [build_runtime[member]["semantics"] for member in members]
             link_semantics_by_member: Dict[str, LocalPatternSemantics] = {}
             projected_contracts: List[Dict[str, Any]] = []
@@ -5251,6 +5213,7 @@ class ParallelAnalyzer:
                     member_build_context_ids=members,
                     base_semantics=build_runtime[member]["semantics"],
                     semantics_by_build=semantics_by_build,
+                    ambiguous_symbols=ambiguous_symbols,
                 )
                 link_semantics_by_member[member] = member_semantics
                 projected_contracts.extend(member_projections)
@@ -5293,7 +5256,8 @@ class ParallelAnalyzer:
                                 prepared_group_views,
                                 include_view_rules=True,
                                 include_batch_rules=False,
-                                view_rule_names=member_runtime["function_names"],
+                                view_rule_build_context_id=member,
+                                collect_semantic_events=False,
                             )
                         )
                     # Batch detectors execute once over the complete link
@@ -5311,6 +5275,7 @@ class ParallelAnalyzer:
                             prepared_group_views,
                             include_view_rules=False,
                             include_batch_rules=True,
+                            collect_semantic_events=False,
                         )
                     )
                     group_findings = dedupe_rule_candidates(group_findings)
@@ -5321,22 +5286,23 @@ class ParallelAnalyzer:
                             or issue.get("func_name")
                             or ""
                         )
-                        owner_build_id = owners.get(function, [""])[0]
-                        runtime = build_runtime.get(owner_build_id) or first_runtime
-                        scope = runtime["function_scopes"].get(function)
+                        owner_build_id = str(issue["build_context_id"])
+                        runtime = build_runtime[owner_build_id]
+                        scope = runtime["scopes_by_usr"][issue["function_usr"]]
                         issue["build_context_id"] = owner_build_id
                         issue["analysis_unit_id"] = graph_unit_id
                         issue["link_group_id"] = target_id
                         issue["link_group_scc"] = next(
                             (component for component in sccs if function in component),
-                            [function],
+                            [] if function in ambiguous_names else [function],
                         )
-                        issue["validation_scope_identity"] = (
-                            scope.identity
-                            if isinstance(scope, InstanceScope)
-                            else runtime["representative_scope"].identity
-                        )
-                        attribution = list(project_routes.get(function) or [])
+                        issue["validation_scope_identity"] = scope.identity
+                        attribution = [
+                            row
+                            for row in project_routes.get(function, ())
+                            if function not in ambiguous_names
+                            and not ambiguous_names.intersection(row["call_path"])
+                        ]
                         issue["reachability_attribution"] = {
                             "status": "reachable" if attribution else "unknown",
                             "reachable": True if attribution else None,
@@ -5602,7 +5568,7 @@ class ParallelAnalyzer:
             state["activated"] = True
             # Publish only the atomically admitted static inventory. A failed
             # build must not leak partial facts into semantic discovery.
-            if resolve_discovery_profile(self.base_config).name == "deep":
+            if resolve_scan_depth(self.base_config) == "deep":
                 self._hierarchical_static_inputs = (build_runtime, link_groups)
         state["formal_qualified"] = bool(
             state["activated"]
@@ -5616,6 +5582,13 @@ class ParallelAnalyzer:
             and state.get("project_semantics", {}).get("ready") is True
             and state["completed_build_contexts"] == state["planned_build_contexts"]
         )
+        profile = current_profile()
+        if profile:
+            with profile.lock:
+                for key, seconds in state["timings_seconds"].items():
+                    timing_detail = {"local": "local_engines_s", "graph": "graph_units_s", "backend": "backend_signals_s"}.get(key.rsplit(":", 1)[-1])
+                    if timing_detail:
+                        profile.seconds[timing_detail] += seconds
         state["timings_seconds"]["static_total"] = round(time.monotonic() - started, 4)
         logger.info(
             "[fast-static] status=%s functions=%d local_exec=%d graph_units=%d "
@@ -5872,234 +5845,6 @@ class ParallelAnalyzer:
             len(state["failures"]),
             state["duration_seconds"],
         )
-
-    def _run_active_discovery(self, entries: List[FunctionEntry], profile: Any) -> None:
-        """Build the zero-LLM map and route bounded hypotheses into the ledger.
-
-        This stage is best-effort by design.  A map/backend/model failure is
-        reported as explicit coverage telemetry and never prevents already
-        discovered obligations from reaching the shared Validator queue.
-        """
-
-        started = time.monotonic()
-        snapshot_dir = Path(self.base_config.analysis.snapshot_dir)
-        sidecar_path = snapshot_dir / "security_map.db"
-        export_path = snapshot_dir / "security_semantic_map.json"
-        state: Dict[str, Any] = {
-            "enabled": True,
-            "profile": str(profile.name),
-            "status": "running",
-            "sidecar_path": str(sidecar_path),
-            "json_export_path": str(export_path),
-            "llm_semantic_model_calls": 0,
-            "llm_discovery_call_count": 0,
-        }
-        self._active_discovery_state = state
-        try:
-            ablation_override = self._benchmark_ablation_override
-            discovery_enabled = bool(
-                ablation_override is None or ablation_override.active_discovery_enabled
-            )
-            semantic_enrichment_enabled = bool(
-                ablation_override is None or ablation_override.semantic_enrichment_enabled
-            )
-            if ablation_override is not None:
-                state["benchmark_ablation"] = ablation_override.report_metadata()
-            self._cancellation_token.raise_if_cancelled()
-            max_functions_default = 15_000 if profile.name == "deep" else 5_000
-            max_functions = int(
-                getattr(
-                    self.base_config.analysis,
-                    "security_map_max_functions",
-                    max_functions_default,
-                )
-                or max_functions_default
-            )
-            semantic_map = ZeroLLMSecurityMapBuilder(
-                self.code_index,
-                project_id=str(
-                    getattr(self.base_config.project, "project_id", "")
-                    or self.base_config.project.project_root.name
-                ),
-                revision=str(self._candidate_ledger.revision or ""),
-                profile=str(profile.name),
-                semantic_overlay=self._get_shared_semantic_overlay(),
-                project_root=self.base_config.project.project_root,
-                max_functions=max_functions,
-            ).build(entries)
-            self._cancellation_token.raise_if_cancelled()
-            store = SQLiteSecurityMapStore(sidecar_path)
-            registrar = CandidateRegistrar(
-                self._candidate_ledger,
-                project_id=str(
-                    getattr(self.base_config.project, "project_id", "")
-                    or self.base_config.project.project_root.name
-                ),
-                project_root=str(self.base_config.project.project_root),
-                revision=str(self._candidate_ledger.revision or ""),
-                run_id=self.run_id,
-                decision_fact_cache=self._decision_fact_cache,
-            )
-            discovery_llm_client = (
-                self._scan_role_llm_client("analysis") if discovery_enabled else None
-            )
-            modeling_llm_client = (
-                self._scan_role_llm_client("modeling") if semantic_enrichment_enabled else None
-            )
-            report_runner = None
-            semantic_enricher = None
-            if discovery_llm_client is not None:
-                agent_runner = make_agent_report_runner(ActiveDiscoveryAgent(discovery_llm_client))
-
-                def report_runner(projection: Any, active_profile: Any) -> Any:
-                    self._cancellation_token.raise_if_cancelled()
-                    return agent_runner(projection, active_profile)
-
-            if modeling_llm_client is not None:
-                enrichment_runner = make_semantic_enrichment_runner(
-                    SemanticEnrichmentAgent(modeling_llm_client)
-                )
-
-                def semantic_delta_runner(projection: Any, active_profile: Any) -> Any:
-                    self._cancellation_token.raise_if_cancelled()
-                    return enrichment_runner(projection, active_profile)
-
-                semantic_enricher = SemanticMapEnricher(
-                    profile=profile,
-                    store=store,
-                    model_identity=str(
-                        (getattr(modeling_llm_client, "models", None) or ["unknown"])[0]
-                    ),
-                    user_semantics_fingerprint=str(
-                        semantic_map.fingerprints.get("semantic_overlay") or ""
-                    ),
-                    report_runner=semantic_delta_runner,
-                    mode=str(
-                        "active"
-                        if ablation_override is not None
-                        else getattr(
-                            self.base_config.analysis,
-                            "security_semantic_enrichment_mode",
-                            "shadow",
-                        )
-                        or "shadow"
-                    ),
-                )
-
-            coordinator = ActiveDiscoveryCoordinator(
-                profile=profile,
-                store=store,
-                registrar=registrar,
-                report_runner=report_runner,
-                investigation_runner=make_investigation_runner(
-                    self.base_config,
-                    semantic_map,
-                    discovery_llm_client,
-                    cancellation=self._cancellation_token,
-                ),
-                semantic_enricher=semantic_enricher,
-                discovery_enabled=discovery_enabled,
-                visibility_mode=(
-                    "active"
-                    if ablation_override is not None
-                    else rollout_active_discovery_mode(self.base_config)
-                ),
-                rollout_stage=str(
-                    (
-                        f"benchmark_ablation_{ablation_override.arm_id.lower()}"
-                        if ablation_override is not None
-                        else rollout_runtime_policy(self.base_config).get("stage") or "unmanaged"
-                    )
-                ),
-            )
-            planned_map, discovery_state = coordinator.run(
-                semantic_map,
-                covered_keys=candidate_coverage_keys(
-                    self._candidate_ledger, semantic_map=semantic_map
-                ),
-                known_variant_keys=self._historical_variant_keys_for_map(semantic_map),
-                export_path=export_path,
-            )
-            state.update(discovery_state)
-            planned_units = list(planned_map.audit_units)
-            missing_modeling = (
-                semantic_enrichment_enabled and modeling_llm_client is None and bool(planned_units)
-            )
-            missing_discovery = (
-                discovery_enabled
-                and discovery_llm_client is None
-                and int(state.get("completed_report_count", 0) or 0) < len(planned_units)
-            )
-            if missing_modeling or missing_discovery:
-                state["status"] = "planned_no_llm_client"
-                missing_roles = [
-                    role
-                    for role, missing in (
-                        ("modeling", missing_modeling),
-                        ("analysis", missing_discovery),
-                    )
-                    if missing
-                ]
-                state.setdefault("failures", []).append(
-                    {
-                        "reason": (
-                            "No LLM client was configured for required scan role(s): "
-                            + ", ".join(missing_roles)
-                        )
-                    }
-                )
-                state["uncovered_unit_ids"] = list(
-                    dict.fromkeys(
-                        [
-                            *list(state.get("uncovered_unit_ids") or []),
-                            *(unit.unit_id for unit in planned_units),
-                        ]
-                    )
-                )
-        except CancellationError:
-            state["status"] = "interrupted"
-            state["failures"] = [{"reason": "active discovery cancelled"}]
-        except Exception as exc:
-            state["status"] = "failed"
-            state["failures"] = [{"reason": f"{type(exc).__name__}: {exc}"}]
-            logger.exception("[active-discovery] stage failed")
-        finally:
-            state["duration_seconds"] = round(time.monotonic() - started, 4)
-            self._active_discovery_state = state
-            logger.info(
-                "[active-discovery] end profile=%s status=%s units=%d hypotheses=%d "
-                "new_groups=%d duration=%.2fs",
-                state.get("profile"),
-                state.get("status"),
-                int(state.get("planned_unit_count", 0) or 0),
-                int(state.get("hypothesis_count", 0) or 0),
-                int(state.get("new_validation_group_count", 0) or 0),
-                state["duration_seconds"],
-            )
-
-    def _historical_variant_keys_for_map(self, semantic_map: Any) -> Set[str]:
-        """Read prior confirmed reports for the functions in this map."""
-
-        if self.force_ignore_history:
-            return set()
-        issues: List[Dict[str, Any]] = []
-        seen_index_names: Set[str] = set()
-        for record in getattr(semantic_map, "functions", ()) or ():
-            index_name = str(getattr(record, "index_name", "") or "")
-            if not index_name or index_name in seen_index_names:
-                continue
-            seen_index_names.add(index_name)
-            try:
-                report = self.snapshot_store.load_final_report(index_name)
-            except Exception:
-                logger.exception(
-                    "[active-discovery] failed to load historical variant report index=%s",
-                    index_name,
-                )
-                continue
-            if isinstance(report, dict) and isinstance(report.get("issues"), list):
-                issues.extend(item for item in report["issues"] if isinstance(item, dict))
-        return historical_variant_keys(issues)
 
     def _scan_role_llm_client(self, role: str) -> Optional[LLMClient]:
         """Resolve the public role mapping before any legacy Agent config."""
@@ -6898,6 +6643,7 @@ class ParallelAnalyzer:
         project.entry_file_path = entry.file_path
         project.entry_signature = entry.signature
         project.entry_diff_focus = entry.diff_focus
+        project.entry_exposure = entry.exposure
         project.agents = agents
 
         config = copy(self.base_config)
@@ -6929,6 +6675,7 @@ class ParallelAnalyzer:
             return None
         return deepcopy(registered[1])
 
+    @timed("report_dedup_and_persist_s")
     def generate_combined_report(
         self, results: Dict[str, ParallelAnalysisResult], output_path: Optional[Path] = None
     ) -> Dict[str, Any]:
@@ -6957,12 +6704,6 @@ class ParallelAnalyzer:
         )
         source_root = str(getattr(project_config, "project_root", "") or "")
         batch_run_id = str(getattr(self, "run_id", "") or "")
-        benchmark_ablation_override = getattr(self, "_benchmark_ablation_override", None)
-        benchmark_ablation_metadata = (
-            benchmark_ablation_override.report_metadata()
-            if benchmark_ablation_override is not None
-            else None
-        )
         rule_candidate_counts: Dict[str, Any] = {
             "by_engine": {},
             "by_rule": {},
@@ -7138,6 +6879,7 @@ class ParallelAnalyzer:
                 for item in canonical_outcomes
                 if str(item.get("candidate_disposition") or "").lower() == "needs_review"
             ]
+            self._annotate_canonical_diff_items(all_issues + all_observations, results)
             all_terminal_states = [
                 {
                     key: value
@@ -7593,21 +7335,16 @@ class ParallelAnalyzer:
             }
         if active_discovery_state:
             engine_capabilities["__active_discovery__"] = {
-                "security_semantic_map": {
+                "hierarchical_contracts": {
                     "status": str(active_discovery_state.get("status") or "not_run"),
                     "active": bool(active_discovery_state.get("enabled", False)),
                     "profile": str(active_discovery_state.get("profile") or "fast"),
-                    "planned_unit_count": int(
-                        active_discovery_state.get("planned_unit_count", 0) or 0
+                    "path": active_discovery_state.get("path"),
+                    "candidate_count": int(active_discovery_state.get("candidate_count", 0) or 0),
+                    "summary_count": int(active_discovery_state.get("summary_count", 0) or 0),
+                    "failures": list(
+                        active_discovery_state.get("failures") or active_discovery_state.get("gaps") or []
                     ),
-                    "completed_report_count": int(
-                        active_discovery_state.get("completed_report_count", 0) or 0
-                    ),
-                    "hypothesis_count": int(active_discovery_state.get("hypothesis_count", 0) or 0),
-                    "new_validation_group_count": int(
-                        active_discovery_state.get("new_validation_group_count", 0) or 0
-                    ),
-                    "failures": list(active_discovery_state.get("failures") or []),
                 }
             }
         error_result_count = sum(
@@ -7712,7 +7449,6 @@ class ParallelAnalyzer:
                 "fast_static_scan": fast_static_state,
                 "mode_outcomes": dict(getattr(self, "_global_validation_state", {}).get("mode_outcomes", {})),
                 "active_discovery": active_discovery_state,
-                "benchmark_ablation": benchmark_ablation_metadata,
                 "va_candidate_coverage": va_candidate_coverage_summary,
                 "entry_budget": entry_budget_summary,
                 "llm_iteration_budget": llm_iteration_budget_summary,
@@ -7805,7 +7541,6 @@ class ParallelAnalyzer:
                 "fast_static_scan": fast_static_state,
                 "mode_outcomes": dict(getattr(self, "_global_validation_state", {}).get("mode_outcomes", {})),
                 "active_discovery": active_discovery_state,
-                "benchmark_ablation": benchmark_ablation_metadata,
                 "va_candidate_coverage_summary": va_candidate_coverage_summary,
                 "entry_budget": entry_budget_summary,
                 "llm_iteration_budget": llm_iteration_budget_summary,
@@ -7875,10 +7610,6 @@ class ParallelAnalyzer:
             metadata=combined_report["metadata"],
             entry_function="__batch__",
         )
-        if benchmark_ablation_override is not None:
-            combined_report["answer_material_present"] = False
-            combined_report["release_eligible"] = False
-            combined_report["formal_eligible"] = False
         from ..benchmarking.protocol import candidate_funnel
 
         combined_report["metadata"]["candidate_funnel"] = candidate_funnel(combined_report)
@@ -8327,6 +8058,60 @@ class ParallelAnalyzer:
         return summary
 
     @classmethod
+    def _annotate_canonical_diff_items(
+        cls, items: List[Dict[str, Any]], results: Dict[str, ParallelAnalysisResult]
+    ) -> None:
+        by_entry: Dict[str, Dict[str, Any]] = {}
+        by_name: Dict[str, List[Dict[str, Any]]] = {}
+        combined: Dict[str, Any] = {}
+        for key, result in results.items():
+            focus = result.diff_focus
+            if not focus or focus.get("mode") != "diff_impact":
+                continue
+            by_entry[key] = focus
+            if result.entry_identity:
+                by_entry[result.entry_identity] = focus
+            by_name.setdefault(result.function_name, []).append(focus)
+            if not combined:
+                combined = {
+                    **focus,
+                    "entry_function": "",
+                    "entry_exposure": "",
+                    "changed_functions": [],
+                    "affected_paths": [],
+                    "fallback_reasons": [],
+                }
+            for field in ("changed_functions", "affected_paths", "fallback_reasons"):
+                combined[field].extend(focus.get(field) or [])
+        if not combined:
+            return
+        for item in items:
+            focus = next(
+                (
+                    by_entry[str(item[key])]
+                    for key in ("entry_identity", "entry_key", "reported_from_entry")
+                    if str(item.get(key) or "") in by_entry
+                ),
+                None,
+            )
+            if focus is None:
+                for path in item.get("entry_paths") or []:
+                    if isinstance(path, list) and path:
+                        roots = by_name.get(str(path[0]), [])
+                        if len(roots) == 1:
+                            focus = roots[0]
+                            break
+            selected = focus or combined
+            # A shared cluster can belong to more than one changed entry.
+            if (
+                focus
+                and cls._diff_granularity(item, focus) != "changed_line"
+                and cls._diff_granularity(item, combined) == "changed_line"
+            ):
+                selected = combined
+            cls._annotate_diff_relevance(item, selected)
+
+    @classmethod
     def _annotate_diff_relevance(
         cls,
         issue: Dict[str, Any],
@@ -8334,7 +8119,9 @@ class ParallelAnalyzer:
     ) -> None:
         if not isinstance(diff_focus, dict) or diff_focus.get("mode") != "diff_impact":
             return
-        relevance = cls._classify_diff_relevance(issue, diff_focus)
+        granularity = cls._diff_granularity(issue, diff_focus)
+        relevance = granularity if granularity in {"existing", "unknown"} else "incremental"
+        issue["diff_relevance_granularity"] = granularity
         label = {
             "incremental": "[增量]",
             "existing": "[存量]",
@@ -8351,40 +8138,40 @@ class ParallelAnalyzer:
         issue: Dict[str, Any],
         diff_focus: Dict[str, Any],
     ) -> str:
+        granularity = cls._diff_granularity(issue, diff_focus)
+        return granularity if granularity in {"existing", "unknown"} else "incremental"
+
+    @classmethod
+    def _diff_granularity(cls, issue: Dict[str, Any], diff_focus: Dict[str, Any]) -> str:
         changed_functions = diff_focus.get("changed_functions")
         if not isinstance(changed_functions, list):
             return "unknown"
-        changed_names = {
-            str(item.get("function_name") or "")
-            for item in changed_functions
-            if isinstance(item, dict)
-        }
         issue_func = str(issue.get("function") or issue.get("func_name") or "")
-        issue_file, issue_line = parse_issue_location(str(issue.get("location") or ""))
-        if issue_func:
-            if issue_file:
-                for item in changed_functions:
-                    if not isinstance(item, dict):
-                        continue
-                    if str(item.get("function_name") or "") != issue_func:
-                        continue
-                    if cls._same_report_path(issue_file, str(item.get("file_path") or "")):
-                        return "incremental"
-            elif issue_func in changed_names:
-                return "incremental"
-
-        if issue_file and issue_line is not None:
-            for item in changed_functions:
-                if not isinstance(item, dict):
-                    continue
-                changed_file = str(item.get("file_path") or "")
-                changed_lines = item.get("changed_lines")
-                if not isinstance(changed_lines, list):
-                    continue
-                if cls._same_report_path(issue_file, changed_file) and issue_line in {
-                    int(line) for line in changed_lines if str(line).isdigit()
+        issue_file, issue_line = parse_issue_location_preserving_path_case(
+            str(issue.get("location") or "")
+        )
+        same_function = False
+        for change in changed_functions:
+            if not isinstance(change, dict):
+                continue
+            same_file = cls._same_report_path(issue_file or "", str(change.get("file_path") or ""))
+            if same_file and issue_line and change.get("change_kind") != "header_declaration":
+                if issue_line in {
+                    int(n) for n in change.get("changed_lines") or [] if str(n).isdigit()
                 }:
-                    return "incremental"
+                    return "changed_line"
+                start = change.get("start_line") or 0
+                end = change.get("end_line") or 0
+                if start and start <= issue_line <= end:
+                    same_function = True
+            if (
+                issue_func
+                and issue_func == change.get("function_name")
+                and (same_file or not issue_file)
+            ):
+                same_function = True
+        if same_function:
+            return "changed_function_untouched_line"
 
         affected_path_nodes: Set[str] = set()
         affected_path_pairs: Set[tuple[str, str]] = set()
@@ -8408,13 +8195,13 @@ class ParallelAnalyzer:
                 name == issue_func and cls._same_report_path(issue_file, file_path)
                 for name, file_path in affected_path_pairs
             ):
-                return "incremental"
+                return "affected_path_collateral"
         elif (
             issue_func
             and issue_func in affected_path_nodes
             and (not issue_file or not saw_path_refs)
         ):
-            return "incremental"
+            return "affected_path_collateral"
         if diff_focus.get("fallback_reasons"):
             return "unknown"
         return "existing"
@@ -8483,7 +8270,19 @@ class ParallelAnalyzer:
                 result[relevance] += 1
             return result
 
-        return {"issues": count(issues), "audit_observations": count(observations)}
+        def granular(items: List[Dict[str, Any]]) -> Dict[str, int]:
+            totals: Dict[str, int] = {}
+            for item in items:
+                key = str(item.get("diff_relevance_granularity") or "unscoped")
+                totals[key] = totals.get(key, 0) + 1
+            return totals
+
+        return {
+            "issues": count(issues),
+            "audit_observations": count(observations),
+            "issues_by_granularity": granular(issues),
+            "audit_observations_by_granularity": granular(observations),
+        }
 
     def _diff_coverage_metadata(self) -> Dict[str, Any]:
         if not hasattr(self, "base_config"):
@@ -8805,6 +8604,7 @@ class ParallelAnalyzer:
         logger.info("Markdown report saved to: %s", output_path)
         return content
 
+    @timed("report_dedup_and_persist_s")
     def generate_combined_markdown_report(
         self, results: Dict[str, ParallelAnalysisResult], output_path: Path
     ) -> str:

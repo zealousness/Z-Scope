@@ -9,6 +9,7 @@ SVF execution engine wrapper — runs wpa/saber on merged LLVM bitcode.
 import json
 import logging
 import os
+import re
 import subprocess
 import threading
 from dataclasses import dataclass, field
@@ -45,6 +46,8 @@ class SvfRunner:
         self.heap_limit_mb = heap_limit_mb
         self.timeout = timeout
         self.cancel_event = threading.Event()
+        self._probe_lock = threading.Lock()
+        self._file_checker: Optional[bool] = None
 
     def _tool_path(self, name: str) -> str:
         """解析 SVF 工具的完整路径。"""
@@ -120,96 +123,122 @@ class SvfRunner:
         return result
 
     def run_saber(self, bc_path: Path, output_dir: Path) -> SvfResult:
-        """运行 Saber 检测内存泄漏 / 双重释放。
-
-        saber -leak -dfree (SVF 3.x 不支持 -uaf 标志)
-        输出解析自 stderr 的 bug 报告。
-        """
+        """Run each installed Saber checker independently and retain its diagnostics."""
         output_dir.mkdir(parents=True, exist_ok=True)
-        result = SvfResult(tool="saber")
-
-        cmd = [
-            self._tool_path("saber"),
-            "-leak",   # 内存泄漏（NeverFree, PartialLeak）
-            "-dfree",  # 双重释放
-            str(bc_path),
-        ]
-
+        result = SvfResult(tool="saber", success=True)
+        saber = self._tool_path("saber")
         try:
-            proc = self._run_cmd(cmd, output_dir)
-            result.metrics = getattr(proc, "metrics", {})
-            result.timed_out = bool(result.metrics.get("timed_out"))
-            result.stderr = proc.stderr
-            result.success = proc.returncode == 0 and not result.timed_out and not result.metrics.get("memory_exceeded") and not result.metrics.get("output_truncated")
-            result.bugs = self._parse_saber_output(proc.stdout + proc.stderr)
-            logger.info(
-                "saber %s, found %d bugs",
-                "succeeded" if result.success else "failed",
-                len(result.bugs),
-            )
-        except subprocess.TimeoutExpired:
-            logger.error("saber timed out after %ss", self.timeout)
-            result.timed_out = True
-            result.stderr = f"Timeout after {self.timeout}s"
-        except FileNotFoundError:
-            logger.error("saber not found; check svf_bin_dir config")
-            result.stderr = "saber binary not found"
-
+            with self._probe_lock:
+                if self._file_checker is None:
+                    help_dir = output_dir / "capabilities"
+                    help_dir.mkdir(exist_ok=True)
+                    probe = self._run_cmd([saber, "--help"], help_dir)
+                    self._file_checker = probe.returncode == 0 and bool(
+                        re.search(r"(?m)^\s*--?fileck\s", probe.stdout + probe.stderr)
+                    )
+            modes = ["leak", "dfree"] + (["fileck"] if self._file_checker else [])
+            with (output_dir / "saber_raw.log").open("w", encoding="utf-8") as log:
+                for mode in modes:
+                    directory = output_dir / mode
+                    directory.mkdir(exist_ok=True)
+                    proc = self._run_cmd([saber, "-" + mode, str(bc_path.resolve())], directory)
+                    metrics = getattr(proc, "metrics", {})
+                    raw = proc.stdout + "\n" + proc.stderr
+                    log.write(f"\n[{mode}]\n{raw}")
+                    result.bugs.extend(self._parse_saber_output(raw))
+                    result.stderr += proc.stderr
+                    result.timed_out |= bool(metrics.get("timed_out"))
+                    result.metrics.setdefault("checkers", {})[mode] = metrics
+                    for name in ("memory_exceeded", "output_truncated", "timed_out", "cancelled"):
+                        result.metrics[name] = bool(result.metrics.get(name) or metrics.get(name))
+                    for name in ("wall_seconds", "cpu_seconds"):
+                        if metrics.get(name) is not None:
+                            result.metrics[name] = result.metrics.get(name, 0) + metrics[name]
+                    if metrics.get("peak_rss_bytes") is not None:
+                        result.metrics["peak_rss_bytes"] = max(result.metrics.get("peak_rss_bytes", 0),
+                                                              metrics["peak_rss_bytes"])
+                    if proc.returncode or any(result.metrics[k] for k in (
+                        "timed_out", "memory_exceeded", "output_truncated", "cancelled"
+                    )):
+                        result.success = False
+                        break
+        except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+            result.success = False
+            result.timed_out = isinstance(exc, subprocess.TimeoutExpired)
+            result.stderr = str(exc)
         return result
 
     @staticmethod
     def _parse_saber_output(text: str) -> List[Dict[str, Any]]:
-        """从 saber 输出中提取 bug 报告。
-
-        兼容两种输出格式：
-        - SVF 2.x: BUG: Memory Leak at   File: foo.c  Line: 42
-        - SVF 3.x: NeverFree : memory allocation at : (CallICFGNode: { "ln": 19, "fl": "main.c" })
-        """
-        import re
-        bugs = []
-
-        # SVF 3.x 格式: <BugType> : ... (CallICFGNode: { "ln": N, ... "fl": "file.c" })
-        #   类型: NeverFree, PartialLeak, UseAfterFree, DoubleFree
-        pattern_v3 = re.compile(
-            r'(?P<type>NeverFree|PartialLeak|UseAfterFree|DoubleFree|FreeNotMalloc)'
-            r'\s*:\s*[^\n]*?\(CallICFGNode:\s*\{\s*"ln":\s*(?P<line>\d+)'
-            r'[^}]*?"fl":\s*"(?P<file>[^"]+)"',
-            re.IGNORECASE,
-        )
-
-        # SVF 2.x 格式: BUG: <type> at File: <file> Line: <line>
-        pattern_v2 = re.compile(
-            r"BUG:\s*(?P<type>[^\n]+?)\s+at\s+"
-            r"(?:File:\s*(?P<file>[^\s]+))?\s*"
-            r"(?:Line:\s*(?P<line>\d+))?",
-            re.IGNORECASE,
-        )
-
-        # SVF 3.x 类型名映射
-        type_map = {
+        """Keep only coordinates and roles actually printed by the backend."""
+        clean = re.sub(r"\x1b\[[0-9;]*m", "", text)
+        kinds = {
             "NeverFree": "Memory Leak",
             "PartialLeak": "Partial Memory Leak",
-            "UseAfterFree": "Use After Free",
             "DoubleFree": "Double Free",
+            "UseAfterFree": "Use After Free",
             "FreeNotMalloc": "Free Not Malloc",
+            "FileNeverClose": "fd_leak",
+            "FilePartialClose": "fd_leak",
         }
-
-        # 先尝试 v3 格式
-        for m in pattern_v3.finditer(text):
-            raw_type = m.group("type").strip()
-            bugs.append({
-                "type": type_map.get(raw_type, raw_type),
-                "file": m.group("file") or "",
-                "line": int(m.group("line")) if m.group("line") else 0,
-            })
-
-        # 如果 v3 没匹配到，回退 v2
-        if not bugs:
-            for m in pattern_v2.finditer(text):
-                bugs.append({
-                    "type": m.group("type").strip(),
-                    "file": m.group("file") or "",
-                    "line": int(m.group("line")) if m.group("line") else 0,
-                })
-
+        tokens = [r"\s*".join(re.findall(r"[A-Z][a-z]*", key)) for key in kinds]
+        header = re.compile(r"^\s*(" + "|".join(tokens) + r")\s*:", re.I)
+        normalized = {key.casefold(): value for key, value in kinds.items()}
+        legacy = re.compile(r"^\s*BUG:\s*(.*?)\s+at\b", re.I)
+        bugs: List[Dict[str, Any]] = []
+        current: Optional[Dict[str, Any]] = None
+        for line in clean.splitlines():
+            hit, old = header.match(line), legacy.match(line)
+            if hit or old:
+                kind = normalized["".join(hit[1].split()).casefold()] if hit else old[1]  # type: ignore[index]
+                current = {
+                    "type": kind,
+                    "raw_warning": line.strip(),
+                    "parse_completeness": "partial",
+                    "backend_path": [],
+                    "file": "",
+                    "line": 0,
+                }
+                bugs.append(current)
+                if old:
+                    location = re.search(r"File:\s*(.*?)\s+Line:\s*(\d+)", line, re.I)
+                    if location:
+                        current.update(
+                            file=location[1],
+                            line=int(location[2]),
+                            source_file=location[1],
+                            source_line=int(location[2]),
+                        )
+            elif not line.strip() or not re.search(
+                r"ICFGNode|^\s*(?:Source|Sink|Path)\b", line, re.I
+            ):
+                current = None
+            if current is None:
+                continue
+            for blob in re.finditer(r"\{[^{}]*\}", line):
+                try:
+                    node = json.loads(blob[0])
+                    lineno = int(node.get("ln") or node.get("line") or 0)
+                except (ValueError, TypeError):
+                    continue
+                file = node.get("fl") or node.get("file")
+                if not isinstance(file, str) or lineno <= 0:
+                    continue
+                function = str(node.get("fn") or node.get("func") or node.get("function") or "")
+                step = {"file": file, "line": lineno, "function": function}
+                current["backend_path"].append(step)
+                prefix = line[: blob.start()].lower()
+                if re.search(r"\bsink\b", prefix):
+                    role = "sink"
+                elif hit or re.search(r"\bsource\b", prefix):
+                    role = "source"
+                else:
+                    continue
+                current.update({role + "_file": file, role + "_line": lineno})
+                if function:
+                    current[role + "_func"] = function
+                if role == "source":
+                    current.update(file=file, line=lineno)
+                if current.get("source_func") and current.get("sink_func"):
+                    current["parse_completeness"] = "complete"
         return bugs

@@ -4,9 +4,8 @@ Synthetic inputs for `tests/test_scan_demand_equivalence.py` (S07-ORACLE node,
 first executable oracle for the INC01–INC05 scan-demand equivalence question).
 
 - `scenarios.json` — the synthetic program (functions, source, call edges),
-  staged input mutations, demand-hint descriptors, one audit-unit descriptor
-  with candidate-desert coverage keys, a manual contract row, and two synthetic
-  build digests for the cross-build scenarios.
+  staged input mutations, demand-hint descriptors, a manual contract row, and two
+  synthetic build digests for the cross-build scenarios.
 - `stale_serialized_plan.json` — a real output of the production shadow planner
   `plan_semantic_demand` (`zscope.semantic-demand.shadow.v1`) for the initial
   scenario, produced by `generate_reference_fixture()` in the test module. It

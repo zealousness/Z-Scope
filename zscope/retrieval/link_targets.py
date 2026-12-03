@@ -320,8 +320,22 @@ class LinkedTargets:
                         break
                     bound[context["build_context_id"]] = member
                 profiles = {digest_json(compilation_profile(m["command"])) for m in bound.values()}
-                abi = {digest_json(self.contexts[k].get("target", {})) for k in bound}
-                if reason == "current" and (len(profiles) != 1 or len(abi) != 1):
+                abi_core = {
+                    digest_json(
+                        {
+                            key: value
+                            for key, value in self.contexts[k].get("target", {}).items()
+                            if key != "target.libc"
+                        }
+                    )
+                    for k in bound
+                }
+                libcs = {
+                    str(self.contexts[k].get("target", {}).get("target.libc") or "")
+                    for k in bound
+                    if str(self.contexts[k].get("target", {}).get("target.libc") or "")
+                }
+                if reason == "current" and (len(profiles) != 1 or len(abi_core) != 1 or len(libcs) > 1):
                     reason = "link_native_configuration_incompatible"
                 if reason == "current":
                     self.targets.append({"receipt": receipt, "members": bound, "path": str(path)})

@@ -47,7 +47,8 @@ def test_worker_helper_dependencies_match_independent_cold_analysis(project):
         if stage == "root_changed":
             (contract,) = registry.find_for_call("pthread_mutex_unlock")
             registry.add(
-                replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}])
+                replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+                replace_slot=True,
             )
         if stage == "drain_fixed":
             driver = "submit(q,p); pthread_join(t,0); free(p);"

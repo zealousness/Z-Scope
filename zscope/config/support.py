@@ -60,6 +60,7 @@ CONCURRENCY_KEYS = (
     "index_workers",
     "wiki_compiler_workers",
     "svf_workers",
+    "hierarchical_workers",
     "llm_max_inflight",
 )
 RULES_KEYS = ("packs", "providers", "enabled_ids", "disabled_ids")
@@ -308,11 +309,7 @@ def _validate_runtime_shape(raw: Mapping[str, Any], *, partial: bool) -> None:
             "llm_decision_explanation",
             "llm_decision_explanation_budget",
             "enable_subagent_workers",
-            "security_semantic_enrichment_mode",
-            "active_investigation_mode",
-            "active_investigation_max_rounds",
             "active_investigation_timeout_seconds",
-            "active_investigation_max_scope_extensions",
             "semantic_snapshot_candidate_mode",
             "semantic_model_demand_mode",
             "dynamic_reproduction_mode",
@@ -335,6 +332,8 @@ def _validate_runtime_shape(raw: Mapping[str, Any], *, partial: bool) -> None:
             "subagent_skill_efforts",
             "tool_audit_log",
             "validation_uncertain_confirm_threshold",
+            "validation_v1_thinking_mode",
+            "validation_v3_selection_policy",
             "validation_v3_reattempt",
             "validation_v2b_adjudication",
             "validation_review_protocol",
@@ -421,14 +420,6 @@ def _runtime_analysis(data: Mapping[str, Any]) -> AnalysisConfig:
             "llm_decision_explanation_budget", 50, non_negative=True
         ),
         enable_subagent_workers=boolean("enable_subagent_workers", False),
-        security_semantic_enrichment_mode=_string(
-            data.get("security_semantic_enrichment_mode", "shadow"),
-            "runtime.analysis.security_semantic_enrichment_mode",
-        ),
-        active_investigation_mode=_string(
-            data.get("active_investigation_mode", "off"),
-            "runtime.analysis.active_investigation_mode",
-        ),
         semantic_snapshot_candidate_mode=_string(
             data.get("semantic_snapshot_candidate_mode", "off"),
             "runtime.analysis.semantic_snapshot_candidate_mode",
@@ -452,12 +443,8 @@ def _runtime_analysis(data: Mapping[str, Any]) -> AnalysisConfig:
             data.get("dynamic_reproduction_isolation", "process"),
             "runtime.analysis.dynamic_reproduction_isolation",
         ),
-        active_investigation_max_rounds=integer("active_investigation_max_rounds", 4),
         active_investigation_timeout_seconds=data.get(
             "active_investigation_timeout_seconds", 120.0
-        ),
-        active_investigation_max_scope_extensions=integer(
-            "active_investigation_max_scope_extensions", 1, non_negative=True
         ),
         max_subagent_tickets=integer("max_subagent_tickets", 4, non_negative=True),
         subagent_max_turns=integer("subagent_max_turns", 20),
@@ -482,6 +469,8 @@ def _runtime_analysis(data: Mapping[str, Any]) -> AnalysisConfig:
             data.get("validation_uncertain_confirm_threshold"),
             "runtime.analysis.validation_uncertain_confirm_threshold",
         ),
+        validation_v1_thinking_mode=data.get("validation_v1_thinking_mode", "default"),
+        validation_v3_selection_policy=data.get("validation_v3_selection_policy", "all"),
         validation_v3_reattempt=boolean("validation_v3_reattempt", True),
         validation_v2b_adjudication=boolean("validation_v2b_adjudication", False),
         validation_review_protocol=boolean("validation_review_protocol", False),
@@ -1241,7 +1230,7 @@ def _parse_concurrency(raw: Any, *, language: str) -> ConcurrencyConfig:
     data = _mapping(raw, "concurrency")
     allowed = set(CONCURRENCY_KEYS)
     if language != "c_cpp":
-        allowed.remove("svf_workers")
+        allowed.difference_update(("svf_workers", "hierarchical_workers"))
     _check_keys(data, allowed, "concurrency")
     return ConcurrencyConfig(
         **{key: _positive_int(value, f"concurrency.{key}") for key, value in data.items()}

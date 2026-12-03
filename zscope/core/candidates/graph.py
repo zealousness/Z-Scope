@@ -11,6 +11,9 @@ paths can consume it without a special tier.
 
 from __future__ import annotations
 
+from collections import Counter, deque
+from contextlib import contextmanager
+from dataclasses import replace
 import hashlib
 import json
 import re
@@ -19,6 +22,7 @@ from typing import (
     Any,
     Dict,
     Iterable,
+    Iterator,
     List,
     Mapping,
     Optional,
@@ -85,19 +89,29 @@ class GraphCandidateGenerator(
         self.dispatcher_models = self._dispatcher_models(self.semantic_overlay)
         self._impl_cache: Dict[str, Optional[Dict[str, Any]]] = {}
         self._view_cache: Dict[str, Optional[FunctionView]] = {}
-        self._callee_evidence: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        self._program_facts_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._active_views: Optional[Dict[str, Optional[FunctionView]]] = None
+        self._prepared_only = False
+        self._native_views: Dict[Tuple[str, str], Optional[FunctionView]] = {}
+        self._callee_usrs: Dict[str, str] = {}
+        self.last_semantic_events: List[Dict[str, Any]] = []
+        self._program_facts_cache: Dict[Tuple[str, ...], Dict[str, Any]] = {}
         self._current_program_facts: Dict[str, Any] = {}
         self.last_deferred_functions: List[Dict[str, Any]] = []
         self.last_query_errors: List[Dict[str, str]] = []
         self._compile_semantic_patterns()
         self.fact_cache = scan_fact_cache(code_index)
         self.fact_context = (
-            "graph-facts.v2",
+            "graph-facts.v3",
             index_context_key(code_index),
             hashlib.sha256(
                 json.dumps(
-                    [vars(self.semantics), self.semantic_overlay, self.restrict_to_semantics],
+                    [
+                        {k: v for k, v in vars(self.semantics).items() if k != "contracts"},
+                        self.semantics.contracts.version,
+                        self.semantics.contracts.build_context_id,
+                        self.semantic_overlay,
+                        self.restrict_to_semantics,
+                    ],
                     sort_keys=True,
                     default=str,
                 ).encode()
@@ -145,12 +159,8 @@ class GraphCandidateGenerator(
         self._unlock_names = unlock_names
         self._alloc_names = alloc_names
         self._free_names = free_names
-        self._lock_call_re = re.compile(
-            rf"\b(?P<api>{self._names_pattern(lock_names)})\s*\((?P<arg>[^)]*)\)"
-        )
-        self._unlock_call_re = re.compile(
-            rf"\b(?P<api>{self._names_pattern(unlock_names)})\s*\((?P<arg>[^)]*)\)"
-        )
+        self._lock_call_re = re.compile(rf"\b(?P<api>{self._names_pattern(lock_names)})\s*\(")
+        self._unlock_call_re = re.compile(rf"\b(?P<api>{self._names_pattern(unlock_names)})\s*\(")
         return_allocators = set().union(
             return_acquisition_names(self.semantics, self.semantics.allocators, "allocator"),
             return_acquisition_names(self.semantics, self.semantics.calloc_allocators, "calloc"),
@@ -166,7 +176,7 @@ class GraphCandidateGenerator(
             rf"(?P<api>{self._names_pattern(return_allocators)})\s*\("
         )
         self._free_re = re.compile(
-            rf"\b(?P<api>{self._names_pattern(free_names)})\s*\((?P<arg>[^)]*)\)",
+            rf"\b(?P<api>{self._names_pattern(free_names)})\s*\(",
         )
 
     def _semantic_api_pattern(self, pattern: str) -> str:
@@ -202,7 +212,7 @@ class GraphCandidateGenerator(
         )
 
     def _program_facts_for_view(self, view: FunctionView) -> Dict[str, Any]:
-        key = (view.name, view.file_path)
+        key = view.identity
         if key not in self._program_facts_cache:
             getter = getattr(self.code_index, "get_function_program_facts", None)
             if not callable(getter):
@@ -295,10 +305,44 @@ class GraphCandidateGenerator(
         later link-group pass can consume them without reopening identity.
         """
 
-        view = self._view_for(str(func_name), dict(impl))
+        if impl.get("truncated"):
+            return None
+        view = self._view_for(str(func_name), dict(impl), program_facts=program_facts)
         if view is not None and program_facts is not None:
-            self._program_facts_cache[(view.name, view.file_path)] = dict(program_facts)
+            view = self._bind_prepared_view(view, program_facts)
+            self._program_facts_cache[view.identity] = dict(program_facts)
         return view
+
+    @staticmethod
+    def _bind_prepared_view(view: FunctionView, facts: Mapping[str, Any]) -> FunctionView:
+        from ...semantics.build_scope import context_symbol_usr
+
+        build = str(facts.get("build_context_id") or "")
+        usr = context_symbol_usr({"program_facts": facts})
+        if build and not usr:
+            raise ValueError("prepared graph view has a build context but no native owner USR")
+        if (view.build_context_id and build != view.build_context_id) or (
+            view.usr and view.usr != usr
+        ):
+            raise ValueError("prepared graph view and program facts have different owners")
+        if view.build_context_id != build or view.usr != usr:
+            view = replace(view, build_context_id=build, usr=usr)
+        return view
+
+    def _prepared_views(
+        self, prepared: Iterable[Tuple[FunctionView, Mapping[str, Any]]]
+    ) -> List[FunctionView]:
+        views: Dict[tuple[str, ...], FunctionView] = {}
+        observed: Dict[tuple[str, ...], Dict[str, Any]] = {}
+        for view, facts in prepared:
+            bound = self._bind_prepared_view(view, facts)
+            key = bound.identity
+            if key in views and (views[key] != bound or observed[key] != facts):
+                raise ValueError("conflicting body or facts for the same prepared graph identity")
+            views[key] = bound
+            observed[key] = dict(facts)
+        self._program_facts_cache.update(observed)
+        return list(views.values())
 
     def generate_for_prepared_views(
         self,
@@ -307,24 +351,23 @@ class GraphCandidateGenerator(
         include_view_rules: bool = True,
         include_batch_rules: bool = True,
         view_rule_names: Optional[Iterable[str]] = None,
+        view_rule_build_context_id: Optional[str] = None,
+        collect_semantic_events: bool = True,
     ) -> List[Dict[str, Any]]:
         """Run one graph unit over exact views prepared by instance planners."""
 
-        views: List[FunctionView] = []
-        seen: set[Tuple[str, str, str]] = set()
-        for view, program_facts in prepared:
-            identity = (view.name, view.file_path, view.signature)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            views.append(view)
-            self._program_facts_cache[(view.name, view.file_path)] = dict(program_facts)
-        return self.generate_for_views(
-            views,
-            include_view_rules=include_view_rules,
-            include_batch_rules=include_batch_rules,
-            view_rule_names=view_rule_names,
-        )
+        self._prepared_only = True
+        try:
+            return self.generate_for_views(
+                self._prepared_views(prepared),
+                collect_semantic_events=collect_semantic_events,
+                include_view_rules=include_view_rules,
+                include_batch_rules=include_batch_rules,
+                view_rule_names=view_rule_names,
+                view_rule_build_context_id=view_rule_build_context_id,
+            )
+        finally:
+            self._prepared_only = False
 
     def generate_unlinked_factory_cleanup_candidates(
         self,
@@ -340,18 +383,33 @@ class GraphCandidateGenerator(
         coverage gap and must not treat this observation as formal link proof.
         """
 
-        views: List[FunctionView] = []
-        seen: set[Tuple[str, str, str]] = set()
-        for view, program_facts in prepared:
-            identity = (view.name, view.file_path, view.signature)
-            if identity in seen:
-                continue
-            seen.add(identity)
-            views.append(view)
-            self._program_facts_cache[(view.name, view.file_path)] = dict(program_facts)
+        views = self._prepared_views(prepared)
         issues: List[Dict[str, Any]] = []
         self._emit_factory_returned_member_cleanup_gaps(views, issues)
         return self._dedupe(issues)
+
+    def _view_context(self, view: FunctionView) -> Dict[str, Any]:
+        return {
+            "func_name": view.name,
+            "file_path": view.file_path,
+            "signature": view.signature,
+            "code": "\n".join(line.text for line in view.lines),
+            "program_facts": self._program_facts_for_view(view),
+        }
+
+    @contextmanager
+    def _bound_view(self, context: Dict[str, Any]) -> Iterator[None]:
+        from ...semantics.call_context import bind_call_context, callee_usr_observations
+
+        prior_facts, prior_usrs = self._current_program_facts, self._callee_usrs
+        self._current_program_facts = context["program_facts"]
+        try:
+            if self._native_views:
+                self._callee_usrs = callee_usr_observations(context)
+            with bind_call_context(context, self.semantics.contracts):
+                yield
+        finally:
+            self._current_program_facts, self._callee_usrs = prior_facts, prior_usrs
 
     def generate_for_views(
         self,
@@ -360,58 +418,57 @@ class GraphCandidateGenerator(
         include_view_rules: bool = True,
         include_batch_rules: bool = True,
         view_rule_names: Optional[Iterable[str]] = None,
+        view_rule_build_context_id: Optional[str] = None,
+        collect_semantic_events: bool = True,
     ) -> List[Dict[str, Any]]:
-        view_contexts: Dict[str, Dict[str, Any]] = {
-            view.name: {
-                "func_name": view.name,
-                "file_path": view.file_path,
-                "signature": view.signature,
-                "code": "\n".join(line.text for line in view.lines),
-                "program_facts": self._program_facts_for_view(view),
-            }
-            for view in views
-        }
-        self.last_semantic_events = [
-            event
-            for view in views
-            for event in self.semantics.contracts.trace_calls(view_contexts[view.name])
-        ]
-        by_name = {view.name: view for view in views}
+        counts = Counter(view.name for view in views)
+        by_name = {view.name: view for view in views if counts[view.name] == 1}
+        selected = set(view_rule_names) if view_rule_names is not None else None
+        self.last_semantic_events = []
         issues: List[Dict[str, Any]] = []
-        if include_view_rules:
-            selected_view_names = (
-                {str(value) for value in view_rule_names}
-                if view_rule_names is not None
-                else None
-            )
+        self._active_views = {name: by_name.get(name) for name in counts}
+        for view in views:
+            if view.build_context_id and view.usr:
+                key = (view.name, view.usr)
+                self._native_views[key] = None if key in self._native_views else view
+        try:
             for view in views:
-                if selected_view_names is not None and view.name not in selected_view_names:
-                    continue
-                from ...semantics.call_context import bind_call_context
-
-                self._current_program_facts = view_contexts[view.name]["program_facts"]
-                with bind_call_context(
-                    view_contexts[view.name],
-                    self.semantics.contracts,
-                ):
-                    run_detector_plan(
-                        "graph",
-                        "view",
-                        GraphViewRuleContext(
-                            generator=self,
-                            view=view,
-                            by_name=by_name,
-                            issues=issues,
-                        ),
+                run_view = (
+                    include_view_rules
+                    and (
+                        view_rule_build_context_id is None
+                        or view.build_context_id == view_rule_build_context_id
                     )
-
-        self._current_program_facts = {}
-        if include_batch_rules:
-            run_detector_plan(
-                "graph",
-                "batch",
-                GraphBatchRuleContext(generator=self, views=views, issues=issues),
-            )
+                    and (selected is None or view.name in selected)
+                )
+                if not run_view and not collect_semantic_events:
+                    continue
+                context = self._view_context(view)
+                if collect_semantic_events:
+                    self.last_semantic_events.extend(self.semantics.contracts.trace_calls(context))
+                if run_view:
+                    with self._bound_view(context):
+                        run_detector_plan(
+                            "graph",
+                            "view",
+                            GraphViewRuleContext(
+                                generator=self, view=view, by_name=by_name, issues=issues
+                            ),
+                        )
+            self._current_program_facts = {}
+            if include_batch_rules:
+                # Name-based joins only receive unique names. Instance-aware stages retain all views.
+                run_detector_plan(
+                    "graph",
+                    "batch",
+                    GraphBatchRuleContext(
+                        generator=self, views=list(by_name.values()), instance_views=views, issues=issues
+                    ),
+                )
+        finally:
+            self._active_views = None
+            self._native_views = {}
+            self._current_program_facts = {}
         if self.rule_policy is not None:
             filtered: List[Dict[str, Any]] = []
             for issue in issues:
@@ -428,7 +485,7 @@ class GraphCandidateGenerator(
     def issue_to_ticket(self, issue: Dict[str, Any]) -> Any:
         from .regex import RegexCandidateGenerator
 
-        return RegexCandidateGenerator().issue_to_ticket(issue)
+        return RegexCandidateGenerator.ticket_from_issue(issue, self.rule_policy)
 
     def _reachable_views(
         self,
@@ -441,10 +498,10 @@ class GraphCandidateGenerator(
         self.last_deferred_functions = []
         self.last_query_errors = []
         views: List[FunctionView] = []
-        queue: List[Tuple[str, Optional[Dict[str, Any]], int]] = [(func_name, impl, 0)]
+        queue = deque([(func_name, impl, 0)])
         seen = set()
         while queue and len(views) < max_functions:
-            current, current_impl, depth = queue.pop(0)
+            current, current_impl, depth = queue.popleft()
             if current in seen:
                 continue
             seen.add(current)
@@ -494,11 +551,32 @@ class GraphCandidateGenerator(
         self.last_deferred_functions = list(deduped.values())
         return views
 
+    def _callee_view(self, name: str, by_name: Mapping[str, FunctionView]) -> Optional[FunctionView]:
+        if self._active_views is None and name in by_name:
+            return by_name[name]
+        return self._view_for(name)
+
     def _view_for(
         self,
         func_name: str,
         impl: Optional[Dict[str, Any]] = None,
+        *,
+        program_facts: Optional[Mapping[str, Any]] = None,
     ) -> Optional[FunctionView]:
+        if impl is None and self._active_views is not None:
+            if func_name in self._active_views:
+                unique = self._active_views[func_name]
+                if func_name not in self._callee_usrs:
+                    return unique
+                usr = self._callee_usrs[func_name]
+                if not usr:
+                    return None
+                if unique is not None:
+                    return unique if unique.usr == usr else None
+                return self._native_views.get((func_name, usr))
+            if self._prepared_only:
+                return None
+        lookup_by_name = impl is None
         if impl is None and func_name in self._view_cache:
             return self._view_cache[func_name]
         impl = impl or self._impl_for(func_name)
@@ -515,46 +593,31 @@ class GraphCandidateGenerator(
             lines = tuple(self._parse_lines(str(impl.get("code") or "")))
             file_path = str(impl.get("file") or "")
             direct_callees = [str(item) for item in impl.get("callees") or [] if item]
-            view = FunctionView(
+            edges = self._callee_records(func_name, file_path, lines, direct_callees, program_facts)
+            return FunctionView(
                 name=func_name,
                 file_path=file_path,
                 signature=self._signature_from_impl(func_name, impl),
                 lines=lines,
-                callees=tuple(
-                    self._merged_callee_names(func_name, file_path, lines, direct_callees)
-                ),
+                callees=tuple(edges),
+                callee_evidence=edges,
             )
-            return view, {
-                key: value for key, value in self._callee_evidence.items() if key[0] == func_name
-            }
 
-        view, evidence = self.fact_cache.compute(
-            (self.fact_context, "view", func_name, source_hash), build
-        )
-        self._callee_evidence.update(evidence)
-        self._view_cache[func_name] = view
+        if program_facts is not None:
+            # The prepared body has its own compiler call records. A project name
+            # lookup here could silently re-open an overload in another instance.
+            view = build()
+        else:
+            view = self.fact_cache.compute(
+                (self.fact_context, "view", func_name, source_hash), build
+            )
+        if lookup_by_name:
+            self._view_cache[func_name] = view
         return cast(Optional[FunctionView], view)
 
     def _function_fact_key(self, func_name: str) -> Any:
-        pinned_context = str(getattr(self.code_index, "pinned_build_context_id", "") or "")
-        if pinned_context:
-            # Scoped indexes intentionally hide the project-wide navigation
-            # dictionaries.  The exact build receipt is the cache identity for
-            # bodies resolved through that facade.
-            return self.fact_context, "impl", func_name, pinned_context
-        index = getattr(self.code_index, "_function_index", {})
-        info = index.get(func_name) or {}
-        if not info:
-            aliases = getattr(self.code_index, "_function_alias_index", {}).get(func_name, [])
-            if len(aliases) == 1:
-                info = index.get(next(iter(aliases))) or {}
-        source_file = info.get("file") or info.get("file_path")
-        fingerprint = getattr(self.code_index, "_source_fingerprint", None)
-        token = (
-            fingerprint(source_file)
-            if source_file and callable(fingerprint)
-            else getattr(self.code_index, "_index_epoch", 0)
-        )
+        get_token = getattr(self.code_index, "function_body_cache_token", None)
+        token = get_token(func_name) if callable(get_token) else None
         return self.fact_context, "impl", func_name, token
 
     def _impl_for(self, func_name: str) -> Optional[Dict[str, Any]]:
@@ -597,20 +660,33 @@ class GraphCandidateGenerator(
                     self._impl_cache[func_name] = None
         return self._impl_cache[func_name]
 
-    def _merged_callee_names(
+    def _callee_records(
         self,
         func_name: str,
         file_path: str,
         lines: Sequence[GraphLine],
         direct_callees: Sequence[str],
-    ) -> List[str]:
-        merged: List[str] = []
+        program_facts: Optional[Mapping[str, Any]],
+    ) -> Dict[str, Dict[str, Any]]:
+        edges: Dict[str, Dict[str, Any]] = {}
         for callee in direct_callees:
-            self._add_callee(func_name, callee, {"source": "lexical_call", "kind": "direct"})
-            if callee not in merged:
-                merged.append(callee)
-
-        get_callees = getattr(self.code_index, "get_callees", None)
+            edges[callee] = {"source": "lexical_call", "kind": "direct"}
+        if program_facts is not None:
+            for body in program_facts.get("functions", ()):
+                for event in body.get("events", ()):
+                    if event.get("event_kind") != "call":
+                        continue
+                    target = event.get("callee") or {}
+                    name = target.get("qualified_name") or target.get("name")
+                    if name:
+                        edges[str(name)] = {
+                            "source": "native_call",
+                            "kind": "direct",
+                            "call_line": (event.get("location") or {}).get("line"),
+                        }
+        get_callees = (
+            getattr(self.code_index, "get_callees", None) if program_facts is None else None
+        )
         if callable(get_callees):
             try:
                 records = get_callees(func_name, limit=80)
@@ -638,31 +714,19 @@ class GraphCandidateGenerator(
                     "call_line": record.get("call_line") or record.get("lineNumber"),
                     "confidence": record.get("confidence"),
                 }
-                self._add_callee(func_name, callee, evidence)
-                if callee not in merged:
-                    merged.append(callee)
+                edges.setdefault(callee, {}).update(evidence)
 
         for target in self._configured_pointer_targets(func_name, file_path, lines):
             callee = str(target.get("target") or "").strip()
             if not callee:
                 continue
-            self._add_callee(func_name, callee, target)
-            if callee not in merged:
-                merged.append(callee)
+            edges.setdefault(callee, {}).update(target)
         for target in self._configured_dispatcher_targets(func_name, file_path):
             callee = str(target.get("target") or "").strip()
             if not callee:
                 continue
-            self._add_callee(func_name, callee, target)
-            if callee not in merged:
-                merged.append(callee)
-        return merged
-
-    def _add_callee(self, caller: str, callee: str, evidence: Dict[str, Any]) -> None:
-        if not caller or not callee:
-            return
-        current = self._callee_evidence.setdefault((caller, callee), {})
-        current.update({k: v for k, v in evidence.items() if v not in (None, "", [], {})})
+            edges.setdefault(callee, {}).update(target)
+        return edges
 
     def _configured_pointer_targets(
         self,
@@ -790,7 +854,15 @@ class GraphCandidateGenerator(
                 self._stable_fragment(sink),
             ]
         )
+        owner = {}
+        if view.build_context_id and view.usr:
+            owner = {"build_context_id": view.build_context_id, "function_usr": view.usr}
+            candidate_id = self._candidate_id(
+                view.usr, view.build_context_id, defect_class, line.number, rule, sink
+            )
+            dedup_key += "|" + view.build_context_id + "|" + view.usr
         pack: Dict[str, Any] = {
+            **owner,
             "candidate_id": candidate_id,
             "candidate_source": "graph_rule",
             "defect_class": defect_class,
@@ -810,6 +882,7 @@ class GraphCandidateGenerator(
         if evidence:
             pack.update(evidence)
         return {
+            **owner,
             "id": candidate_id,
             "candidate_id": candidate_id,
             "function": view.name,
@@ -984,6 +1057,8 @@ class GraphCandidateGenerator(
     def _dedupe(issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         deduped: Dict[str, Dict[str, Any]] = {}
         for issue in issues:
+            if issue.get("_zscope_rule_policy_filtered"):
+                continue
             key = str(issue.get("dedup_key") or issue.get("candidate_id") or issue.get("id"))
             deduped.setdefault(key, issue)
         return list(deduped.values())

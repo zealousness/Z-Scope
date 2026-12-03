@@ -248,7 +248,7 @@ class ConditionTable:
         self.recipes = [
             recipe for recipe in self.recipes if not set(ids).intersection(recipe["condition_ids"])
         ]
-        backing = [catalog[ref].get("query_id") for ref in fact["evidence_refs"]]
+        backing = [catalog[ref]["query_id"] for ref in fact["evidence_refs"] if ref in catalog]
         outcome = fact.get("condition_outcome") or "supported"
         for cid in ids:
             row = self.rows[cid]
@@ -259,7 +259,10 @@ class ConditionTable:
                 ]
                 if not scopes or any(value["coverage"] != "complete" for value in scopes):
                     row["status"] = "scope_pending"
-        if any(ref in fact["summary"] for ref in self.runtime_ids | set(catalog)):
+        # An input decision fact has no repeatable tool query in the saved recipe.
+        if len(backing) != len(fact["evidence_refs"]) or any(
+            ref in fact["summary"] for ref in self.runtime_ids | set(catalog)
+        ):
             return
         inputs = {
             qid: observation

@@ -199,7 +199,10 @@ def test_uaf_during_notification_resume_does_not_invent_join(wait_project):
 def test_current_wait_and_notification_contracts_are_required(wait_project, root):
     registry = default_local_pattern_semantics().contracts
     (contract,) = registry.find_for_call(root)
-    registry.add(replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     result = analyze((*wait_project[:2], registry), "wake_then_uaf")
     assert result["gaps"] == ["async_standard_contract_unverified"]
 

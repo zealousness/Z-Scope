@@ -272,8 +272,6 @@ def test_published_native_output_is_the_same_object_in_consumers(wrapper_project
     from zscope.core.candidates.regex import RegexCandidateGenerator
     from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
     from zscope.core.candidates.graph import GraphCandidateGenerator
-    from zscope.config.function_entry import FunctionEntry
-    from zscope.semantics.security_map import ZeroLLMSecurityMapBuilder
 
     ctx, result = checked(wrapper_project, "make")
     _, custom, overlay = publish(tmp_path, [{**ctx, "interface_contracts": result["contracts"]}])
@@ -292,19 +290,6 @@ def test_published_native_output_is_the_same_object_in_consumers(wrapper_project
     graph = GraphCandidateGenerator(index, semantics, overlay)
     calls = graph.semantics.contracts.trace_calls(caller)
     assert {c["object"] for c in calls if c["symbol"]["name"] == "make"} == {"p"}
-    security = ZeroLLMSecurityMapBuilder(
-        index,
-        project_id="wrappers",
-        revision="fixture",
-        profile="balanced",
-        semantic_overlay=overlay,
-    ).build([FunctionEntry("use_status", file_path=str(source))])
-    claims = [
-        c.value["call_semantics"]
-        for c in security.claims
-        if c.value.get("call_semantics", {}).get("symbol", {}).get("name") == "make"
-    ]
-    assert claims and {c["object"] for c in claims} == {"p"}
 
 
 def test_changed_or_unverified_root_cannot_keep_native_effects(wrapper_project):

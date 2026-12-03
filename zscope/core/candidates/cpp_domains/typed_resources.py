@@ -151,6 +151,17 @@ class ClangTypedResourceRules:
             if deleted or closed:
                 var = deleted["var"] if deleted else closed[2]  # type: ignore[index]
                 family = ("new_array" if deleted["array"] else "new_scalar") if deleted else release.get(closed[1], "")  # type: ignore[index]
+                delete_event = (
+                    self._event(
+                        "release",
+                        line,
+                        var,
+                        "delete[]" if deleted["array"] else "delete",
+                        line.text,
+                    )
+                    if deleted
+                    else None
+                )
                 if var in aliases:
                     state = resources[aliases[var]]
                     if (
@@ -195,7 +206,13 @@ class ClangTypedResourceRules:
                             state=state,
                             line=line,
                             reason="The same resource is released more than once.",
+                            release_events=(
+                                [state["last_delete"], delete_event]
+                                if state.get("last_delete") and delete_event
+                                else None
+                            ),
                         )
+                    state["last_delete"] = delete_event
                     if self._is_terminal_conditional_branch_line(lines, line):
                         state.setdefault("released_branches", set()).add(line.block_id)
                     else:
@@ -204,7 +221,7 @@ class ClangTypedResourceRules:
                     # Parameters can be released twice even without a local new.
                     key = -line.index - 1
                     resources[key] = dict(
-                        var=var, family=family, line=line, released=True, transferred=False
+                        var=var, family=family, line=line, released=True, transferred=False, last_delete=delete_event
                     )
                     aliases[var] = key
 
@@ -293,6 +310,7 @@ class ClangTypedResourceRules:
         state: dict[str, Any],
         line: ClangCfgLine,
         reason: str,
+        release_events: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         origin = state["line"]
         self._emit(
@@ -319,13 +337,18 @@ class ClangTypedResourceRules:
             ],
             ast_cfg=self._ast_cfg_pack(
                 lines,
-                [
+                release_events
+                or [
                     self._event(
                         "typed_acquire", origin, state["var"], state["family"], origin.text
                     ),
                     self._event("typed_lifetime_sink", line, state["var"], "", line.text),
                 ],
-                [origin.number, line.number],
+                (
+                    [event["line"] for event in release_events]
+                    if release_events
+                    else [origin.number, line.number]
+                ),
             ),
             validation_required=True,
             finding_kind=(

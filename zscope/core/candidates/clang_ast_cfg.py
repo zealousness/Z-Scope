@@ -212,8 +212,130 @@ class ClangAstCfgCandidateGenerator(
             )
         from ...semantics.build_scope import bind_candidate_build_scope
 
+        bodies = self.program_facts.get("functions") or []
+        if (
+            self.program_facts.get("complete")
+            and len(bodies) == 1
+            and (bodies[0].get("memory_bounds") or {}).get("schema")
+            == "zscope.memory-bounds-facts.v1"
+        ):
+            issues = self._remove_covered_lifetime_fallbacks(issues, bodies[0])
+            # Prefer the exact subject/offset for an otherwise identical candidate.
+            issues.sort(key=lambda i: not bool(i["evidence_pack"].get("native_memory_witness")))
         bind_candidate_build_scope(issues, semantic_context)
         return self._dedupe(issues)
+
+    def _remove_covered_lifetime_fallbacks(self, issues: list[dict], body: dict) -> list[dict]:
+        governed = {
+            "clang_cfg_use_after_release",
+            "clang_cfg_same_object_released_twice",
+            "clang_cfg_alloc_result_deref_without_null_guard",
+            "clang_cfg_out_param_used_before_success_check",
+            "clang_cfg_acquire_without_release_on_exit",
+        }
+        fallback = [
+            i
+            for i in issues
+            if i["rule"] in governed and not i["evidence_pack"].get("native_memory_candidate")
+        ]
+        if not fallback:
+            return issues
+        memory = body["memory_bounds"]
+        # Replace a source fallback only when all its events describe one
+        # compiled object and both its origin and use are modelled.
+        covered: dict[tuple, set[tuple]] = {}
+
+        def cover(kind, location, api, name, usr):
+            if usr and name:
+                key = (kind, location["line"], api, name)
+                covered.setdefault(key, set()).add((location["column"], usr, location["offset"]))
+
+        model = self._native_lifetime_model(body)
+        # Record only witnessed exit pairs: a witness for one exit cannot
+        # replace a fallback for a different allocation or return.
+        leak_pairs = {
+            (w["subject_usr"], w["origin_offset"], w["offset"])
+            for i in issues
+            if i["rule"] == "clang_cfg_acquire_without_release_on_exit"
+            for w in [i["evidence_pack"].get("native_memory_witness")]
+            if w and w["kind"] == "exit_leak"
+        }
+        exits_by_offset = {e["location"]["offset"]: e["location"] for e in body["events"]}
+        for op in model.lifetime_operations(self.semantics.contracts):
+            if len(op.subject) != 1:
+                continue
+            (uid,) = op.subject
+            loc = op.site["location"]
+            kind = "acquire" if op.kind == "nullable_acquire" else op.kind
+            cover(kind, loc, op.api, op.name, uid)
+            if op.kind == "acquire":
+                cover("typed_acquire", loc, op.site["resource_family"], op.name, uid)
+                for subject, origin, end in leak_pairs:
+                    if subject == uid and origin == loc["offset"] and end in exits_by_offset:
+                        cover("typed_lifetime_sink", exits_by_offset[end], "", op.name, uid)
+
+        for row in memory["derefs"]:
+            arg = row["base"]
+            if row["block"] >= 0 and arg.get("kind") == "DeclRefExpr":
+                for kind in ("deref", "use"):
+                    cover(kind, row["location"], "", arg.get("name"), arg.get("usr"))
+        for call in memory["calls"]:
+            if call["block"] < 0:
+                continue
+            args = call["arguments"]
+            loc = call["location"]
+            for arg in args:
+                if arg.get("kind") == "DeclRefExpr":
+                    cover("use", loc, "", arg.get("name"), arg.get("usr"))
+            api = call["callee"]
+            if (
+                call["callee_usr"] in model.system
+                and call["discarded_statement"]
+                and api in {"read", "recv", "stat", "lstat", "fstat", "waitpid"}
+                and len(args) > 1
+                and args[1].get("op") == "&"
+            ):
+                uid = args[1].get("operand_usr")
+                var = memory["uninit_decls"].get(uid)
+                if var:
+                    cover("out_param_acquire", loc, api, var["name"], uid)
+                    for use in var["accesses"]:
+                        if use["kind"] == "read" and use["block"] == call["block"]:
+                            cover("use_before_status_guard", use["location"], "", var["name"], uid)
+
+        def native_covers(issue):
+            events = issue["evidence_pack"].get("ast_cfg", {}).get("events", ())
+            if len(events) != 2:
+                return False
+            sites = []
+            for event in events:
+                key = (
+                    event.get("kind"),
+                    event.get("line"),
+                    event.get("api"),
+                    event.get("variable"),
+                )
+                start = event.get("column")
+                if not isinstance(start, int) or not event.get("expression"):
+                    return False
+                end = start + len(event["expression"].partition("\n")[0].encode("utf-8"))
+                matches = [
+                    (usr, offset)
+                    for column, usr, offset in covered.get(key, ())
+                    if start <= column < end
+                ]
+                if len(matches) != 1:
+                    return False
+                sites.append(matches[0])
+            (first, origin), (second, sink) = sites
+            if first != second or origin == sink:
+                return False
+            if issue["rule"] == "clang_cfg_acquire_without_release_on_exit":
+                return (first, origin, sink) in leak_pairs
+            return True
+
+        replaced = {id(item) for item in fallback if native_covers(item)}
+        return [item for item in issues if id(item) not in replaced]
 
     def generate_tickets(
         self,
@@ -259,7 +381,9 @@ class ClangAstCfgCandidateGenerator(
             trigger=str(issue.get("rule") or defect_class),
             line=self._line_from_location(str(issue.get("location") or "")),
             context_slice=str(issue.get("code_snippet") or ""),
-            priority_score=int(round(self._priority_for_issue(issue))),
+            priority_score=int(
+                issue.get("priority_score", round(100 * self._priority_for_issue(issue)))
+            ),
             priority_reasons=[
                 "clang_ast_cfg_candidate",
                 defect_class,
@@ -552,20 +676,22 @@ class ClangAstCfgCandidateGenerator(
         finding_kind: str = "clang_ast_cfg_candidate",
         audit_observation_reason: str = "",
         proofs: Optional[Dict[str, Any]] = None,
-    ) -> None:
+        source_location: Optional[Dict[str, Any]] = None,
+        sink_location: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
         should_emit, descriptor = resolve_emitter_descriptor(
             self.rule_policy,
             rule,
             defect_class=defect_class,
         )
         if not should_emit:
-            return
+            return None
         if (
             allowed_skills is not None
             and descriptor is not None
             and descriptor.skill not in allowed_skills
         ):
-            return
+            return None
         cwe = descriptor.cwe if descriptor is not None else ""
         skill = descriptor.skill if descriptor is not None else ""
         priority_group = self._candidate_priority_group(defect_class, finding_kind)
@@ -605,6 +731,7 @@ class ClangAstCfgCandidateGenerator(
                 "expression": source,
                 "file": file_path,
                 "line": self._line_from_text(source) or line.number,
+                **(source_location or {}),
             },
             "sink": {
                 "operation": sink,
@@ -612,6 +739,7 @@ class ClangAstCfgCandidateGenerator(
                 "line": line.number,
                 "column": line.column,
                 "event_ordinal": line.ordinal,
+                **(sink_location or {}),
             },
             "path": {
                 "function": func_name,
@@ -643,45 +771,45 @@ class ClangAstCfgCandidateGenerator(
             positive,
             negative,
         )
-        issues.append(
-            {
-                "id": candidate_id,
-                "candidate_id": candidate_id,
-                "function": func_name,
-                "location": f"{file_path}:{line.number}",
-                "category": defect_class,
-                "subcategory": defect_class,
-                "defect_class": defect_class,
-                "finding_kind": finding_kind,
-                "candidate_source": "clang_ast_cfg",
-                "candidate_priority_group": priority_group,
-                "validation_budget_class": validation_budget_class,
-                "evidence_checker": "clang_ast_cfg_checker",
-                "rule": rule,
-                "rule_id": descriptor.rule_id if descriptor is not None else rule,
-                "cwe": cwe,
-                "skill": skill,
-                "description": description,
-                "root_cause": root_cause,
-                "suggested_fix": suggested_fix,
-                "confidence": confidence,
-                "rule_confidence": confidence,
-                "impact_level": impact_level,
-                "reasoning": reasoning,
-                "code_snippet": self._context(lines, max(0, line.index - 4), line.index + 7),
-                "source": source,
-                "sink": sink,
-                "dedup_key": dedup_key,
-                "positive_evidence": list(positive),
-                "negative_evidence": list(negative),
-                "evidence_pack": evidence_pack,
-                "evidence_refs": [],
-                "validation_required": bool(validation_required),
-                "proofs": dict(proofs or {}),
-            }
-        )
+        issue = {
+            "id": candidate_id,
+            "candidate_id": candidate_id,
+            "function": func_name,
+            "location": f"{file_path}:{line.number}",
+            "category": defect_class,
+            "subcategory": defect_class,
+            "defect_class": defect_class,
+            "finding_kind": finding_kind,
+            "candidate_source": "clang_ast_cfg",
+            "candidate_priority_group": priority_group,
+            "validation_budget_class": validation_budget_class,
+            "evidence_checker": "clang_ast_cfg_checker",
+            "rule": rule,
+            "rule_id": descriptor.rule_id if descriptor is not None else rule,
+            "cwe": cwe,
+            "skill": skill,
+            "description": description,
+            "root_cause": root_cause,
+            "suggested_fix": suggested_fix,
+            "confidence": confidence,
+            "rule_confidence": confidence,
+            "impact_level": impact_level,
+            "reasoning": reasoning,
+            "code_snippet": self._context(lines, max(0, line.index - 4), line.index + 7),
+            "source": source,
+            "sink": sink,
+            "dedup_key": dedup_key,
+            "positive_evidence": list(positive),
+            "negative_evidence": list(negative),
+            "evidence_pack": evidence_pack,
+            "evidence_refs": [],
+            "validation_required": bool(validation_required),
+            "proofs": dict(proofs or {}),
+        }
         if audit_observation_reason:
-            issues[-1]["audit_observation_reason"] = audit_observation_reason
+            issue["audit_observation_reason"] = audit_observation_reason
+        issues.append(issue)
+        return issue
 
     def _candidate_priority_group(self, defect_class: str, finding_kind: str = "") -> str:
         if str(finding_kind or "").lower() == "audit_observation":

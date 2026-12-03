@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from functools import wraps
 from dataclasses import dataclass, field
 from pathlib import Path
+from ..common.scan_profile import external_command
 from typing import Any, Dict, Iterator, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
@@ -255,7 +256,11 @@ def run_process(
         "sampled_peak_rss_bytes": 0,
     }
     next_log = started + heartbeat_seconds
-    with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
+    with (
+        stdout_path.open("wb") as stdout,
+        stderr_path.open("wb") as stderr,
+        external_command(command),
+    ):
         process = subprocess.Popen(
             list(command),
             cwd=str(cwd),

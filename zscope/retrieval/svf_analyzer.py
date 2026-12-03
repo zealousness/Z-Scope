@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+from contextvars import copy_context
+from ..common.scan_profile import current_profile, timed
 import logging
 import os
 import threading
@@ -241,6 +243,9 @@ class SvfAnalyzer:
                 if (group.startswith("saber:")) == (tool == "saber")
             }
             if cache_hit:
+                if profile := current_profile():
+                    for _ in groups:
+                        profile.tool("wpa" if tool == "ander" else "saber", 0.0, hit=True)
                 stats = {
                     "tool": tool,
                     "planned_tasks": len(groups),
@@ -311,6 +316,7 @@ class SvfAnalyzer:
             logger.warning("SVF lazy bitcode planning failed; compiling all TUs: %s", exc)
             return None
 
+    @timed("bitcode_build_s")
     def _build_bitcode(
         self,
         builder: Any,
@@ -451,6 +457,8 @@ class SvfAnalyzer:
                     artifact_hash=artifact[1],
                     metrics=status.get("metrics", {}),
                 )
+                if profile := current_profile():
+                    profile.tool("wpa" if tool == "ander" else "saber", 0.0, hit=True)
                 stats["cache_reused"] += 1
                 stats["completed"] += 1
                 continue
@@ -494,7 +502,8 @@ class SvfAnalyzer:
                 ) as pool,
             ):
                 futures = {
-                    pool.submit(execute, key, aliases): (key, aliases) for key, aliases in ordered
+                    pool.submit(copy_context().run, execute, key, aliases): (key, aliases)
+                    for key, aliases in ordered
                 }
                 try:
                     for future in as_completed(futures):
@@ -924,7 +933,11 @@ class SvfAnalyzer:
         payload = {
             "schema": 2,
             "tool": tool,
-            "options": ["-ander", "-dump-callgraph"] if tool == "ander" else ["-leak", "-dfree"],
+            "options": (
+                ["-ander", "-dump-callgraph"]
+                if tool == "ander"
+                else ["separate-checkers-v2", "-leak", "-dfree", "-fileck-if-supported"]
+            ),
             "bc_hash": self._file_hash(Path(bc_path)),
             "identity": self._analysis_identity(),
         }
@@ -981,7 +994,7 @@ class SvfAnalyzer:
 
     def _cache_config(self) -> Dict[str, Any]:
         return {
-            "cache_schema_version": 4,
+            "cache_schema_version": 6,
             "tool_identity": self._analysis_identity(),
             "svf_bin_dir": str(self._svf_bin_dir or ""),
             "gclang_path": str(self._gclang),

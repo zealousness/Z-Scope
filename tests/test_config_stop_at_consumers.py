@@ -664,14 +664,12 @@ def test_v3_preparation_discloses_the_stop_window_consumers(tmp_path: Path) -> N
     # Only the stop window is newly wired; the other declared-only fields
     # must not be swept along into a completion claim.
     assert version3["machine_flags"]["focus_wired"] is False
-    assert version3["machine_flags"]["reproduction_wired"] is False
-    assert version3["machine_flags"]["max_workers_wired"] is False
+    assert version3["machine_flags"]["reproduction_wired"] is True
+    assert version3["machine_flags"]["max_workers_wired"] is True
     assert version3["machine_flags"]["platform_wired"] is False
     assert set(version3["declared_not_consumed"]) == {
         "project.platform",
         "scan.focus",
-        "scan.reproduction",
-        "execution.max_workers",
     }
     stop_note = next(note for note in version3["wiring"] if note["field"] == "execution.stop_at")
     assert stop_note["state"] == "wired"

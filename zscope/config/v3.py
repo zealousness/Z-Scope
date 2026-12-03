@@ -98,7 +98,8 @@ EXECUTION_KEYS = ("timezone", "stop_at", "max_workers")
 SCAN_PRESETS = ("fast", "balanced", "deep")
 DEFAULT_SCAN_PRESET = "fast"
 FOCUS_AREAS = ("memory", "resources", "async_lifecycle")
-REPRODUCTION_MODES = ("auto",)
+REPRODUCTION_MODES = ("off", "auto")
+DEFAULT_REPRODUCTION_MODE = "off"
 PROJECT_PLATFORMS = ("linux_user",)
 PROJECT_LANGUAGES = ("c_cpp", "java")
 LANGUAGE_DISPLAY_NAMES = {"c_cpp": "C/C++", "java": "Java"}
@@ -285,7 +286,18 @@ def _parse_v3_model(
         indexing_data.get("svf"), "indexing.svf"
     ):
         indexing.svf_heap_limit_mb = V3_SVF_HEAP_LIMIT_MB
-    concurrency = _parse_concurrency(raw.get("concurrency"), language=project.language)
+    explicit = _mapping(raw.get("concurrency"), "concurrency")
+    limits = dict(explicit)
+    if execution.max_workers is not None:
+        workers = execution.max_workers
+        profile = llms[scan.options.llm_profiles.validation]
+        endpoint_limit = profile.base_url_max_concurrent_requests
+        limits.setdefault("entry_workers", workers)
+        limits.setdefault("validator_workers", workers)
+        limits.setdefault("evidence_completion_workers", min(workers, 4))
+        # The endpoint cap remains independently enforced on every HTTP attempt.
+        limits.setdefault("llm_max_inflight", endpoint_limit or workers)
+    concurrency = _parse_concurrency(limits, language=project.language)
     rules = _parse_rules(raw.get("rules"))
     return UserConfigV3(
         config_path=path,
@@ -403,7 +415,9 @@ def _parse_scan_v3(raw: Any, *, language: str, llms: Mapping[str, LLMConfig]) ->
             + ", ".join(FOCUS_AREAS)
         )
 
-    reproduction = _string(data.get("reproduction", REPRODUCTION_MODES[0]), "scan.reproduction")
+    reproduction = _string(
+        data.get("reproduction", DEFAULT_REPRODUCTION_MODE), "scan.reproduction"
+    )
     if reproduction not in REPRODUCTION_MODES:
         raise ValueError("scan.reproduction must be one of: " + ", ".join(REPRODUCTION_MODES))
 
@@ -567,6 +581,8 @@ def compose_effective_config(model: UserConfigV3) -> EffectiveConfig:
     # allowing individual analyzers to fall back to the legacy XLSX workbook.
     if model.project.language == "c_cpp" and model.project.semantics_file is not None:
         runtime.analysis.user_config_db = str(model.project.semantics_file)
+    if model.scan.reproduction == "auto" and model.project.language == "c_cpp":
+        runtime.analysis.dynamic_reproduction_mode = "on"
     project = (
         deepcopy(model.project.options)
         if model.project.options is not None
@@ -703,16 +719,26 @@ def _wiring_notes(
         ),
         WiringNote(
             "scan.reproduction",
-            DECLARED_ONLY,
-            "declared intent only; the internal dynamic reproduction "
-            "experiment stays at its runtime default and is not enabled",
+            WIRED,
+            (
+                "enabled: unresolved high-risk memory/integer candidates may attempt "
+                "controlled ASan/UBSan/TSan reproduction on Linux; non-reproduction never refutes"
+                if scan.reproduction == "auto" and project.language == "c_cpp"
+                else (
+                    "auto applies only to C/C++ Linux targets; dynamic reproduction stays off "
+                    "for Java"
+                    if scan.reproduction == "auto"
+                    else "disabled by default (off); set scan.reproduction to auto to attempt "
+                    "controlled reproduction on unresolved high-risk C/C++ candidates"
+                )
+            ),
         ),
         timezone_note,
         stop_note,
         WiringNote(
             "execution.max_workers",
-            DECLARED_ONLY,
-            "scheduler wiring is pending; effective concurrency uses concurrency settings",
+            WIRED,
+            "defaults for unspecified concurrency fields; explicit limits take precedence",
         ),
     )
 
@@ -916,10 +942,15 @@ def public_json_schema() -> Dict[str, Any]:
                 "loader; retained, not yet wired to skill domains"
             ),
         },
-        "reproduction": _enum_schema(
-            REPRODUCTION_MODES,
-            "Declared reproduction intent; does not enable the internal experiment",
-        ),
+        "reproduction": {
+            **_enum_schema(
+                REPRODUCTION_MODES,
+                "Controlled dynamic reproduction mode: off (default) or auto (attempts "
+                "ASan/UBSan/TSan on unresolved high-risk C/C++ candidates; "
+                "non-reproduction never refutes)",
+            ),
+            "default": DEFAULT_REPRODUCTION_MODE,
+        },
     }
     execution_fields: Dict[str, Dict[str, Any]] = {
         "timezone": {
@@ -946,7 +977,7 @@ def public_json_schema() -> Dict[str, Any]:
         "max_workers": {
             "type": "integer",
             "minimum": 1,
-            "description": "Declared worker budget; scheduler wiring is pending",
+            "description": "Worker budget for unspecified concurrency fields",
         },
     }
     profile_fields: Dict[str, Dict[str, Any]] = {
