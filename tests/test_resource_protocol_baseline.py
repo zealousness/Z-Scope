@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from cpp_memory_tools import compiler as native_compiler
+
 from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
 from zscope.core.candidates.regex import RegexCandidateGenerator
 from zscope.retrieval.clang_backend import ClangBackend
@@ -20,9 +22,7 @@ from zscope.retrieval.code_index import CodeIndex
 def protocol_project(tmp_path):
     if sys.platform != "linux":
         pytest.skip("protocol execution requires Linux")
-    compiler = shutil.which("clang")
-    if not compiler:
-        pytest.skip("protocol execution requires clang")
+    compiler = native_compiler()
     source = tmp_path / "pool_queue.c"
     shutil.copyfile(Path(__file__).parent / "fixtures/resource_protocols/pool_queue.c", source)
     binary = tmp_path / "protocol"

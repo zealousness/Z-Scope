@@ -20,7 +20,6 @@ def consumer_support(contract: ApiContract) -> dict[str, Any]:
         "clang": "return_pattern" if pattern else "semantic_event_only",
         "graph": "return_pattern" if pattern else "semantic_event_only",
         "knowledge_db": "contract_query_not_lifetime_proof",
-        "security_map": "context_event_not_lifetime_proof",
         "validator": "candidate_obligations_require_provider",
         "raii_cleanup": (
             "validator_current_native_and_ast_scoped_heap_guard; no_pattern_or_lock_authority"

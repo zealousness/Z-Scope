@@ -29,8 +29,7 @@ scan:
   # reproduction: auto # 声明复现意图；不启用内部动态复现实验
 
 execution:
-  # 以下字段声明后仅解析与展示，不伪装启用：时窗只解析为本轮一次绝对停止边界，
-  # 不创建周期任务；S08 作业调度与并发预算的消费尚未接线。
+  # stop_at 控制本轮停止窗口，max_workers 提供并发默认值。
   # timezone: Asia/Taipei # stop_at 必须与 timezone 同时声明
   # stop_at: "08:00" # 本地 HH:MM；夏令时歧义/不存在的时间会被拒绝
-  # max_workers: 4 # 声明并发预算；当前使用既有默认并发
+  # max_workers: 4 # 统一并发预算，concurrency 中显式子项优先

@@ -52,6 +52,13 @@ def test_fast_disabled_discovery_does_not_mark_report_partial() -> None:
     )
 
 
+def test_hierarchical_coverage_gaps_make_the_combined_report_partial() -> None:
+    capability = {"hierarchical_contracts": {"status": "complete_with_gaps", "active": True}}
+    state = {"engine_capabilities": {"__active_discovery__": capability}}
+    assert completeness_status(state) == "partial"
+    assert completeness_status({"active_discovery": {"status": "coordinator_owned"}}) == "complete"
+
+
 def test_report_invariant_rejects_open_evidence_completion() -> None:
     confirmed = {
         "candidate_disposition": "confirmed",

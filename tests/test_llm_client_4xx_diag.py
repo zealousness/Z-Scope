@@ -158,3 +158,158 @@ def test_schema_flags_detect_validator_v3_union_type() -> None:
     assert flags["maxLength"] >= 1
     assert flags["maxItems"] >= 1
     assert flags["additionalProperties_false"] >= 1
+
+
+@pytest.mark.parametrize("allowed,expected", [(None, [8192]), (1024, [8192, 1024]), (1, [8192])])
+def test_400_failure_is_redacted_and_at_most_one_clamp(monkeypatch, allowed, expected):
+    from zscope.framework.llm_usage import ScanTokenUsageLedger
+
+    client = _client()
+    client.max_retries = 5
+    client.retry_until_available = True
+    client.token_usage_ledger = ScanTokenUsageLedger()
+    seen = []
+
+    def post(*args, **kwargs):
+        seen.append(kwargs["json"]["max_tokens"])
+        response = _RejectedResponse()
+        if allowed:
+            response.text = f"max_tokens must be at most {allowed}"
+        return response
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(client, "_session_for_thread", lambda: SimpleNamespace(post=post))
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        client.chat_completion(
+            [{"role": "user", "content": "test"}],
+            trace_label="candidate_uid=C1; validation_cluster_uid=V1; unit_id=F1; repair=true",
+        )
+    accounting = client.token_usage_ledger.snapshot(include_events=True)
+    assert seen == expected
+    assert accounting["http_error_breakdown"] == {"400_max_tokens_exceeded": len(expected)}
+    assert accounting["http_status_counts"] == {400: len(expected)}
+    assert accounting["conservation_passed"] and accounting["total_backoff_sleep_ms"] == 0
+    for n, event in enumerate(accounting["events"], 1):
+        assert (
+            event["attempt"],
+            event["candidate_uid"],
+            event["validation_cluster_uid"],
+            event["unit_id"],
+            event["repair"],
+        ) == (n, "C1", "V1", "F1", True)
+    client.close()
+
+
+def test_actual_waits_are_accounted_and_not_double_counted(monkeypatch):
+    from types import SimpleNamespace
+    from zscope.framework import llm_client
+    from zscope.framework.llm_usage import ScanTokenUsageLedger
+
+    client = _client()
+    client.token_usage_ledger = ScanTokenUsageLedger()
+    now = [40.0]
+    monkeypatch.setattr(llm_client, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    for kind, duration in [
+        ("backoff_sleep", 0.25),
+        ("cooldown_wait", 0.125),
+        ("semaphore_wait", 0.5),
+    ]:
+        with client._measure_wait(kind):
+            now[0] += duration
+    snap = client.token_usage_ledger.snapshot()
+    assert [
+        snap[f"total_{k}_ms"] for k in ("backoff_sleep", "cooldown_wait", "semaphore_wait")
+    ] == [250, 125, 500]
+    client.close()
+
+
+def test_retry_and_endpoint_wait_measure_actual_elapsed_time(monkeypatch):
+    from unittest.mock import Mock
+    from types import SimpleNamespace
+    import time
+    from zscope.framework import llm_client
+    from zscope.framework.llm_usage import ScanTokenUsageLedger
+
+    client = _client()
+    client.max_retries = 1
+    client.token_usage_ledger = ScanTokenUsageLedger()
+    now = [time.monotonic()]
+
+    def advance(seconds):
+        now[0] += seconds
+
+    clock = Mock(wraps=time, monotonic=lambda: now[0], sleep=advance)
+    monkeypatch.setattr(llm_client, "time", clock)
+    monkeypatch.setattr(llm_client.random, "uniform", lambda a, b: 0)
+    monkeypatch.setattr(client._base_url_condition, "wait", lambda timeout: advance(timeout))
+    endpoint = client._base_url_states[0]
+    endpoint.cooldown_until = now[0] + 0.25
+    post = Mock(side_effect=[RuntimeError("synthetic failure"), _RejectedResponse()])
+    monkeypatch.setattr(client, "_session_for_thread", lambda: SimpleNamespace(post=post))
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        client.chat_completion([{"role": "user", "content": "test"}])
+    totals = client.token_usage_ledger.snapshot()
+    assert post.call_count == 2
+    assert totals["total_cooldown_wait_ms"] == pytest.approx(250)
+    assert totals["total_backoff_sleep_ms"] == pytest.approx(1000)
+    assert totals["http_status_counts"] == {400: 1}
+    client.close()
+
+
+@pytest.mark.parametrize(
+    "message,first_limits",
+    [
+        ("max_tokens rejected", [8192]),
+        ("max_tokens exceeds maximum allowed value 2048", [8192, 2048]),
+        ("valid range of max_tokens is [1, 1024]", [8192, 1024]),
+    ],
+)
+@pytest.mark.parametrize("second_clamps", [False, True])
+def test_400_falls_back_with_original_limit_and_records_each_attempt(
+    monkeypatch, message, first_limits, second_clamps
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from test_llm_client_base_url_balancing import _FakeResponse
+    from zscope.framework.llm_usage import ScanTokenUsageLedger
+
+    client = _client()
+    client.models = ["model-a", "model-b"]
+    client.retry_until_available = True
+    client.token_usage_ledger = ScanTokenUsageLedger()
+    trace = Mock()
+    wire = []
+
+    def post(url, *, json, **kwargs):
+        model = json["model"]
+        wire.append((model, json["max_tokens"]))
+        if model == "model-a":
+            return _FakeResponse(400, text=message)
+        if second_clamps and json["max_tokens"] > 512:
+            return _FakeResponse(400, text="max_tokens must be at most 512")
+        return _FakeResponse()
+
+    monkeypatch.setattr(client, "_session_for_thread", lambda: SimpleNamespace(post=post))
+    monkeypatch.setattr(client, "_record_attempt_failure", trace)
+    try:
+        reply = client.chat_completion([{"role": "user", "content": "test"}], max_tokens=8192)
+        assert reply["choices"][0]["message"]["content"] == "ok"
+        second_limits = [8192, 512] if second_clamps else [8192]
+        assert wire == [("model-a", limit) for limit in first_limits] + [
+            ("model-b", limit) for limit in second_limits
+        ]
+        failures = [
+            call.kwargs
+            for call in trace.call_args_list
+            if call.kwargs["outcome"] != "model_fallback"
+        ]
+        assert [(v["model"], v["attempt"], v["outcome"]) for v in failures] == [
+            ("model-a", idx, "400_max_tokens_exceeded") for idx in range(1, len(first_limits) + 1)
+        ] + ([("model-b", 1, "400_max_tokens_exceeded")] if second_clamps else [])
+        snapshot = client.token_usage_ledger.snapshot(include_events=True)
+        assert snapshot["http_error_breakdown"] == {"400_max_tokens_exceeded": len(failures)}
+        assert snapshot["total_backoff_sleep_ms"] == 0 and snapshot["conservation_passed"]
+        assert [entry["model"] for entry in snapshot["events"]] == [model for model, _ in wire]
+    finally:
+        client.close()

@@ -2,6 +2,10 @@
 Enhanced LLM client with model fallback support.
 """
 
+from contextlib import contextmanager, nullcontext
+from typing import Iterator
+from ..common.scan_profile import measure
+
 import ast
 from collections import deque
 from dataclasses import dataclass, field
@@ -111,6 +115,33 @@ class _UsageTelemetryState:
 _ENDPOINT_CAPACITY_CONDITION = threading.Condition()
 _ENDPOINT_CAPACITY_STATES: Dict[str, _EndpointCapacityState] = {}
 _GLOBAL_CAPACITY_STATE = _GlobalCapacityState()
+
+
+class ProviderParameterError(RuntimeError):
+    """A redacted client error; only an explicitly smaller output limit may be retried."""
+
+    def __init__(self, summary: str, body: str):
+        super().__init__(summary)
+        self.category = (
+            "400_max_tokens_exceeded"
+            if "max_tokens" in summary
+            else "400_schema_invalid" if "schema" in summary else "400_request_invalid"
+        )
+        match = re.search(
+            r"(?:max_tokens.{0,45}?(?:at most|less than or equal to|<=|maximum(?: is| of)?|"
+            r"upper (?:bound|limit)(?: is)?|must be (?:between|in) [\[(]?\d+[, -]+(?:and )?))"
+            r"\s*[:=]?\s*(\d+)\b",
+            body,
+            re.I,
+        )
+        if match is None:
+            match = re.search(
+                r"(?:max_tokens.{0,60}?exceeds\s+(?:the\s+)?maximum allowed value\s*[:=]?\s*"
+                r"|valid range of max_tokens is\s*\[\s*\d+\s*,\s*)(\d+)\b",
+                body,
+                re.I,
+            )
+        self.limit = int(match[1]) if match and self.category == "400_max_tokens_exceeded" else 0
 
 
 class LLMClient:
@@ -402,6 +433,7 @@ class LLMClient:
         tool_call_count: int = 0,
         new_fact_count: int = 0,
         duration_ms: int = 0,
+        attempt: int = 1,
     ) -> Optional[Dict[str, Any]]:
         manager = self.token_usage_ledger
         if manager is None or reservation is None:
@@ -423,6 +455,7 @@ class LLMClient:
             tool_call_count=tool_call_count,
             new_fact_count=new_fact_count,
             duration_ms=duration_ms,
+            attempt=attempt,
         )
         return event.to_dict()
 
@@ -648,6 +681,24 @@ class LLMClient:
             return base_url
         return f"{base_url}/chat/completions"
 
+    @contextmanager
+    def _measure_wait(self, kind: str) -> Iterator[None]:
+        ledger = self.token_usage_ledger
+        if ledger is None:
+            yield
+            return
+        started = time.monotonic()
+        waiting = kind != "semaphore_wait"
+        try:
+            with (
+                measure("waiting_on_cooldown_or_backoff", ledger.profile)
+                if waiting
+                else nullcontext()
+            ):
+                yield
+        finally:
+            ledger.record_wait(kind, time.monotonic() - started)
+
     def _select_base_url(self) -> _BaseUrlState:
         while True:
             token = current_cancellation_token()
@@ -717,7 +768,10 @@ class LLMClient:
                     if remaining is not None:
                         wait_time = min(wait_time, max(0.01, remaining))
                 self._log_base_url_wait(blocked_by_concurrency_only, wait_time, now)
-                self._base_url_condition.wait(timeout=wait_time)
+                with self._measure_wait(
+                    "semaphore_wait" if blocked_by_concurrency_only else "cooldown_wait"
+                ):
+                    self._base_url_condition.wait(timeout=wait_time)
 
     def _release_base_url(self, state: _BaseUrlState) -> None:
         with self._base_url_condition:
@@ -1325,6 +1379,18 @@ class LLMClient:
             and any(marker in lowered for marker in ("schema", "function", "tool"))
         )
 
+    @staticmethod
+    def _error_category(summary: str) -> str:
+        match = re.match(r"HTTP (\d{3}):", summary)
+        if not match:
+            return "transport_error"
+        code = match[1]
+        if code == "400":
+            return ProviderParameterError(summary, "").category
+        if code == "429":
+            return "429_rate_limit"
+        return "5xx_server_error" if code.startswith("5") else f"{code}_request_failed"
+
     @classmethod
     def _provider_error_summary(cls, status: int, body: Any) -> str:
         """Classify rejected responses without persisting provider-echoed secrets."""
@@ -1334,7 +1400,7 @@ class LLMClient:
             category = "authentication or authorization rejected"
         elif status == 429:
             category = "rate limited"
-        elif cls._is_tool_schema_rejection(lowered):
+        elif cls._is_tool_schema_rejection(lowered) or "schema" in lowered:
             category = "tool schema rejected"
         elif any(
             value in lowered for value in ("context_length", "context length", "context window")
@@ -1363,6 +1429,7 @@ class LLMClient:
         trace_iteration: Optional[int] = None,
         trace_session: Optional[ConversationSession] = None,
         usage_attribution: Optional[Mapping[str, Any]] = None,
+        reasoning_effort: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Send chat completion request with model fallback.
@@ -1393,13 +1460,15 @@ class LLMClient:
         )
 
         for model in self.models:
+            model_max_tokens = max_tokens or self.max_tokens
+            clamped = False
             logger.info(f"Using model: {model}")
 
             payload = {
                 "model": model,
                 "messages": messages,
                 "temperature": temperature,
-                "max_tokens": max_tokens or self.max_tokens,
+                "max_tokens": model_max_tokens,
             }
 
             if request_tool_schemas:
@@ -1407,6 +1476,8 @@ class LLMClient:
                 payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
             if response_format:
                 payload["response_format"] = response_format
+            if reasoning_effort:
+                payload["reasoning_effort"] = reasoning_effort
             if thinking:
                 # Some OpenAI-compatible reasoning providers expose a
                 # request-local thinking switch.  It is intentionally not a
@@ -1443,7 +1514,7 @@ class LLMClient:
                         model=model,
                         tools=request_tool_schemas,
                         response_format=response_format,
-                        max_tokens=max_tokens,
+                        max_tokens=model_max_tokens,
                         preserve_reasoning_metadata=True,
                         input_limit=context_prompt_limit,
                     )
@@ -1483,6 +1554,9 @@ class LLMClient:
                 post_attempt_delay = 0.0
                 response: Optional[requests.Response] = None
                 usage_reservation: Optional[TokenUsageReservation] = None
+                http_profile = getattr(self.token_usage_ledger, "profile", None)
+                category = "transport_error"
+                http_status: Optional[int] = None
                 usage_settled = False
                 request_started: Optional[float] = None
                 retry_call, repair_call, new_fact_count = self._usage_call_flags(
@@ -1512,6 +1586,8 @@ class LLMClient:
 
                     if self._transport == "curl":
                         request_started = time.monotonic()
+                        if http_profile:
+                            http_profile.change("inflight_http_requests", 1)
                         assembled_message, finish_reason, provider_usage = (
                             self._curl_chat_completion(
                                 url,
@@ -1550,6 +1626,7 @@ class LLMClient:
                             finish_reason=finish_reason,
                             retry=retry_call,
                             repair=repair_call,
+                            attempt=attempt,
                             tool_call_count=tool_call_count,
                             new_fact_count=new_fact_count,
                             duration_ms=max(0, int(round(duration_seconds * 1000))),
@@ -1602,6 +1679,8 @@ class LLMClient:
                                 else max(0.1, min(request_timeout, remaining))
                             )
                     request_started = time.monotonic()
+                    if http_profile:
+                        http_profile.change("inflight_http_requests", 1)
                     response = self._session_for_thread().post(
                         url,
                         json=cast(Any, attempt_payload),
@@ -1647,6 +1726,7 @@ class LLMClient:
                             finish_reason=finish_reason,
                             retry=retry_call,
                             repair=repair_call,
+                            attempt=attempt,
                             tool_call_count=tool_call_count,
                             new_fact_count=new_fact_count,
                             duration_ms=max(0, int(round(duration_seconds * 1000))),
@@ -1689,6 +1769,8 @@ class LLMClient:
                         }
 
                     error_msg = self._provider_error_summary(response.status_code, response.text)
+                    http_status = response.status_code
+                    category = self._error_category(error_msg)
                     if (
                         response.status_code == 400
                         and error_msg == "HTTP 400: context length exceeded"
@@ -1731,6 +1813,8 @@ class LLMClient:
                             {"model": model, "base_url": endpoint.url},
                         )
                         continue
+                    if response.status_code == 400:
+                        raise ProviderParameterError(error_msg, response.text)
                     logger.warning(
                         "Model %s via %s failed (attempt %d/%s): %s",
                         model,
@@ -1820,10 +1904,19 @@ class LLMClient:
                         break  # Try next model
 
                 except CancellationError:
+                    category = "cancelled"
                     raise
                 except Exception as e:
                     if token is not None:
                         token.raise_if_cancelled()
+                    status_match = re.match(r"HTTP (\d{3}):", str(e))
+                    if status_match:
+                        http_status = int(status_match[1])
+                    category = (
+                        "timeout"
+                        if isinstance(e, (TimeoutError, requests.exceptions.Timeout))
+                        else self._error_category(str(e))
+                    )
                     if isinstance(e, ProviderContextError):
                         prompt_size = self._estimate_request_prompt_tokens(
                             messages, tools=request_tool_schemas, response_format=response_format
@@ -1843,7 +1936,7 @@ class LLMClient:
                         last_context_error = ContextWindowExceeded(
                             window=window,
                             prompt_tokens=prompt_size,
-                            output_tokens=max_tokens or self.max_tokens,
+                            output_tokens=model_max_tokens,
                             margin=max(256, (window + 19) // 20),
                             input_limit=context_prompt_limit,
                             provider_rejected=True,
@@ -1877,6 +1970,40 @@ class LLMClient:
                             {"model": model, "base_url": endpoint.url},
                         )
                         continue
+                    if isinstance(e, ProviderParameterError) or exception_text.startswith(
+                        "HTTP 400:"
+                    ):
+                        error = (
+                            e
+                            if isinstance(e, ProviderParameterError)
+                            else ProviderParameterError(exception_text, "")
+                        )
+                        last_error = str(error)
+                        self._record_attempt_failure(
+                            trace_session,
+                            trace_iteration,
+                            model=model,
+                            base_url=endpoint.url,
+                            attempt=attempt,
+                            outcome=error.category,
+                            error=last_error,
+                        )
+                        if not clamped and 256 <= error.limit < requested_max_tokens:
+                            model_max_tokens = error.limit
+                            payload["max_tokens"] = model_max_tokens
+                            total_attempts = max(total_attempts, attempt + 1)
+                            clamped = True
+                            logger.warning(
+                                "max_tokens_clamped model=%s limit=%d", model, error.limit
+                            )
+                            self._record_control_event(
+                                trace_session,
+                                trace_iteration or 0,
+                                "max_tokens_clamped",
+                                {"limit": error.limit},
+                            )
+                            continue
+                        break  # Parameter rejection is final for this model.
                     local_fd_exhausted = self._is_too_many_open_files(e)
                     overload_reason = (
                         None if local_fd_exhausted else self._endpoint_overload_reason(e)
@@ -1940,6 +2067,8 @@ class LLMClient:
                     last_error = str(e)
                     continue
                 finally:
+                    if request_started is not None and http_profile:
+                        http_profile.change("inflight_http_requests", -1)
                     if usage_reservation is not None and not usage_settled:
                         try:
                             manager = self.token_usage_ledger
@@ -1953,6 +2082,9 @@ class LLMClient:
                             manager.forfeit(
                                 usage_reservation,
                                 reason=(str(last_error or "provider_request_failed")[:500]),
+                                attempt=attempt,
+                                error_category=category,
+                                http_status=http_status,
                                 retry=retry_call,
                                 repair=repair_call,
                                 duration_ms=duration_ms,
@@ -1960,7 +2092,9 @@ class LLMClient:
                         except ValueError:
                             # A successful response can be settled immediately
                             # before a downstream recorder/logging failure.
-                            pass
+                            logger.exception(
+                                "Failed to settle scan usage for provider attempt %d", attempt
+                            )
                     if response is not None:
                         close_response = getattr(response, "close", None)
                         if callable(close_response):
@@ -1968,10 +2102,11 @@ class LLMClient:
                     self._release_base_url(endpoint)
                     if post_attempt_delay > 0:
                         token = current_cancellation_token()
-                        if token is None:
-                            time.sleep(post_attempt_delay)
-                        elif token.wait(post_attempt_delay):
-                            token.raise_if_cancelled()
+                        with self._measure_wait("backoff_sleep"):
+                            if token is None:
+                                time.sleep(post_attempt_delay)
+                            elif token.wait(post_attempt_delay):
+                                token.raise_if_cancelled()
 
             self._record_attempt_failure(
                 trace_session,
@@ -1986,7 +2121,7 @@ class LLMClient:
 
         if last_context_error is not None and last_error == str(last_context_error):
             raise last_context_error
-        raise Exception(f"All models failed. Last error: {last_error}")
+        raise RuntimeError(f"All models failed. Last error: {last_error}")
 
     def _curl_chat_completion(
         self,
@@ -2059,6 +2194,8 @@ class LLMClient:
             except OSError:
                 logger.debug("Failed to remove temporary curl config", exc_info=True)
         stdout = stdout_bytes.decode("utf-8", errors="replace")
+        if returncode == 28:
+            raise requests.exceptions.Timeout("curl request timed out")
         if status_marker not in stdout:
             raise RuntimeError(f"curl transport did not return an HTTP status (exit {returncode})")
         body, raw_status = stdout.rsplit(status_marker, 1)
@@ -2082,7 +2219,9 @@ class LLMClient:
                     response_body=body,
                     payload=curl_payload,
                 )
-            raise RuntimeError(self._provider_error_summary(status, body))
+            if status == 400:
+                raise ProviderParameterError(summary, body)
+            raise RuntimeError(summary)
         try:
             data = json.loads(body)
         except json.JSONDecodeError as exc:

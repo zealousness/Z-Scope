@@ -8,11 +8,11 @@ availability cannot discharge an obligation, even for a compatible API pair.
 from __future__ import annotations
 
 from dataclasses import asdict
-from pathlib import PurePath
 import re
 from typing import Any, Mapping
 
-from .build_scope import context_build_id, source_scope_problem
+from .build_scope import context_build_id
+from .resource_protocols import single_slot_body
 from .contract_conditions import compare, conjunction, negate
 from .contracts import (
     ApiContract,
@@ -25,30 +25,18 @@ from .contracts import (
 
 
 def verify_single_slot_pool(
-    raw: Mapping[str, Any], context: Mapping[str, Any]
+    raw: Mapping[str, Any], context: Mapping[str, Any], *, reasons: list[str] | None = None
 ) -> dict[str, Any] | None:
-    from .contract_compiler import closing, parameter_names, split_tokens
+    from .contract_compiler import closing, parameter_names, parameter_opening, split_tokens
 
     proposal = raw.get("protocol")
     if not isinstance(proposal, dict) or proposal.get("kind") != "single_slot_pool":
         return None
-    if (
-        source_scope_problem(context)
-        or PurePath(str(context.get("file_path") or "")).suffix != ".c"
-    ):
+    reasons = [] if reasons is None else reasons
+    body = single_slot_body(context, reasons)
+    if body is None:
         return None
-    facts = context.get("program_facts") or {}
-    bodies = facts.get("functions") or []
-    if not facts.get("complete") or not context_build_id(context) or len(bodies) != 1:
-        return None
-    body, name = bodies[0], str(context.get("func_name") or "")
-    if (
-        body.get("fact_version") != "zscope.program-events.v7"
-        or body.get("resource_protocol_facts_version") != "zscope.resource-protocol-facts.v1"
-        or body.get("owner", {}).get("name") != name
-        or not body.get("owner", {}).get("usr")
-    ):
-        return None
+    name = str(context.get("func_name") or "")
     events = body.get("events") or []
     if not events or any(
         not event.get("event_id")
@@ -112,7 +100,9 @@ def verify_single_slot_pool(
             return None
     tokens = code_tokens(str(context.get("code") or ""))
     try:
-        opening = tokens.index(name) + 1
+        opening = parameter_opening(tokens, name)
+        if opening < 0:
+            return None
         end = closing(tokens, opening)
         declarations = split_tokens(tokens[opening + 1 : end])
         declaration = declarations[index]
@@ -128,18 +118,25 @@ def verify_single_slot_pool(
     if contract.role == "allocator":
         if carrier != ObjectBinding("return"):
             return None
-        increment = pool + paths["generation_path"] + "++;" if paths["generation_path"] else ""
+        increment = ""
+        if paths["generation_path"]:
+            counter = re.escape(pool + paths["generation_path"])
+            increment = rf"(?P<increment>{counter}\+\+|\+\+{counter});"
+        address = re.escape("&" + slot)
         pattern = (
             r"\{if\("
             + re.escape(live)
-            + r"\)(?:\{return(?P<braced>NULL|0);\}|return(?P<plain>NULL|0);)"
-            + re.escape(live + "=1;" + increment + "return&" + slot + ";}")
+            + r"(?:!=0)?\)(?:\{return(?P<braced>NULL|0);\}|return(?P<plain>NULL|0);)"
+            + re.escape(live + "=1;")
+            + increment
+            + rf"return(?P<address>{address}|\({address}\));\}}"
         )
         match = re.fullmatch(pattern, implementation)
         if not match:
+            reasons.append("unsupported_pool_acquire_implementation")
             return None
         null = match["braced"] or match["plain"]
-        expected_returns = {"return" + null, "return&" + slot}
+        expected_returns = {"return" + null, "return" + match["address"]}
         if not any(
             event.get("event_kind") == "return"
             and "".join(code_tokens(str(event.get("expression") or ""))) == "return" + null
@@ -159,7 +156,7 @@ def verify_single_slot_pool(
             }
         ]
         if increment:
-            increments.append(increment[:-1])
+            increments.append(match["increment"])
             actions.append(
                 {
                     "kind": "advance_generation",
@@ -183,11 +180,19 @@ def verify_single_slot_pool(
         invalid = (
             pool + paths["invalid_return_path"] + "++;" if paths["invalid_return_path"] else ""
         )
-        guard = node + "!=&" + slot + "||!" + live
+        mismatch, idle = node + "!=&" + slot, "!" + live
         failure_return = "return0" if return_status else "return"
-        expected = "{if(" + guard + "){" + invalid + failure_return + ";}" + live + "=0;"
-        expected += "return1;}" if return_status else "}"
-        if implementation != expected:
+        failure = invalid + failure_return + ";"
+        branches = ["{" + failure + "}"]
+        if not invalid:
+            branches.append(failure)
+        tail = live + "=0;" + ("return1;}" if return_status else "}")
+        if not any(
+            implementation == "{if(" + guard + ")" + branch + tail
+            for guard in (mismatch + "||" + idle, idle + "||" + mismatch)
+            for branch in branches
+        ):
+            reasons.append("unsupported_pool_return_implementation")
             return None
         expected_returns = {"return0", "return1"} if return_status else {"return"}
         assignment = live + "=0"

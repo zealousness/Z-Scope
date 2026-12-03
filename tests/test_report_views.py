@@ -623,3 +623,62 @@ def test_combined_reuse_metrics_and_markdown_keep_stage_usage_separate(tmp_path)
     assert "返回结果变化 1 个" in content
     assert "本轮确认复用 2 项" in content
     assert "剩余验证任务 1 项" in content
+
+
+def test_final_canonical_outcomes_receive_diff_granularity(monkeypatch):
+    from zscope.orchestration.parallel_analyzer import ReportAssembler
+
+    analyzer = object.__new__(ParallelAnalyzer)
+    analyzer.max_workers = 1
+    focus = {
+        "mode": "diff_impact",
+        "changed_functions": [
+            {
+                "function_name": "changed",
+                "file_path": "src/X.c",
+                "changed_lines": [12],
+                "start_line": 10,
+                "end_line": 20,
+            }
+        ],
+        "affected_paths": [{"path": ["api", "changed"]}],
+    }
+    outcomes = []
+    for i, (func, line, disposition) in enumerate(
+        [
+            ("changed", 12, "confirmed"),
+            ("changed", 18, "needs_review"),
+            ("api", 32, "confirmed"),
+            ("other", 48, "needs_review"),
+        ]
+    ):
+        outcomes.append(
+            {
+                "candidate_uid": f"C{i}",
+                "validation_cluster_uid": f"V{i}",
+                "entry_identity": "api",
+                "candidate_disposition": disposition,
+                "validation_status": disposition,
+                "function": func,
+                "location": f"src/X.c:{line}",
+                "id": f"item{i}",
+                "description": f"finding {i}",
+            }
+        )
+    monkeypatch.setattr(
+        ReportAssembler, "_canonical_outcome_items", staticmethod(lambda state: outcomes)
+    )
+    report = analyzer.generate_combined_report(
+        {
+            "api": ParallelAnalysisResult(
+                function_name="api", verdict="issues_found", diff_focus=focus
+            )
+        }
+    )
+    summary = report["metadata"]["diff_relevance_summary"]
+    assert summary["issues_by_granularity"] == {"changed_line": 1, "affected_path_collateral": 1}
+    assert summary["audit_observations_by_granularity"] == {
+        "changed_function_untouched_line": 1,
+        "existing": 1,
+    }
+    assert summary["issues"]["unscoped"] == summary["audit_observations"]["unscoped"] == 0

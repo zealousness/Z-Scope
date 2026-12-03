@@ -21,7 +21,7 @@ from ....semantics.resource_identity import ObjectRef
 from ....semantics.standard_api import STANDARD_API_VERSION
 from ....semantics.c_linux_catalog import active_contracts
 
-ASYNC_VERSION = "zscope.pthread-delayed-path.v9"
+ASYNC_VERSION = "zscope.pthread-delayed-path.v10"
 SYNC_SIGNATURES = {
     "pthread_mutex_init": "int(pthread_mutex_t*,constpthread_mutexattr_t*)",
     "pthread_mutex_lock": "int(pthread_mutex_t*)",

@@ -100,17 +100,26 @@ def _read_report(path: Path, *, strict: bool = False) -> Any:
     return decode_storage(json.loads(path.read_text(encoding="utf-8")))
 
 
-def write_report_atomic(path: Path, payload: Any) -> dict[str, float]:
+def write_report_atomic(path: Path, payload: Any, *, shared: bool = True) -> dict[str, float]:
     from .shared_objects import ObjectEncoder
 
+    from ..common.scan_profile import current_profile, measure
+
     started = time.monotonic()
-    envelope = ObjectEncoder().envelope(payload)
+    with measure("report_dedup_and_persist_s"):
+        envelope = ObjectEncoder().envelope(payload) if shared else payload
     assembled = time.monotonic()
-    timings = write_json_atomic(path, envelope, compact=True)
+    with measure("report_dedup_and_persist_s"):
+        timings = write_json_atomic(path, envelope, compact=shared)
     timings["object_table_seconds"] = assembled - started
     timings["total_seconds"] = time.monotonic() - started
     # Timing is recorded after fsync without rewriting the report.
-    write_json_atomic(Path(path).with_suffix(".timings.json"), timings)
+    sidecar: dict[str, Any] = dict(timings)
+    profile = current_profile()
+    metadata = payload.get("metadata", {}) if isinstance(payload, dict) else {}
+    if profile and "phase_timings_seconds" in metadata:
+        sidecar.update(profile.snapshot({"total_duration_ms": metadata.get("llm_duration_ms", 0)}))
+    write_json_atomic(Path(path).with_suffix(".timings.json"), sidecar)
     return timings
 
 

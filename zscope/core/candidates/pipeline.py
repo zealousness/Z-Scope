@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List
 
+from ...common.scan_profile import measure, timed
+
 CandidateDetector = Callable[[Dict[str, Any]], List[Dict[str, Any]]]
 CandidateMerger = Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]
 BudgetRefresher = Callable[..., Any]
@@ -72,6 +74,7 @@ class CandidatePipeline:
         self._budget_refresher = budget_refresher
         self._candidate_persister = candidate_persister
 
+    @timed("static_candidate_pass_s")
     def collect_signal_candidates(self, state: Dict[str, Any]) -> CandidateSignalBatch:
         # Focused planning and vulnerability mining historically executed the
         # same deterministic detectors twice.  Reuse the per-entry immutable
@@ -79,15 +82,18 @@ class CandidatePipeline:
         cache = state.setdefault("_candidate_signal_cache", {})
         local_candidates = cache.get("local")
         if local_candidates is None:
-            local_candidates = self._local_detector(state)
+            with measure("local_engines_s"):
+                local_candidates = self._local_detector(state)
             cache["local"] = local_candidates
         graph_candidates = cache.get("graph")
         if graph_candidates is None:
-            graph_candidates = self._graph_detector(state)
+            with measure("graph_units_s"):
+                graph_candidates = self._graph_detector(state)
             cache["graph"] = graph_candidates
         backend_candidates = cache.get("backend")
         if backend_candidates is None:
-            backend_candidates = self._backend_detector(state)
+            with measure("backend_signals_s"):
+                backend_candidates = self._backend_detector(state)
             cache["backend"] = backend_candidates
         merged_candidates = self._unified_merger(
             local_candidates + graph_candidates + backend_candidates

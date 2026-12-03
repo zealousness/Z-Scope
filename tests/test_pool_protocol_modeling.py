@@ -484,3 +484,45 @@ def test_pool_push_role_is_proved_from_implementation_not_model_label():
     assert verified["verification"]["method"] == "source_protocol"
     # A different update is not promoted merely because the model names a pool.
     assert verify_pool_contract(raw, context("omega", GIVE.replace("pool->available = node;", "pool->available = node->link;"))) is None
+
+
+@pytest.mark.parametrize("engine", [ClangAstCfgCandidateGenerator, RegexCandidateGenerator])
+def test_pool_consumers_apply_only_the_paired_release_variant(engine):
+    from zscope.semantics.contracts import ObjectBinding, SymbolIdentity
+
+    semantics = default_local_pattern_semantics()
+    outer = ApiContract(
+        SymbolIdentity("outer"),
+        "allocator",
+        ObjectBinding("return"),
+        resource_domain=ObjectBinding("argument", 1),
+    )
+    drop = ApiContract(
+        SymbolIdentity("drop"),
+        "deallocator",
+        ObjectBinding("argument", 0),
+        pairs=(outer.symbol,),
+        resource_domain=ObjectBinding("argument", 1),
+    )
+    for contract in [outer, drop]:
+        semantics.contracts.add(contract)
+        semantics.add_api(contract.role, contract.symbol.name, "user_config")
+    semantics.contracts.add(
+        replace(
+            drop, pairs=(SymbolIdentity("other"),), resource_domain=ObjectBinding("argument", 2)
+        )
+    )
+    generator = engine(semantics)
+    for call, leak in [("drop(p, a, b);", False), ("drop(p, b, a);", True)]:
+        findings = generator.generate_issues("entry", caller(call), "entry.c")
+        assert (
+            any(
+                i["rule"]
+                in {
+                    "clang_cfg_acquire_without_release_on_exit",
+                    "same_function_allocation_not_released",
+                }
+                for i in findings
+            )
+            is leak
+        )

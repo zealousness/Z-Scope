@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import replace
 from ....semantics.object_flow import ObjectFlow
@@ -207,9 +208,9 @@ class RegexResourceLifecycleRules:
                 escaped.discard(obj)
             for var in list(allocations):
                 for api, obj in self._bound_api_calls(line.text, {"deallocator"}):
-                    if flow.resolve(obj) != identities[var] or not self.semantics.contracts.allows(
-                        acquisition_apis[var], api
-                    ):
+                    if flow.resolve(obj) != identities[
+                        var
+                    ] or api not in self.semantics.contracts.releases(acquisition_apis[var]):
                         continue
                     status = self.semantics.contracts.release_in_text(
                         acquisition_apis[var],
@@ -348,7 +349,7 @@ class GraphResourceLifecycleRules:
     ) -> None:
         for line in view.lines:
             for call_name in self._called_names(line.text):
-                callee = by_name.get(call_name) or self._view_for(call_name)
+                callee = self._callee_view(call_name, by_name)
                 if not callee:
                     continue
                 explicit_release = (
@@ -401,6 +402,25 @@ class GraphResourceLifecycleRules:
                     )
                 )
 
+    def _graph_releases(
+        self, line: GraphLine, function: str, *, include_delete: bool = False
+    ) -> Iterable[Tuple[str, str]]:
+        has_delete = include_delete and "delete" in line.text
+        if not has_delete and not self._free_re.search(line.text):
+            return
+        registry = self.semantics.contracts
+        names = self._free_names | {"delete"} if has_delete else self._free_names
+        for api, args in registry.calls_in_text(names, line.text):
+            if api == function or not args:
+                continue
+            if registry.find(api, "deallocator"):
+                obj = registry.resolve_object(api, "deallocator", args)
+            else:
+                obj = args[0] if len(args) == 1 else ""
+            if obj:
+                first_element = re.fullmatch(r"&([A-Za-z_]\w*)\[0\]", obj)
+                yield api, first_element[1] if first_element else obj
+
     def _rule_thread_argument_lifetime(
         self,
         view: FunctionView,
@@ -413,12 +433,7 @@ class GraphResourceLifecycleRules:
             alloc = self._alloc_assign_re.search(line.text)
             if alloc:
                 allocations[alloc.group("var")] = line
-            free = self._free_re.search(line.text)
-            if free:
-                arg = free.group("arg")
-                for var in allocations:
-                    if re.search(rf"\b{re.escape(var)}\b", arg):
-                        released.add(var)
+            released.update(obj for _, obj in self._graph_releases(line, view.name))
             if "pthread_create" not in line.text or not self._semantic_call_allowed(
                 "pthread_create", "thread_create"
             ):
@@ -746,6 +761,30 @@ class GraphResourceLifecycleRules:
         view: FunctionView,
         issues: List[Dict[str, Any]],
     ) -> None:
+        from .native_memory import NativeMemoryFacts
+
+        facts = self._current_program_facts
+        bodies = facts.get("functions") or []
+        if facts.get("complete") and len(bodies) == 1 and bodies[0].get("memory_bounds"):
+            native = NativeMemoryFacts(bodies[0])
+            for kind, origin, release in native.closed_memory_witnesses():
+                if kind != "family_mismatch":
+                    continue
+                if self.restrict_to_semantics and any(
+                    event.get("callee") and not self.semantics.contracts.find_for_call(
+                        event["callee"]["name"], usr=event["callee"]["usr"]) for event in (origin, release)):
+                    continue
+                line = next((l for l in view.lines if l.number == release["location"]["line"]), None)
+                if line:
+                    issues.append(self._issue(defect_class="alloc_free_mismatch",
+                        rule="callback_allocator_pair_not_enforced", view=view, line=line,
+                        description="同一对象流入了与其分配族不兼容的释放器。",
+                        root_cause="该路径使用了不同资源族的获取与释放接口。",
+                        suggested_fix="按分配器契约选择匹配的释放器。", source=origin["name"],
+                        sink=release["operation"], confidence=0.88, impact_level="high",
+                        positive=["编译器记录了对象的获取点、释放点及同一声明身份。"],
+                        evidence={"typed_resource_path": {"subject_usr": origin["subject_usr"],
+                                  "acquire": origin["location"], "release": release["location"]}}))
         text = "\n".join(line.text for line in view.lines)
         if not ("mem_alloc_func" in text and "mem_free_func" in text):
             return
@@ -833,70 +872,75 @@ class GraphResourceLifecycleRules:
         for view in views:
             if view.name not in self._free_names:
                 continue
-            text = "\n".join(line.text for line in view.lines)
-            free_line = self._first_line_matching(view, self._free_re)
-            if not free_line:
-                continue
-            free_arg = ""
-            free_match = self._free_re.search(free_line.text)
-            if free_match:
-                free_arg = (
-                    self._resource_arg(free_match.group("arg")) or free_match.group("arg").strip()
-                )
-            if not free_arg:
-                continue
-            for alloc in member_allocs:
-                field = str(alloc["field"])
-                creator = alloc["view"]
-                if creator.name == view.name:
+            releases = [
+                (line, api, obj)
+                for line in view.lines
+                for api, obj in self._graph_releases(line, view.name, include_delete=True)
+            ]
+            released_objects = {obj for _, _, obj in releases}
+            for free_line, api, free_arg in releases:
+                if api not in self._free_names:
                     continue
-                if not self._cleanup_pair_matches(creator, view, field, text):
+                parent = re.split(r"->|\.", free_arg, maxsplit=1)[0]
+                if parent != free_arg and parent in released_objects:
                     continue
-                if self._member_release_visible(text, free_arg, field):
-                    continue
-                alloc_line = alloc["line"]
-                issues.append(
-                    self._issue(
-                        defect_class="memory_leak",
-                        rule="paired_free_wrapper_omits_dynamic_member",
-                        view=view,
-                        line=free_line,
-                        description=(
-                            f"`{view.name}` 释放了 `{free_arg}`，却遗漏了由 `{creator.name}` 分配的、"
-                            f"被动态持有的成员 `{field}`。"
-                        ),
-                        root_cause=(
-                            "free 包装函数在未释放由配对构造函数初始化的已持有动态负载的情况下，"
-                            "就释放了外围对象。"
-                        ),
-                        suggested_fix=f"在释放 `{free_arg}` 之前先释放 `{free_arg}->{field}`，或调用该成员的清理辅助函数。",
-                        source=f"{creator.name}:{alloc_line.number}:{alloc_line.text.strip()}",
-                        sink=free_line.text.strip(),
-                        confidence=0.82,
-                        impact_level="high",
-                        positive=[
-                            f"{creator.name} line {alloc_line.number}: `{field}` receives dynamic storage via `{alloc['api']}`",
-                            f"{view.name} line {free_line.number}: wrapper releases `{free_arg}`",
-                            f"`{view.name}` has no visible release of `{free_arg}->{field}`",
-                        ],
-                        negative=[
-                            "Validator must confirm the member is not intentionally transferred before wrapper cleanup."
-                        ],
-                        evidence={
-                            "path": {
-                                "allocator_function": creator.name,
-                                "cleanup_function": view.name,
-                                "source_line": alloc_line.number,
-                                "sink_line": free_line.number,
-                                "complete_in_function": False,
-                                "path_constraints": [
-                                    "paired constructor/free-wrapper ownership contract"
-                                ],
-                            }
-                        },
+                for alloc in member_allocs:
+                    field = str(alloc["field"])
+                    creator = alloc["view"]
+                    if creator.name == view.name or not self.semantics.contracts.allows(
+                        creator.name, view.name
+                    ):
+                        continue
+                    if free_arg.endswith(("->" + field, "." + field)):
+                        continue
+                    if (
+                        f"{free_arg}->{field}" in released_objects
+                        or f"{free_arg}.{field}" in released_objects
+                    ):
+                        continue
+                    alloc_line = alloc["line"]
+                    issues.append(
+                        self._issue(
+                            defect_class="memory_leak",
+                            rule="paired_free_wrapper_omits_dynamic_member",
+                            view=view,
+                            line=free_line,
+                            description=(
+                                f"`{view.name}` 释放了 `{free_arg}`，却遗漏了由 `{creator.name}` 分配的、"
+                                f"被动态持有的成员 `{field}`。"
+                            ),
+                            root_cause=(
+                                "free 包装函数在未释放由配对构造函数初始化的已持有动态负载的情况下，"
+                                "就释放了外围对象。"
+                            ),
+                            suggested_fix=f"在释放 `{free_arg}` 之前先释放 `{free_arg}->{field}`，或调用该成员的清理辅助函数。",
+                            source=f"{creator.name}:{alloc_line.number}:{alloc_line.text.strip()}",
+                            sink=f"{api}({free_arg})",
+                            confidence=0.82,
+                            impact_level="high",
+                            positive=[
+                                f"{creator.name} line {alloc_line.number}: `{field}` receives dynamic storage via `{alloc['api']}`",
+                                f"{view.name} line {free_line.number}: wrapper releases `{free_arg}`",
+                                f"`{view.name}` has no visible release of `{free_arg}->{field}`",
+                            ],
+                            negative=[
+                                "Validator must confirm the member is not intentionally transferred before wrapper cleanup."
+                            ],
+                            evidence={
+                                "path": {
+                                    "allocator_function": creator.name,
+                                    "cleanup_function": view.name,
+                                    "source_line": alloc_line.number,
+                                    "sink_line": free_line.number,
+                                    "complete_in_function": False,
+                                    "path_constraints": [
+                                        "paired constructor/free-wrapper ownership contract"
+                                    ],
+                                }
+                            },
+                        )
                     )
-                )
-                break
+                    break
 
     def _emit_factory_returned_member_cleanup_gaps(
         self,
@@ -914,10 +958,14 @@ class GraphResourceLifecycleRules:
         guessing while covering C++ option/sanitizer factories.
         """
 
+        from collections import Counter
+
+        short_names = Counter(view.name.rsplit("::", 1)[-1] for view in views)
         cxx_new_factories = {
             str(view.name).rsplit("::", 1)[-1]
             for view in views
-            if re.search(
+            if short_names[view.name.rsplit("::", 1)[-1]] == 1
+            and re.search(
                 r"\breturn\s+new\s+[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s*<[^;>]+>)?\s*\(",
                 "\n".join(line.text for line in view.lines),
             )
@@ -979,6 +1027,8 @@ class GraphResourceLifecycleRules:
         for producer in producers:
             factory = producer["view"]
             factory_name = str(factory.name).rsplit("::", 1)[-1]
+            if short_names[factory_name] != 1:
+                continue
             field = str(producer["field"])
             for constructor in views:
                 class_name = self._constructor_class_name(constructor.name)
@@ -993,16 +1043,12 @@ class GraphResourceLifecycleRules:
                 if not init:
                     continue
                 member = init.group("member")
-                destructor = next(
-                    (
-                        view
-                        for view in views
-                        if self._destructor_class_name(view.name) == class_name
-                    ),
-                    None,
-                )
-                if destructor is None:
+                destructors = [
+                    view for view in views if self._destructor_class_name(view.name) == class_name
+                ]
+                if len(destructors) != 1:
                     continue
+                destructor = destructors[0]
                 destructor_text = "\n".join(line.text for line in destructor.lines)
                 target = rf"{re.escape(member)}\s*(?:\.|->)\s*{re.escape(field)}"
                 if re.search(
@@ -1070,8 +1116,17 @@ class GraphResourceLifecycleRules:
                         },
                         "path": {
                             "factory_function": factory.name,
+                            "factory_function_identity": [factory.build_context_id, factory.usr],
                             "constructor_function": constructor.name,
+                            "constructor_function_identity": [
+                                constructor.build_context_id,
+                                constructor.usr,
+                            ],
                             "destructor_function": destructor.name,
+                            "destructor_function_identity": [
+                                destructor.build_context_id,
+                                destructor.usr,
+                            ],
                             "source_line": assignment.number,
                             "sink_line": sink_line.number,
                             "complete_in_function": False,
@@ -1126,7 +1181,7 @@ class GraphResourceLifecycleRules:
             if callee_name.rsplit("::", 1)[-1] != name:
                 continue
             callee_usr = str(callee.get("usr") or callee.get("referenced_usr") or "")
-            for contract in self.semantics.contracts.find(
+            for contract in self.semantics.contracts.find_for_call(
                 callee_name,
                 build_context_id=build_context_id,
                 usr=callee_usr,
@@ -1143,14 +1198,14 @@ class GraphResourceLifecycleRules:
     def _constructor_class_name(name: str) -> str:
         parts = str(name).split("::")
         if len(parts) >= 2 and parts[-1] == parts[-2] and not parts[-1].startswith("~"):
-            return parts[-1]
+            return "::".join(parts[:-1])
         return ""
 
     @staticmethod
     def _destructor_class_name(name: str) -> str:
         parts = str(name).split("::")
         if len(parts) >= 2 and parts[-1] == f"~{parts[-2]}":
-            return parts[-2]
+            return "::".join(parts[:-1])
         return ""
 
     def _emit_getter_backed_member_cleanup_gaps(
@@ -1474,41 +1529,10 @@ class GraphResourceLifecycleRules:
                     )
                 )
 
-    def _cleanup_pair_matches(
-        self, creator: FunctionView, cleanup: FunctionView, field: str, cleanup_text: str
-    ) -> bool:
-        return bool(self.semantics.contracts.allows(creator.name, cleanup.name))
-
     @staticmethod
     def _is_primitive_pointer_type(type_name: str) -> bool:
         normalized = re.sub(r"\s+", " ", str(type_name or "").replace("const", "").strip())
         return normalized in {"char*", "unsigned char*", "void*", "int*", "size_t*", "uint8_t*"}
-
-    def _member_release_visible(self, text: str, owner: str, field: str) -> bool:
-        owner_re = re.escape(owner)
-        field_re = re.escape(field)
-        direct_member = rf"\b{owner_re}\s*->\s*{field_re}\b"
-        if re.search(
-            self._literal_api_pattern(rf"\b(?:free|delete)\s*\([^;]*{direct_member}"),
-            text,
-            re.I,
-        ):
-            return True
-        if re.search(
-            self._literal_api_pattern(rf"\b(?:free|delete)\s*\([^;]*\b{field_re}\b"),
-            text,
-            re.I,
-        ):
-            return True
-        return False
-
-    @staticmethod
-    def _resource_arg(value: str) -> str:
-        text = str(value or "").strip()
-        text = re.sub(r"^[(&*\s]+", "", text)
-        text = re.sub(r"[)\]\s]+$", "", text)
-        match = re.match(r"([A-Za-z_]\w*(?:\s*->\s*[A-Za-z_]\w*|\s*\.\s*[A-Za-z_]\w*)?)", text)
-        return re.sub(r"\s+", "", match.group(1)) if match else ""
 
     def _rule_paired_global_registration_cleanup(
         self,
@@ -1818,7 +1842,13 @@ class ClangResourceLifecycleRules:
             self.program_facts, self.semantics.contracts, self.program_facts_provider
         ).run()
         self.last_object_protocol_path = result
+        if not result["observations"]:
+            return
         resources = {r["id"]: r for r in result["resources"]}
+        dependency_hash = digest([result["inputs"], result["contract_inputs"]])
+        lines_by_number = {item.number: item for item in lines if self._LINE_RE.match(item.raw)}
+        entry_body = self.program_facts["functions"][0]
+        entry_events = {e["event_id"]: e for e in entry_body["events"]}
         descriptions = {
             "callback_after_release": "已启动的工作者在当前调度中访问先前已 free 的对象代次；取消请求、摘除排队引用和停止接收均不保证已开始的任务完成",
             "repeat_return": "同一获取代次在归还后再次调用归还接口",
@@ -1836,21 +1866,46 @@ class ClangResourceLifecycleRules:
             "wrong_handle_namespace": "句柄用于不同的命名空间，相同整数不代表相同对象",
         }
         for observation in result["observations"]:
+            kind = observation["kind"]
+            if kind not in descriptions:
+                logging.getLogger(__name__).warning(
+                    "Unsupported object protocol observation %s in %s", kind, func_name
+                )
+                continue
             resource = resources[observation["resource_id"]]
             event = observation["event"]
             calls = event.get("call_path") or []
-            location = (calls[0] if calls else event).get("location") or {}
-            line = next((item for item in lines if item.number == location.get("line")), None)
-            if line is None:
+            anchor = calls[0] if calls else event
+            location = anchor.get("location") or {}
+            number = location.get("line")
+            if not isinstance(number, int) or number < 1:
+                logging.getLogger(__name__).warning(
+                    "Cannot map object protocol observation %s to entry %s in %s at %s",
+                    kind,
+                    func_name,
+                    file_path,
+                    location,
+                )
                 continue
+            snippet_lines = lines
+            line = lines_by_number.get(number)
+            if line is None:
+                # Bare function snippets are numbered from one. Anchor them to the
+                # actual entry CFG event instead of guessing a file-line offset.
+                native = entry_events.get(anchor.get("event_id")) or {}
+                expression = str(native.get("expression") or "")
+                line = ClangCfgLine(
+                    number, expression, expression, 0, int(native.get("block") or 0)
+                )
+                snippet_lines = [line]
             line = replace(line, column=int(location.get("column") or 1))
             facts, required = observation_facts(result, observation)
-            before = len(issues)
-            self._emit(
+            acquisition = resource["allocation_site"]
+            issue = self._emit(
                 issues,
                 func_name,
                 file_path,
-                lines,
+                snippet_lines,
                 allowed_skills,
                 defect_class="state_inconsistency",
                 rule=rule,
@@ -1866,9 +1921,12 @@ class ClangResourceLifecycleRules:
                     if result.get("schedule")
                     else "按实际成功/失败效果维护资源责任，在正确资源域和代次结束持有；句柄 close 的返回状态与消费效果需分别核对。"
                 ),
-                source=resource["id"],
+                source=acquisition["expression"],
+                source_location=acquisition["location"],
+                sink_location={**event["location"], "event_ordinal": event["event_ordinal"]},
                 sink=str(event.get("expression") or observation["kind"]),
                 confidence=0.8,
+                impact_level="high" if kind == "callback_after_release" else "medium",
                 positive=[
                     descriptions[observation["kind"]],
                     "原生 CFG、实际参数、资源域和获取代次已在同一路径绑定。",
@@ -1880,16 +1938,21 @@ class ClangResourceLifecycleRules:
                         else "逻辑归还或描述符消费不等于物理 free；留存不证明所有权转移，计数器与句柄整数不授予缺陷证明。"
                     )
                 ],
-                ast_cfg={"complete": True, "ordering_known": True, "events": facts},
+                ast_cfg={
+                    "complete": True,
+                    "ordering_known": True,
+                    "events": facts,
+                    "cfg_path": result["cfg_path"],
+                },
                 validation_required=True,
             )
-            if len(issues) == before:
+            if issue is None:
                 continue
-            issue = issues[-1]
+            issue["priority_score"] = round(100 * self._priority_for_issue(issue))
             issue["file_path"] = file_path
             issue["resource"] = resource["id"]
             issue["resource_identity"] = resource["id"]
-            issue["dependency_code_hash"] = digest([result["inputs"], result["contract_inputs"]])
+            issue["dependency_code_hash"] = dependency_hash
             issue["obligation_shape"] = "path_sensitive"
             issue["obligation_required_fact_kinds"] = required
             pack = issue["evidence_pack"]
@@ -1997,6 +2060,48 @@ class ClangResourceLifecycleRules:
                 "event:feasible_lifecycle_path",
             ]
 
+    def _native_realloc_overwrites(self, body: Dict[str, Any]):
+        memory = body["memory_bounds"]
+        by_site = {(e["location"]["offset"], (e.get("callee") or {}).get("usr")): e
+                   for e in body.get("events", ()) if e.get("event_kind") == "call"}
+        for call in memory.get("calls", ()):
+            target = call.get("context", {}).get("target_usr")
+            site = call["location"]
+            event = by_site.get((site["offset"], call["callee_usr"]))
+            if not target or not event or call["block"] < 0:
+                continue
+            api = call["callee"]
+            args = list(event.get("arguments") or [])
+            callee = event.get("callee") or {}
+            if not any(c.role == "reallocator" and c.effects_trusted
+                       and not (callee.get("has_definition") and c.source == "builtin_defaults")
+                       for c in self.semantics.contracts.find_for_call(api, usr=call["callee_usr"])):
+                continue
+            old = self.semantics.contracts.reallocation_input(api, args)
+            if not old or self.semantics.contracts.reallocation_failure_preservation(api, args) == "does_not_apply":
+                continue
+            if not any(arg.get("kind") == "DeclRefExpr" and arg.get("usr") == target and spelling == old
+                       for arg, spelling in zip(call["arguments"], args)):
+                continue
+            stores = memory.get("assignments", ())
+            if not any(s.get("target_usr") == target and s["value"].get("kind") == "CallExpr"
+                       and s["value"].get("offset") == site["offset"] for s in stores):
+                continue
+            # A surviving local copy can retain the original allocation on failure.
+            backups: set[str] = set()
+            for store in sorted(stores, key=lambda s: s["location"]["offset"]):
+                if store["location"]["offset"] >= site["offset"]:
+                    break
+                dest = store.get("target_usr")
+                if not dest or dest == target:
+                    continue
+                if store["value"].get("usr") == target:
+                    backups.add(dest)
+                elif store["block"] == call["block"]:
+                    backups.discard(dest)
+            if not backups:
+                yield site, api, old, event
+
     def _run_resource_state_machines(
         self,
         issues: List[Dict[str, Any]],
@@ -2017,6 +2122,22 @@ class ClangResourceLifecycleRules:
         emitted_realloc: Set[Tuple[str, int]] = set()
         emitted_status_misuse: Set[str] = set()
         flow = ObjectFlow()
+        bodies = self.program_facts.get("functions") or []
+        native = (bodies[0] if len(bodies) == 1 and self.program_facts.get("complete")
+                  and (bodies[0].get("memory_bounds") or {}).get("schema") == "zscope.memory-bounds-facts.v1" else None)
+        if native:
+            for site, api, old, event in self._native_realloc_overwrites(native):
+                anchor = next((line for line in lines if line.number == site["line"]), None)
+                if anchor:
+                    self._emit(issues, func_name, file_path, lines, allowed_skills,
+                               defect_class="realloc_misuse", rule="clang_cfg_realloc_lost_original",
+                               line=anchor, description=f"`{api}` 的结果直接覆盖了原指针 `{old}`。",
+                               root_cause="重新分配失败时，旧分配仍存活，原持有变量已被覆盖。",
+                               suggested_fix="用临时指针接收结果，成功后再更新原持有变量。",
+                               source=old, sink=str(event.get("expression") or api), confidence=0.83,
+                               positive=[f"同一声明在 {site['line']} 行作为原指针输入和返回值目标。"],
+                               negative=[], ast_cfg=self._ast_cfg_pack(lines, [event], [site["line"]]),
+                               validation_required=True)
 
         for line in lines:
             flow.observe(line.text)
@@ -2030,7 +2151,7 @@ class ClangResourceLifecycleRules:
             if reassigned:
                 var, api, args = reassigned
                 null_values.discard(var)
-                if api in self._reallocator_names:
+                if not self.program_facts_provider and api in self._reallocator_names:
                     arguments = self._split_args(args)
                     old_object = self.semantics.contracts.reallocation_input(api, arguments)
                     preserves = self.semantics.contracts.reallocation_failure_preservation(
@@ -2038,6 +2159,8 @@ class ClangResourceLifecycleRules:
                     )
                     if (
                         old_object == var
+                        and not any(re.search(rf"\b\w+\s*=\s*{re.escape(var)}\s*;", prior.text)
+                                    for prior in lines if prior.index < line.index)
                         and preserves != "does_not_apply"
                         and (var, line.number) not in emitted_realloc
                     ):
@@ -2188,7 +2311,9 @@ class ClangResourceLifecycleRules:
                 )
                 if resource is None:
                     resource = released_resources.get(flow.resolve(arg))
-                if resource is not None and not self.semantics.contracts.allows(resource.api, api):
+                if resource is not None and api not in self.semantics.contracts.releases(
+                    resource.api
+                ):
                     continue
                 if resource is not None:
                     status = self.semantics.contracts.release_in_text(

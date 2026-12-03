@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from threading import Lock
+import secrets
+import hashlib
+import os
 import re
 from typing import Any, Dict, Optional, Tuple
 
@@ -23,6 +28,28 @@ from .symbols import (
 )
 from .source_access import ProjectSourceAccess, SourceAccessError, source_lines
 
+# Opaque read receipts never authorize opening paths supplied by a verdict.
+# Forgotten or previous-process receipts can be refreshed with another read.
+_RECEIPTS: OrderedDict[str, tuple] = OrderedDict()
+_RECEIPT_LOCK = Lock()
+
+
+def current_read_line(token: str, build: str, revision: str, line_hash: str) -> bool:
+    from ..retrieval.build_context import context_input_status
+
+    with _RECEIPT_LOCK:
+        receipt = _RECEIPTS.get(token)
+    if receipt is None:
+        return False
+    context, digest, lines = receipt
+    return (
+        context["build_context_id"] == build
+        and revision == digest
+        and line_hash in lines
+        and context_input_status(context) == "current"
+    )
+
+
 DESCRIPTION = """Read numbered source by search_code symbol_id (preferred) or project-relative lines.
 Reports truncation and continuation, not calls or flow."""
 
@@ -37,6 +64,7 @@ READ_CONTRACT = ToolContract(
                 "maxLength": 128,
             },
             "file_path": {"type": ["string", "null"], "maxLength": 1024},
+            "build_context_id": {"type": ["string", "null"], "minLength": 1},
             "start_line": {"type": ["integer", "null"], "minimum": 1},
             "end_line": {"type": ["integer", "null"], "minimum": 1},
             "max_lines": {"type": "integer", "minimum": 1, "maximum": 500},
@@ -55,6 +83,10 @@ READ_CONTRACT = ToolContract(
                                 "end_line": {"type": "integer", "minimum": 1},
                                 "code": {"type": "string"},
                                 "revision": {"type": "string"},
+                                "build_context_id": {"type": "string"},
+                                "external_input_call": {"type": "boolean"},
+                                "read_receipt": {"type": "string"},
+                                "absolute_path_hash": {"type": "string"},
                                 "definition_end_line": {
                                     "type": ["integer", "null"],
                                     "minimum": 1,
@@ -119,6 +151,9 @@ class ReadCodeTool(ContractTool):
         self.source_access = source_access or ProjectSourceAccess.for_index(code_index)
 
     def cache_identity(self, arguments: Dict[str, Any]) -> Any:
+        if arguments.get("build_context_id"):
+            # A changed compilation command can invalidate the binding even for identical bytes.
+            return object()
         if self.source_access is None:
             return None
         path = arguments.get("file_path")
@@ -171,6 +206,40 @@ class ReadCodeTool(ContractTool):
         return None
 
     def execute(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        result = self._read(arguments)
+        source = (result.get("data") or {}).get("source")
+        if not source or not source.get("revision") or self.source_access is None:
+            return result
+        absolute = str(self.source_access.root / source["file"])
+        source["absolute_path_hash"] = hashlib.sha256(
+            os.fsencode(os.path.normpath(absolute))
+        ).hexdigest()
+        requested = arguments.get("build_context_id")
+        getter = getattr(self.code_index, "get_build_context", None)
+        if requested and callable(getter):
+            from ..retrieval.build_context import context_input_status
+
+            context = getter(requested)
+            if (
+                context
+                and context.get("build_context_id") == requested
+                and context.get("dependencies", {}).get(absolute) == source["revision"]
+                and context_input_status(context) == "current"
+            ):
+                source["build_context_id"] = requested
+                token = secrets.token_hex(24)
+                lines = frozenset(
+                    hashlib.sha256(re.sub(r"^\s*\d+\s*\| ?", "", line).strip().encode()).hexdigest()
+                    for line in source["code"].splitlines()
+                )
+                with _RECEIPT_LOCK:
+                    _RECEIPTS[token] = (context, source["revision"], lines)
+                    if len(_RECEIPTS) > 4096:
+                        _RECEIPTS.popitem(last=False)
+                source["read_receipt"] = token
+        return result
+
+    def _read(self, arguments: Dict[str, Any]) -> Dict[str, Any]:
         max_lines = int(arguments.get("max_lines", 200))
         if arguments.get("file_path"):
             return self._read_file(
@@ -360,6 +429,8 @@ class ReadCodeTool(ContractTool):
             "truncated": truncated,
             "next_start_line": int(snippet.get("end_line") or 0) + 1 if truncated else None,
         }
+        if "external_input_call" in snippet:
+            source["external_input_call"] = snippet["external_input_call"]
         if "revision" in snippet:
             source["revision"] = snippet["revision"]
         data: Dict[str, Any] = {

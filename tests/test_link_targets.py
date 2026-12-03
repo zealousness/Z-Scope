@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from cpp_memory_tools import compiler as native_compiler
 from test_single_slot_pool import native_index
 from zscope.retrieval.link_targets import record_link, receipt_status, LinkedTargets
 
@@ -16,6 +17,7 @@ def build_project(root, sources=None):
         "a.c": "int other(void); int main(void) {return other();}\n",
         "b.c": "int other(void) {return 0;}\n",
     }
+    clang = native_compiler()
     rows = []
     for file, code in sources.items():
         (root / file).write_text(code)
@@ -24,7 +26,7 @@ def build_project(root, sources=None):
                 "directory": str(root),
                 "file": str(root / file),
                 "arguments": [
-                    "clang",
+                    clang,
                     "-std=c11",
                     "-O0",
                     "-c",
@@ -37,7 +39,7 @@ def build_project(root, sources=None):
     database = root / "compile_commands.json"
     database.write_text(json.dumps(rows))
     command = [
-        "clang",
+        clang,
         *[str(root / Path(file).with_suffix(".o")) for file in sources],
         "-o",
         str(root / "app"),

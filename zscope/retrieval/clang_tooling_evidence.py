@@ -15,6 +15,7 @@ import shlex
 import shutil
 import subprocess
 from pathlib import Path
+from ..common.scan_profile import external_command
 from typing import Any, Dict, List, Optional, cast
 
 
@@ -182,7 +183,8 @@ class ClangToolingEvidenceProvider:
         func_name: str = "",
     ) -> Dict[str, Any]:
         try:
-            proc = subprocess.run(command, capture_output=True, text=True, timeout=self.timeout)
+            with external_command(command):
+                proc = subprocess.run(command, capture_output=True, text=True, timeout=self.timeout)
         except Exception as exc:
             return {"ok": False, "error": str(exc), "command": command}
         output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")

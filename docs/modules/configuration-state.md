@@ -39,7 +39,6 @@ sources:
   - zscope/semantics/inference.py
   - zscope/semantics/defaults.yaml
   - zscope/semantics/user_config_context.py
-  - zscope/semantics/security_map.py
   - zscope/snapshots/store.py
   - zscope/snapshots/readonly.py
   - zscope/common/readonly.py
@@ -73,7 +72,6 @@ tests:
   - tests/test_refcount_integration.py
   - tests/test_handle_protocols.py
   - tests/test_handle_integration.py
-  - tests/test_audit_coverage.py
   - tests/test_semantic_cache_only.py
   - tests/test_config_migration.py
   - tests/test_concurrency_config.py
@@ -97,8 +95,6 @@ tests:
   - tests/test_pair_evidence_authority.py
   - tests/test_incremental_semantic_modeling.py
   - tests/test_semantics_defaults.py
-  - tests/test_security_semantic_map.py
-  - tests/test_security_map_contracts.py
   - tests/test_snapshot_store.py
   - tests/test_review_memory.py
   - tests/test_review_memory_acceptance_gaps.py
@@ -114,7 +110,7 @@ deep 的人工边界和进程常驻声明放在现有 `zscope.semantics.yaml` �
 
 `hierarchical_contracts/` 存放逐单元内容寻址缓存；键包含当前函数事实、成员/调用/链接依赖、子摘要、生命周期声明、模型及推理契约版本。`hierarchical_contracts.json` 导出可评审摘要和边界，`rule_proposals.json` 导出带裁决状态的规则提案，均不自动启用规则。取消后的已完成单元可在相同输入下复用；源码、构建、链接、声明或模型改变会使对应依赖失效。功能组合和责任传播消融通过离线 `HierarchicalDiscovery.run(compose=False|propagate=False)` 执行，缓存身份和结果记录消融参数，不混用生产结果。
 
-ConfigLoader 只解析 v3，YAML 支持同一模型中的可选范围、Wiki、规则、后端和并发设置；v2 仅经显式 migrate 转换文件。所有配置以实际加载的 YAML 文件所在目录为唯一工程根，公共文档禁止 project.root/source_root；内部 ProjectConfig 只保留 project_root；target 身份全部保留，当前执行组合只允许一个 target，不能偷偷选择首项。scan.preset 统一 fast/balanced/deep，与执行深度同名；Java 当前仅 fast，不启用实验规则。旧 quick/overnight 不再作为别名接受，只能通过显式迁移转换为 fast/deep。IANA 时区和 stop_at 解析为本轮绝对边界，DST 不存在或重复时刻明确拒绝；CLI 和新建持久作业已消费该边界，创建时若解析出的配置窗口已过则以 `stop_window_closed`（400）拒绝，不再接受开局即停的作业；resume 不重新套用配置窗口。focus/reproduction/max_workers/platform 目前保留声明并附 wiring 状态，不等于实际执行。新 v3 默认 SVF 单进程上限为 8192 MiB，可通过 indexing.svf.heap_limit_mb 显式调整。迁移 v2 时保留旧默认 32768 MiB。两语言 parser、初始化器和 Web 的默认 preset 统一为 fast；迁移历史 v3 会显式保留旧省略值 deep。CLI prepare/validate、初始化器与语言模板已使用 v3；MCP 的创建路径已随同一作业服务消费该检查，其余执行消费端仍有剩余。
+ConfigLoader 只解析 v3，YAML 支持同一模型中的可选范围、Wiki、规则、后端和并发设置；v2 仅经显式 migrate 转换文件。所有配置以实际加载的 YAML 文件所在目录为唯一工程根，公共文档禁止 project.root/source_root；内部 ProjectConfig 只保留 project_root；target 身份全部保留，当前执行组合只允许一个 target，不能偷偷选择首项。scan.preset 统一 fast/balanced/deep，与执行深度同名；Java 当前仅 fast，不启用实验规则。旧 quick/overnight 不再作为别名接受，只能通过显式迁移转换为 fast/deep。IANA 时区和 stop_at 解析为本轮绝对边界，DST 不存在或重复时刻明确拒绝；CLI 和新建持久作业已消费该边界，创建时若解析出的配置窗口已过则以 `stop_window_closed`（400）拒绝，不再接受开局即停的作业；resume 不重新套用配置窗口。focus/platform 目前保留声明并附 wiring 状态，不等于实际执行；`scan.reproduction` 默认 `off`，显式设为 `auto` 时为 Linux C/C++ 目标开启受控动态复现（`dynamic_reproduction_mode=on`），且仅在 V1/V3 未决高危内存/整数候选上尝试，未复现永不作安全反证。新 v3 默认 SVF 单进程上限为 8192 MiB，可通过 indexing.svf.heap_limit_mb 显式调整。迁移 v2 时保留旧默认 32768 MiB。两语言 parser、初始化器和 Web 的默认 preset 统一为 fast；迁移历史 v3 会显式保留旧省略值 deep。CLI prepare/validate、初始化器与语言模板已使用 v3；MCP 的创建路径已随同一作业服务消费该检查，其余执行消费端仍有剩余。
 
 C/C++ public v3 声明工程内相对路径 `project.semantics_file`；Java 禁止该字段。旧配置仅由显式迁移器处理； discovery 和 scan 缺少此文件时明确失败。CLI 与 Web 创建工程都同时创建主配置与空语义文件，任一目标已存在时拒绝覆盖，失败回滚本次创建的文件；`zscope-config migrate-semantics` 及 Web 的同源迁移入口提供 XLSX 单向迁移，保留工作簿。
 
@@ -164,7 +160,7 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 
 - `ConfigLoader` 只读取严格的 `UserConfigV3`，再与打包的 `RuntimeSpec` 组合为 `EffectiveConfig`；`ProjectConfig` 负责项目路径解析。旧配置须通过独立迁移命令转换后才能加载。
 - `preparation.prepare_project` 供 CLI `zscope-config prepare` 与 Web `GET /api/scan/prepare` 共用；调用方以 `read_only=True` 加载严格配置，跳过 provider、rollout 和 usage 持久态。准备视图列出实际路径、编译命令去重与变体、工具存在性及配置中的扫描模式，不启动子进程/模型、不生成索引或改写工程；未知链接归属保留为未核验，模型凭据与 endpoint 不进入结果。
-- `v3_preparation.prepare_saved_config` 为 CLI、默认 Web saved-config 准备和 MCP `zscope.config.prepare` / `zscope://config/preparation` 提供同一 v3 只读合同。MCP 只绑定启动时已保存配置的路径（先 `expanduser()` 再 `resolve()`），请求时重新读取，default profile 自动创建的作业 adapter 复用同一保存路径并保持懒绑定；default/read_only 还需通过各自 profile 与 ToolPolicy，candidate_blind 保持不可见且不可调用。准备保留全部 targets、未消费字段与 start capability，不授予执行权限；fresh MCP 启动仍先走单 target 组合，多目标禁启及 focus/reproduction/max_workers/platform 未消费边界保持不变。接口细节见[接口与报告](interfaces-reporting.md)。
+- `v3_preparation.prepare_saved_config` 为 CLI、默认 Web saved-config 准备和 MCP `zscope.config.prepare` / `zscope://config/preparation` 提供同一 v3 只读合同。MCP 只绑定启动时已保存配置的路径（先 `expanduser()` 再 `resolve()`），请求时重新读取，default profile 自动创建的作业 adapter 复用同一保存路径并保持懒绑定；default/read_only 还需通过各自 profile 与 ToolPolicy，candidate_blind 保持不可见且不可调用。准备保留全部 targets、未消费字段与 start capability，不授予执行权限；fresh MCP 启动仍先走单 target 组合，多目标禁启及 focus/reproduction/platform 未消费边界保持不变。接口细节见[接口与报告](interfaces-reporting.md)。
 - public YAML 顶层只允许 `config_version`、`llms`、`project`、`scan`、`indexing`、`concurrency` 和可选 `rules`。`project.language` 只能显式为 `c_cpp` 或 `java`。
 - `scan.preset` 公开为 `fast|balanced|deep`；CLI 的 `--scan-depth` 高于 YAML，YAML 高于打包默认。省略 preset 解析为 `fast`。public config 不提供 scan-wide token 预算字段。
 - 三档不带产品侧 token 上限；Range Benchmark policy 分别维护完成后成本预期，并按 agent/stage 的真实 usage 验收。
@@ -177,8 +173,6 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 - Discovery 的 wrapper 闭包以 BuildContext 为边界；只有当前、闭合的真实 link record 才允许把已确认根和候选沿跨 TU 精确 USR 传播。为重新核对人工 confirmed/rejected 行，冻结集合还必须包含这些接口的精确定义实例，不能只冻结每个构建的一条代表 scope。对象工厂只有在 native def-use 同时证明“可信申请结果绑定到返回局部变量”和“同一对象的直接成员由可信申请接口赋值”时才产生 pending 的 return/member ownership；底层 `calloc` 的参数 extent 属于被调函数，不能投影到高层工厂的无关参数，外层统一发布为 `may allocator` 并保留来源边等待人工确认。
 - C++ discovery 还可从当前 native AST 的精确 `CXXNewExpr` 提取直接返回的 pointer factory，并把该 factory 作为根识别“返回局部聚合的成员在空值 guard 下由它创建”的接口。两类候选都保存精确 USR、签名、文件和 BuildContext variant，初次只写 `pending`；人工确认后，普通扫描的 current rebind 会重放 `CXXNewExpr` 或 `project-cxx-new:<USR>` 根，不能退回按函数名授权。
 - 人工确认的 `primitive:true` 是项目级可信根；其 `derived_from` 记录审计来源，不要求公开原语继续直接调用某个内置 API。`derived_wrapper` 和宏仍重放其直接来源关系。重新绑定遇到未闭合跨 TU caller 时，只为定义 TU 与当前真实 link record 成员编译可执行 contract，组外 caller 不授权；`current_rebind.ready` 保持 false 并阻止 formal，但 fast 仍执行内置语义和可证明的本地单元。
-- `security_map.db` 是独立于历史函数 snapshot 的只读安全语义 sidecar：零 LLM 骨架记录入口、调用、危险事件和 backend coverage；有证据引用的选择性 LLM delta 才能成为 claim，无可解析引用的内容仅是 observation。
-- Security Map 的项目接口事件使用实例级 Registry 和共享调用解析器，记录实际对象、资源域、条件、BuildContext、证据来源及 catalog/YAML 版本；名称摘要不决定接口角色。native 证明、用户 external assumption 与 LLM advisory 必须可区分，调用可达性仍需另证。
 - snapshot policy 决定完整、轻量或语法快照，store 负责持久化与复用。
 - 条件观察与按需建模的两个内部开关分别为 `analysis.semantic_snapshot_candidate_mode`、`analysis.semantic_model_demand_mode`，仅允许 `off|shadow`，默认 `off`，不进入 public Config v3。前者开启时将条件观察 schema 纳入建模规格指纹，关闭保持原 schema；后者只记录需求计划，不改变快照输入身份或实际建模调度。当前会话的观察绑定不能从持久 JSON 恢复为权限。
 - 受控动态复现的内部开关为 `analysis.dynamic_reproduction_mode`，仅允许 `off|shadow|on`，默认 `off`，不进入 public Config v3；配套字段限定复现次数（1..16，max ≥ required）、单次超时（1..3600 秒）、整轮验证墙钟上限 `dynamic_reproduction_deadline_seconds`（默认 900，可经 RuntimeSpec 调整）、内存上限、输出捕获上限（字节）、artifact 发布目录、授权 TTL 与隔离模式（`process|user_net_namespace`）。`off` 完全惰性：runner 边界拒绝执行、`availability()` 不探测工具链、扫描接缝不改动 issue，不编译、不执行、不注册授权；`shadow` 执行并记录 provider 元数据但不授予确认权限；`on` 才允许合格 witness 进入现有确认通道。非法的输出上限、TTL、deadline 与复现次数组合在策略校验期直接报错；策略不可用只让该能力保持惰性，不使候选扫描失败。approved-plan provider 只存在于当前进程（单槽，可从磁盘恢复不了）。复现次数按“一个 plan 的执行总次数”计量：一次 `execute()` 只跑一轮（含计划授权的 build），调度器把 `max_replays` 先分 1 次给主执行、其余留给策略要求的独立重放，不足时记录 `dynamic_reproduction_budget` 而不提前拒绝；执行预算与墙钟 deadline 都绑定到 runner，计量真实进程启动，重放不能放大授权。
@@ -210,6 +204,9 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 `configuration_requirements` 区分完整效果命题相同、仅对象边界相同但条件/协议不同，以及未自动推导。只有完整命题等价才标记当前条款可由自动事实替代；不根据函数同名或有同一种 role 建议删除。它不宣称全工程最小配置。实际必要性还要比较规则消费和候选差异，使用 `scripts/audit_semantic_configuration.py --config <工程配置> --output <新文件.json>`；该命令执行内置、内置加自动推导、再加已确认配置三组 native 本地候选及 call-effect 对照，不执行 LLM，不改写 YAML，不属于正式 unified 评分。
 ## 必须保持的不变量
 
+- 注册表按当前构建决定项目同名接口是否遮蔽内置接口。没有构建身份且存在项目同名记录时，内置效果保持未知。协议发现可按名称查询有向配对，实际释放需分别核对获取端与释放端的身份、对象及资源域。注册表摘要包含配对来源的授权类别。
+- 同一接口的不同条件或资源域可以共同发布。显式配置刷新一个效果时，先撤销被覆盖的旧变体及其独占配对，再安装本次配置中的变体。
+
 - 接口契约的 `to_dict` 是 JSON 边界：内部配对保持不可变 tuple，输出为数组；从共享报告导入的条件、证据等对象必须可以再次序列化，修改导出值不得污染原契约。纯表示转换不能改变结构指纹、契约版本或证明权限。
 
 - 产品运行时不解析 v1；旧字段只允许由 `zscope-config migrate` 读取。未知键、重复 YAML 键、错误类型、非法枚举和未展开必需环境变量必须失败。
@@ -240,7 +237,7 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 - 源码事实保留完整赋值左值，写入数组元素不等于修改下标变量，成员地址也不等于根指针变量的地址。返回值模式只消费 `carrier=return` 的申请接口；全局对象和输出参数仍进入统一事件解析，不把同次调用的状态码当作资源。
 - 未知 callee 的局部返回值也有独立身份，可用于区分互斥的清理和返回分支，但不因此获得已知副作用。每个调用冻结当时的值绑定；后续赋值不修改先前调用的条件，参数重绑后的对象或池不能被发布为作用于原始参数的接口契约。
 - 辅助函数发布对象的规则读取显式 `ownership_transfer` 及适用状态，不按 insert/add/register 等单词识别接口；格式化/日志调用读取 `format_sink`，Validator 的类别纠正也不通过项目函数拼写判断行为。
-- 模型提出的配对边可留作调查线索，但合法释放查询只接受人工边或有当前实现证据支持的边；未核验封装不参与透明配对派生。Graph 全局资源规则核对对象、条件及池域，未知调用、对象改写或仅出现释放函数名均不能解除义务。
+- 模型提出的配对边可留作调查线索，但合法释放查询只接受人工边或有当前实现证据支持的边；未核验封装不参与透明配对派生。同一释放函数可按不同实参指定资源池；有实参时校验命中变体自己的配对边和两端 USR，缺少实参的 `allows_call()` 只接受各变体共同允许的边。Graph 全局资源规则核对对象、条件及池域，未知调用、对象改写或仅出现释放函数名均不能解除义务。
 - `verification` 保存当前源码哈希、BuildContext/USR、编译器/catalog/native 工具版本和效果依据；schema 合法及模型置信度不赋予效果确定性。从人工契约派生的封装保留人工假设。自动池配对需要已验证的相同资源协议；人工多对多边不因协议相似而扩大。
 - 入口 canonical identity 必须保留实现文件和可调用实体；当后端给出的 signature 不含方法名时（如 Java 的返回值/参数描述符），必须同时保留全限定函数名，不能因去重而丢失入口。
 - 安全语义图使用入口规划产生的显式 exposure 元数据；API、通信和其他用户输入入口保留外部边界标记。线程入口本身不等于外部输入，也不按函数名称推断暴露属性。
@@ -260,7 +257,6 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 
 ```bash
 python -m pytest -q tests/test_project_semantics.py tests/test_semantics_defaults.py
-python -m pytest -q tests/test_security_semantic_map.py
 python -m pytest -q tests/test_contract_usr_scope.py tests/test_contract_build_scope.py
 python -m pytest -q tests/test_config_options.py tests/test_config_migration.py tests/test_concurrency_config.py
 python -m pytest -q tests/test_snapshot_store.py tests/test_snapshot_refresh_decision_prompt.py
@@ -315,6 +311,8 @@ Native BuildContext 是按实际输入字节绑定的证明身份。`compiler_fi
 
 `reference_retention` 表示资源引用留存，和 `ownership_transfer` 的清理责任转移分开。模型可提出 `single_slot_retention`，携带资源 carrier、接收方 resource_domain 与 `slot_path`。当前校验器只接受完整、无宏/调用副作用的 C 单槽实现：失败早退不写槽，成功保存指针并返回不同状态码；源码和 native 存储/返回事件必须一致。核验后发布条件化 `retain_reference` / `retention_unchanged` 动作，保留 `release_responsibility=unresolved`。即使原提案称为所有权转移，也不能由这项源码事实取得释放或泄漏反证权限。不支持的实现仍保留未验证提案。该有限模型不证明线程安全，也尚未闭合跨 complete/cancel 的生命周期。
 
+单槽留存核验要求 native 事实标明接收者为确定的 struct，并给出整型返回值的位宽和符号。当前接受 32 至 64 位返回类型，两个状态码都必须能直接表示。需要类型转换的状态码、union 接收者或不匹配的符号收据会进入契约诊断。单槽池允许独立的前置或后置自增，以及与原归还条件等价的两种检查顺序。每种写法仍核对当前函数的事件。
+
 契约发现与效果消费分开：原始 `find` 保留全部发现信息，只作发现级查询；效果消费使用 `find_for_call`（`match_call`、转换与分配范围走同一选择链），先解析符号身份，再按构建、文件/签名与角色过滤。省略 USR 不是通配符：查询必须从当前绑定调用上下文中完整、无冲突的 native callee 事实解析 USR，只有该名称在本函数体内从未被观察时才可回退到分析入口自身的 native USR。事实不完整或过期、上下文不符、冲突、同一函数体内观察到一个名称的多个 USR、以及入口回退不能确证的递归同名情形都解析为空身份，不能靠注册表中唯一一条记录或入口回退获得效果；空身份拒绝精确 USR 记录，无 USR 的源码记录也不能回答精确 USR 查询，builtin 标准根保持名称级可选中。普通工作簿/源码行自报的 USR 在读取时被剥除，仍是名称级身份，不因此取得 native 效果。不能因重载集合中只有一个释放器就认定本次调用释放；歧义调用不提供效果、资源域、分配大小或协议转换，包装函数也不得组合出自动证明。具有同一完整符号身份的多个效果继续适用；native 条件正文与同名不同 TU/编译变体仍按精确实例查询，不跨实例合并。
 
 候选调用作用域使用 ContextVar，避免并行分析之间串用构建身份。歧义、失效或不完整实例，以及未展开条件编译的原始函数源码，都不能推导 `must_under_guard` 效果；模型建议仍可保留为 `schema_only`。此迁移尚未让旧函数调度和导航图覆盖全部变体。
@@ -353,4 +351,6 @@ coverage 对 cond_wait 单独标识 `caller_matched_wait_predicate_recheck` 和�
 
 `v3_preparation.prepare_saved_config` 返回与既有准备字段兼容的机器数据；默认 Web saved-config 准备通过同一后端读取 v3。v3 扩展完整列出目标、平台、preset 到现有 depth 的映射、一次窗口的解析值及未消费声明。多个 target 保留全部身份并禁止启动，不把首目标投影为全部；显式服务端 depth override 暂走旧 effective-config 组合路径，多目标仍拒绝。独立 v3 编辑器保留原始 document 的全部 targets/profiles、相对路径和环境变量引用；空密码不覆盖已有值，失败或迟到响应不丢失草稿，保存后重新准备。旧 v2 builder 已移除。配置保存尚无 revision/CAS；浏览器 409 情景仅验证合同响应下的草稿保护。准备只检查配置/路径/工具存在，不执行扫描、模型、构建或索引。
 
-focus/reproduction/max_workers/platform 暂未接实际消费者。配置 execution.stop_at 已接 CLI 共享令牌预算与新建持久作业窗口；显式作业 stop_at 优先，同 request_id 重放保留原窗口，resume 不重新套用配置窗口。Web `/api/jobs` 与 MCP `zscope.scan.run` 创建作业时解析配置窗口，已过期的窗口以 `stop_window_closed`（400）拒绝，不写作业行、不启动 owner。owner 启动的 CLI 核对当前 job/run/owner/input 与运行目录绑定后，以持久 SQL 窗口为唯一预算来源，包括合法空窗口；部分环境或失效绑定不回退配置。独立 CLI 继续使用配置窗口。prepare 仍仅核对配置、路径和工具存在，不表示扫描已完成或模型已连接。单 target 配置可使用保存的 preset 启动作业；初始化器、模板与 CLI 配置命令已迁移，其余执行消费端仍待逐项确认。
+focus/reproduction/platform 暂未接实际消费者。配置 execution.stop_at 已接 CLI 共享令牌预算与新建持久作业窗口；显式作业 stop_at 优先，同 request_id 重放保留原窗口，resume 不重新套用配置窗口。Web `/api/jobs` 与 MCP `zscope.scan.run` 创建作业时解析配置窗口，已过期的窗口以 `stop_window_closed`（400）拒绝，不写作业行、不启动 owner。owner 启动的 CLI 核对当前 job/run/owner/input 与运行目录绑定后，以持久 SQL 窗口为唯一预算来源，包括合法空窗口；部分环境或失效绑定不回退配置。独立 CLI 继续使用配置窗口。prepare 仍仅核对配置、路径和工具存在，不表示扫描已完成或模型已连接。单 target 配置可使用保存的 preset 启动作业；初始化器、模板与 CLI 配置命令已迁移，其余执行消费端仍待逐项确认。
+
+C/C++ 的 `concurrency.hierarchical_workers` 可单独设置分层发现并发度，省略时取 `min(validator_workers, 8)`。执行入口、验证、证据准备、全局 LLM 和各模型端点的生效上限见启动日志与报告 `metadata.effective_concurrency`。

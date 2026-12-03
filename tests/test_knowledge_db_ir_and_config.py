@@ -829,7 +829,8 @@ def test_knowledge_db_v14_adds_purge_and_include_indexes(tmp_path: Path) -> None
             }
             assert required_indexes <= actual
         assert db.get_metadata("schema_version") == KnowledgeDB.SCHEMA_VERSION
-        assert KnowledgeDB.SCHEMA_VERSION == "18"
+        assert KnowledgeDB.SCHEMA_VERSION == "19"
+        assert "backend_evidence" in {r["name"] for r in db._conn.execute("PRAGMA table_info(taint_signatures)")}
         assert KnowledgeDB.SUPPORTS_DEFERRED_TU_COMMITS is True
     finally:
         db.close()

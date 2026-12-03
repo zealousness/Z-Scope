@@ -183,7 +183,10 @@ def test_experimental_default_and_current_bindings(async_project):
     )
     registry = default_local_pattern_semantics().contracts
     (base,) = registry.find("pthread_join", "thread_release")
-    registry.add(replace(base, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(base, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     assert assess_protocol_candidate(issue, async_project[0], registry)["state"] == "pending"
 
 
@@ -194,7 +197,10 @@ def test_changed_root_contract_cannot_use_hardcoded_effect(async_project, name):
     index, source, _ = async_project
     registry = default_local_pattern_semantics().contracts
     (contract,) = registry.find_for_call(name)
-    registry.add(replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     result = AsyncLifecyclePaths(
         index.get_function_program_facts("cancel_free_join", str(source)),
         registry,
@@ -207,17 +213,38 @@ def test_changed_root_contract_cannot_use_hardcoded_effect(async_project, name):
 def test_current_build_override_is_not_bypassed_by_builtin(async_project):
     index, source, _ = async_project
     facts = index.get_function_program_facts("free_join", str(source))
-    for build in (facts["build_context_id"], "other-build"):
-        registry = default_local_pattern_semantics().contracts
-        (base,) = registry.find_for_call("free")
-        registry.add(
-            replace(base, source="manual", symbol=replace(base.symbol, build_context_id=build))
+    current_build = facts["build_context_id"]
+
+    # An override in the active build shadows the builtin root and must not be bypassed.
+    registry = default_local_pattern_semantics().contracts
+    (base,) = registry.find_for_call("free")
+    registry.add(
+        replace(base, source="manual", symbol=replace(base.symbol, build_context_id=current_build))
+    )
+    result = AsyncLifecyclePaths(facts, registry, index.get_function_program_facts).run()
+    assert result["gaps"] == ["async_standard_contract_unverified"] and not result["observations"]
+
+    # A project override pinned to an unrelated build does not hide this build's verified builtin.
+    other_registry = default_local_pattern_semantics().contracts
+    (other_base,) = other_registry.find_for_call("free")
+    other_registry.add(
+        replace(
+            other_base,
+            source="manual",
+            symbol=replace(other_base.symbol, build_context_id="other-build"),
         )
-        result = AsyncLifecyclePaths(facts, registry, index.get_function_program_facts).run()
-        # The existing registry conservatively shadows a builtin even when
-        # the overriding declaration belongs to another build. Do not bypass
-        # that policy or borrow the other build's effect.
-        assert result["gaps"] and not result["observations"]
+    )
+    other_result = AsyncLifecyclePaths(
+        facts, other_registry, index.get_function_program_facts
+    ).run()
+    assert other_result["complete"] and other_result["observations"]
+
+    # An explicit shadow still blocks the builtin root in the active build.
+    other_registry.shadowed_symbols.add("free")
+    shadowed_result = AsyncLifecyclePaths(
+        facts, other_registry, index.get_function_program_facts
+    ).run()
+    assert shadowed_result["gaps"] and not shadowed_result["observations"]
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,8 @@ import subprocess
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Iterable, Optional, cast
+from ..common.scan_profile import current_profile, external_command
+from typing import Any, Callable, Dict, Iterable, Optional, cast
 
 
 FACT_VERSION = "zscope.complete-validation-facts.v4"
@@ -46,7 +47,13 @@ def scan_compiler_facts(index: Any, root: Path, commands: Path, directory: Path)
                         compiler = driver
             except (OSError, ValueError, KeyError, IndexError, TypeError):
                 pass  # The normal binding gate reports the precise failure.
-            stores[key] = CompleteFactStore(root, commands, directory, clang=compiler)
+            stores[key] = CompleteFactStore(
+                root,
+                commands,
+                directory,
+                clang=compiler,
+                build_contexts=getattr(index, "get_build_contexts", None),
+            )
         return cast(CompleteFactStore, stores[key])
 
 
@@ -67,15 +74,16 @@ def preprocessor_current(probe: Any) -> bool:
     if not isinstance(probe, dict) or not probe.get("command") or not probe.get("sha256"):
         return False
     try:
-        result = subprocess.run(
-            probe["command"],
-            cwd=probe["directory"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=probe["timeout"],
-        )
+        with external_command(probe["command"]):
+            result = subprocess.run(
+                probe["command"],
+                cwd=probe["directory"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=probe["timeout"],
+            )
         return (
             result.returncode == 0
             and hashlib.sha256(result.stdout.encode()).hexdigest() == probe["sha256"]
@@ -227,15 +235,20 @@ class CompleteFactStore:
         *,
         clang: str = "clang",
         timeout: int = 60,
+        build_contexts: Optional[Callable[[str], list[dict[str, Any]]]] = None,
     ):
         self.project_root = project_root.resolve()
         self.compile_commands = compile_commands.resolve()
         self.directory = directory.resolve()
         self.clang = shutil.which(clang) or clang
         self.timeout = timeout
+        self._build_contexts = build_contexts
         self._lock = threading.RLock()
-        self._cache: Dict[str, str] = {}
         self._collected: set[str] = set()
+        self._tu_locks: dict[tuple[str, str], threading.RLock] = {}
+        self._current_by_tu: dict[tuple[str, str], str] = {}
+        self._probe_stamps: dict[str, dict[str, tuple[int, ...]]] = {}
+        self._decode_locks: dict[str, threading.Lock] = {}
         self._decoded_facts: Dict[str, Any] = {}
 
     def driver_bound(self) -> bool:
@@ -273,7 +286,8 @@ class CompleteFactStore:
     def is_trusted(self, uid: str) -> bool:
         # A file with a self-consistent digest is not compiler provenance.
         # Restored checkpoints must collect again before issuing a proof.
-        return uid in self._collected
+        with self._lock:
+            return uid in self._collected
 
     @staticmethod
     def compiler_environment() -> Dict[str, str]:
@@ -294,15 +308,16 @@ class CompleteFactStore:
         }
 
     def _run(self, args: list[str], cwd: Path) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [self.clang, *args],
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=self.timeout,
-        )
+        with external_command([self.clang, *args]):
+            return subprocess.run(
+                [self.clang, *args],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=self.timeout,
+            )
 
     def _row(self, file: Path) -> Dict[str, Any]:
         rows = json.loads(self.compile_commands.read_text(encoding="utf-8"))
@@ -344,10 +359,122 @@ class CompleteFactStore:
             name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in sorted(set(files))
         }
 
-    def collect(self, file: str) -> Dict[str, Any]:
-        """Failure yields explicit unknown; it never creates a partial proof."""
-        with self._lock:
+    @staticmethod
+    def _stamps(paths: Iterable[str]) -> dict[str, tuple[int, ...]]:
+        result: dict[str, tuple[int, ...]] = {}
+        for name in paths:
             try:
+                st = Path(name).stat()
+            except (FileNotFoundError, NotADirectoryError):
+                result[name] = ()
+                continue
+            result[name] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        return result
+
+    def _native_lookup_paths(
+        self,
+        source: Path,
+        build_id: str,
+        row: dict[str, Any],
+        compiler_version: str,
+        deps: dict[str, str],
+    ) -> set[str]:
+        if not self._build_contexts or not build_id:
+            return set()
+        from .indexing_identity import _runtime_lookup_candidates, command_identity
+        from .build_context import context_input_status
+
+        matches = [
+            c for c in self._build_contexts(str(source)) if c.get("build_context_id") == build_id
+        ]
+        if len(matches) != 1:
+            return set()
+        context = matches[0]
+        version = (context.get("tool", {}).get("capability") or {}).get("clang_version")
+        if (
+            not version
+            or f"clang version {version} " not in compiler_version.replace("\n", " ")
+            or context.get("command") != command_identity(row, self.project_root)
+            or not context.get("dependencies_complete")
+        ):
+            return set()
+        inputs = {
+            k: v
+            for k, v in deps.items()
+            if k not in {str(self.compile_commands), str(Path(self.clang).resolve())}
+        }
+        if inputs != context.get("dependencies") or context_input_status(context) != "current":
+            return set()
+        try:
+            lookups = _runtime_lookup_candidates(context)
+        except (OSError, ValueError, KeyError):
+            # Older or incomplete lookup receipts use the normal compiler probe.
+            return set()
+        return {*deps, *(str(p) for p in lookups)}
+
+    def _closed_lookup_paths(
+        self, source: Path, args: list[str], dependencies: dict[str, str], cwd: Path
+    ) -> set[str]:
+        """Recognize direct sibling includes. Unbound compiler lookups retain their probe."""
+        paths = set(dependencies)
+        if any(value for value in self.compiler_environment().values()):
+            return set()
+        for arg in args:
+            if (cwd / arg).resolve() == source or re.fullmatch(
+                r"-(?:std=[\w+.-]+|O[0-3sg]?|g|Wall|Wextra|Werror|D\w+(?:=\d+)?)", arg
+            ):
+                continue
+            return set()
+        files = paths - {str(Path(self.clang).resolve()), str(self.compile_commands)}
+        for file in files:
+            body = Path(file).read_text(encoding="utf-8", errors="replace")
+            # Macro-generated tokens, computed/negative lookups and volatile
+            # builtins require Clang's actual lookup semantics on every replay.
+            if re.search(
+                r"__has_|__TIME|__DATE|__TIMESTAMP|__embed|##|%:|\?\?|\\\r?\n|/\*|_Pragma", body
+            ):
+                return set()
+            for directive in re.findall(r"(?m)^\s*#\s*(\w+)([^\n]*)", body):
+                name, operand = directive
+                if name == "include":
+                    literal = re.fullmatch(r'\s*"([\w./-]+)"\s*', operand)
+                    if not literal:
+                        return set()
+                    lookup = Path(file).parent / literal[1]
+                    if str(lookup.resolve()) not in files:
+                        return set()
+                    paths.add(str(lookup))
+                elif name not in {
+                    "define",
+                    "undef",
+                    "ifdef",
+                    "ifndef",
+                    "endif",
+                    "if",
+                    "elif",
+                    "else",
+                    "line",
+                    "error",
+                }:
+                    return set()
+        return paths
+
+    def collect(self, file: str, *, build_context_id: str = "") -> Dict[str, Any]:
+        """Failure yields explicit unknown; it never creates a partial proof."""
+        key_tu = (str((self.project_root / file).resolve()), build_context_id)
+        with self._lock:
+            gate = self._tu_locks.setdefault(key_tu, threading.RLock())
+        with gate:
+            try:
+                with self._lock:
+                    previous = self._current_by_tu.get(key_tu)
+                if previous:
+                    prior = self.load(previous)
+                    if prior.get("complete"):
+                        if profiler := current_profile():
+                            for name in ("clang_ast_dump", "clang_cfg_dump"):
+                                profiler.tool(name, 0, hit=True)
+                        return self.descriptor(prior)
                 source = Path(file)
                 source = (
                     (self.project_root / source).resolve()
@@ -382,19 +509,6 @@ class CompleteFactStore:
                     raise ValueError("compiler_identity_unavailable")
                 compiler = {"path": str(Path(self.clang).resolve()), "version": version.stdout}
                 environment = self.compiler_environment()
-                key = digest(
-                    {
-                        "row": row,
-                        "compiler": compiler,
-                        "environment": environment,
-                        "schema": FACT_VERSION,
-                    }
-                )
-                cached = self._cache.get(key)
-                if cached:
-                    prior = self.load(cached)
-                    if prior.get("complete"):
-                        return self.descriptor(prior)
                 dependencies = self._run([*args, "-M", "-MT", "zscope_facts"], cwd)
                 if dependencies.returncode or ":" not in dependencies.stdout:
                     raise ValueError("dependency_inventory_failed")
@@ -404,7 +518,18 @@ class CompleteFactStore:
                     [str(source), str(self.compile_commands), str(Path(self.clang).resolve())]
                 )
                 before = self._hash_files(names)
-                pp = self._run([*args, "-E", "-dD"], cwd)
+                tracked = self._native_lookup_paths(
+                    source, build_context_id, row, version.stdout, before
+                )
+                if not tracked:
+                    tracked = self._closed_lookup_paths(source, args, before, cwd)
+                if tracked:
+                    tracked.update((str(driver), self.clang))
+                stamps = self._stamps(tracked)
+                pp = self._run([*args, "-Wdate-time", "-Wno-error=date-time", "-E", "-dD"], cwd)
+                if "-Wdate-time" in pp.stderr:
+                    tracked = set()
+                    stamps = {}
                 ast = self._run([*args, "-fsyntax-only", "-Xclang", "-ast-dump=json"], cwd)
                 cfg = self._run(
                     [
@@ -430,7 +555,7 @@ class CompleteFactStore:
                     "timeout": self.timeout,
                     "sha256": hashlib.sha256(pp.stdout.encode()).hexdigest(),
                 }
-                if not preprocessor_current(probe):
+                if stamps != self._stamps(tracked) or not preprocessor_current(probe):
                     raise ValueError("compiler_lookups_changed_during_extraction")
                 macros: list[Dict[str, Any]] = []
                 for name in before:
@@ -510,8 +635,11 @@ class CompleteFactStore:
                 temporary = target.with_suffix(f".{uuid.uuid4().hex}.tmp")
                 temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                 temporary.replace(target)
-                self._cache[key] = uid
-                self._collected.add(uid)
+                with self._lock:
+                    self._current_by_tu[key_tu] = uid
+                    self._collected.add(uid)
+                    if stamps:
+                        self._probe_stamps[uid] = stamps
                 return self.descriptor(payload)
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
                 return {
@@ -521,20 +649,32 @@ class CompleteFactStore:
                     "coverage_scope": "unknown",
                 }
 
+    def probe_cached(self, uid: str) -> bool:
+        with self._lock:
+            expected = self._probe_stamps.get(uid)
+        if not expected or self._stamps(expected) != expected:
+            return False
+        if profiler := current_profile():
+            profiler.tool("clang_preprocessor_probe", 0, hit=True)
+        return True
+
     def load(self, uid: str) -> Dict[str, Any]:
         if not re.fullmatch(r"CF_[0-9a-f]{64}", uid):
             return {"complete": False, "reason": "invalid_fact_store_id"}
         # A self-consistent disk payload is not permission to run its probe.
         # Restored evidence must be collected using this store's bound command.
-        if uid not in self._collected:
+        if not self.is_trusted(uid):
             return {"complete": False, "reason": "compiler_lookup_requires_current_collection"}
         try:
             from ..reporting.shared_objects import ObjectEncoder, ObjectDecoder
             path = self.directory / f"{uid}.json"
-            stat = path.stat()
-            stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
             with self._lock:
-                cached = self._decoded_facts.get(uid)
+                gate = self._decode_locks.setdefault(uid, threading.Lock())
+            with gate:
+                stat = path.stat()
+                stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                with self._lock:
+                    cached = self._decoded_facts.get(uid)
                 if cached is not None and cached[0] == stamp:
                     decoder = cached[1]
                     data = decoder.decode(decoder.root_node)
@@ -545,13 +685,18 @@ class CompleteFactStore:
                         raise ValueError("fact_payload_tampered")
                     envelope = ObjectEncoder().envelope(data)
                     decoder = ObjectDecoder(envelope)
-                    self._decoded_facts[uid] = (stamp, decoder)
+                    with self._lock:
+                        self._decoded_facts[uid] = (stamp, decoder)
                     data = decoder.root
-            if self._hash_files(data["dependencies"]) != data["dependencies"]:
+            inputs_current = self.probe_cached(uid)
+            if (
+                not inputs_current
+                and self._hash_files(data["dependencies"]) != data["dependencies"]
+            ):
                 raise ValueError("stale_fact_dependencies")
             if data.get("compiler_environment") != self.compiler_environment():
                 raise ValueError("stale_compiler_environment")
-            if not preprocessor_current(data.get("preprocessor_probe")):
+            if not inputs_current and not preprocessor_current(data.get("preprocessor_probe")):
                 raise ValueError("stale_compiler_lookup_dependencies")
             return cast(Dict[str, Any], data)
         except (OSError, ValueError, KeyError) as exc:

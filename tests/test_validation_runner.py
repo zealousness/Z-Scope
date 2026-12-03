@@ -613,13 +613,15 @@ def test_balanced_review_still_disables_validator_result_cache() -> None:
     "stop_reason",
     [
         "fact_timeout",
+        "investigation_error",
         "malformed_output",
         "output_truncated",
     ],
 )
-def test_validation_runner_does_not_cache_transient_v3_results(stop_reason) -> None:
+@pytest.mark.parametrize("validation_pass", ["initial", "v2b_adjudication"])
+def test_validation_runner_does_not_cache_transient_v3_results(stop_reason, validation_pass) -> None:
     runner = _runner(None)
-    value = _validator_v3_result(stop_reason=stop_reason)
+    value = _validator_v3_result(stop_reason=stop_reason, validation_pass=validation_pass)
 
     assert runner._validator_cache_put("transient", value) is False
     assert runner._validator_cache_get("transient") is None
@@ -1263,7 +1265,8 @@ class _PreparedValidationShim:
         self._ns = _NS
 
 
-def test_balanced_runs_long_v3_for_high_risk_external_candidate() -> None:
+@pytest.mark.parametrize("policy", ["all", "closable_or_high_risk"])
+def test_balanced_v3_admits_high_risk_or_v1_missing_fact_request(monkeypatch, policy) -> None:
     request = {
         "fact_kind": "value_range",
         "subject_uid": "wire_len",
@@ -1306,7 +1309,8 @@ def test_balanced_runs_long_v3_for_high_risk_external_candidate() -> None:
         candidate_uid="CAND_V3",
         validation_cluster_uid="VAL_V3",
         build_context_id="build-v3",
-        severity="high",
+        severity="high" if policy == "all" else "medium",
+        impact_level="high" if policy == "all" else "medium",
         reachable_from_entry=True,
         security_obligation={
             "obligation_uid": "OBL_RANGE",
@@ -1327,7 +1331,16 @@ def test_balanced_runs_long_v3_for_high_risk_external_candidate() -> None:
     )
     state = _state(issue)
 
-    _runner(agent, scan=SimpleNamespace(depth="balanced")).run(state)
+    runner = _runner(
+        agent,
+        scan=SimpleNamespace(depth="balanced"),
+        analysis=SimpleNamespace(validation_v3_selection_policy=policy),
+    )
+    if policy == "closable_or_high_risk":
+        monkeypatch.setattr(runner, "_has_readonly_closable_gap", lambda issue: False)
+    runner.run(state)
+    if policy == "closable_or_high_risk":
+        assert issue["validator_v3_eligibility"]["reason"] == "v1_missing_fact_request"
 
     assert len(agent.investigations) == 1
     assert agent.investigations[0][1] == {"max_iterations": 50}
@@ -1632,7 +1645,7 @@ def test_v3_tool_backed_fact_closure_reenters_promotion_policy() -> None:
         },
         decision_fact_coverage="partial",
         rule_id="clang_cfg_allocation_size_arithmetic_without_overflow_guard",
-        rule_revision=9,
+        rule_revision=11,
     )
     state = _state(issue)
 
@@ -2449,3 +2462,123 @@ def test_validation_runner_normalizes_external_api_function_to_entry_function() 
         issue["validation_function_normalization_reason"]
         == "external_api_function_without_indexed_body"
     )
+
+
+@pytest.mark.parametrize(("policy", "severity", "allowed"),
+    [("all", "medium", True), ("closable_or_high_risk", "medium", False),
+     ("closable_or_high_risk", "high", True)])
+def test_v3_selection_policy_preserves_obligation_gate(monkeypatch, policy, severity, allowed):
+    runner = _runner(None, analysis=SimpleNamespace(validation_v3_selection_policy=policy),
+                     scan=SimpleNamespace(depth="balanced"))
+    issue = _issue(impact_level=severity, security_obligation={"obligation_uid": "O1", "subject_uid": "S1",
+                                                               "required_fact_kinds": ["value_range"]})
+    item = _PreparedValidation(index=0, raw_issue=issue, issue_code="f()", evidence_pack={}, issue_func="f")
+    monkeypatch.setattr(runner, "_has_readonly_closable_gap", lambda _: False)
+    selected = runner._assign_v3_investigation_budget([item])
+    assert selected[0].allow_v3 is allowed
+    assert issue["validator_v3_eligibility"]["eligible"] is allowed
+
+
+@pytest.mark.parametrize("mode", ["default", "low", "disabled"])
+def test_initial_thinking_mode_is_request_scoped(mode):
+    client = InitialDirectClient()
+    request = {**_initial_request(), "validation_v1_thinking_mode": mode}
+    assert ValidatorAgent(client, []).run(request).success
+    options = client.calls[0][1]
+    assert options.get("thinking") == ({"type": "disabled"} if mode == "disabled" else None)
+    assert options.get("reasoning_effort") == ("low" if mode == "low" else None)
+
+
+def test_failed_investigation_retains_completed_rounds(monkeypatch):
+    from zscope.framework.llm_usage import ScanTokenUsageLedger
+
+    agent = ValidatorAgent(InitialDirectClient(), [])
+    ledger = ScanTokenUsageLedger()
+    for completed in (0, 2):
+
+        def failed(*args, **kwargs):
+            for _ in range(completed):
+                ledger.settle(ledger.reserve(3, 2), prompt_tokens=3, completion_tokens=2)
+            raise OSError("offline test")
+
+        monkeypatch.setattr(agent, "_run_tool_conversation", failed)
+        response = agent.investigate(_initial_request())
+        assert response.data["stop_reason"] == "investigation_error"
+        assert response.metadata["iterations_completed"] == completed
+        assert response.metadata["validator_v3_error_kind"] == "OSError"
+
+
+def test_length_repair_records_repair_and_disables_thinking():
+    class Truncated(InitialDirectClient):
+        def chat_completion(self, messages, **kwargs):
+            reply = super().chat_completion(messages, **kwargs)
+            if len(self.calls) == 1:
+                reply["choices"][0].update(finish_reason="length", message={"content": "{"})
+            return reply
+
+    client = Truncated()
+    response = ValidatorAgent(client, []).run(_initial_request())
+    assert response.success and response.metadata["validator_repair_thinking_disabled"] == 1
+    first, repaired = [options for _, options in client.calls]
+    assert "repair=true" not in first["trace_label"]
+    assert "repair=true" in repaired["trace_label"] and repaired["thinking"] == {"type": "disabled"}
+
+
+def test_v3_stop_reasons_reach_terminal_only_and_historical_reports(monkeypatch):
+    from scripts.diagnose_scan_profile import candidate_profile
+    from zscope.reporting.assembler import ReportAssembler
+
+    runner = _runner(None, scan=SimpleNamespace(depth="balanced"))
+    agent = ValidatorAgent(InitialDirectClient(), [])
+    reasons = [
+        "decision_complete",
+        "investigation_exhausted",
+        "malformed_output",
+        "investigation_error",
+    ]
+    terminal = []
+    for reason in reasons:
+        issue = _issue(candidate_uid="CAND_V3", validation_cluster_uid="VAL_V3")
+        item = _PreparedValidation(
+            index=0,
+            raw_issue=issue,
+            issue_func="sink_func",
+            issue_code="void sink_func() {}",
+            evidence_pack={},
+            allow_v3=True,
+        )
+
+        def conversation(*args, **kwargs):
+            if reason == "investigation_error":
+                raise OSError("offline provider")
+            if reason == "investigation_exhausted":
+                return {"iterations": 2, "truncated": True}
+            if reason == "malformed_output":
+                return {"iterations": 1, "terminal_invalid_call_count": 1}
+            verdict = _validator_v3_result(
+                verdict="verified", validation_pass="investigation_synthesis", stop_reason=reason
+            )
+            return {"iterations": 1, "content": json.dumps(verdict)}
+
+        monkeypatch.setattr(agent, "_run_tool_conversation", conversation)
+        revised = runner._run_v3_targeted_investigation(item, agent, _validator_v3_result(), {})
+        assert revised["stop_reason"] == issue["validator_v3_stop_reason"] == reason
+        (row,) = ReportAssembler._candidate_terminal_states({}, [issue], [])
+        assert row["validator_v3_stop_reason"] == reason
+        if reason == "investigation_error":
+            assert row["validator_v3_error_kind"] == "OSError"
+            assert row["validator_v3_iterations_completed"] == 0
+        terminal.append(row)
+    expected = dict.fromkeys(reasons, 1)
+
+    def counts(rows):
+        return candidate_profile({"candidate_terminal_states": rows})[0]["v3_stop_reasons"]
+
+    assert counts(terminal) == expected
+    for row in terminal:
+        row.pop("validator_v3_stop_reason")
+        row["validator_pass_history"].insert(
+            0, {"pass": "investigation_synthesis", "stop_reason": "old"}
+        )
+        row["validator_pass_history"].append({"pass": "v2b_adjudication", "stop_reason": "later"})
+    assert counts(terminal) == expected

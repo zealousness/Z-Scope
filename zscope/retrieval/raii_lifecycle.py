@@ -322,7 +322,7 @@ class ScopedGuards:
                 continue
             uid, model = entry
             if uid and state.complete:
-                if state.resources.get(uid) == "held" and self.analysis.registry.allows(
+                if state.resources.get(uid) == "held" and self.analysis.registry.allows_call(
                     self.analysis.acquisitions[uid]["api"], model["release_api"]
                 ):
                     state.resources[uid] = "released"

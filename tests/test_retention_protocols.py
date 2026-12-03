@@ -42,6 +42,16 @@ def context():
                     "resource_protocol_facts_version": "zscope.resource-protocol-facts.v1",
                     "complete": True,
                     "owner": {"name": "enqueue", "usr": "c:@F@enqueue"},
+                    "parameters": [
+                        {
+                            "index": 0,
+                            "pointee_record_kind": "struct",
+                            "pointee_record_usr": "c:@S@Queue",
+                        }
+                    ],
+                    "return_value_kind": "integer",
+                    "return_integer_bits": 32,
+                    "return_integer_unsigned": False,
                     "events": [
                         {
                             "event_kind": "assignment",
@@ -203,3 +213,78 @@ def test_missing_native_owner_usr_cannot_publish_retention_effect():
     ctx = context()
     ctx["program_facts"]["functions"][0]["owner"].pop("usr")
     assert verify_retention_contract(proposal(), ctx) is None
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        ("unsigned", "retention_status_requires_conversion"),
+        ("union", "retention_receiver_not_verified_struct"),
+        ("narrow", "unsupported_retention_return_type"),
+        ("receipt", "missing_or_mismatched_protocol_receipt"),
+    ],
+)
+def test_retention_publication_reports_the_failed_native_check(change, reason):
+    ctx = context()
+    facts = ctx["program_facts"]
+    body = facts["functions"][0]
+    if change == "unsigned":
+        body["return_integer_unsigned"] = True
+    elif change == "union":
+        body["parameters"][0]["pointee_record_kind"] = "union"
+    elif change == "narrow":
+        body["return_integer_bits"] = 8
+    else:
+        facts["function_identity"] = {"usr": "other", "build_context_id": "build-a"}
+    snapshot = {**ctx, "interface_contracts": [proposal()]}
+    compile_snapshot(snapshot, ctx, ContractRegistry())
+    assert any(reason in row["errors"] for row in snapshot["contract_diagnostics"])
+    assert not any(
+        ApiContract.from_row({"contract": row}).effects_trusted
+        for row in snapshot["interface_contracts"]
+    )
+
+
+def test_unsigned_status_and_union_with_real_compiler_facts(protocol_project):
+    from test_single_slot_pool import native_context, native_index
+
+    root, source, _, database = protocol_project
+    with source.open("a") as stream:
+        stream.write(
+            """
+union Other {Node *pending; int tag;};
+unsigned unsigned_bad(Queue *q, Node *p) {
+    if(q->pending) return -1;
+    q->pending=p; return 0;
+}
+unsigned unsigned_ok(Queue *q, Node *p) {
+    if(q->pending) return 1;
+    q->pending=p; return 0;
+}
+int union_receiver(union Other *q, Node *p) {
+    if(q->pending) return -1;
+    q->pending=p; return 0;
+}
+"""
+        )
+    backend, index = native_index(root, source, database)
+    try:
+        for name, accepted in (
+            ("unsigned_bad", False),
+            ("unsigned_ok", True),
+            ("union_receiver", False),
+        ):
+            ctx = native_context(index, source, name)
+            raw = proposal()
+            raw["evidence"] = [{"lines": str(ctx["start_line"])}]
+            snapshot = {**ctx, "interface_contracts": [raw]}
+            compile_snapshot(snapshot, ctx, ContractRegistry())
+            assert (
+                any(
+                    ApiContract.from_row({"contract": row}).effects_trusted
+                    for row in snapshot["interface_contracts"]
+                )
+                is accepted
+            )
+    finally:
+        backend.close()

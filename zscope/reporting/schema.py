@@ -373,6 +373,7 @@ def completeness_status(
         value
         in {
             "partial",
+            "complete_with_gaps",
             "budget_limited",
             "skipped_budget",
             "planned_no_llm_client",

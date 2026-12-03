@@ -273,7 +273,10 @@ def test_cleanup_candidate_replay_and_default_rule_policy(cleanup_project):
 def test_testcancel_requires_current_root_contract(cleanup_project):
     registry = default_local_pattern_semantics().contracts
     (contract,) = registry.find_for_call("pthread_testcancel")
-    registry.add(replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     result = analyze((*cleanup_project[:2], registry), "cancel_testpoint")
     assert result["gaps"] == ["async_standard_contract_unverified"]
 

@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 class KnowledgeDB:
     """SQLite-backed code knowledge store."""
 
-    SCHEMA_VERSION = "18"
+    SCHEMA_VERSION = "19"
     SUPPORTS_DEFERRED_TU_COMMITS = True
     DERIVED_INDEX_SYMBOL_CONTEXT = "function_symbol_context"
     DERIVED_INDEX_TYPE_REFS = "function_type_refs"
@@ -1010,6 +1010,8 @@ class KnowledgeDB:
         self._migrate_taint_signature_identity(c)
         # Schema v18 records which compile command produced each backend signal.
         self._migrate_signal_build_identity(c)
+        if not any(row["name"] == "backend_evidence" for row in c.execute("PRAGMA table_info(taint_signatures)")):
+            c.execute("ALTER TABLE taint_signatures ADD COLUMN backend_evidence TEXT NOT NULL DEFAULT '{}'")
 
         for column_sql in (
             "ALTER TABLE global_variables ADD COLUMN storage_class TEXT DEFAULT 'unknown'",
@@ -3921,12 +3923,13 @@ class KnowledgeDB:
         svf_group: str = "default",
         command_id: str = "",
         attribution: str = "unattributed",
+        backend_evidence: Optional[Dict[str, Any]] = None,
     ):
         cursor = self._conn.execute(
             "INSERT OR IGNORE INTO taint_signatures "
             "(source_func, sink_func, bug_type, file_path, line, tool, svf_group, "
-            "command_id, attribution) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "command_id, attribution, backend_evidence) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 str(source_func or ""),
                 str(sink_func or ""),
@@ -3937,6 +3940,7 @@ class KnowledgeDB:
                 str(svf_group or "default"),
                 str(command_id or ""),
                 str(attribution or "unattributed"),
+                json.dumps(backend_evidence or {}, sort_keys=True),
             ),
         )
         return max(0, int(cursor.rowcount or 0))
@@ -3944,23 +3948,30 @@ class KnowledgeDB:
     def get_taint_bugs(self, bug_type: str = "", limit: int = 100) -> List[Dict[str, Any]]:
         if bug_type:
             rows = self._conn.execute(
-                "SELECT source_func, sink_func, bug_type, file_path, line, tool, "
+                "SELECT source_func, sink_func, bug_type, file_path, line, tool, backend_evidence, "
                 "MIN(svf_group) AS svf_group, GROUP_CONCAT(DISTINCT svf_group) AS svf_groups "
                 "FROM taint_signatures WHERE bug_type LIKE ? "
-                "GROUP BY source_func, sink_func, bug_type, file_path, line, tool "
+                "GROUP BY source_func, sink_func, bug_type, file_path, line, tool, backend_evidence "
                 "ORDER BY file_path, line, bug_type, tool, source_func, sink_func LIMIT ?",
                 (f"%{bug_type}%", limit),
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT source_func, sink_func, bug_type, file_path, line, tool, "
+                "SELECT source_func, sink_func, bug_type, file_path, line, tool, backend_evidence, "
                 "MIN(svf_group) AS svf_group, GROUP_CONCAT(DISTINCT svf_group) AS svf_groups "
                 "FROM taint_signatures "
-                "GROUP BY source_func, sink_func, bug_type, file_path, line, tool "
+                "GROUP BY source_func, sink_func, bug_type, file_path, line, tool, backend_evidence "
                 "ORDER BY file_path, line, bug_type, tool, source_func, sink_func LIMIT ?",
                 (limit,),
             ).fetchall()
         return [self._row_with_svf_groups(r) for r in rows]
+
+    def unique_function_name_at(self, file_path: str, line: int) -> str:
+        rows = self._conn.execute(
+            "SELECT name FROM functions WHERE file_path=? AND start_line<=? "
+            "AND end_line>=? AND is_declaration=0 LIMIT 2", (file_path, line, line)
+        ).fetchall()
+        return str(rows[0][0]) if len(rows) == 1 else ""
 
     def find_function_at(self, file_path: str, line: int) -> Optional[Dict[str, Any]]:
         """通过 (file, line) 定位包含该行的函数——Clang/SVF 坐标缝合点。"""
@@ -4022,11 +4033,11 @@ class KnowledgeDB:
             f"f.start_line AS func_start, f.end_line AS func_end "
             f"FROM ("
             f"SELECT source_func, sink_func, bug_type, file_path, line, tool, "
-            f"command_id, attribution, "
+            f"command_id, attribution, backend_evidence, "
             f"MIN(svf_group) AS svf_group, GROUP_CONCAT(DISTINCT svf_group) AS svf_groups "
             f"FROM taint_signatures "
             f"GROUP BY source_func, sink_func, bug_type, file_path, line, tool, "
-            f"command_id, attribution"
+            f"command_id, attribution, backend_evidence"
             f") t "
             f"LEFT JOIN functions f ON f.file_path = t.file_path "
             f"AND f.start_line <= t.line AND f.end_line >= t.line "
@@ -4073,11 +4084,11 @@ class KnowledgeDB:
             f"f.start_line AS func_start, f.end_line AS func_end "
             f"FROM ("
             f"SELECT source_func, sink_func, bug_type, file_path, line, tool, "
-            f"command_id, attribution, "
+            f"command_id, attribution, backend_evidence, "
             f"MIN(svf_group) AS svf_group, GROUP_CONCAT(DISTINCT svf_group) AS svf_groups "
             f"FROM taint_signatures "
             f"GROUP BY source_func, sink_func, bug_type, file_path, line, tool, "
-            f"command_id, attribution"
+            f"command_id, attribution, backend_evidence"
             f") t "
             f"LEFT JOIN functions f ON f.file_path = t.file_path "
             f"AND f.start_line <= t.line AND f.end_line >= t.line "
@@ -4147,6 +4158,11 @@ class KnowledgeDB:
     @classmethod
     def _row_with_svf_groups(cls, row: Any) -> Dict[str, Any]:
         data = dict(row)
+        details = json.loads(data.pop("backend_evidence", "{}"))
+        for key in ("backend_path", "raw_warning", "parse_completeness", "source_file",
+                    "source_line", "sink_file", "sink_line"):
+            if key in details:
+                data[key] = details[key]
         data["svf_groups"] = cls._split_svf_groups(data.get("svf_groups"))
         if not data.get("svf_group") and data["svf_groups"]:
             data["svf_group"] = data["svf_groups"][0]

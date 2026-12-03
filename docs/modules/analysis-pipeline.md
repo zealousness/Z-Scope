@@ -67,6 +67,7 @@ tests:
   - tests/test_dynamic_reproduction.py
   - tests/test_dynamic_reproduction_execution.py
   - tests/test_reproduction_planner.py
+  - tests/test_cpp_memory_reproduction.py
   - tests/test_validator_review_memory.py
   - tests/test_review_fact_checks.py
   - tests/test_raii_lifecycle.py
@@ -123,7 +124,7 @@ Validator，也不会改变 verdict。
 - `runtime.analysis.validation_cache_entries=0` 同时停用内存和持久化结果缓存；启用时，缓存读写隔离嵌套证据，调用方修改某次结果不会改变其他候选复用的值。
 - 三模式共享精确实例上的项目级静态候选基础。fast 面向提交前扫描，默认只展示 `confirmed`，完整保存未决项；balanced 只增强已有候选的裁决，独立根因保存为 deep 线索；deep 增加分层契约发现。所有来源完成后先冻结全局 Ledger，再按 validation cluster 验证一次。precision/recall 目标仍由既有独立 benchmark 检验，不能由模型裁决数量推定。
 - C/C++ `fast` 的确定性发现按全部当前 BuildContext 建立项目级计划，而不是由入口逐次触发：每个 `(BuildContext, native USR)` 先生成一次只读 `FunctionFactSummary`，再由 Clang AST/CFG、regex 与 tooling matcher 本地引擎各消费一次。graph-view 与 graph-batch 必须共享完整的调用邻域：有闭合 link record 时在真实 link group 上共同执行一次；没有链接归属时才在精确 TU 图上共同执行一次并保留 coverage gap。这样跨 TU cleanup、ownership 和协议规则能读取被调函数，又不会按函数或入口重复执行图分析。入口只在候选产生后附加可达性和 call path。已证明路径记 `reachable=true`；图尚未闭合时必须记 `status=unknown` 与 coverage gap，不能把入口外或跨 TU 未解析直接宣称为不可达。`analysis_unit_id` 绑定 BuildContext 与 USR，候选在 Validator 前合并去重；缺少真实 link record、跨 TU 边或当前 owner 收据会进入 `zscope.fast-static-scan.v1` coverage gap，不得冒充跨 TU 结论。函数分析单元仍只计一次，因此引擎组合不改变 `duplicate_local_executions=0` 的定义。
-- fast 的函数级候选摘要使用 `zscope.fast-static-cache.v12` 持久缓存；键同时绑定源码正文、精确 BuildContext/native program facts、编译器/target/依赖/tool 收据、有效规则摘要、RuntimeSpec analysis 摘要和实例语义摘要。TU/link-group 图摘要绑定全部成员函数缓存键、实例语义与当前 link receipt，任一函数或链接输入变化都会重算该图单元；backend/SVF 单元仍按本轮执行。损坏、过大、不可写或经符号链接重定向的缓存只记 cold/gap，不取得候选或证明权限。v12 将 graph-view 从函数缓存移入 TU/link-group 图缓存并与 graph-batch 一次执行，同时强制图单元消费 planner 已按精确 BuildContext/USR 解析的函数视图、宏引用收据和 program facts；link group 不得重新通过全局索引选择函数正文。生成器构造时保留所有可信且未被 shadow 的精确契约，真正的 effect 授权仍在调用点按当前 BuildContext 与 native callee USR 执行，避免空 ambient scope 提前丢弃用户接口。经真实 link record 闭合的跨 TU 调用只投影成员中带精确 USR 的已授权契约，保留其定义 BuildContext 作为审计字段；未知 USR、组外构建或名称级提示均不取得执行语义。v11 及更早缓存不会被解释为 v12 事实。
+- fast 的函数级候选摘要使用 `zscope.fast-static-cache.v13` 持久缓存；键同时绑定源码正文、精确 BuildContext/native program facts、编译器/target/依赖/tool 收据、有效规则摘要、RuntimeSpec analysis 摘要和实例语义摘要。TU/link-group 图摘要绑定全部成员函数缓存键、实例语义与当前 link receipt，任一函数或链接输入变化都会重算该图单元；backend/SVF 单元仍按本轮执行。损坏、过大、不可写或经符号链接重定向的缓存只记 cold/gap，不取得候选或证明权限。v12 将 graph-view 从函数缓存移入 TU/link-group 图缓存并与 graph-batch 一次执行，同时强制图单元消费 planner 已按精确 BuildContext/USR 解析的函数视图、宏引用收据和 program facts；link group 不得重新通过全局索引选择函数正文。生成器构造时保留所有可信且未被 shadow 的精确契约，真正的 effect 授权仍在调用点按当前 BuildContext 与 native callee USR 执行，避免空 ambient scope 提前丢弃用户接口。经真实 link record 闭合的跨 TU 调用只投影成员中带精确 USR 的已授权契约，保留其定义 BuildContext 作为审计字段；未知 USR、组外构建或名称级提示均不取得执行语义。图候选、调用方事实和后续验证归属使用同一组 BuildContext 与 USR。链接组按所属 BuildContext 运行每个函数视图，两个 TU 的同名函数各运行一次。同名调用目标按调用方记录的 USR 在组内查找；多个构建仍命中同一名称与 USR 时保留未知。依赖名字拼接的批量规则跳过歧义参与者。函数分析单元保存语义追踪。链接组运行图规则时跳过全组重复采集。
 - C++ 资源域另外识别两种精确机制：函数内 raw `new` 只在成功 guard 中转移、失败状态直接返回；以及返回聚合成员由可信工厂创建、构造函数保存该聚合、析构函数遗漏该成员。后者优先在真实 link group 中分析；若项目没有 link record，只允许对 name/file/signature 在全部 BuildContext 中唯一的当前实例做一次项目级观测，并记录 `unlinked_project_observation=true`、`formal_proof=false` 和链接 coverage gap，不能据此宣称 formal 链接闭合。
 - 三模式的项目静态 pass 成功后，逐入口 workflow 只补报告上下文；失败则整批原子回退逐入口静态发现。deep 只消费成功发布的精确事实清单，失败时保存 gap，不回退名称级主动发现。
 - Validation runner 保留 V0/V1 和 provider 加速路径，balanced/deep 共享 V3 自主调查：全部非 shadow 未闭合义务均可调查，不再限于 high/critical、外部可达或固定 provider 可闭合的缺口。模型提出正反解释，自主组合只读查询；时间、迭代、重复查询和取消边界继续生效。
@@ -163,6 +164,8 @@ Validator，也不会改变 verdict。
 
 - `LifecyclePaths` 消费当前构建的原生函数、CFG 和类型收据，执行有步数/调用深度上限的具体 C 路径。同 TU 外的直接调用要求唯一已观察链接目标、精确 USR、被调 TU 的当前 BuildContext 和一致签名；const ops 表只在具体选择可求值且 native 目标集合封闭时执行所选分支，不把部分目标释放推广为全部释放。调用缓存、函数依赖、调用边及契约查询均保留各自构建身份；调用帧隔离局部变量，字段、池实例和 `ObjectRef` 获取代次随实际参数传播。重复抽取的同站点 call 只执行一次。未知入口/选择、无链接依据的外部调用、递归/循环不收敛、union、volatile/atomic 和未支持转换留下 gap，不用路径前缀宣布清理完成。
 - 实验性 `object_protocol_path` 记录成功留存、失败未转交、实际归还、同代重复尝试、错池与旧代指针命中新代对象。C 地址比较与分析代次分离；池 live 条件不成立时记录 no-effect，不能称为实际 double free。入口退出不是自动的业务责任终点，成功留存也不是所有权转移。候选显式携带已闭合路径/代次事实及仍缺的业务释放规范、责任终点或后续访问义务；一般 caller/cleanup provider 仅用于调查，不能替代这些专门事实。规则默认关闭，完整路径观察仍不授予证明权限。
+
+- 对象路径 v6 和 pthread 路径 v10 按 C 的结合顺序解释比较。每次执行 `{0}` 初始化都会清除该对象的旧字段值。入口退出时，同一代次的重复归还与接收方继续持有引用可分别进入验收。通用证据的 source 和 sink 指向实际获取点和观察点，入口调用点用于定位候选，CFG 边保留函数和编译实例身份。已观察到的释放后回调访问优先于仅在退出时仍然有效的句柄。
 
 - 引用计数切片复用此对象路径：signed 32-bit 非原子计数的 init/retain/drop 分别记录前后值、失败守卫和获取代次。2→1 不结束对象生命周期；1→0 只有实际执行到对应对象的已核验池归还，才记录 logical_pool_return，计数或 callback 名称本身不授权释放。正计数提前归还、零计数未见归还、归还后计数操作及旧代指针修改新代对象成为条件性候选。当前仅覆盖已有内嵌单槽池对象；堆析构、原子计数、异步最终释放、句柄和 arena/reset 未扩展。
 
@@ -218,14 +221,14 @@ Validator，也不会改变 verdict。
 |------|-----------------|--------------------|----------|
 | 确定性规则 | 包内目录 + qualification registry + YAML pack/Provider descriptor | `candidate_kind: deterministic_rule`，由 `RulePolicy` 与统一门禁校验 | `rules.disabled_ids`；实验规则默认关闭，可用 `rules.enabled_ids` 显式启用 |
 | Backend signal | `indexing` 后端与 signal provider 规划 | `candidate_kind: backend_signal`，保留 `signal_source`/`native_rule_id` | 在 `indexing` 中关闭信号源 |
-| LLM 主动审计 | Security Semantic Map + coverage-gap audit unit + active Skill | 合格 hypothesis 经 CandidateRegistrar 登记为 `candidate_kind: llm_observation` | `scan.depth=fast`；`balanced/deep` 保留风险阈值、合并和目录排除，但不设 audit unit 数量上限 |
+| LLM 主动审计 | deep 根据精确函数实例和调用关系组合分层契约摘要 | 可定位的假设经 CandidateRegistrar 登记，交由 Validator 核验 | 需要当前静态清单 |
 | Finding suppression | ReviewMemory/UserConfig state | 在验证/报告前匹配 finding identity | Web/用户配置中维护 |
 
 `rules.disabled_ids` 对当前语言的内置 Regex、Clang CFG/matcher、Graph、Java local、YAML pack 和 Python provider 统一生效，且优先于 `enabled_ids`；两表出现同一 ID 时以禁用为准。表内重复 ID、未知 ID 或跨语言 ID 均严格失败。关闭规则只停止指定检测器，不承诺消除等价问题：其他规则、后端信号或 LLM 仍可独立发现它。
 
 RuleDriven/Joern 与 SARIF alert-verify 也遵循统一验证边界。RuleDriven 把全部 backend signal 先注册进共享 Candidate Ledger，跨原生规则合并同一义务并 freeze，再走 V0–V3；SARIF alert-verify 是面向单条外部告警的有界 V1 子集。两条路径中，模型拒绝无确定性反证时都只能进入 `needs_review`。产品 token 账本只计量，不因成本阈值停止验证调用；超时、取消或工具故障仍按实际覆盖情况标记 partial。
 
-规则目录原始字节、规范化 descriptor、相关引擎实现、enabled/disabled IDs、qualification、pack/provider 来源、当前语言与 backend 能力共同形成 effective SHA-256。该身份参与规则候选、gap plan、Validator environment fingerprint 与最终报告 provenance，但不改变 `zscope.candidate.v3.5` 的稳定候选身份，也不应使独立的程序事实或 Security Semantic Map 骨架缓存失效。
+规则目录原始字节、规范化 descriptor、相关引擎实现、enabled/disabled IDs、qualification、pack/provider 来源、当前语言与 backend 能力共同形成 effective SHA-256。该身份参与规则候选、Validator environment fingerprint 与最终报告 provenance，但不改变 `zscope.candidate.v3.5` 的稳定候选身份，也不应使独立的程序事实缓存失效。
 
 ## 常见变更应落到哪里
 
@@ -249,7 +252,7 @@ python -m pytest -q tests/test_alert_verifier_parallel.py tests/test_needs_revie
 
 `object_protocol_path` revision 15 绑定专用 `native_object_protocol` 验证义务：获取、对象代次、可行路径、协议观察和业务释放前提是固定最低要求；责任终点、非并发前提和后续访问按具体观察追加。通用 caller/reachability provider 不替代 native 重放，也不补造业务声明。该映射避免已重放的具体路径再次因通用状态机取证缺口阻塞验收；其他状态机规则仍保留原有通用要求。当前源码、构建、契约、反馈撤回和进程内核验收据的门禁不变，实验规则继续默认关闭。
 
-`protocol_assessment.py` 复用 `LifecyclePaths`、CodeIndex 和运行时 ContractRegistry 核验当前完整路径。路径 v5 记录各 TU/函数绑定、链接目标及所消费契约的符号、摘要、来源和源码核验收据；Validator 重放后逐一核对源码 token 摘要及原观察，不能从候选包加载自报契约。链接记录/对象/产物、构建、任一被调事实或契约变化、旧版本路径、工具不可用均保留待补证，不解释为缺陷被排除。当前跨 TU 扩展已有单槽池/留存、非原子引用计数和有界自定义句柄表的具体顺序路径；业务责任、责任终点和执行上下文仍需 S04 的独立声明，未扩展通用 heap/OS fd 执行、任意异步交错或函数指针求解。`object_protocol_path` revision 10 继续 experimental/default-disabled；下述单工作者路径使用独立 schema，沿同一规则和验收链消费。
+`protocol_assessment.py` 复用 `LifecyclePaths`、CodeIndex 和运行时 ContractRegistry 核验当前完整路径。路径 v6 记录各 TU/函数绑定、链接目标及所消费契约的符号、摘要、来源和源码核验收据；Validator 重放后逐一核对源码 token 摘要及原观察，不能从候选包加载自报契约。链接记录/对象/产物、构建、任一被调事实或契约变化、旧版本路径、工具不可用均保留待补证，不解释为缺陷被排除。当前跨 TU 扩展已有单槽池/留存、非原子引用计数和有界自定义句柄表的具体顺序路径；业务责任、责任终点和执行上下文仍需 S04 的独立声明，未扩展通用 heap/OS fd 执行、任意异步交错或函数指针求解。`object_protocol_path` revision 10 继续 experimental/default-disabled；下述单工作者路径使用独立 schema，沿同一规则和验收链消费。
 
 业务释放规范与责任终点初始为未确认的 `analysis_requirement`。其问题记录绑定 BuildContext、入口、ObjectRef、路径依赖和观察，描述性源码契约仅作为分析依据。统一 ValidationPipeline 将当前技术路径完整且只缺业务前提的候选投影为 `business_conditional`，额外技术缺口投影为 `protocol_pending`；两者均保留 `needs_review`，不会因为高分、模型拒绝或删除缺口清单自动晋升/拒绝。
 
@@ -261,13 +264,13 @@ Web 验收回答从项目状态库按精确范围读取，带回答版本和 `us
 
 ## 受限 pthread 回调寿命
 
-`cpp_domains/async_paths.py` 在既有具体路径解释器上实现单工作者 pthread 见证（`zscope.pthread-delayed-path.v8`）。仅入口含直接 pthread_create、Linux glibc LP64 系统声明、默认属性、同 TU 的 `void *(void *)` 回调与已知 malloc/calloc 对象；当前根契约必须与实现支持的标准规格一致。回调函数、队列上下文、任务获取对象和线程句柄分别记录身份；调用方指针重赋值、队列槽摘除和 active 标记清零不会改变工作者局部保存的 ObjectRef。调用方同 TU 直接 helper 复用原调用帧和 CFG，提交成功/失败、取消和 stop 的效果取决于实际字段与返回守卫，不按名称推断。
+`cpp_domains/async_paths.py` 在既有具体路径解释器上实现单工作者 pthread 见证（`zscope.pthread-delayed-path.v10`）。仅入口含直接 pthread_create、Linux glibc LP64 系统声明、默认属性、同 TU 的 `void *(void *)` 回调与已知 malloc/calloc 对象；当前根契约必须与实现支持的标准规格一致。回调函数、队列上下文、任务获取对象和线程句柄分别记录身份；调用方指针重赋值、队列槽摘除和 active 标记清零不会改变工作者局部保存的 ObjectRef。调用方同 TU 直接 helper 复用原调用帧和 CFG，提交成功/失败、取消和 stop 的效果取决于实际字段与返回守卫，不按名称推断。
 
 调度显式选择分配/创建/同步成功。原直接回调延迟到 join；队列调度在创建后调用方首次 mutex unlock 时推进工作者到其首次 unlock，保留 native CFG 的帧和位置，随后在 join 期间继续。原顺序路径仍拒绝循环，队列工作者每个 CFG 块最多访问 8 次且共用总步数预算；命中上限为缺口。只有实际退出回调后才记录 join 返回。首个释放后成员访问成为条件性候选并立即停止，不虚构 UB 之后的效果。`complete` 仅指当前见证或选定路径闭合，全部交错、失败结果和无观察安全证明三个标记均为 false。
 
 native `pthread-storage.v1` 标出当前系统声明的 opaque mutex/cond 字段；只有存活堆上下文中的该类型字段、创建前默认属性初始化及匹配系统 API 可执行同步状态转换，禁止把 libc union 当普通记录复制/读写。锁实例按堆对象和字段身份区分，释放/重获保留真实持有者；跨线程共享字段访问保守要求同一 mutex（连未证明只读的访问也不豁免），创建前初始化与成功 join 后访问分别处理。共同锁只支持这段顺序的可行性，不能作为 UAF 反证。单等待者 cond_wait 通过原调用解释器的可暂停步骤释放 mutex；返回值在匹配当前条件变量实例的 signal/broadcast、且 mutex 重新获取后才写入帧。通知只绑定当前 wait_id，提前通知和已消费通知都不存为后续额度；错误条件实例、重获阻塞、等待存储失效保持缺口。实际 CFG 在返回后重新检查谓词，不把通知当作谓词成立或完成。取消模式切换、未支持取消点、调用方等待、未覆盖唤醒序列、一般超时/时钟、一般工作者 helper、未知属性、不同锁或无锁访问、多工作者及跨 TU 异步仍未求解。
 
-S04 assessment v12 重新读取入口、helper、回调的当前 native 事实、构建和 live Registry，比较完整见证后沿既有业务回答库、统一裁决与撤回链消费；候选序列化不能恢复收据。标准根依赖复验当前契约，源码体由精确构建事实绑定。异步解释前后检查当前源码/头文件、编译数据库、环境、include probes、工具及共享库摘要；进程内收据再次检查这些依赖和 Registry 版本。热/冷对照覆盖直接回调访问/目标、队列 helper、释放顺序、删除通知/错误条件实例和根契约改变，不代表动态目标集合或完整扫描等价。UAF 的恢复位置按实际解锁/通知或 join 边记录，验收问题不强加尚未执行的 join 前提。对象协议规则 revision 15、主 CWE-664、附加 CWE-416 和默认关闭保持当前目录约定。验证入口为 `test_async_contracts.py`、`test_async_paths.py`、`test_async_incremental.py`、`test_async_queue.py`、`test_async_queue_incremental.py`、`test_async_wait.py`、`test_async_wait_incremental.py`、`test_async_cleanup.py`、`test_async_cleanup_incremental.py`、`test_async_helpers.py`、`test_async_helpers_incremental.py` 及原协议/反馈/构建回归。
+S04 assessment v12 重新读取入口、helper、回调的当前 native 事实、构建和 live Registry，比较完整见证后沿既有业务回答库、统一裁决与撤回链消费；候选序列化不能恢复收据。标准根依赖复验当前契约，源码体由精确构建事实绑定。异步解释前后检查当前源码/头文件、编译数据库、环境、include probes、工具及共享库摘要；进程内收据再次检查这些依赖和 Registry 版本。热/冷对照覆盖直接回调访问/目标、队列 helper、释放顺序、删除通知/错误条件实例和根契约改变，不代表动态目标集合或完整扫描等价。UAF 的恢复位置按实际解锁/通知或 join 边记录，验收问题不强加尚未执行的 join 前提。对象协议规则 revision 16、主 CWE-664、附加 CWE-416 和默认关闭保持当前目录约定。验证入口为 `test_async_contracts.py`、`test_async_paths.py`、`test_async_incremental.py`、`test_async_queue.py`、`test_async_queue_incremental.py`、`test_async_wait.py`、`test_async_wait_incremental.py`、`test_async_cleanup.py`、`test_async_cleanup_incremental.py`、`test_async_helpers.py`、`test_async_helpers_incremental.py` 及原协议/反馈/构建回归。
 
 ## 有限 RAII 与当前证据重用
 
@@ -291,7 +294,7 @@ Review 程序收据绑定当前契约注册表版本、候选的结构化获取�
 
 资源状态机使用带行、列和事件序号的操作序列。同一行的多个语句分别处理，文本后备屏蔽字符串、注释和宏定义中的伪操作，并保留循环头。编译器 CFG/读写事实可作为可追溯证据；文本顺序不能替代路径可行性证明。内存、FILE、DIR 的获取与释放按资源家族匹配，共享访问依据对象事实生成候选，命名不作为唯一门槛；跨线程可达性、共同锁、原子操作和所有权转移仍须验证。
 
-自动包装器契约沿独立 discovery → 人工确认 YAML → 实例级 Registry → Regex/Clang/Graph/KnowledgeDB/SecurityMap 传播，输出参数必须解析到资源对象，不能把状态码当指针。字段/输出参数、专门 transition 或锁模式若无完整规则消费者就不能确认，覆盖诊断继续保留能力缺口。KnowledgeDB 查询和 SecurityMap 上下文不授予生命周期证明；核验失败、LLM 建议或 schema-only 高置信度都不授权效果。
+自动包装器契约沿独立 discovery → 人工确认 YAML → 实例级 Registry → Regex/Clang/Graph/KnowledgeDB 传播，输出参数必须解析到资源对象，不能把状态码当指针。字段/输出参数、专门 transition 或锁模式若无完整规则消费者就不能确认，覆盖诊断继续保留能力缺口。KnowledgeDB 查询不授予生命周期证明；核验失败、LLM 建议或 schema-only 高置信度都不授权效果。
 
 规则语义变更保留 canonical ID、递增 revision 并重新验收。未取得可核验资格的新增/改动规则保持 experimental 且默认关闭；未改动的历史规则沿用 legacy pending 治理，不能因此通过正式发布资格门禁。独立生成器不带运行时 policy 时用于规则实验；产品扫描必须注入 preflight 的有效规则策略。
 
@@ -316,3 +319,25 @@ Review 程序收据绑定当前契约注册表版本、候选的结构化获取�
 契约生产和效果消费保留精确 BuildContext 与 native USR。效果查询省略 USR 时，只能从当前完整且无冲突的入口或实际 callee 收据解析；缺失、过期、混合重载或构建冲突保持未知。原始 Registry `find` 可供发现，记录唯一不能证明调用选择了它；入口 owner 也不能覆盖同名递归调用的目标歧义。契约编译与 Registry 版本参与缓存失效，覆盖统计使用实际当前函数身份，不能把缺失绑定误报为未发布。
 
 共享 `ValidationRunner.run` 按 scoped index 的真实实例核对候选及 evidence 的构建，在 executor/scheduler 工作入口绑定并在退出时恢复上下文。未知或冲突候选不会通过补标签取得验证资格。正常 Validator 与 EvidenceCompletionQueue 定点事实工作线程显式携带精确 build、入口 native USR 和提交时调用快照。调用参数与嵌套值复制隔离并保留消费者列表/字典语义；切换入口或绑定 legacy 空上下文清除旧 callee 映射，超时、异常及线程复用均恢复原绑定。execution_* 审计元数据不授予事实权限，候选自报字符串不能代替当前 native 收据。上述切片仍不代表所有 investigate 多轮、多 fact-kind、全建模和所有消费端已迁移；未接入部分继续单列。
+
+Validator 的运行时配置 `validation_v1_thinking_mode` 默认沿用模型设置，可对初次无工具裁决单独选择 `low` 或 `disabled`。定向调查的 `validation_v3_selection_policy` 默认 `all`；`closable_or_high_risk` 保留可用只读事实闭合或高风险候选，也允许 V1 明确给出可处理缺失事实的 uncertain 候选升级。准入原因、终止原因和实际完成轮数进入候选审计记录。复用键包含本次策略。
+
+## C/C++ 内存候选与验证
+
+内存候选使用当前编译实例中的对象 USR、字段路径、调用实参、整数宽度和控制流边。六条已有的内存与结果检查规则随默认策略启用。资源族、类型化泄漏、等待状态、无符号减法、整数截断及一般常量越界的规范规则通过 `rules.enabled_ids` 单独开启。静态候选保留原始位置，供验证器检查失败分支、重新赋值、所有权转移及调用点责任。
+
+复制长度 matcher 使用编译器给出的数组或字面量容量。两侧容量都未知时，候选需要实际的危险长度信号，例如从文件描述符读入后未经上界检查的长度。资源平衡 matcher 按单个对象跟踪退出、转交和释放。整数守卫识别反向比较和更严格的常数边界。自定义分配和释放调用按当前函数的编译符号和已生效契约识别。重复释放候选要能对应到同一对象的两次释放位置；C++ 分支泄漏还要对应同一分配和退出位置。两端都有原生事实时采用原生结果，缺少事实时保留局部 CFG 候选。同一源码行上不同对象或不同释放位置保留各自的候选身份。
+
+V0 可确认局部泄漏、资源族错配、重复释放、释放非堆对象及常量越界。它会在当前构建中重新核对对象、源码位置和可达路径。常量长度可以来自编译器求值的 `sizeof`。单个局部指针通过 `if (!p) return;` 后直接退出时，泄漏见证取自分配成功的分支。基础类型的内置 new/delete 可沿唯一正常后继追踪，复杂控制流和外部效果交由后续验证。
+
+V3 逐条消解假设。每条假设需引用实际读到的完整源码行、同一构建的读取凭据和当前源码修订。回放时会再查编译依赖。进程重启或凭据过期后，需要重新读取源码。调查中的 `read_code` 省略构建参数或显式传 `null` 时采用当前候选的构建。配额主张可引用取反、逻辑与或逻辑或条件中的实际 I/O 调用。普通数字转换还需独立的外部来源。解锁点按同一文件和实际读到的行范围核对。
+
+受控动态复现支持 ASan、TSan 与 UBSan（`-fsanitize=undefined,bounds,signed-integer-overflow,null,alignment -fno-sanitize-recover=all`，覆盖 `CWE-190/476/704/125/787`），`SessionReproductionPlanner` 同时支持含 `main` 的单 TU 与持有当前有效 `zscope-link-record` 的多 TU 编译链接复现；所有中间对象与二进制严格写入会话隔离目录，不污染目标工程，缺失、陈旧或冲突链接记录按 fail-closed 拒绝。公共 v3 `scan.reproduction` 默认 `off`；显式设为 `auto` 时仅对 V1/V3 未决的高危内存/整数候选尝试受控复现，未复现或执行失败保持 `needs_review`，永不签发安全反证。
+
+实现范围、已测正反例和验证命令见[内存与资源自测回执](../reports/task1_cpp_memory_resource_selftest.md)。
+
+### 增量根的验证上下文
+
+验证切片记录入口的结构化暴露度、来源、上游调用者和相关变更片段。对于内部 diff 根，Validator 需要核实上游边界检查、持锁状态和配对清理。调用路径只说明从所选函数可以走到候选位置，外部可达性仍需独立证据。公开入口保留原有的零仓库调用者解释。批量队列按候选对应的入口身份恢复上下文。
+
+批量候选没有绑定入口，且候选、证据和上下文都没有提供结构化暴露度时，切片记录 `entry_exposure="unknown"` 和 `entry_origin="unreached"`。此时入口身份为空，验证器仍可使用候选自身的位置和证据。

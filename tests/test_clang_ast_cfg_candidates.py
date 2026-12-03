@@ -16,9 +16,14 @@ def _rules(code: str, *, semantics=None, overlay=None):
 
 
 def _dir_semantics():
+    from zscope.semantics.contracts import ApiPair, SymbolIdentity
+
     semantics = LocalPatternSemantics()
     semantics.add_api("allocator", "opendir", "user_config")
     semantics.add_api("deallocator", "closedir", "user_config")
+    semantics.contracts.pairs.append(
+        ApiPair(SymbolIdentity("opendir"), SymbolIdentity("closedir"), source="user_config")
+    )
     return semantics
 
 

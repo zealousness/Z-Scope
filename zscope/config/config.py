@@ -38,6 +38,30 @@ logger = logging.getLogger(__name__)
 SUPPORTED_PROJECT_LANGUAGES = {"auto", "c_cpp", "java"}
 
 
+def resolve_scan_depth(config_or_analysis: Any) -> str:
+    """Resolve an effective depth from legacy analysis settings or scan.depth."""
+    analysis = getattr(config_or_analysis, "analysis", config_or_analysis)
+    for name in (
+        "security_discovery_profile",
+        "active_discovery_profile",
+        "discovery_profile",
+        "scan_profile",
+        "analysis_profile",
+    ):
+        raw = getattr(analysis, name, None)
+        if raw not in (None, ""):
+            break
+    else:
+        raw = getattr(getattr(config_or_analysis, "scan", None), "depth", None)
+
+    depth = str(raw or "").strip().lower()
+    if depth in {"standard", "default", "balanced"}:
+        return "balanced"
+    if depth in {"thorough", "full", "deep"}:
+        return "deep"
+    return "fast"
+
+
 def normalize_project_language(value: Any, default: str = "auto") -> str:
     """Normalize public language aliases and reject ambiguous values."""
 
@@ -369,6 +393,12 @@ class ConcurrencyConfig:
     svf_workers: Optional[int] = None
     llm_max_inflight: int = 4
 
+    hierarchical_workers: Optional[int] = None
+
+    @property
+    def effective_hierarchical_workers(self) -> int:
+        return self.hierarchical_workers or min(self.validator_workers, 8)
+
     def __post_init__(self) -> None:
         values = {
             "entry_workers": self.entry_workers,
@@ -379,6 +409,8 @@ class ConcurrencyConfig:
             "wiki_compiler_workers": self.wiki_compiler_workers,
             "llm_max_inflight": self.llm_max_inflight,
         }
+        if self.hierarchical_workers is not None:
+            values["hierarchical_workers"] = self.hierarchical_workers
         if self.svf_workers is not None:
             values["svf_workers"] = self.svf_workers
         for name, value in values.items():
@@ -537,16 +569,7 @@ class AnalysisConfig:
     llm_decision_explanation_budget: int = 50  # Max explanation calls per scan.
     workflow_name: str = "default"
     enable_subagent_workers: bool = False
-    # Internal rollout control.  ``shadow`` records evidence-backed semantic
-    # deltas without allowing them to influence coverage-gap planning;
-    # ``active`` applies those deltas to the read-only Security Semantic Map.
-    security_semantic_enrichment_mode: str = "shadow"
-    # Bounded source investigation is an internal experiment. It supplements
-    # one-shot discovery and cannot be promoted through public project YAML.
-    active_investigation_mode: str = "off"
-    active_investigation_max_rounds: int = 4
     active_investigation_timeout_seconds: float = 120.0
-    active_investigation_max_scope_extensions: int = 1
     semantic_snapshot_candidate_mode: str = "off"
     semantic_model_demand_mode: str = "off"
     # V01 controlled dynamic reproduction (ASAN/TSAN harness execution).  Internal
@@ -580,8 +603,9 @@ class AnalysisConfig:
     # All default to off so the shipped pipeline behavior is unchanged; pilots
     # enable them individually so each rung's TP contribution stays measurable.
     validation_uncertain_confirm_threshold: Optional[float] = None
-    # Defaults to True: the balanced pipeline has always run the V3 reattempt;
-    # set False only for R1-only reference runs (plan M5 differential rows).
+    validation_v1_thinking_mode: str = "default"
+    validation_v3_selection_policy: str = "all"
+    # Set False only for R1-only reference runs (plan M5 differential rows).
     validation_v3_reattempt: bool = True
     validation_v2b_adjudication: bool = False
     validation_review_protocol: bool = False
@@ -633,23 +657,6 @@ class AnalysisConfig:
         self.budget_exhaustion_policy = _normalize_budget_exhaustion_policy(
             self.budget_exhaustion_policy
         )
-        self.security_semantic_enrichment_mode = (
-            str(self.security_semantic_enrichment_mode or "shadow").strip().lower()
-        )
-        if self.security_semantic_enrichment_mode not in {"shadow", "active"}:
-            raise ValueError("security_semantic_enrichment_mode must be 'shadow' or 'active'")
-        if self.active_investigation_mode not in {"off", "shadow"}:
-            raise ValueError("active_investigation_mode must be 'off' or 'shadow'")
-        if (
-            type(self.active_investigation_max_rounds) is not int
-            or not 1 <= self.active_investigation_max_rounds <= 4
-        ):
-            raise ValueError("active_investigation_max_rounds must be an integer from 1 to 4")
-        if (
-            type(self.active_investigation_max_scope_extensions) is not int
-            or not 0 <= self.active_investigation_max_scope_extensions <= 1
-        ):
-            raise ValueError("active_investigation_max_scope_extensions must be 0 or 1")
         if (
             isinstance(self.active_investigation_timeout_seconds, bool)
             or not isinstance(self.active_investigation_timeout_seconds, (int, float))
@@ -713,6 +720,10 @@ class AnalysisConfig:
                     "validation_uncertain_confirm_threshold must be None or in (0.5, 1.0]"
                 )
             self.validation_uncertain_confirm_threshold = threshold
+        if self.validation_v1_thinking_mode not in {"default", "low", "disabled"}:
+            raise ValueError("invalid validation_v1_thinking_mode")
+        if self.validation_v3_selection_policy not in {"all", "closable_or_high_risk"}:
+            raise ValueError("invalid validation_v3_selection_policy")
         self.validation_v3_reattempt = bool(self.validation_v3_reattempt)
         self.validation_v2b_adjudication = bool(self.validation_v2b_adjudication)
         self.validation_review_protocol = bool(self.validation_review_protocol)
@@ -764,6 +775,7 @@ class ProjectConfig:
     compile_commands_path: Optional[Path] = None
     entry_functions_list: Optional[Path] = None  # Path to JSON file for batch mode
     entry_diff_focus: Optional[Dict[str, Any]] = None
+    entry_exposure: Optional[str] = None
     user_config_file: Optional[Path] = None
     # The only human-maintained C/C++ semantic authority.  The legacy
     # ``user_config_file`` remains on the internal model solely so the

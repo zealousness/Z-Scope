@@ -2,6 +2,7 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "PthreadCleanup.h"
+#include "MemoryBoundsFacts.h"
 
 // One CFG per function in the existing TU parse; never spawn per candidate.
 class ProgramEvents : public RecursiveASTVisitor<ProgramEvents> {
@@ -244,6 +245,8 @@ public:
             if (condition) appendValues(conditionUses, condition);
             edges.push_back(Object{{"from", block->getBlockID()}, {"to", target->getBlockID()},
               {"condition", condition ? expression(condition) : ""},
+              {"condition_location", condition ? state.location(condition->IgnoreParenImpCasts()->getBeginLoc()).json() : Object{}},
+              {"condition_end", condition ? state.location(condition->IgnoreParenImpCasts()->getEndLoc()).json() : Object{}},
               {"condition_uses", std::move(conditionUses)},
               {"pthread_cleanup", cleanup.marker(condition)},
               {"branch", condition && block->succ_size() == 2 &&
@@ -257,6 +260,7 @@ public:
     state.emit(Object{{"kind", "program_function"}, {"owner", state.owner(loc)},
       {"callable", state.target(decl)}, {"linkage_facts_version", "zscope.c-linkage.v1"},
       {"location", loc.json()}, {"complete", bool(cfg)}, {"events", std::move(events)},
+      {"memory_bounds", MemoryBoundsFacts(state, decl).collect(cfg.get())},
       {"cfg_edges", std::move(edges)}, {"parameters", std::move(parameters)},
       {"cfg_entry", cfg ? static_cast<int64_t>(cfg->getEntry().getBlockID()) : -1},
       {"cfg_exit", cfg ? static_cast<int64_t>(cfg->getExit().getBlockID()) : -1},

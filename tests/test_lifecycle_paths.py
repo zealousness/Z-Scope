@@ -33,6 +33,13 @@ DRIVERS = {
     "exclusive": "submit_b(&p, &q, 0); if (0) cancel_a(&q, &p); queue_complete(&q, &p);",
     "opaque": "submit_b(&p, &q, 0); cancel_a(&q, &p); opaque_hook(&q); queue_complete(&q, &p);",
     "loop": "while (p.live == 0) { submit_b(&p, &q, 0); cancel_b(&q, &p); }",
+    "chain_equal": "int a=2; int b=1; if (a == b == 0) submit_a(&p, &q, 0);",
+    "chain_less": "int a=2; int b=1; if (a < b < 1) submit_a(&p, &q, 0);",
+    "explicit_right": "int a=2; int b=1; if (a == (b == 0)) submit_a(&p, &q, 0);",
+    "unsupported_sum": "int a=1; int b=0; int x=(a || b)+(-1); if (x) submit_a(&p, &q, 0);",
+    "entry_recursion": "entry_recursion();",
+    "retained_and_repeated": "submit_a(&p, &q, 0);\n pool_give(&p, q.pending);",
+    "retain_twice": "Node *n=pool_take(&p); queue_send(&q,n,0); q.pending=0; queue_send(&q,n,0); pool_give(&p,n);",
 }
 
 
@@ -135,6 +142,93 @@ def test_retention_is_not_automatic_transfer_or_endpoint(paths_project):
     copied = analyze(paths_project, "aggregate_copy")
     assert copied["gaps"] == ["aggregate_value_copy_unclosed"]
     assert not copied["observations"]
+
+
+@pytest.mark.parametrize(
+    "name,observed", [("chain_equal", True), ("chain_less", True), ("explicit_right", False)]
+)
+def test_c_comparisons_select_the_correct_native_path(paths_project, name, observed):
+    result = analyze(paths_project, name)
+    assert result["complete"], result["gaps"]
+    assert [o["kind"] for o in result["observations"]] == (
+        ["released_reference_retained"] if observed else []
+    )
+
+
+def test_separate_parentheses_do_not_hide_unsupported_arithmetic(paths_project):
+    result = analyze(paths_project, "unsupported_sum")
+    assert not result["complete"] and not result["observations"]
+    assert result["gaps"] == ["unsupported_object_expression"]
+
+
+def test_native_integer_literal_at_start_of_short_circuit_is_not_a_line_number():
+    from zscope.core.candidates.cpp_domains.lifecycle_paths import Frame, Unclosed
+
+    interpreter = LifecyclePaths({}, ContractRegistry(), lambda *args: {})
+    assert interpreter._value("1 || unknown", Frame({}, "entry")) == 1
+    assert interpreter._value("0 && unknown", Frame({}, "entry")) == 0
+    for expr in ("1 || x <<= 1", "0 && x >>= 1"):
+        with pytest.raises(Unclosed, match="unsupported_object_expression"):
+            interpreter._value(expr, Frame({}, "entry"))
+
+
+def test_recursion_stops_before_the_first_reentry(paths_project):
+    result = analyze(paths_project, "entry_recursion")
+    assert result["gaps"] == ["call_depth_or_recursion_bound"]
+    assert {edge["invocation"] for edge in result["cfg_path"]} == {"entry"}
+
+
+def test_multiple_holds_and_observations_keep_independent_evidence(paths_project):
+    result = analyze(paths_project, "retain_twice")
+    assert result["complete"], result["gaps"]
+    (resource,) = result["resources"]
+    assert len(resource["holders"]) == len(resource["holders_at_exit"]) == 1
+    assert [e["kind"] for e in resource["events"]].count("retain_reference") == 2
+    issues = candidates(paths_project, "retained_and_repeated")
+    assert len({i["candidate_id"] for i in issues}) == 2
+    kinds = set()
+    for issue in issues:
+        pack = issue["evidence_pack"]
+        path = pack["object_protocol_path"]
+        assert issue["impact_level"] == "medium"
+        selected = path["selected_observation"]
+        kinds.add(selected["kind"])
+        site = path["resources"][0]["allocation_site"]
+        assert pack["source"]["expression"] == site["expression"]
+        assert pack["source"]["line"] == site["location"]["line"] != pack["sink"]["line"]
+        assert pack["sink"]["line"] == selected["event"]["location"]["line"]
+        assert pack["path"]["cfg_path"] == path["cfg_path"] != []
+        assert ("event:later_slot_access" in issue["obligation_required_fact_kinds"]) == (
+            selected["kind"] == "released_reference_retained"
+        )
+    assert kinds == {"released_reference_retained", "repeat_return"}
+
+
+def test_unnumbered_function_snippet_keeps_native_anchor(paths_project):
+    import re
+    from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
+    from zscope.semantics.defaults import default_local_pattern_semantics
+
+    index, source, registry = paths_project
+    semantics = default_local_pattern_semantics()
+    for contract in registry.contracts:
+        semantics.contracts.add(contract)
+    name = "retained_and_repeated"
+    ctx = native_context(index, source, name)
+    code = re.sub(r"(?m)^\s*\d+\s*\| ?", "", ctx["code"])
+    generator = ClangAstCfgCandidateGenerator(
+        semantics, program_facts_provider=index.get_function_program_facts
+    )
+    issues = [i for i in generator.generate_issues(name, code, str(source)) if i["rule_id"] == RULE]
+    assert len(issues) == 2
+    for issue in issues:
+        event = issue["evidence_pack"]["object_protocol_path"]["selected_observation"]["event"]
+        anchor = event["call_path"][0] if event["call_path"] else event
+        assert issue["location"] == f"{source}:{anchor['location']['line']}"
+        assert issue["code_snippet"]
+        assert generator.issue_to_ticket(issue).priority_score == issue["priority_score"]
+        unscored = {k: v for k, v in issue.items() if k != "priority_score"}
+        assert generator.issue_to_ticket(unscored).priority_score == issue["priority_score"]
 
 
 def test_generations_domains_and_real_call_order(paths_project):

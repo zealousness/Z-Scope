@@ -1558,13 +1558,13 @@
                         <label>配置停止时间 stop_at<input placeholder="07:00 或 ${STOP_AT}" x-model="v3Form.execution.stop_at" @input="markConfigDirty()" autocomplete="off"></label>
 
                     </div>
-                    <p class="wb-muted">停止时间用 HH:MM，必须同时填写 IANA 时区。配置默认窗口用于 CLI 和直接作业；本页扫描计划使用本轮选择，选择“直到扫描完成”不继承旧窗口。最大工作数 max_workers 仍仅声明，尚未驱动执行。</p>
+                    <p class="wb-muted">停止时间用 HH:MM，必须同时填写 IANA 时区。配置默认窗口用于 CLI 和直接作业；本页扫描计划使用本轮选择，选择“直到扫描完成”不继承旧窗口。最大工作数 max_workers 为未单独设置的并发项提供默认值。</p>
                 </section>
                 <details class="wb-card ui-planned-settings"><summary>高级配置 · 仅保存，当前执行不使用</summary><p class="wb-notice wb-notice-warning">以下值可以随配置保存，但不会改变当前扫描行为。</p><div class="wb-config-grid">                        <label>目标平台<select aria-label="目标平台" x-model="v3Form.project.platform" @change="markConfigDirty()"><option value="linux_user">Linux 用户态</option><template x-if="v3Form.project.platform !== 'linux_user'"><option :value="v3Form.project.platform" x-text="v3Form.project.platform"></option></template></select></label>
                         <p class="wb-muted">平台仅声明用途，尚未驱动执行策略。</p>                        <label>扫描重点 focus<textarea rows="3" x-model="v3Form.scan.focus" @input="markConfigDirty()"></textarea></label>
                         <p class="wb-muted">每行一个：memory、resources、async_lifecycle。扫描重点已声明，尚未参与执行。</p>
-                        <label>自动复现<select aria-label="自动复现" x-model="v3Form.scan.reproduction" @change="markConfigDirty()"><option value="auto">自动 auto</option><template x-if="v3Form.scan.reproduction !== 'auto'"><option :value="v3Form.scan.reproduction" x-text="v3Form.scan.reproduction"></option></template></select></label>
-                        <p class="wb-muted">auto 是配置意图，尚未启用自动复现。预设当前映射到既有扫描深度。</p>                        <label>最大工作数 max_workers<input inputmode="numeric" placeholder="留空使用默认值" x-model="v3Form.execution.max_workers" @input="markConfigDirty()" autocomplete="off"></label></div></details>
+                        <label>自动复现<select aria-label="自动复现" x-model="v3Form.scan.reproduction" @change="markConfigDirty()"><option value="off">关闭 off</option><option value="auto">自动 auto</option><template x-if="v3Form.scan.reproduction !== 'off' && v3Form.scan.reproduction !== 'auto'"><option :value="v3Form.scan.reproduction" x-text="v3Form.scan.reproduction"></option></template></select></label>
+                        <p class="wb-muted">默认关闭（off）；设为 auto 时在 Linux C/C++ 目标上仅对 V1/V3 未决的高危内存/整数候选尝试受控复现，未复现不作安全反证。</p>                        <label>最大工作数 max_workers<input inputmode="numeric" placeholder="留空使用默认值" x-model="v3Form.execution.max_workers" @input="markConfigDirty()" autocomplete="off"></label></div></details>
                 <section class="wb-card">
                     <h3>模型设置</h3>
                     <p class="wb-muted">保留所有命名 profile。连接参数的保存不代表模型连接已实测。密钥留空保留已有设置，也可输入 ${API_KEY} 引用。</p>

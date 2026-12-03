@@ -10,9 +10,7 @@ no unexplained differences in:
 
 - facts: per-symbol source hashes and context fingerprints;
 - demand buckets: the per-symbol selected/deferred decision;
-- pending obligations: row unknowns and unbound entries (stale hints, stale
-  audit coverage, model-input-unavailable symbols);
-- audit coverage: per-symbol coverage observations.
+- pending obligations: row unknowns, stale hints and unavailable model inputs.
 
 The oracle also proves the negative side on its own machinery: it rejects
 views with fewer selected candidates, dropped pending obligations, merged
@@ -55,13 +53,6 @@ from zscope.orchestration.semantic_demand import (
 )
 from zscope.semantics.contracts import ApiContract, SymbolIdentity, digest
 from zscope.semantics.defaults import default_local_pattern_semantics
-from zscope.semantics.security_map import (
-    AuditOccurrence,
-    AuditUnit,
-    CoverageKey,
-    FunctionSecurityRecord,
-    SecuritySemanticMap,
-)
 from zscope.snapshots.store import SnapshotStore
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "scan_demand_equivalence"
@@ -140,8 +131,6 @@ def direct_plan(
     stage=None,
     *,
     hints=(),
-    security_map=None,
-    audit_units=(),
     unavailable=(),
     graph_truncated=False,
     contract_rows=(),
@@ -175,8 +164,6 @@ def direct_plan(
         registry=registry,
         spec=FIXTURE["spec"],
         hints=hints,
-        security_map=security_map,
-        audit_units=audit_units,
         unavailable=unavailable,
         graph_truncated=graph_truncated,
     )
@@ -193,83 +180,15 @@ def hint(hint_id, *, code_map, build_context_id=""):
     )
 
 
-def security_map_for(code_map):
-    """Build the synthetic audit map; its record binds to the given sources."""
-    descriptor = FIXTURE["audit_units"][0]
-    record = descriptor["record"]
-    builds = FIXTURE["builds"]
-    function_record = FunctionSecurityRecord(
-        function_uid=record["function_uid"],
-        index_name=record["index_name"],
-        function_name=record["function_name"],
-        file_path=record["file_path"],
-        start_line=record["start_line"],
-        end_line=record["end_line"],
-        signature=record["signature"],
-        code_hash=source_hash({"code": code_map[record["function_name"]]}),
-        entry_identities=tuple(record["entry_identities"]),
-        entry_paths=tuple(tuple(path) for path in record["entry_paths"]),
-        callees=(),
-        unresolved_callees=(),
-        events=(),
-        backend_coverage={},
-    )
-    unit = AuditUnit(
-        unit_id=descriptor["unit_id"],
-        unit_kind=descriptor["unit_kind"],
-        fingerprint=descriptor["fingerprint"],
-        risk_score=descriptor["risk_score"],
-        risk_reasons=tuple(descriptor["risk_reasons"]),
-        root_entries=tuple(record["entry_identities"]),
-        member_functions=(record["function_uid"],),
-        event_refs=(),
-        claim_refs=(),
-        unknown_refs=tuple(descriptor["unknown_refs"]),
-        skill_families=tuple(descriptor["skill_families"]),
-        backend_coverage={},
-        candidate_desert=descriptor["candidate_desert"],
-        coverage_keys=tuple(
-            CoverageKey(
-                "resource_lifecycle",
-                record["function_uid"],
-                item["object"],
-                item["site"],
-                builds[item["build"]] if item["build"] else None,
-                item["scope_discriminator"],
-            )
-            for item in descriptor["coverage_keys"]
-        ),
-        occurrences=tuple(
-            AuditOccurrence(
-                item["entry_identity"], tuple(item["entry_path"]), tuple(item["event_refs"])
-            )
-            for item in descriptor["occurrences"]
-        ),
-    )
-    security_map = SecuritySemanticMap(
-        "synthetic-project",
-        "synthetic-revision",
-        "synthetic-profile",
-        (function_record,),
-        (),
-        (),
-        (unit,),
-        {},
-        {},
-    )
-    return security_map, unit
-
-
 def staged_scenario_plan(stage=None):
-    """The scenario with hints/audit map bound to the initial sources.
+    """The scenario with hints bound to the initial sources.
 
     When a stage mutates sources, the prior bindings must go visibly stale
     instead of silently following or disappearing.
     """
     initial = stage_state()
-    security_map, unit = security_map_for(initial["code"])
     hints = tuple(hint(item["id"], code_map=initial["code"]) for item in FIXTURE["hints"])
-    return direct_plan(stage=stage, hints=hints, security_map=security_map, audit_units=[unit])
+    return direct_plan(stage=stage, hints=hints)
 
 
 def initial_scenario_plan():
@@ -391,9 +310,7 @@ def normalized_view(plan):
             "unknowns": tuple(row["unknowns"]),
             "source_hash": row["source_hash"],
             "context_fingerprint": row["context_fingerprint"],
-            "coverage": tuple(
-                sorted((item["identity"], item["unit_id"]) for item in row["coverage"])
-            ),
+            "coverage": tuple(row["coverage"]),
         }
     return {
         "rows": rows,
@@ -583,7 +500,7 @@ def _oracle_config(store_root: Path, project_root: Path) -> ZScopeConfig:
 
 
 def oracle_modeler(
-    store_root, project_root, state, calls, *, hints=(), security_map=None, audit_units=()
+    store_root, project_root, state, calls, *, hints=()
 ):
     config = _oracle_config(Path(store_root), Path(project_root))
     config.concurrency.entry_workers = 1
@@ -596,8 +513,6 @@ def oracle_modeler(
         UserConfigStore(Path(config.analysis.user_config_db)),
         semantic_agent_factory=lambda: RecordingAgent(calls),
         demand_hints=hints,
-        demand_security_map=security_map,
-        demand_audit_units=audit_units,
     )
 
 
@@ -674,18 +589,12 @@ def test_oracle_rejects_fewer_selected_candidates():
     with pytest.raises(AssertionError, match="rows dropped from incremental"):
         assert_demand_equivalence(plan, degraded)
 
-    thinned = deepcopy(plan)
-    target = row_for(thinned, "release_slot")
-    target["coverage"] = target["coverage"][:1]
-    with pytest.raises(AssertionError, match="coverage differs"):
-        assert_demand_equivalence(plan, thinned)
-
 
 def test_oracle_rejects_dropped_pending_obligations():
     plan = initial_scenario_plan()
     degraded = deepcopy(plan)
     target = row_for(degraded, "release_slot")
-    target["unknowns"].remove("supplemental_context_unverified")
+    target["unknowns"].remove("program_coverage_unavailable")
     with pytest.raises(AssertionError, match="unknowns differs"):
         assert_demand_equivalence(plan, degraded)
 
@@ -783,9 +692,6 @@ def test_candidate_blind_exploration_keeps_no_candidate_objects_visible():
     assert standalone["decision"] == "deferred"
     assert standalone["reasons"] == ["no_observed_demand"]
     assert "program_coverage_unavailable" in standalone["unknowns"]
-    release_slot = row_for(plan, "release_slot")
-    assert "audit_coverage_gap" in release_slot["reasons"]
-    assert len(release_slot["coverage"]) == 3
     symbols = {row["symbol"] for row in plan["rows"]}
     assert set(plan["selected"]) | set(plan["deferred"]) == symbols
     assert plan["counts"]["planned"] == len(plan["rows"]) == 6
@@ -837,15 +743,12 @@ def test_new_callback_dependency_invalidates_previous_deferral():
 
 def test_contract_and_source_changes_invalidate_bindings_without_dropping_rows():
     initial = stage_state()
-    security_map, unit = security_map_for(initial["code"])
     hints = tuple(hint(item["id"], code_map=initial["code"]) for item in FIXTURE["hints"])
-    without_contract = direct_plan(hints=hints, security_map=security_map, audit_units=[unit])
+    without_contract = direct_plan(hints=hints)
 
     with_contract = direct_plan(
         contract_rows=FIXTURE["manual_contract_rows"],
         hints=hints,
-        security_map=security_map,
-        audit_units=[unit],
     )
     assert "opaque_interface" in row_for(without_contract, "helper")["reasons"]
     assert "opaque_interface" not in row_for(with_contract, "helper")["reasons"]
@@ -858,8 +761,6 @@ def test_contract_and_source_changes_invalidate_bindings_without_dropping_rows()
         direct_plan(
             contract_rows=FIXTURE["manual_contract_rows"],
             hints=hints,
-            security_map=security_map,
-            audit_units=[unit],
         ),
         context="after a manual contract change",
     )
@@ -867,13 +768,9 @@ def test_contract_and_source_changes_invalidate_bindings_without_dropping_rows()
     changed = direct_plan(
         stage="macro_and_target_change",
         hints=hints,
-        security_map=security_map,
-        audit_units=[unit],
     )
     changed_row = row_for(changed, "release_slot")
     assert changed_row["source_hash"] != row_for(without_contract, "release_slot")["source_hash"]
-    assert changed_row["coverage"] == []
-    assert len([e for e in changed["unbound"] if e["reason"] == "stale_or_unbound_coverage"]) == 3
     assert len([e for e in changed["unbound"] if e["reason"] == "stale_or_unbound_hint"]) == 1
     assert {row["symbol"] for row in changed["rows"]} == {
         row["symbol"] for row in without_contract["rows"]
@@ -948,7 +845,6 @@ def test_incremental_rescan_reuses_cache_and_keeps_equivalent_demand(tmp_path):
     project = tmp_path / "project"
     state = stage_state()
     code_map = {name: prefixed(code) for name, code in state["code"].items()}
-    security_map, unit = security_map_for(code_map)
     hints = tuple(hint(item["id"], code_map=code_map) for item in FIXTURE["hints"])
     modeler = oracle_modeler(
         tmp_path / "incremental",
@@ -956,8 +852,6 @@ def test_incremental_rescan_reuses_cache_and_keeps_equivalent_demand(tmp_path):
         state,
         calls,
         hints=hints,
-        security_map=security_map,
-        audit_units=[unit],
     )
     cold = modeler.run(fixture_entries())
     # All functions produce snapshots. The trivially clean callee is served by
@@ -993,8 +887,6 @@ def test_incremental_rescan_reuses_cache_and_keeps_equivalent_demand(tmp_path):
         state,
         [],
         hints=hints,
-        security_map=security_map,
-        audit_units=[unit],
     )
     full.run(fixture_entries())
     assert_modeler_equivalence(
@@ -1007,7 +899,6 @@ def test_staged_mutations_keep_full_and_incremental_equivalent(tmp_path):
     project = tmp_path / "project"
     initial = stage_state()
     code_map = {name: prefixed(code) for name, code in initial["code"].items()}
-    security_map, unit = security_map_for(code_map)
     hints = tuple(hint(item["id"], code_map=code_map) for item in FIXTURE["hints"])
     modeler = oracle_modeler(
         tmp_path / "incremental",
@@ -1015,8 +906,6 @@ def test_staged_mutations_keep_full_and_incremental_equivalent(tmp_path):
         initial,
         calls,
         hints=hints,
-        security_map=security_map,
-        audit_units=[unit],
     )
     modeler.run(fixture_entries())
     initial_view = modeler_view(modeler)
@@ -1040,8 +929,6 @@ def test_staged_mutations_keep_full_and_incremental_equivalent(tmp_path):
             state,
             [],
             hints=hints,
-            security_map=security_map,
-            audit_units=[unit],
         )
         full.run(fixture_entries())
         assert_modeler_equivalence(full, modeler, context=f"stage {stage}")
@@ -1052,9 +939,7 @@ def test_staged_mutations_keep_full_and_incremental_equivalent(tmp_path):
             assert "unknown_callback" in rows["on_event"]["reasons"]
         elif stage == "macro_and_target_change":
             assert rows["release_slot"]["source_hash"] != initial_release_hash
-            assert rows["release_slot"]["coverage"] == ()
             reasons = [reason for _, reason, _ in normalized_view(latest_pass(modeler))["unbound"]]
-            assert reasons.count("stale_or_unbound_coverage") == 3
             assert reasons.count("stale_or_unbound_hint") == 1
         elif stage == "delete_helper":
             assert "helper" not in rows

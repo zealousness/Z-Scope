@@ -68,7 +68,7 @@ read_code 缓存每次检查当前许可、文件身份与摘要；不能把先�
 {"kind":"function","symbol_id":"从符号搜索原样取得","refresh_policy":"cache_only"}
 ```
 
-普通函数查询省略 refresh_policy 仍走原路径；非函数 kind 不接受 ensure_current。只读 profile 拒绝显式 ensure_current。cache_only 独立读取已提交状态，不调用 resolver、build_semantic_model_input、建模任务、模型或后端补全，也不建目录、迁移 DB。
+`zscope.semantic.context` 支持 `function`、`build_contexts` 和 `program_facts`。普通函数查询核验快照，最新时返回 `ok`。只读 profile 仅允许 `cache_only`，读取已提交状态；`ensure_current` 仅适用于普通 profile 下的函数查询。
 
 | snapshot.status | 含义 |
 |---|---|
@@ -78,7 +78,7 @@ read_code 缓存每次检查当前许可、文件身份与摘要；不能把先�
 | unverifiable | 旧缓存缺完整输入身份，无法核验源码/头文件/构建/契约等全部依赖 |
 | unavailable | 权限、链接、活动 WAL 或其他安全读取限制 |
 
-旧存储没有独立可核验的完整输入收据，因此即使函数体未变，本增量也不会把它标成 current。只读函数查询的 contract 为空；普通 cache_only 可返回标明历史/advisory 的旧 payload，candidate_blind 不返回 payload。盲调查的语义 map 仅投影程序/用户来源的 claim 身份、证据引用及 audit unit 成员等类型化字段，去掉 value、怀疑点、候选、review hint 与结论 metadata；map 同样标明 freshness 未核验。
+旧存储没有独立可核验的完整输入收据，因此即使函数体未变，本增量也不会把它标成 current。只读函数查询的 contract 为空；普通 cache_only 可返回标明历史/advisory 的旧 payload，candidate_blind 不返回 payload。
 
 只读符号索引仅从已有 KnowledgeDB 取函数导航信息，标 partial；它不建立类型、宏或外部契约上下文。当前无法建立旧图/流事实的独立新鲜度身份，两个工具返回 unavailable，不能以空列表推断无调用或无流。需要最新完整事实时，在单独授权的正常会话建立索引；只读服务不会代为刷新。
 

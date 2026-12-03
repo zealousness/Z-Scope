@@ -214,12 +214,10 @@ def test_prepare_matches_real_shared_CLI_Web_projection_without_execution(
         assert set(v3["declared_not_consumed"]) == {
             "project.platform",
             "scan.focus",
-            "scan.reproduction",
-            "execution.max_workers",
         }
         assert v3["machine_flags"]["focus_wired"] is False
-        assert v3["machine_flags"]["reproduction_wired"] is False
-        assert v3["machine_flags"]["max_workers_wired"] is False
+        assert v3["machine_flags"]["reproduction_wired"] is True
+        assert v3["machine_flags"]["max_workers_wired"] is True
         assert v3["machine_flags"]["platform_wired"] is False
         assert v3["execution"]["resolved_stop_time"] == "2026-10-14T08:00:00+00:00"
     else:
@@ -376,7 +374,7 @@ def test_fresh_saved_values_and_bound_path_survive_CWD_change(tmp_path, monkeypa
     assert first["data"]["version3"]["focus"] == ["memory"]
     assert second["data"]["version3"]["focus"] == ["resources"]
     assert second["data"]["version3"]["max_workers"] == 9
-    assert second["data"]["version3"]["machine_flags"]["max_workers_wired"] is False
+    assert second["data"]["version3"]["machine_flags"]["max_workers_wired"] is True
     assert calls == [str(path)] * 2
 
 

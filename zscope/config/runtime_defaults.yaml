@@ -45,13 +45,7 @@ analysis:
   llm_decision_explanation: true
   llm_decision_explanation_budget: 50
   enable_subagent_workers: false
-  # Rollout starts in shadow mode; release policy controls promotion to active.
-  security_semantic_enrichment_mode: shadow
-  # Independent, bounded investigation; never changes one-shot discovery.
-  active_investigation_mode: "off"
-  active_investigation_max_rounds: 4
   active_investigation_timeout_seconds: 120
-  active_investigation_max_scope_extensions: 1
   semantic_snapshot_candidate_mode: "off"
   semantic_model_demand_mode: "off"
   # V01 controlled dynamic reproduction (ASAN/TSAN harness execution).  "off"
@@ -72,6 +66,8 @@ analysis:
   max_subagent_tickets: 4
   subagent_max_turns: 20
   request_deadline_seconds: 120
+  validation_v1_thinking_mode: default
+  validation_v3_selection_policy: all
   validation_deadline_seconds: 600
   subagent_ticket_timeout: 300
   entry_deadline_seconds: 1800

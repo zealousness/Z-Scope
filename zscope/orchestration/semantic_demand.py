@@ -9,7 +9,6 @@ from typing import Any, Mapping, Sequence
 
 from ..semantics.contract_compiler import read_source_facts
 from ..semantics.contracts import ContractRegistry, SymbolIdentity, code_tokens, digest
-from ..semantics.security_map import AuditUnit, SecuritySemanticMap
 
 SCHEMA = "zscope.semantic-demand.shadow.v1"
 HINT_KINDS = frozenset(
@@ -65,8 +64,6 @@ def plan_semantic_demand(
     registry: ContractRegistry,
     spec: str,
     hints: Sequence[SemanticDemandHint] = (),
-    security_map: SecuritySemanticMap | None = None,
-    audit_units: Sequence[AuditUnit] = (),
     unavailable: Sequence[str] = (),
     graph_truncated: bool = False,
 ) -> dict[str, Any]:
@@ -75,12 +72,10 @@ def plan_semantic_demand(
     All opaque calls are conservatively considered interesting, including ones
     whose security role has not been learned yet. Names do not assign roles.
     Source-parser coverage is explicitly partial; it is not alias analysis.
-    D03 coverage is supplemental and never establishes a current build binding.
     """
     reasons: dict[str, set[str]] = {key: set() for key in contexts}
     unknowns: dict[str, set[str]] = {key: set() for key in contexts}
     unbound: list[dict[str, Any]] = []
-    coverage: dict[str, list[dict[str, Any]]] = {key: [] for key in contexts}
     for key, context in contexts.items():
         try:
             facts = read_source_facts(context, registry)
@@ -132,52 +127,6 @@ def plan_semantic_demand(
             continue
         reasons[key].add(hint.kind)
 
-    if security_map is not None:
-        records = {record.function_uid: record for record in security_map.functions}
-        for unit in audit_units or security_map.audit_units:
-            for item in unit.coverage_keys:
-                record = records.get(item.function_uid)
-                key = (
-                    SymbolIdentity.from_value(
-                        {
-                            "name": record.function_name,
-                            "file_path": record.file_path,
-                            "signature": record.signature,
-                        }
-                    ).key
-                    if record is not None
-                    else ""
-                )
-                row = {
-                    "unit_id": unit.unit_id,
-                    "unit_fingerprint": unit.fingerprint,
-                    "key": item.to_dict(),
-                    "identity": item.identity(),
-                    "occurrences": [occ.to_dict() for occ in unit.occurrences],
-                    "migration_status": unit.migration_status,
-                    "authority": "advisory_only",
-                    "map_project_id": security_map.project_id,
-                    "map_revision": security_map.revision,
-                    "current_project_revision_build": "unverified",
-                }
-                if (
-                    record is None
-                    or key not in contexts
-                    or record.code_hash != source_hash(contexts[key])
-                    or unit.migration_status != "current"
-                    or security_map.migration_status != "current"
-                ):
-                    unbound.append({**row, "reason": "stale_or_unbound_coverage"})
-                    continue
-                coverage[key].append(row)
-                unknowns[key].add("supplemental_context_unverified")
-                if unit.unknown_refs or unit.candidate_desert:
-                    reasons[key].add("audit_coverage_gap")
-                if item.build_context is None:
-                    unknowns[key].add("build_context_unknown")
-                if item.object_ref is None:
-                    unknowns[key].add("object_identity_unknown")
-
     # Use the scheduler's components, not a parallel SCC implementation. Take
     # dependency closure too: a selected interface may require a callee contract.
     selected = {key for key, values in reasons.items() if values}
@@ -211,9 +160,7 @@ def plan_semantic_demand(
                 "semantic_status": "unknown",
                 "safety_status": "unknown",
                 "execution": "unchanged_full_schedule",
-                "coverage": sorted(
-                    coverage[key], key=lambda row: (row["identity"], row["unit_id"])
-                ),
+                "coverage": [],
             }
         )
     unbound.extend({"symbol": key, "reason": "model_input_unavailable"} for key in unavailable)

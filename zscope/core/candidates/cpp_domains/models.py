@@ -7,7 +7,7 @@ dispatch, while these models form the narrow boundary between both layers.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Mapping, Optional, Sequence, Set, Tuple
 
 
@@ -83,6 +83,17 @@ class FunctionView:
     signature: str
     lines: Tuple[GraphLine, ...]
     callees: Tuple[str, ...]
+    build_context_id: str = ""
+    usr: str = ""
+    callee_evidence: Mapping[str, dict[str, Any]] = field(
+        default_factory=dict, compare=False, repr=False
+    )
+
+    @property
+    def identity(self) -> tuple[str, ...]:
+        if self.build_context_id and self.usr:
+            return self.build_context_id, self.usr
+        return self.build_context_id, self.usr, self.name, self.file_path, self.signature
 
 
 @dataclass(frozen=True)
@@ -93,6 +104,7 @@ class LockOrderEdge:
     second_lock: str
     first_line: int
     second_line: int
+    view_identity: tuple[str, ...] = ()
 
 
 DetectorDomain = Literal[
@@ -153,5 +165,6 @@ class GraphViewRuleContext:
 @dataclass(frozen=True)
 class GraphBatchRuleContext:
     generator: Any
-    views: Sequence[Any]
+    views: Sequence[FunctionView]
+    instance_views: Sequence[FunctionView]
     issues: list[dict[str, Any]]

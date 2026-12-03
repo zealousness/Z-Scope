@@ -21,6 +21,7 @@ from .replay_bundle import (
 
 ARM_CATALOG_SCHEMA_VERSION = "zscope.validator-arm-catalog.v1"
 REPLAY_RUN_SCHEMA_VERSION = "zscope.validator-replay-run.v1"
+V3_INVESTIGATION_TURN = "bounded_investigation_turn"
 DEFAULT_ARM_CATALOG_FILE = "validator_arms.v1.json"
 LEGACY_UPPER_BOUND_EXPECTED_TOTAL_TOKENS = 17_000_000
 VALIDATOR_ARM_CATALOG_REVISION = 2
@@ -1249,7 +1250,7 @@ def run_validator_replay(
                     pass
             return repaired
 
-        def run_bounded_investigation(prior: Mapping[str, Any]) -> Dict[str, Any]:
+        def investigate_v3_cluster(prior: Mapping[str, Any]) -> Dict[str, Any]:
             evidence_slice = copy.deepcopy(initial_evidence_slice)
             evidence_slice["validation_pass"] = "investigation_synthesis"
             evidence_slice["frozen_tool_catalog"] = _frozen_tool_catalog(group)
@@ -1270,7 +1271,7 @@ def run_validator_replay(
                     },
                 }
                 action = run_call(
-                    "bounded_investigation_turn",
+                    V3_INVESTIGATION_TURN,
                     "investigation_synthesis",
                     validator_input_override=investigation_input,
                     investigation_call=True,
@@ -1370,7 +1371,7 @@ def run_validator_replay(
             and v2_completed
             and str(group["validation_cluster_uid"]) in investigation_clusters
         ):
-            terminal = run_bounded_investigation(terminal)
+            terminal = investigate_v3_cluster(terminal)
 
         total_usage = _sum_usage(group_usage)
         non_blocking_errors = {

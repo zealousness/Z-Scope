@@ -450,7 +450,6 @@ def _runtime_config(
         ),
         analysis=SimpleNamespace(
             snapshot_dir=str(tmp_path),
-            security_semantic_enrichment_mode="shadow",
         ),
         project=SimpleNamespace(
             language="c_cpp",
@@ -491,7 +490,6 @@ def test_runtime_semantic_shadow_honors_explicit_opt_in_without_promotion(
     )
 
     assert config.scan.depth == "balanced"
-    assert policy["semantic_enrichment_mode"] == "shadow"
     assert policy["active_discovery_mode"] == "shadow"
     assert policy["shadow_findings_visible_in_default"] is False
 

@@ -7,9 +7,99 @@ import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
+
+
+EXTERNAL_ENTRY_EXPOSURES = frozenset(
+    {
+        "api",
+        "communication",
+        "thread",
+        "callback",
+        "other_user_input",
+        "web",
+        "message",
+        "scheduled",
+        "servlet",
+        "main",
+        "library",
+    }
+)
+INTERNAL_DIFF_EXPOSURES = frozenset(
+    {
+        "internal_diff_root",
+        "synthetic_internal_diff_entry",
+        "resource_owner",
+        "ownership_transfer",
+        "input_or_sink_root",
+        "concurrency_root",
+        "dispatcher",
+        "llm_triage_root",
+    }
+)
+
+
+def _entry_exposure_from_prompt(entry_custom_prompt: str) -> str:
+    prompt_lower = str(entry_custom_prompt or "").lower()
+    if "synthetic internal diff entry" in prompt_lower or "diff semantic root" in prompt_lower:
+        return "internal_diff_root"
+    if "registered callback entry" in prompt_lower:
+        return "callback"
+    if "public api declared" in prompt_lower or "header file" in prompt_lower:
+        return "api"
+    if "communication or ipc entry" in prompt_lower:
+        return "communication"
+    if "thread entry" in prompt_lower or "thread creator" in prompt_lower:
+        return "thread"
+    if "user-controlled input entry" in prompt_lower:
+        return "other_user_input"
+    return "configured"
+
+
+def classify_entry_root(
+    exposure: str, *, entry_origin: str = "", custom_prompt: str = ""
+) -> Tuple[str, bool, bool]:
+    normalized = "+".join(part.strip().lower() for part in str(exposure or "").split("+") if part.strip())
+    if not normalized:
+        normalized = _entry_exposure_from_prompt(custom_prompt)
+    parts = set(normalized.split("+"))
+    external = bool(parts & EXTERNAL_ENTRY_EXPOSURES) and entry_origin != "diff_internal_root"
+    internal = not external and (
+        entry_origin == "diff_internal_root" or bool(parts & INTERNAL_DIFF_EXPOSURES)
+    )
+    if internal and not parts & INTERNAL_DIFF_EXPOSURES:
+        normalized = "internal_diff_root"
+    return normalized, external, internal
+
+
+def entry_root_context(exposure: str, focus: Dict[str, Any], prompt: str = "") -> Dict[str, Any]:
+    origin = str(focus.get("entry_origin") or "")
+    if not origin and focus.get("is_internal_diff_root") is True:
+        origin = "diff_internal_root"
+    if not origin and focus.get("mode") == "diff_impact":
+        # Older saved plans assigned communication/thread to lexical guesses.
+        # Their structured selection reasons still distinguish those from discovery.
+        reasons = focus.get("entry_reasons") or []
+        if any(str(reason).startswith("semantic_root:") for reason in reasons):
+            origin = "diff_internal_root"
+    normalized, external, internal = classify_entry_root(
+        exposure or str(focus.get("entry_exposure") or ""),
+        entry_origin=origin,
+        custom_prompt=prompt,
+    )
+    if focus.get("mode") == "diff_impact":
+        origin = "diff_external_entry" if external else "diff_internal_root"
+        if not external and not internal:
+            normalized, internal = "internal_diff_root", True
+    return {
+        "entry_exposure": normalized,
+        "entry_origin": origin
+        or ("diff_internal_root" if internal else "discovered" if external else "configured"),
+        "entry_is_external_root": external,
+        "is_internal_diff_root": internal,
+    }
 
 
 @dataclass

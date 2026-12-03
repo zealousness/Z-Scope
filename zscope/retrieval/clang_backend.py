@@ -3,6 +3,8 @@ Clang-SQLite backend - implements CodeBackend using clangd LSP + KnowledgeDB.
 Provides precise C/C++ code structure extraction without Joern dependency.
 """
 
+from contextlib import ExitStack
+from ..common.scan_profile import bind_profile, current_profile, measure, timed
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
@@ -89,7 +91,12 @@ class ClangBackend(CodeBackend):
         else:
             import threading
 
-            t = threading.Thread(target=self._run_full_extraction, daemon=True)
+            profile = current_profile()
+            def extract() -> None:
+                with bind_profile(profile):
+                    self._run_full_extraction()
+
+            t = threading.Thread(target=extract, daemon=True)
             t.start()
             return True
 
@@ -138,6 +145,7 @@ class ClangBackend(CodeBackend):
             return False
         return True
 
+    @timed("indexing_and_clang_s")
     def _run_full_extraction(self) -> bool:
         # A base refresh owns publication exclusively. Stop continuations before
         # replacing their function/type IDs, then start a new generation owner.
@@ -194,6 +202,7 @@ class ClangBackend(CodeBackend):
 
     def _run_full_extraction_impl(self) -> bool:
         """Refresh base TU facts, then independently refresh derived indexes."""
+        stages = ExitStack()
         try:
             if self._compile_commands_path:
                 if self._compile_preparation is None:
@@ -440,6 +449,7 @@ class ClangBackend(CodeBackend):
             extractor: Optional[Union[ClangExtractor, ClangExtractorPool]] = None
             index_ready = False
             supports_deferred_index_barrier = False
+            stages.enter_context(measure("clangd_base_s"))
             if needs_clangd:
                 if not self._ensure_extractor():
                     self._status = "error"
@@ -536,7 +546,9 @@ class ClangBackend(CodeBackend):
 
             # Base extraction may have dirtied otherwise-current derived indexes.
             derived_work = self._derived_indexes_needing_rebuild(db)
+            stages.close()
             partial_only_files: Optional[Set[str]] = None
+            stages.enter_context(measure("derived_rebuild_s"))
             if derived_work:
                 partial_only_files = self._plan_partial_derived_rebuild(
                     db,
@@ -722,6 +734,7 @@ class ClangBackend(CodeBackend):
                 if session_started and callable(end_session):
                     end_session()
 
+            stages.close()
             if derived_failed or not self._derived_indexes_are_current(db):
                 self._status = "error"
                 return False
@@ -736,6 +749,7 @@ class ClangBackend(CodeBackend):
             self._status = "error"
             return False
         finally:
+            stages.close()
             # All public query methods below are SQLite-backed.  Releasing clangd
             # after the build avoids retaining the project's AST/preamble cache for
             # the rest of a long-running scan; a later refresh restarts it on demand.
@@ -1125,6 +1139,9 @@ class ClangBackend(CodeBackend):
 
     def get_global_definitions_batch(self, names: List[str]) -> List[Dict[str, Any]]:
         return self._db.get_global_definitions_batch(names) if self._db else []
+
+    def get_build_context(self, build_context_id: str) -> Optional[Dict[str, Any]]:
+        return self._db.get_build_context(build_context_id) if self._db else None
 
     def get_build_contexts(self, file_path: str = "") -> List[Dict[str, Any]]:
         return self._db.get_build_contexts(file_path) if self._db else []

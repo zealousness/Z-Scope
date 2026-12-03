@@ -259,7 +259,10 @@ def test_caller_wait_replay_current_contract_and_acceptance(drain_project, tmp_p
     assert not candidates(drain_project, "free_before_wait", policy)
     registry = default_local_pattern_semantics().contracts
     (root,) = registry.find_for_call("pthread_cond_wait")
-    registry.add(replace(root, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(root, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     assert analyze((*drain_project[:2], registry), "free_before_wait")["gaps"] == [
         "async_standard_contract_unverified"
     ]

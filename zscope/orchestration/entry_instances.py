@@ -53,6 +53,7 @@ class EntryInstance:
     definition_file: str = ""
     selected_by: str = "entry_file"
     function_names: List[str] = field(default_factory=list)
+    planned_entry: Optional[FunctionEntry] = field(default=None, repr=False, compare=False)
 
     def to_payload(self) -> Dict[str, Any]:
         return {
@@ -516,6 +517,7 @@ def plan_entry_instances(
                             source=source,
                             definition_file=definition_file,
                             selected_by=selected_by,
+                            planned_entry=entry,
                         )
                         instances[key] = instance
                     if name not in instance.function_names:

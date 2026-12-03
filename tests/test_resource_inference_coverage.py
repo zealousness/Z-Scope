@@ -75,4 +75,4 @@ def test_unsupported_consumption_is_explicit_even_for_known_contract():
     assert support["contract_registry"] == "guarded_resolution"
     assert support["regex"] == support["clang"] == support["graph"] == "semantic_event_only"
     assert "carrier_not_a_return_pattern" in support["limitations"]
-    assert "proof" in support["knowledge_db"] and "proof" in support["security_map"]
+    assert "proof" in support["knowledge_db"]

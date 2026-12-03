@@ -17,12 +17,13 @@ from typing import Any, Dict, Iterable, Optional
 
 from ...retrieval.validation_facts import CompleteFactStore, digest, walk_ast
 
-CHECKER_VERSION = "zscope.review-checkers.v6"
+CHECKER_VERSION = "zscope.review-checkers.v8"
 RULE_CONTRACT_REVISIONS = {
+    "clang_cfg_external_size_allocation_without_limit": {12},
     "unsynchronized_shared_flag_or_counter": {9, 10},
     "clang_cfg_unsynchronized_shared_flag_or_counter": {9, 10},
-    "clang_cfg_parent_release_without_owned_member_cleanup": {1, 7, 8, 9},
-    "clang_cfg_acquire_without_release_on_exit": {1, 10, 11},
+    "clang_cfg_parent_release_without_owned_member_cleanup": {1, 7, 8, 9, 10},
+    "clang_cfg_acquire_without_release_on_exit": {1, 10, 11, 14, 15, 16},
     "clang_cfg_unchecked_insert_after_ownership_handoff": {1, 8, 9},
     "clang_cfg_unbounded_count_indexes_fixed_array": {1, 6, 7, 8},
     "clang_cfg_nonliteral_format_string": {1, 6, 7, 8},
@@ -33,15 +34,21 @@ RULE_CONTRACT_REVISIONS = {
 }
 _RECEIPT_KEY = secrets.token_bytes(32)
 _TRANSPARENT = {"ImplicitCastExpr", "ParenExpr", "ExprWithCleanups", "ConstantExpr"}
+MEMORY_COUNTERFACT_RULES = frozenset({
+    "clang_cfg_acquire_without_release_on_exit", "clang_cfg_parent_release_without_owned_member_cleanup",
+    "clang_cfg_fd_open_return_without_close", "clang_cfg_external_size_allocation_without_limit",
+    "configured_acquire_without_release",
+})
 
 
 class _ReviewReceipt(dict[str, Any]):
     """Live contract dependency, following the protocol-assessment receipt model."""
 
-    def __init__(self, payload: dict[str, Any], registry: Any):
+    def __init__(self, payload: dict[str, Any], registry: Any, store: CompleteFactStore):
         super().__init__(payload)
         version = payload["contract_version"]
         self.registry_current = lambda: registry.version == version
+        self.probe_cached = lambda: store.probe_cached(str(payload["fact_store_id"]))
 
 
 def strip(node: Dict[str, Any]) -> Dict[str, Any]:
@@ -144,6 +151,29 @@ def _acquisition_selectors(issue: Dict[str, Any]) -> list[Dict[str, Any]]:
     ]
 
 
+def _inline_value_member(field: Dict[str, Any], ast: Dict[str, Any]) -> bool:
+    """Check canonical Clang field types, including every nested record member."""
+    def inline(decl: Dict[str, Any], seen: set[str]) -> bool:
+        ty = decl["type"]
+        name = ty.get("desugaredQualType") or ty["qualType"]
+        name = re.sub(r"(?:\s*\[\d+\])+$", "", name)
+        if re.fullmatch(r"(?:(?:signed|unsigned) )?(?:char|short|int|long|long long)|"
+                        r"unsigned|signed|_Bool|bool|float|double|long double", name):
+            return True
+        if not name.startswith("struct ") or name in seen:
+            return False
+        records = [n for n in walk_ast(ast) if n.get("kind") == "RecordDecl"
+                   and n.get("tagUsed") == "struct" and n.get("completeDefinition")
+                   and n.get("name") == name.removeprefix("struct ")]
+        if len(records) != 1:
+            return False
+        fields = records[0].get("inner", [])
+        return bool(fields) and all(f.get("kind") == "FieldDecl" and inline(f, seen | {name})
+                                    for f in fields)
+
+    return inline(field, set())
+
+
 def _binding(issue: Dict[str, Any]) -> str:
     return digest(
         [
@@ -182,18 +212,21 @@ def _binding(issue: Dict[str, Any]) -> str:
                 )
             },
             _acquisition_selectors(issue),
+            (issue.get("evidence_pack") or {}).get("native_memory_witness"),
         ]
     )
 
 
-def checked_receipt(issue: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def checked_receipt(issue: Dict[str, Any], *, confirmation: bool = False) -> Optional[Dict[str, Any]]:
     """Validate driver-issued authority, including current dependency bytes."""
-    receipt = issue.get("review_checked_proof")
+    receipt = issue.get("native_memory_confirmation" if confirmation else "review_checked_proof")
     if not isinstance(receipt, _ReviewReceipt):
         return None
     if not receipt.registry_current():
         return None
     if receipt.get("checker_version") != CHECKER_VERSION:
+        return None
+    if bool(receipt.get("native_proof_kind")) != confirmation:
         return None
     payload = {k: v for k, v in receipt.items() if k != "signature"}
     expected = hmac.new(_RECEIPT_KEY, digest(payload).encode(), hashlib.sha256).hexdigest()
@@ -220,7 +253,10 @@ def checked_receipt(issue: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     from ...retrieval.validation_facts import preprocessor_current
 
-    if not preprocessor_current(receipt.get("preprocessor_probe")):
+    try:
+        if not receipt.probe_cached() and not preprocessor_current(receipt.get("preprocessor_probe")):
+            return None
+    except OSError:
         return None
     return receipt
 
@@ -242,7 +278,7 @@ class ReviewClaimChecker:
         file = str(issue.get("file") or issue.get("file_path") or "")
         if not file:
             file = re.sub(r":\d+(?::\d+)?$", "", str(issue.get("location") or ""))
-        descriptor = self.store.collect(file)
+        descriptor = self.store.collect(file, build_context_id=str(issue.get("build_context_id") or ""))
         issue["review_fact_store"] = descriptor
         if descriptor.get("complete"):
             data = self.store.load(descriptor["fact_store_id"])
@@ -320,6 +356,208 @@ class ReviewClaimChecker:
 
         return function_definitions(data)
 
+    @staticmethod
+    def _bounded_builtin_new(function: Dict[str, Any], origin: Dict[str, Any]) -> bool:
+        family = origin.get("resource_family")
+        if family not in {"new_array", "new_scalar"}:
+            return False
+        for node in walk_ast(function):
+            if node.get("kind") != "CXXNewExpr" or node.get("isPlacement"):
+                continue
+            if node["range"]["begin"].get("offset") != origin["location"]["offset"]:
+                continue
+            primitive = node["type"]["qualType"].removesuffix(" *")
+            if primitive not in {"char", "unsigned char", "int", "unsigned int", "float", "double"}:
+                return False
+            values = node.get("inner", [])
+            if family == "new_scalar":
+                return not values and not node.get("isArray")
+            if len(values) != 1 or not node.get("isArray"):
+                return False
+            count = values[0]
+            if count.get("kind") == "ImplicitCastExpr" and count.get("castKind") == "IntegralCast":
+                count = count["inner"][0]
+            return count.get("kind") == "IntegerLiteral" and 0 < int(count["value"]) <= 65536
+        return False
+
+    def check_native_confirmation(self, issue: Dict[str, Any]) -> None:
+        from ...retrieval.raii_lifecycle import bound_native_facts, native_tool_dependencies
+        from ..candidates.cpp_domains.native_memory import NativeMemoryFacts
+
+        issue.pop("native_memory_confirmation", None)
+        witness = (issue.get("evidence_pack") or {}).get("native_memory_witness") or {}
+        build = issue.get("build_context_id") or ""
+        if not build or not self.program_facts_provider or witness.get("build_context_id") != build:
+            return
+        rules = {
+            "clang_cfg_sizeof_index_write": ("constant_bounds", "native_constant_bounds_violation"),
+            "zscope.c_cpp.cpp_clang_cfg.constant_array_bounds_violation": (
+                "constant_bounds",
+                "native_constant_bounds_violation",
+            ),
+            "clang_cfg_same_object_released_twice": (
+                "double_release",
+                "native_same_object_double_or_nonheap_free",
+            ),
+            "clang_cfg_free_non_owner_pointer_expression": (
+                "nonheap_release",
+                "native_same_object_double_or_nonheap_free",
+            ),
+            "zscope.c_cpp.cpp_clang_cfg.resource_family_release_mismatch": (
+                "family_mismatch",
+                "native_resource_family_mismatch",
+            ),
+            "clang_cfg_acquire_without_release_on_exit": ("exit_leak", "native_cfg_exit_leak"),
+            "zscope.c_cpp.cpp_clang_cfg.typed_resource_leak": ("exit_leak", "native_cfg_exit_leak"),
+        }
+        rule_id = str(issue.get("rule_id") or issue.get("rule") or "")
+        expected, proof_kind = rules.get(rule_id, ("", ""))
+        if (
+            not expected
+            or expected != witness.get("kind")
+            or issue.get("analysis_scope") == "conditional_source_branch"
+        ):
+            return
+        desc = issue.get("review_fact_store") or self.prepare(issue)
+        if not desc.get("complete") or not self.store.is_trusted(desc["fact_store_id"]):
+            return
+        data = self.store.load(desc["fact_store_id"])
+        name = issue.get("function", "")
+        fn = self._functions(data).get(name) if data.get("complete") else None
+        if not fn or not function_in_source(fn, data["source"]):
+            return
+        native = self.program_facts_provider(name, data["source"], build_context_id=build)
+        bodies = native.get("functions") or []
+        if len(bodies) != 1 or not bound_native_facts(data, native, build):
+            return
+        body = bodies[0]
+        if (body.get("memory_bounds") or {}).get("schema") != "zscope.memory-bounds-facts.v1":
+            return
+        single_block = len({event.get("block") for event in body.get("events", [])}) == 1
+        memory = body["memory_bounds"]
+        allowed_sizes = {row["location"]["offset"] for row in memory["sizeof"]}
+        typed_calls = {row["location"]["offset"]: row for row in memory["calls"]}
+        guards = memory.get("null_exits", ())
+        if_nodes = [n for n in walk_ast(fn) if n.get("kind") == "IfStmt"]
+        guard_only = len(if_nodes) == len(guards) == 1 and expected == "exit_leak"
+        if if_nodes and not guard_only:
+            return
+        if guard_only:
+            # The extra CFG exit is permitted only for a single local initialization
+            # followed by its null guard. No callbacks, writes through aliases or other effects.
+            statements: list[dict[str, Any]] = next(
+                (
+                    n.get("inner", [])
+                    for n in fn.get("inner", ())
+                    if n.get("kind") == "CompoundStmt"
+                ),
+                [],
+            )
+            if (
+                [n.get("kind") for n in statements]
+                not in (["DeclStmt", "IfStmt"], ["DeclStmt", "IfStmt", "ReturnStmt"])
+                or len(statements[0].get("inner", ())) != 1
+                or len(memory["calls"]) != 1
+                or len(memory["assignments"]) != 1
+                or memory["derefs"]
+            ):
+                return
+        # Decline nontrivial C++ destruction, abnormal exits and unevaluated expressions.
+        if any(
+            n.get("kind")
+            in {
+                "CXXConstructExpr",
+                "CXXThrowExpr",
+                "GCCAsmStmt",
+                "MSAsmStmt",
+                "GotoStmt",
+                "IndirectGotoStmt",
+                "LambdaExpr",
+                "CXXTypeidExpr",
+                "AttributedStmt",
+                "CleanupAttr",
+                "StmtExpr",
+                "ForStmt",
+                "WhileStmt",
+                "DoStmt",
+                "SwitchStmt",
+                "ConditionalOperator",
+                "CXXNoexceptExpr",
+                "GenericSelectionExpr",
+                "ChooseExpr",
+                "RequiresExpr",
+            }
+            or (
+                n.get("kind") == "UnaryExprOrTypeTraitExpr"
+                and (
+                    n.get("name") != "sizeof"
+                    or n.get("range", {}).get("begin", {}).get("offset") not in allowed_sizes
+                    or any(
+                        c.get("kind")
+                        in {"CallExpr", "CXXNewExpr", "CXXDeleteExpr", "CompoundAssignOperator"}
+                        or c.get("opcode") in {"++", "--", "="}
+                        for c in walk_ast(n)
+                    )
+                )
+            )
+            or n.get("storageClass") == "static"
+            for n in walk_ast(fn)
+        ):
+            return
+        registry_version = self.registry.version
+        for kind, origin, site in NativeMemoryFacts(body).closed_memory_witnesses():
+            uid = origin.get("subject_usr") or origin.get("usr")
+            loc = site["location"]
+            if (
+                kind != expected
+                or uid != witness.get("subject_usr")
+                or loc["offset"] != witness.get("offset")
+                or origin["location"]["offset"] != witness.get("origin_offset")
+                or site["block"] != witness.get("block")
+                or issue.get("source") != origin.get("name")
+                or issue.get("location") != f"{loc['file']}:{loc['line']}"
+            ):
+                continue
+            if issue.get("contract_version") and issue["contract_version"] != registry_version:
+                return
+            bounded_new = self._bounded_builtin_new(fn, origin)
+            # The native witness already checked a unique normal continuation in each block.
+            # Clang can split even a primitive new/delete sequence at its exceptional exit.
+            if guard_only and not origin.get("checked_null_exit"):
+                continue
+            if not single_block and not bounded_new and not guard_only:
+                continue
+            if kind in {"exit_leak", "double_release", "family_mismatch"}:
+                api = (origin.get("callee") or {}).get("name")
+                # These calls have a feasible success path without a caller-supplied pointer,
+                # file name, or external descriptor. A checked null branch needs a separate witness.
+                args = origin.get("arguments") or []
+                operands = typed_calls.get(origin["location"]["offset"], {}).get("arguments", [])
+                size = operands[0].get("constant") if len(operands) == 1 else None
+                small_malloc = api == "malloc" and isinstance(size, str) and size.isdecimal() and 0 < int(size) <= 65536
+                if not (bounded_new or small_malloc or (api == "tmpfile" and not args)):
+                    continue
+            context = native["build_context"]
+            receipt = {
+                "checker_version": CHECKER_VERSION,
+                "candidate_binding": _binding(issue),
+                "contract_version": registry_version,
+                "fact_store_id": desc["fact_store_id"],
+                "native_proof_kind": proof_kind,
+                "subject_usr": uid,
+                "cfg_block": site["block"],
+                "source_hash": data["dependencies"][data["source"]],
+                "dependencies": {**data["dependencies"], **native_tool_dependencies(context)},
+                "compiler_environment": data["compiler_environment"],
+                "preprocessor_probe": data["preprocessor_probe"],
+                "native_build_context": context,
+            }
+            receipt["signature"] = hmac.new(
+                _RECEIPT_KEY, digest(receipt).encode(), hashlib.sha256
+            ).hexdigest()
+            issue["native_memory_confirmation"] = _ReviewReceipt(receipt, self.registry, self.store)
+            return
+
     def check(self, issue: Dict[str, Any], kind: str = "auto") -> Dict[str, Any]:
         issue.pop("review_checked_proof", None)
         registry_version = self.registry.version
@@ -365,6 +603,20 @@ class ReviewClaimChecker:
         functions_checked: set[str] = {name}
         rule = str(issue.get("rule_id") or issue.get("rule") or "")
         category = str(issue.get("category") or issue.get("defect_class") or "")
+        build = issue.get("build_context_id")
+        has_construction = any(n.get("kind") == "CXXConstructExpr" for n in walk_ast(fn))
+        raii_cleanup = has_construction and rule in {"clang_cfg_acquire_without_release_on_exit",
+                                                     "configured_acquire_without_release"}
+        if build and rule in MEMORY_COUNTERFACT_RULES and not raii_cleanup:
+            from ...retrieval.raii_lifecycle import bound_native_facts
+
+            native = (self.program_facts_provider(name, data["source"], build_context_id=build)
+                      if self.program_facts_provider else {})
+            if not bound_native_facts(data, native, build):
+                result["reason"] = "current_candidate_build_not_verified"
+                issue.setdefault("review_claim_checks", []).append(deepcopy(result))
+                return result
+            data = {**data, "raii_native_facts": native, "build_context_id": build}
         if issue.get("contract_version") and issue["contract_version"] != self.registry.version:
             result["reason"] = "candidate_contract_version_mismatch"
             issue.setdefault("review_claim_checks", []).append(deepcopy(result))
@@ -445,7 +697,7 @@ class ReviewClaimChecker:
                         and n.get("completeDefinition")
                         and n.get("name") == typename
                     ]
-                    if len(records) == 1 and not any(
+                    if len(records) == 1 and records[0].get("tagUsed") != "union" and not any(
                         n.get("isImplicit") for n in records[0].get("inner", [])
                     ):
                         fields = {
@@ -469,8 +721,10 @@ class ReviewClaimChecker:
                             actual[0].get("type", {}).get("qualType", ""),
                         ):
                             proved, reason = True, "reported_owned_member_is_inline_byte_storage"
+                        elif len(actual) == 1 and _inline_value_member(actual[0], data["ast"]):
+                            proved, reason = True, "reported_owned_member_is_inline_value"
         type_only = proved
-        if not type_only and (len(cfgs) != 1 or not cfgs[0]["complete"]):
+        if (not type_only or rule in MEMORY_COUNTERFACT_RULES) and (len(cfgs) != 1 or not cfgs[0]["complete"]):
             result["reason"] = "function_cfg_incomplete_or_ambiguous"
             issue.setdefault("review_claim_checks", []).append(deepcopy(result))
             return result
@@ -538,7 +792,7 @@ class ReviewClaimChecker:
         ):
             from ...retrieval.lifecycle_analysis import lifecycle_facts
 
-            if any(n.get("kind") == "CXXConstructExpr" for n in walk_ast(fn)):
+            if has_construction:
                 native = {}
                 if self.program_facts_provider and issue.get("build_context_id"):
                     native = self.program_facts_provider(
@@ -608,13 +862,19 @@ class ReviewClaimChecker:
                     if proved
                     else "ownership_alias_or_exit_coverage_unclosed"
                 )
-                if not proved and rule == "clang_cfg_fd_open_return_without_close":
+                if not proved and rule in {
+                    "clang_cfg_fd_open_return_without_close", "clang_cfg_acquire_without_release_on_exit"
+                }:
                     position = re.search(r":(\d+)$", str(issue.get("location") or ""))
                     exit_line = int(issue.get("line") or (position[1] if position else 0))
                     exits = [e for o in selected for e in o["exits"] if e["exit_line"] == exit_line]
                     proved = bool(exits) and all(
                         e["complete"] and e["state"] == "not_acquired" for e in exits
                     )
+                    if proved:
+                        proved = all(e["complete"] and e["state"] in {
+                            "not_acquired", "released", "returned", "output_transferred"
+                        } for o in analysis["obligations"] for e in o["exits"] if e["exit_line"] == exit_line)
                     if proved:
                         reason = "reported_exit_is_acquisition_failure_branch"
             elif rule == "clang_cfg_allocation_result_used_without_null_check":
@@ -634,6 +894,11 @@ class ReviewClaimChecker:
                     if proved
                     else "allocation_guard_coverage_unclosed"
                 )
+        if not proved and rule == "clang_cfg_external_size_allocation_without_limit" and kind in {"auto", "guard_bounds"}:
+            helpers = self._allocation_bound_helpers(fn, issue, source, functions, data["source"])
+            if helpers:
+                functions_checked.update(helpers)
+                proved, reason = True, "allocation_size_bounded_by_checked_callee"
         if (
             not proved
             and kind in {"auto", "guard_bounds"}
@@ -789,7 +1054,7 @@ class ReviewClaimChecker:
             receipt["signature"] = hmac.new(
                 _RECEIPT_KEY, digest(receipt).encode(), hashlib.sha256
             ).hexdigest()
-            issue["review_checked_proof"] = _ReviewReceipt(receipt, self.registry)
+            issue["review_checked_proof"] = _ReviewReceipt(receipt, self.registry, self.store)
             if reason == "reported_owned_field_absent_in_complete_type" and member is not None:
                 # Pointer type alone is not an ownership finding. Require an
                 # actual member assignment from a pointer-returning call in
@@ -854,6 +1119,118 @@ class ReviewClaimChecker:
                         proposals.append(proposal)
         issue.setdefault("review_claim_checks", []).append(deepcopy(result))
         return result
+
+    def _allocation_bound_helpers(self, fn, issue, source, functions, source_path) -> set[str]:
+        """Recognize an early return followed directly by allocation of the checked parameter."""
+
+        def body(f):
+            return next(
+                (c.get("inner", []) for c in f.get("inner", []) if c.get("kind") == "CompoundStmt"),
+                [],
+            )
+
+        def returned(stmt):
+            if stmt.get("kind") == "CompoundStmt" and len(stmt.get("inner", [])) == 1:
+                stmt = stmt["inner"][0]
+            return stmt if stmt.get("kind") == "ReturnStmt" else {}
+
+        statements = body(fn)
+        if len(statements) < 2 or statements[0].get("kind") != "IfStmt":
+            return set()
+        guard = statements[0].get("inner", [])
+        if len(guard) != 2 or not returned(guard[1]):
+            return set()
+        if any(
+            n.get("kind") in {"GotoStmt", "IndirectGotoStmt", "LabelStmt"} for n in walk_ast(fn)
+        ):
+            return set()
+        cond = strip(guard[0])
+        inverted = cond.get("kind") == "UnaryOperator" and cond.get("opcode") == "!"
+        test = strip(cond["inner"][0]) if inverted else cond
+        name, args = call(test)
+        if not name or len(args) != 1:
+            return set()
+        param = strip(args[0]).get("referencedDecl", {})
+        ty = param.get("type", {})
+        canonical = ty.get("desugaredQualType") or ty.get("qualType")
+        if param.get("kind") != "ParmVarDecl" or canonical not in {
+            "unsigned int",
+            "unsigned long",
+            "unsigned long long",
+        }:
+            return set()
+        stmt = statements[1]
+        if stmt.get("kind") == "DeclStmt" and len(stmt.get("inner", [])) == 1:
+            stmt = stmt["inner"][0]
+        if stmt.get("kind") not in {"ReturnStmt", "VarDecl"} or len(stmt.get("inner", [])) != 1:
+            return set()
+        alloc = strip(stmt["inner"][0])
+        allocator, sizes = call(alloc)
+        if allocator in functions or len(sizes) != 1 or symbol(sizes[0]) != param["id"]:
+            return set()
+        if (
+            line_of(alloc, source) != issue.get("line")
+            or self.registry.allocation_extent(allocator, ["$n"]) != "$n"
+        ):
+            return set()
+        checked = set()
+        for _ in range(2):
+            helper = functions.get(name)
+            if (
+                not helper
+                or helper.get("storageClass") != "static"
+                or not function_in_source(helper, source_path)
+            ):
+                return set()
+            decl = strip(strip(test)["inner"][0]).get("referencedDecl", {})
+            params = [c for c in helper.get("inner", []) if c.get("kind") == "ParmVarDecl"]
+            if (
+                decl.get("id") not in {helper.get("id"), helper.get("previousDecl")}
+                or len(params) != 1
+            ):
+                return set()
+            target = params[0]
+            arg_type = target["type"].get("desugaredQualType") or target["type"]["qualType"]
+            if arg_type != canonical or name in checked:
+                return set()
+            checked.add(name)
+            rows = body(helper)
+            if len(rows) == 1 and returned(rows[0]).get("inner"):
+                test = strip(returned(rows[0])["inner"][0])
+                name, args = call(test)
+                if not name or len(args) != 1 or symbol(args[0]) != target["id"]:
+                    return set()
+                continue
+            if len(rows) != 2 or rows[0].get("kind") != "IfStmt":
+                return set()
+            parts = rows[0].get("inner", [])
+            if (
+                len(parts) != 2
+                or not returned(parts[1]).get("inner")
+                or not returned(rows[1]).get("inner")
+            ):
+                return set()
+            compare = strip(parts[0])
+            operands = compare.get("inner", [])
+            if (
+                compare.get("opcode") not in {">", ">="}
+                or len(operands) != 2
+                or symbol(operands[0]) != target["id"]
+            ):
+                return set()
+            limit = integer(operands[1])
+            failure = integer(returned(parts[1])["inner"][0])
+            success = integer(returned(rows[1])["inner"][0])
+            if (
+                limit is not None
+                and 0 < limit < 2**32 - 1
+                and failure is not None
+                and success is not None
+                and (bool(failure) != inverted and bool(success) == inverted)
+            ):
+                return checked
+            return set()
+        return set()
 
     def _dynamic_array_bounds(
         self,

@@ -27,6 +27,33 @@ class FakeCodeIndex:
     pass
 
 
+@pytest.mark.parametrize("status", ["unknown", "unreachable"])
+@pytest.mark.parametrize("exposure", [None, "api"])
+def test_unreached_batch_occurrence_exposure(status, exposure):
+    from zscope.core.validation.evidence import (
+        build_validation_evidence_pack,
+        build_validator_evidence_slice_v3,
+    )
+
+    issue = {
+        "function": "helper",
+        "entry_exposure": exposure,
+        "reachability_attribution": {"status": status},
+    }
+    state = {"entry_func": "__batch__", "agent_context": {"func_name": "__batch__"}}
+    pack = build_validation_evidence_pack(
+        issue, state, "", code_index=FakeCodeIndex(), snapshot_store=None,
+        score_components_fn=lambda *args: {},
+    )
+    occurrence = build_validator_evidence_slice_v3(issue, pack, "")["canonical_occurrence"]
+    assert occurrence["entry_identity"] is None
+    assert occurrence["entry_exposure"] == (exposure or "unknown")
+    assert occurrence["entry_origin"] == ("discovered" if exposure else "unreached")
+    assert occurrence["entry_is_external_root"] is bool(exposure)
+    assert not occurrence["is_internal_diff_root"]
+    assert "as the public trigger" not in " ".join(pack["validation_requirements"])
+
+
 def _config(tmp_path: Path) -> ZScopeConfig:
     llm = LLMConfig(api_key="test", base_url="http://localhost", models=["test"])
     return ZScopeConfig(
@@ -374,6 +401,63 @@ def test_scan_validation_queue_validates_one_shared_ledger_group(tmp_path) -> No
         entry_identity="entry_b",
     )
 
+    from types import SimpleNamespace
+    from zscope.core.validation.evidence import (
+        build_validation_evidence_pack,
+        build_validator_evidence_slice_v3,
+    )
+    from zscope.core.validation.runner import ValidationRunner
+
+    parallel._last_materialized_entries = [
+        FunctionEntry(
+            "entry_a",
+            exposure="resource_owner",
+            diff_focus={
+                "mode": "diff_impact",
+                "context_callers": [{"function_name": "public_api"}],
+                "changed_functions": [
+                    {
+                        "function_name": "sink",
+                        "file_path": "src/demo.c",
+                        "changed_lines": [12],
+                        "diff_hunks": ["-old\\n+new"],
+                    }
+                ],
+            },
+        )
+    ]
+    original_partition = parallel._partition_fast_validation_queue
+
+    def inspect(pending):
+        (issue,) = pending
+        assert issue["evidence_pack"]["entry_origin"] == "diff_internal_root"
+        state = {"entry_func": "__batch__", "agent_context": {"func_name": "__batch__"}}
+        index = SimpleNamespace(
+            get_file_snippet=lambda *a: "", get_function_impl=lambda *a, **kw: {}
+        )
+        pack = build_validation_evidence_pack(
+            issue,
+            state,
+            "",
+            code_index=index,
+            snapshot_store=None,
+            score_components_fn=lambda *args: {},
+        )
+        entry = pack["entry_context"]
+        assert entry["current_analysis_entry"] == "entry_a"
+        assert not entry["zero_callers_is_expected_for_entry"]
+        assert not ValidationRunner._externally_reachable(
+            SimpleNamespace(raw_issue=issue, evidence_pack=pack)
+        )
+        requirements = " ".join(pack["validation_requirements"])
+        assert "as the public trigger" not in requirements and "caller locks" in requirements
+        occurrence = build_validator_evidence_slice_v3(issue, pack, "")["canonical_occurrence"]
+        assert occurrence["is_internal_diff_root"] and not occurrence["entry_is_external_root"]
+        assert occurrence["upstream_context_callers"] == [{"function_name": "public_api"}]
+        assert occurrence["diff_context"][0]["diff_hunks"] == ["-old\\n+new"]
+        return original_partition(pending)
+
+    parallel._partition_fast_validation_queue = inspect
     parallel._run_scan_validation_queue()
 
     with pytest.raises(RuntimeError, match="candidate ledger is frozen"):
@@ -410,9 +494,6 @@ def test_batch_without_exact_inventory_preserves_discovery_gap_before_freeze(
     parallel.semantic_result = object()
     events = []
 
-    def blind(*_args):
-        pytest.fail("default scans must not fall back to legacy navigation-based discovery")
-
     def assert_gap():
         assert parallel._active_discovery_state == {
             "enabled": False,
@@ -439,7 +520,6 @@ def test_batch_without_exact_inventory_preserves_discovery_gap_before_freeze(
         assert parallel._candidate_ledger._frozen
 
     monkeypatch.setattr(parallel_module, "rollout_active_discovery_mode", lambda config: "active")
-    monkeypatch.setattr(parallel, "_run_active_discovery", blind)
     monkeypatch.setattr(parallel, "_run_scan_validation_queue", validate)
     monkeypatch.setattr(snapshot_candidates, "register_conditional_snapshot_candidates", register)
     try:

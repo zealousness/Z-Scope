@@ -7,6 +7,10 @@ ordinary unconfirmed candidates to the shared Validator queue.
 
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextvars import copy_context
+from threading import Lock
+
 import hashlib
 import json
 import os
@@ -18,6 +22,8 @@ from typing import Any, Callable, Mapping
 
 from ..agents.base import JsonOutputSpec, JsonToolAgent
 from ..framework.base import AgentResponse
+from ..framework.llm_usage import collect_task_usage_events
+from ..common.scan_profile import current_profile, measure
 from .hierarchical_context import PROJECTION_VERSION, read_evidence, unit_view
 from .hierarchical_reuse import (
     SummaryReuseView,
@@ -444,6 +450,7 @@ def summary_validation_error(value: Any, inventory: Mapping[str, Any], visible: 
 
 
 class ContractDiscoveryAgent(JsonToolAgent):
+
     def __init__(
         self,
         client: Any,
@@ -452,7 +459,9 @@ class ContractDiscoveryAgent(JsonToolAgent):
         members: list[str],
         require_current: Callable[[], None],
         timeout: float,
+        trace_unit_id: str = "",
     ):
+        self.trace_unit_id = trace_unit_id
         super().__init__(
             name="hierarchical_discovery", description=CONTRACT, llm_client=client, tools=[]
         )
@@ -573,7 +582,7 @@ class ContractDiscoveryAgent(JsonToolAgent):
             extractor=lambda content, result, conversation: self._extract_valid_payload(
                 content, result, conversation, validator=validator
             ),
-            trace_label="contract_discovery",
+            trace_label=f"contract_discovery; unit_id={self.trace_unit_id or input_data['unit']['id']}",
             parse_label="contract_summary",
             retry_prompt="Emit the required contract summary using only read source references.",
             max_iterations=int(input_data.get("max_iterations", 12)),
@@ -616,6 +625,7 @@ def inherited_obligations(
 
 
 class HierarchicalDiscovery:
+
     def __init__(
         self,
         *,
@@ -628,7 +638,9 @@ class HierarchicalDiscovery:
         cancellation_token: Any = None,
         modeling_client: Any = None,
         enable_cross_build_reuse: bool = True,
+        hierarchical_workers: int = 1,
     ):
+        self.workers = max(1, hierarchical_workers)
         self.client, self.cache_dir, self.require_current = client, cache_dir, require_current
         self.max_iterations, self.timeout = max_iterations, timeout
         self.model_identity = model_identity
@@ -693,6 +705,7 @@ class HierarchicalDiscovery:
                 "hits": 0,
                 "exact_hits": 0,
                 "cross_build_hits": 0,
+                "cache_refresh_unavailable": 0,
                 "recomputed_units": 0,
                 "miss_reasons": {},
             },
@@ -702,10 +715,39 @@ class HierarchicalDiscovery:
         if compose:
             units += sorted(hierarchy["units"], key=lambda u: u["level"] != "feature")
         result["ablation"] = {"compose": compose, "propagate": propagate}
-        for unit in units:
-            self.require_current()
+        parent_token = self.cancellation_token or current_cancellation_token()
+        check_lock = Lock()
+        last_checked = 0.0
+
+        def check_current(force: bool = False) -> None:
+            nonlocal last_checked
+            if parent_token is not None:
+                parent_token.raise_if_cancelled()
+            with check_lock:
+                if force or time.monotonic() - last_checked >= 1.0:
+                    with measure("require_current_checks_s"):
+                        self.require_current()
+                    last_checked = time.monotonic()
+            if parent_token is not None:
+                parent_token.raise_if_cancelled()
+
+        def compute(unit: dict[str, Any]) -> dict[str, Any]:
+            check_current()
+            delta: dict[str, Any] = {
+                "reuse": {
+                    key: ({} if key == "miss_reasons" else 0)
+                    for key in result["reuse"]
+                    if key not in {"enabled", "view_version"}
+                },
+                "model_calls": 0,
+                "cache_hits": 0,
+                "tokens": 0,
+                "ledger_total_tokens": 0,
+                "candidates": [],
+                "gaps": [],
+            }
             members = unit.get("members", [unit["id"]])
-            stats = result["reuse"]
+            stats = delta["reuse"]
             stats["lookups"] += 1
             if view.available:
                 stats["eligible_units"] += 1
@@ -729,7 +771,7 @@ class HierarchicalDiscovery:
             scope_gaps = [
                 g for g in hierarchy["gaps"] if not g.get("caller") or g["caller"] in members
             ]
-            child_gaps = [g for g in result["gaps"] if g.get("unit") in members]
+            child_gaps = [g for g in published_gaps if g.get("unit") in members]
             cache_key = digest(
                 [
                     VERSION,
@@ -778,7 +820,8 @@ class HierarchicalDiscovery:
                 # exact-build caching only. A fresh directory disables all reuse.
                 path = self.cache_dir / (digest([cache_key, binding_digest]) + ".json")
             try:
-                cached = json.loads(path.read_text(encoding="utf-8"))
+                with measure("cache_io_s"):
+                    cached = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 cached = {}
             if not isinstance(cached, dict):
@@ -791,7 +834,7 @@ class HierarchicalDiscovery:
                 and validate_summary(summary, inventory, set(members))
             )
             if hit:
-                result["cache_hits"] += 1
+                delta["cache_hits"] += 1
                 stats["hits"] += 1
                 kind = (
                     "cross_build_hits"
@@ -800,16 +843,11 @@ class HierarchicalDiscovery:
                 )
                 stats[kind] += 1
                 if kind == "cross_build_hits":
-                    self.require_current()
-                    try:
-                        write_json(
-                            path,
-                            {**cached, "binding_digest": binding_digest, "input_digest": identity},
-                        )
-                    except OSError:
-                        stats["cache_refresh_unavailable"] = (
-                            stats.get("cache_refresh_unavailable", 0) + 1
-                        )
+                    check_current()
+                    delta["write"] = (
+                        path,
+                        {**cached, "binding_digest": binding_digest, "input_digest": identity},
+                    )
             else:
                 reason = (
                     view.reason or "view_unavailable"
@@ -832,8 +870,9 @@ class HierarchicalDiscovery:
                     inventory,
                     hierarchy["edges"],
                     members,
-                    self.require_current,
+                    check_current,
                     self.timeout,
+                    trace_unit_id=view.reverse[unit["id"]] if view.available else unit["id"],
                 )
                 local = [unit["id"]] if unit["level"] == "function" else []
                 inherited = inherited_obligations(children, hierarchy["edges"])
@@ -863,13 +902,13 @@ class HierarchicalDiscovery:
                     "initial_units": local,
                     "max_iterations": self.max_iterations,
                 }
-                parent_token = self.cancellation_token or current_cancellation_token()
                 token = CancellationToken(
                     parent=parent_token,
                     timeout_seconds=self.timeout,
                 )
+                call_started = time.monotonic()
                 try:
-                    with bind_cancellation_token(token):
+                    with bind_cancellation_token(token), collect_task_usage_events() as events:
                         response = agent.run(request)
                 except CancellationError:
                     # A unit deadline is an explicit gap, not a global abort or
@@ -878,50 +917,48 @@ class HierarchicalDiscovery:
                         parent_token.raise_if_cancelled()
                     if not token.is_cancelled() or token.reason != "deadline_exceeded":
                         raise
-                    self.require_current()
-                    result["model_calls"] += 1
-                    result["tokens_complete"] = False
-                    result.setdefault("incomplete_usage_units", []).append(unit["id"])
-                    result["gaps"].append(
+                    delta["ledger_total_tokens"] = sum(e.total_tokens for e in events)
+                    delta["timeout_seconds"] = time.monotonic() - call_started
+                    check_current()
+                    delta["model_calls"] += 1
+                    delta["tokens_complete"] = False
+                    delta.setdefault("incomplete_usage_units", []).append(unit["id"])
+                    delta["gaps"].append(
                         {
                             "unit": unit["id"],
                             "reason": "unit_deadline_exceeded",
                             "usage": "see scan usage ledger; interrupted calls may lack provider usage",
                         }
                     )
-                    continue
-                self.require_current()
-                result["model_calls"] += 1
-                result["tokens"] += int(
+                    return delta
+                check_current()
+                delta["model_calls"] += 1
+                delta["ledger_total_tokens"] = sum(e.total_tokens for e in events)
+                delta["tokens"] += int(
                     (response.metadata or {}).get("cumulative_total_tokens", 0) or 0
                 )
                 if not response.success or not validate_summary(
                     response.data, inventory, agent.visible
                 ):
-                    result["gaps"].append(
+                    delta["gaps"].append(
                         {"unit": unit["id"], "reason": "model_incomplete", "error": response.error}
                     )
-                    continue
+                    return delta
                 summary = response.data
                 if agent.reusable_reads and (
                     not view.available or view.template_supported(summary)
                 ):
-                    try:
-                        write_json(
-                            path,
-                            {
-                                "cache_key": cache_key,
-                                "input_digest": identity,
-                                "summary": summary,
-                                "binding_digest": binding_digest,
-                                "contract_digest": contract_digest,
-                                "view_version": REUSE_VIEW_VERSION,
-                            },
-                        )
-                    except OSError:
-                        result["gaps"].append(
-                            {"unit": unit["id"], "reason": "cache_write_unavailable"}
-                        )
+                    delta["write"] = (
+                        path,
+                        {
+                            "cache_key": cache_key,
+                            "input_digest": identity,
+                            "summary": summary,
+                            "binding_digest": binding_digest,
+                            "contract_digest": contract_digest,
+                            "view_version": REUSE_VIEW_VERSION,
+                        },
+                    )
                 else:
                     reason = (
                         "tool_read_incomplete"
@@ -930,7 +967,7 @@ class HierarchicalDiscovery:
                     )
                     stats["miss_reasons"][reason] = stats["miss_reasons"].get(reason, 0) + 1
             assert isinstance(summary, dict)  # Both cache and model paths passed the schema gate.
-            summaries[unit["id"]] = summary
+            delta["summary"] = summary
             current_summary = view.bind_summary(summary) if view.available else summary
             current_unit = runtime_units[view.reverse[unit["id"]]] if view.available else unit
             if not validate_summary(
@@ -945,8 +982,96 @@ class HierarchicalDiscovery:
                     candidate["evidence_pack"]["hierarchical_contract"]["reference_bindings"] = (
                         select_reference_bindings(hypothesis, view.reference_bindings)
                     )
-                result["candidates"].append(candidate)
-        self.require_current()
+                delta["candidates"].append(candidate)
+            return delta
+
+        result["ledger_total_tokens"] = 0
+        published_gaps = result["gaps"]
+        for level, phase in (
+            ("function", "leaf_functions_s"),
+            ("feature", "feature_compose_s"),
+            ("module", "module_compose_s"),
+        ):
+            layer = sorted(
+                (u for u in units if u["level"] == level),
+                key=lambda u: view.reverse[u["id"]] if view.available else u["id"],
+            )
+            width = self.workers if level != "module" else 1
+            with measure(phase):
+                pool = ThreadPoolExecutor(max_workers=width)
+                try:
+                    pending: dict[Future[dict[str, Any]], str] = {}
+                    completed: dict[str, dict[str, Any]] = {}
+                    next_unit = iter(layer)
+                    check_current(force=True)
+                    while True:
+                        while len(pending) < width:
+                            unit = next(next_unit, None)
+                            if unit is None:
+                                break
+                            check_current()
+                            future = pool.submit(copy_context().run, compute, unit)
+                            pending[future] = unit["id"]
+                        if not pending:
+                            break
+                        done, _ = wait(
+                            pending,
+                            timeout=0.1 if parent_token is not None else None,
+                            return_when=FIRST_COMPLETED,
+                        )
+                        if not done and parent_token is not None:
+                            parent_token.raise_if_cancelled()
+                        for future in done:
+                            check_current()
+                            completed[pending.pop(future)] = future.result()
+                finally:
+                    # A blocked provider may only observe cancellation when its I/O returns.
+                    # Workers produce private deltas; only this coordinator can publish them.
+                    pool.shutdown(
+                        wait=parent_token is None or not parent_token.is_cancelled(),
+                        cancel_futures=True,
+                    )
+
+                # Results become visible to dependants only after the whole layer is current.
+                check_current(force=True)
+                for unit in layer:
+                    if parent_token is not None:
+                        parent_token.raise_if_cancelled()
+                    uid = unit["id"]
+                    delta = completed[uid]
+                    if "write" in delta:
+                        try:
+                            with measure("cache_io_s"):
+                                write_json(*delta["write"])
+                        except OSError:
+                            if delta["reuse"]["cross_build_hits"]:
+                                delta["reuse"]["cache_refresh_unavailable"] += 1
+                            else:
+                                delta["gaps"].append(
+                                    {"unit": uid, "reason": "cache_write_unavailable"}
+                                )
+                    if "summary" in delta:
+                        summaries[uid] = delta["summary"]
+                    for key in ("cache_hits", "model_calls", "tokens", "ledger_total_tokens"):
+                        result[key] += delta[key]
+                    for key in ("candidates", "gaps"):
+                        result[key].extend(delta[key])
+                    if "incomplete_usage_units" in delta:
+                        result["tokens_complete"] = False
+                        result.setdefault("incomplete_usage_units", []).append(uid)
+                        profile = current_profile()
+                        if profile:
+                            with profile.lock:
+                                profile.seconds["unit_timeout_wasted_s"] += delta["timeout_seconds"]
+                    for key, count in delta["reuse"].items():
+                        if key == "miss_reasons":
+                            reasons = result["reuse"][key]
+                            for reason, value in count.items():
+                                reasons[reason] = reasons.get(reason, 0) + value
+                        else:
+                            result["reuse"][key] += count
+        check_current(force=True)
+        result["completed_unit_tokens"] = result["tokens"]
         if view.available:
             result["summaries"] = {
                 view.reverse[uid]: view.bind_summary(summary) for uid, summary in summaries.items()

@@ -17,7 +17,7 @@ def _arguments(tool_name: str) -> dict:
     return {
         "search_code": {"query": "parse"},
         "read_code": {"symbol_id": SYMBOL_ID},
-        "get_semantic_context": {"kind": "summary"},
+        "get_semantic_context": {"kind": "function", "symbol_id": SYMBOL_ID},
         "query_code_graph": {"symbol_id": SYMBOL_ID, "relation": "call"},
         "trace_data_flow": {
             "symbol_id": SYMBOL_ID,

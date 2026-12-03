@@ -215,6 +215,12 @@ PROFILES: Mapping[str, ValidationObligationProfile] = {
         positive=("current_state", "invalid_transition", "feasible_path"),
         counterfacts=("valid_transition", "state_restored_all_paths", "path_unreachable"),
     ),
+    "retained_slot": _profile(
+        "retained_slot", family="state_transition", roles=("source", "sink", "state", "path"),
+        allowed=("caller_contract", "cleanup_coverage", "source_sink_reachability"),
+        shape="sink_sensitive", positive=("current_state", "invalid_transition", "feasible_path"),
+        counterfacts=("valid_transition", "state_restored_all_paths", "path_unreachable"),
+    ),
     "native_object_protocol": _profile(
         "native_object_protocol",
         family="state_transition",
@@ -386,6 +392,7 @@ _DEFECT_PROFILE_ALIASES: Mapping[str, str] = {
 # The exact canonical ids are deliberate: a new rule never inherits this
 # authority merely by using a similar name.
 _RULE_PROFILE_OVERRIDES: Mapping[str, str] = {
+    "clang_cfg_out_param_used_before_success_check": "unchecked_result",
     # The dedicated checker replays the concrete native path and separately
     # checks scoped business declarations. Generic caller/reachability facts
     # cannot discharge this contract or replace its process-local receipt.
@@ -408,6 +415,7 @@ _RULE_PROFILE_OVERRIDES: Mapping[str, str] = {
     "child_list_cleanup_omitted": "local_source_centric",
     "paired_free_wrapper_omits_dynamic_member": "local_source_centric",
     "clang_cfg_return_with_lock_held": "local_path",
+    "zscope.c_cpp.cpp_clang_cfg.retained_slot_release": "retained_slot",
     "return_while_lock_held": "local_path",
 }
 

@@ -19,13 +19,6 @@ from zscope.orchestration.semantic_demand import (
 from zscope.orchestration.semantic_modeling import IncrementalSemanticModeling
 from zscope.semantics.contracts import SymbolIdentity
 from zscope.semantics.defaults import default_local_pattern_semantics
-from zscope.semantics.security_map import (
-    AuditOccurrence,
-    AuditUnit,
-    CoverageKey,
-    FunctionSecurityRecord,
-    SecuritySemanticMap,
-)
 
 
 def context(name="entry", code=None):
@@ -140,76 +133,6 @@ def test_scc_and_dependency_closure_preserve_all_peers_without_mutating_inputs()
     assert contexts == before
     assert {row["safety_status"] for row in result["rows"]} == {"unknown"}
     assert not result["changes_execution"]
-
-
-def coverage_map(ctx, *, build=None, migration="current"):
-    record = FunctionSecurityRecord(
-        function_uid="function-uid",
-        index_name="entry@src/entry.c:1-1",
-        function_name="entry",
-        file_path=ctx["file_path"],
-        start_line=1,
-        end_line=1,
-        signature=ctx["signature"],
-        code_hash=source_hash(ctx),
-        entry_identities=("entry1", "entry2"),
-        entry_paths=(("entry1", "entry"), ("entry2", "entry")),
-        callees=(),
-        unresolved_callees=(),
-        events=(),
-        backend_coverage={},
-    )
-    unit = AuditUnit(
-        unit_id="unit",
-        unit_kind="resource_protocol",
-        fingerprint="fingerprint",
-        risk_score=20,
-        risk_reasons=(),
-        root_entries=("entry1", "entry2"),
-        member_functions=("function-uid",),
-        event_refs=(),
-        claim_refs=(),
-        unknown_refs=("unknown",),
-        skill_families=("resource_lifecycle",),
-        backend_coverage={},
-        candidate_desert=True,
-        coverage_keys=tuple(
-            CoverageKey("resource_lifecycle", "function-uid", obj, site, variant, "scope")
-            for obj, site, variant in [
-                ("p", "line1", build),
-                ("q", "line2", build),
-                ("p", "line1", "b" * 64),
-            ]
-        ),
-        occurrences=(
-            AuditOccurrence("entry1", ("entry1", "entry"), ("ev1",)),
-            AuditOccurrence("entry2", ("entry2", "entry"), ("ev2",)),
-        ),
-        migration_status=migration,
-    )
-    return SecuritySemanticMap("project", "revision", "profile", (record,), (), (), (unit,), {}, {})
-
-
-def test_d03_objects_variants_unknown_build_and_entry_occurrences_are_not_collapsed():
-    result = plan(security_map=coverage_map(context()))
-    rows = result["rows"][0]["coverage"]
-    assert len(rows) == len({row["identity"] for row in rows}) == 3
-    assert all(len(row["occurrences"]) == 2 for row in rows)
-    assert all(row["current_project_revision_build"] == "unverified" for row in rows)
-    assert "build_context_unknown" in result["rows"][0]["unknowns"]
-    assert "audit_coverage_gap" in result["rows"][0]["reasons"]
-
-
-@pytest.mark.parametrize("stale", [True, False])
-def test_old_coverage_never_binds_or_marks_current(stale):
-    ctx = context()
-    value = coverage_map(ctx, migration="current" if stale else "legacy_unverifiable")
-    if stale:
-        value = replace(value, functions=(replace(value.functions[0], code_hash="old"),))
-    result = plan(ctx, security_map=value)
-    assert not result["selected"]
-    assert len(result["unbound"]) == 3
-    assert not result["rows"][0]["coverage"]
 
 
 def test_off_never_invokes_planner_or_reads_hints_and_retains_hot_cache(tmp_path, monkeypatch):

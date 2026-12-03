@@ -9,7 +9,9 @@ from .contracts import code_tokens
 
 _POSITION = re.compile(r"^(c:[^@]+)@(\d+)@")
 _COORDINATES = {"location", "end", "owner", "declaration", "line", "column", "offset"}
-_USR_FIELDS = {"usr", "referenced_usr", "pointee_record_usr"}
+_USR_FIELDS = {"usr", "referenced_usr", "pointee_record_usr", "target_usr", "member_usr",
+               "callee_usr", "operand_usr", "id"}
+_USR_KEYED_MAPS = {"array_decls", "uninit_decls", "layouts", "record_layouts"}
 
 
 def compiler_structure(value: Any) -> Any:
@@ -52,16 +54,18 @@ def compiler_structure(value: Any) -> Any:
             }
     positions: dict[str, set[int]] = {}
 
-    def collect(item: Any) -> None:
+    def collect(item: Any, field: str = "") -> None:
         if isinstance(item, dict):
             for key, child in item.items():
+                if field in _USR_KEYED_MAPS and (match := _POSITION.match(key)):
+                    positions.setdefault(match[1], set()).add(int(match[2]))
                 if key in _COORDINATES:
                     continue
                 if key in _USR_FIELDS and isinstance(child, str):
                     if match := _POSITION.match(child):
                         positions.setdefault(match[1], set()).add(int(match[2]))
                 else:
-                    collect(child)
+                    collect(child, key)
         elif isinstance(item, list):
             for child in item:
                 collect(child)
@@ -73,17 +77,23 @@ def compiler_structure(value: Any) -> Any:
         for ordinal, offset in enumerate(sorted(offsets))
     }
 
+    def usr_key(key: str) -> str:
+        if match := _POSITION.match(key):
+            rank = ranks[(match[1], int(match[2]))]
+            return f"{match[1]}@decl{rank}@{key[match.end():]}"
+        return key
+
     def normalize(item: Any, field: str = "") -> Any:
         if isinstance(item, dict):
             return {
-                key: normalize(child, key) for key, child in item.items() if key not in _COORDINATES
+                (usr_key(key) if field in _USR_KEYED_MAPS else key): normalize(child, key)
+                for key, child in item.items() if key not in _COORDINATES
             }
         if isinstance(item, list):
             return [normalize(child) for child in item]
         if isinstance(item, str):
-            if field in _USR_FIELDS and (match := _POSITION.match(item)):
-                rank = ranks[(match[1], int(match[2]))]
-                item = f"{match[1]}@decl{rank}@{item[match.end():]}"
+            if field in _USR_FIELDS:
+                item = usr_key(item)
             return code_tokens(item)
         return item
 

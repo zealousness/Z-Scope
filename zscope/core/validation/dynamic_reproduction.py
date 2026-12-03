@@ -119,9 +119,14 @@ DYNAMIC_EXECUTION_RECORD_VERSION = "zscope.dynamic-execution-record.v2"
 DYNAMIC_WITNESS_PROOF_KIND = "dynamic_witness_candidate_match"
 DYNAMIC_WITNESS_PROOF_VERSION = "zscope.dynamic-witness-proof.v1"
 
-PROVIDER_KINDS = frozenset({"fake", "asan", "tsan"})
-REPRODUCTION_KINDS = {"fake": "test", "asan": "asan", "tsan": "tsan"}
-COMPILER_FLAGS = {"asan": "-fsanitize=address", "tsan": "-fsanitize=thread"}
+PROVIDER_KINDS = frozenset({"fake", "asan", "tsan", "ubsan"})
+REPRODUCTION_KINDS = {"fake": "test", "asan": "asan", "tsan": "tsan", "ubsan": "ubsan"}
+COMPILER_FLAGS = {
+    "asan": "-fsanitize=address",
+    "tsan": "-fsanitize=thread",
+    "ubsan": "-fsanitize=undefined,bounds,signed-integer-overflow,null,alignment",
+}
+UBSAN_NO_RECOVER_FLAG = "-fno-sanitize-recover=all"
 
 PROVIDER_OUTCOMES = frozenset(
     {
@@ -174,15 +179,31 @@ SANITIZER_FAMILY_TOKENS: Mapping[str, frozenset[str]] = {
             "oob_write",
             "oob_read",
             "oob",
+            "bounds",
             "cwe_787",
             "cwe_122",
+            "cwe_125",
         }
     ),
     "stack-buffer-overflow": frozenset(
-        {"stack_buffer_overflow", "buffer_overflow", "out_of_bounds", "cwe_121", "cwe_787"}
+        {
+            "stack_buffer_overflow",
+            "stack_overflow",
+            "buffer_overflow",
+            "out_of_bounds",
+            "cwe_121",
+            "cwe_125",
+            "cwe_787",
+        }
     ),
     "global-buffer-overflow": frozenset(
-        {"global_buffer_overflow", "buffer_overflow", "out_of_bounds", "cwe_787"}
+        {
+            "global_buffer_overflow",
+            "buffer_overflow",
+            "out_of_bounds",
+            "cwe_125",
+            "cwe_787",
+        }
     ),
     "heap-use-after-free": frozenset(
         {"use_after_free", "uaf", "heap_use_after_free", "dangling_pointer", "cwe_416"}
@@ -212,10 +233,88 @@ SANITIZER_FAMILY_TOKENS: Mapping[str, frozenset[str]] = {
         }
     ),
     "lock-order-inversion": frozenset({"lock_order_inversion", "deadlock", "cwe_833"}),
+    "signed-integer-overflow": frozenset(
+        {
+            "signed_integer_overflow",
+            "signed_overflow",
+            "integer_overflow",
+            "int_overflow",
+            "arithmetic_overflow",
+            "cwe_190",
+        }
+    ),
+    "null-pointer-dereference": frozenset(
+        {
+            "null_pointer_dereference",
+            "null_dereference",
+            "null_deref",
+            "null_access",
+            "null_pointer",
+            "cwe_476",
+        }
+    ),
+    "misaligned-address": frozenset(
+        {
+            "misaligned_address",
+            "misaligned_access",
+            "alignment",
+            "unaligned_access",
+            "type_confusion",
+            "cwe_704",
+        }
+    ),
+    "out-of-bounds": frozenset(
+        {
+            "out_of_bounds",
+            "out_of_bound",
+            "array_bounds",
+            "bounds",
+            "buffer_oob",
+            "oob",
+            "oob_read",
+            "oob_write",
+            "cwe_125",
+            "cwe_787",
+        }
+    ),
+    "out-of-bounds-read": frozenset(
+        {
+            "out_of_bounds_read",
+            "out_of_bounds",
+            "oob_read",
+            "bounds",
+            "cwe_125",
+        }
+    ),
+    "out-of-bounds-write": frozenset(
+        {
+            "out_of_bounds_write",
+            "out_of_bounds",
+            "oob_write",
+            "bounds",
+            "cwe_787",
+        }
+    ),
 }
+
+TSAN_FINDING_KINDS = frozenset({"data-race", "lock-order-inversion"})
+UBSAN_FINDING_KINDS = frozenset(
+    {
+        "signed-integer-overflow",
+        "null-pointer-dereference",
+        "misaligned-address",
+        "out-of-bounds",
+        "out-of-bounds-read",
+        "out-of-bounds-write",
+    }
+)
 
 _ASAN_HEADER = re.compile(r"ERROR: AddressSanitizer: (?P<kind>[A-Za-z0-9\-]+)")
 _ASAN_SUMMARY = re.compile(r"SUMMARY: AddressSanitizer")
+_UBSAN_HEADER = re.compile(
+    r"^(?P<file>.*?):(?P<line>\d+):(?P<column>\d+): runtime error: (?P<message>.+)$"
+)
+_UBSAN_SUMMARY = re.compile(r"SUMMARY: UndefinedBehaviorSanitizer")
 _FRAME_WITH_PC = re.compile(
     r"^\s*#(?P<index>\d+)\s+0x[0-9a-fA-F]+\s+in\s+(?P<function>\S+)\s+"
     r"(?P<file>[^\s:][^:]*?):(?P<line>\d+)(?::(?P<column>\d+))?"
@@ -341,6 +440,26 @@ def families_match(finding_kind: str, defect_family: str) -> bool:
 
 
 @dataclass(frozen=True)
+class BuildStep:
+    """One compile or link step belonging to a multi-step BuildSpec."""
+
+    argv: tuple[str, ...]
+    cwd: str
+    environment: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.argv or not self.cwd:
+            raise DynamicReproductionError("incomplete_build_spec")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "argv": list(self.argv),
+            "cwd": self.cwd,
+            "environment": [[key, value] for key, value in self.environment],
+        }
+
+
+@dataclass(frozen=True)
 class BuildSpec:
     """A program-owned build invocation belonging to a reproduction plan."""
 
@@ -348,6 +467,7 @@ class BuildSpec:
     cwd: str
     timeout_seconds: int = 300
     environment: tuple[tuple[str, str], ...] = ()
+    steps: tuple[BuildStep, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.argv or not self.cwd:
@@ -356,12 +476,15 @@ class BuildSpec:
             raise DynamicReproductionError("invalid_build_timeout")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "argv": list(self.argv),
             "cwd": self.cwd,
             "timeout_seconds": self.timeout_seconds,
             "environment": [[key, value] for key, value in self.environment],
         }
+        if self.steps:
+            payload["steps"] = [step.to_dict() for step in self.steps]
+        return payload
 
 
 @dataclass(frozen=True)
@@ -537,7 +660,7 @@ def bind_candidate(
         if file_value:
             resolved_site = f"{file_value}:{line_value}" if line_value else file_value
     resolved_family = defect_family or first(
-        "defect_class", "category", "subcategory", "vuln_type", "rule_id", "rule"
+        "defect_class", "category", "subcategory", "vuln_type", "rule_id", "rule", "cwe", "cwe_id"
     )
     return CandidateBinding(
         project_id=resolved_project,
@@ -1612,7 +1735,9 @@ def parse_asan_report(text: str, *, raw_digest: str = "") -> tuple[SanitizerFind
                 region_match = _REGION.search(line)
                 if region_match is not None:
                     object_ref = region_match.group("address")
-            if "allocated by thread" in line:
+            if "freed by thread" in line:
+                section = "free"
+            elif "allocated by thread" in line:
                 section = "allocation"
             frame_match = _FRAME_WITH_PC.match(line)
             if frame_match is not None:
@@ -1622,7 +1747,7 @@ def parse_asan_report(text: str, *, raw_digest: str = "") -> tuple[SanitizerFind
                 rendered = f"{function} {file_name}:{line_number}"
                 if section == "allocation":
                     allocation_frames.append(rendered)
-                else:
+                elif section == "access":
                     frames.append(rendered)
                     source_mapping.append(f"{file_name}:{line_number}")
             cursor += 1
@@ -1710,6 +1835,123 @@ def parse_tsan_report(text: str, *, raw_digest: str = "") -> tuple[SanitizerFind
     return tuple(findings)
 
 
+def _classify_ubsan_runtime_error(
+    message: str,
+) -> tuple[str, str, str, list[str]] | None:
+    """Map one UBSan runtime error message to (diag_kind, finding_kind, access, cwes)."""
+    if message.startswith("signed integer overflow:"):
+        return "signed_overflow", "signed-integer-overflow", "", ["CWE-190"]
+    if "null pointer" in message:
+        access = (
+            "write"
+            if message.startswith("store to")
+            else ("read" if message.startswith("load of") else "")
+        )
+        return "null_access", "null-pointer-dereference", access, ["CWE-476"]
+    if "misaligned address" in message:
+        access = (
+            "write"
+            if message.startswith("store to")
+            else ("read" if message.startswith("load of") else "")
+        )
+        return "misaligned_access", "misaligned-address", access, ["CWE-704"]
+    if "out of bounds" in message or "insufficient space" in message:
+        if message.startswith("store to"):
+            return "bounds", "out-of-bounds-write", "write", ["CWE-787"]
+        if message.startswith("load of"):
+            return "bounds", "out-of-bounds-read", "read", ["CWE-125"]
+        return "bounds", "out-of-bounds", "", ["CWE-125", "CWE-787"]
+    return None
+
+
+def parse_ubsan_diagnostics(text: str) -> tuple[dict[str, Any], ...]:
+    """Classify source locations in an existing UBSan log for manual review."""
+    rows = []
+    for line in str(text or "").splitlines():
+        match = _UBSAN_HEADER.match(line)
+        if not match:
+            continue
+        file_name = match.group("file").strip()
+        lineno = int(match.group("line"))
+        column = int(match.group("column"))
+        message = match.group("message")
+        if not file_name or lineno < 1 or column < 1:
+            continue
+        classified = _classify_ubsan_runtime_error(message)
+        if classified is None:
+            continue
+        diag_kind, _finding_kind, _access, cwes = classified
+        rows.append(
+            {
+                "file": file_name,
+                "line": lineno,
+                "column": column,
+                "kind": diag_kind,
+                "possible_cwes": cwes,
+                "diagnostic": message,
+            }
+        )
+    return tuple(rows)
+
+
+def parse_ubsan_report(text: str, *, raw_digest: str = "") -> tuple[SanitizerFinding, ...]:
+    """Parse UndefinedBehaviorSanitizer reports into structured SanitizerFinding records."""
+    findings: list[SanitizerFinding] = []
+    lines = str(text or "").splitlines()
+    index = 0
+    while index < len(lines):
+        match = _UBSAN_HEADER.match(lines[index])
+        if match is None:
+            index += 1
+            continue
+        file_name = match.group("file").strip()
+        lineno = int(match.group("line"))
+        column = int(match.group("column"))
+        message = match.group("message")
+        if not file_name or lineno < 1 or column < 1:
+            index += 1
+            continue
+        classified = _classify_ubsan_runtime_error(message)
+        if classified is None:
+            index += 1
+            continue
+        _diag_kind, finding_kind, access, _cwes = classified
+        site = f"{file_name}:{lineno}"
+        frames: list[str] = []
+        source_mapping: list[str] = [site]
+        cursor = index + 1
+        while cursor < len(lines):
+            line = lines[cursor]
+            if _UBSAN_SUMMARY.search(line):
+                cursor += 1
+                break
+            if _UBSAN_HEADER.match(line):
+                break
+            frame_match = _FRAME_WITH_PC.match(line)
+            if frame_match is not None:
+                function = frame_match.group("function")
+                frame_file = frame_match.group("file").strip()
+                frame_line = frame_match.group("line")
+                frames.append(f"{function} {frame_file}:{frame_line}")
+                source_mapping.append(f"{frame_file}:{frame_line}")
+            cursor += 1
+        findings.append(
+            SanitizerFinding(
+                kind=finding_kind,
+                access=access,
+                frames=tuple(frames),
+                allocation_frames=(),
+                object_ref="",
+                site=site,
+                source_mapping=tuple(dict.fromkeys(source_mapping)),
+                raw_digest=raw_digest,
+                thread="",
+            )
+        )
+        index = max(cursor, index + 1)
+    return tuple(findings)
+
+
 def parse_sanitizer_report(
     text: str, provider_kind: str, *, raw_digest: str = ""
 ) -> tuple[SanitizerFinding, ...]:
@@ -1717,6 +1959,8 @@ def parse_sanitizer_report(
         return parse_asan_report(text, raw_digest=raw_digest)
     if provider_kind == "tsan":
         return parse_tsan_report(text, raw_digest=raw_digest)
+    if provider_kind == "ubsan":
+        return parse_ubsan_report(text, raw_digest=raw_digest)
     return ()
 
 
@@ -1779,26 +2023,49 @@ def match_witness_to_candidate(
         object_ok = not require_exact_object and bool(re.search(pattern, frames_text))
         if object_witness is not None:
             expected_file, expected_line = _normalize_site(object_witness.access_site)
-            allocation_file, allocation_line = _normalize_site(
-                object_witness.object_ref.allocation_site
-            )
-            allocation_matches = any(
-                _path_suffix_match(_normalize_site(frame.split()[-1])[0], allocation_file)
-                and _normalize_site(frame.split()[-1])[1] == allocation_line
-                and frame.split()[0] == object_witness.function
-                for frame in finding.allocation_frames
-                if frame.split()
-            )
-            object_ok = bool(
-                object_witness.expression == binding.object_identity
-                and object_witness.object_ref.build_context_id == binding.build_configuration
-                and _path_suffix_match(reported_file, expected_file)
-                and reported_line == expected_line
-                and finding.access == object_witness.access_kind
-                and finding.frames
-                and finding.frames[0].split()[0] == object_witness.function
-                and allocation_matches
-            )
+            if getattr(object_witness.object_ref, "region", "") == "ubsan_site":
+                frame_ok = not finding.frames or (
+                    bool(finding.frames[0].split())
+                    and finding.frames[0].split()[0] == object_witness.function
+                )
+                access_ok = (
+                    not object_witness.access_kind
+                    or not finding.access
+                    or finding.access == object_witness.access_kind
+                )
+                object_ok = bool(
+                    finding.kind in UBSAN_FINDING_KINDS
+                    and object_witness.expression == binding.object_identity
+                    and object_witness.object_ref.build_context_id == binding.build_configuration
+                    and _path_suffix_match(reported_file, expected_file)
+                    and reported_line == expected_line
+                    and frame_ok
+                    and access_ok
+                )
+            else:
+                allocation_file, allocation_line = _normalize_site(
+                    object_witness.object_ref.allocation_site
+                )
+                expected_alloc_fn = (
+                    getattr(object_witness, "allocation_function", "") or object_witness.function
+                )
+                allocation_matches = any(
+                    _path_suffix_match(_normalize_site(frame.split()[-1])[0], allocation_file)
+                    and _normalize_site(frame.split()[-1])[1] == allocation_line
+                    and frame.split()[0] == expected_alloc_fn
+                    for frame in finding.allocation_frames
+                    if frame.split()
+                )
+                object_ok = bool(
+                    object_witness.expression == binding.object_identity
+                    and object_witness.object_ref.build_context_id == binding.build_configuration
+                    and _path_suffix_match(reported_file, expected_file)
+                    and reported_line == expected_line
+                    and finding.access == object_witness.access_kind
+                    and finding.frames
+                    and finding.frames[0].split()[0] == object_witness.function
+                    and allocation_matches
+                )
         if not object_ok:
             # A report whose frames name no object at all stays unknown rather
             # than borrowing the site's identity.
@@ -2059,6 +2326,10 @@ class _ExecutionBudget:
                     raise _PlanViolation("execution_budget_exhausted:build")
                 self.builds_started += 1
                 return
+            if tag.startswith("build-step-"):
+                if self.builds_started < 1:
+                    raise _PlanViolation("execution_budget_exhausted:build")
+                return
             if self.runs_started >= self.run_limit:
                 raise _PlanViolation("execution_budget_exhausted")
             self.runs_started += 1
@@ -2120,6 +2391,8 @@ class SanitizerReproductionRunner:
             argv = [compiler, self.sanitizer_flag, "-g", "-O0", "-o", str(binary), str(source)]
             if self.kind == "tsan":
                 argv.append("-pthread")
+            elif self.kind == "ubsan":
+                argv.append(UBSAN_NO_RECOVER_FLAG)
             try:
                 built = subprocess.run(
                     argv, cwd=workdir, capture_output=True, timeout=180, check=False
@@ -2181,6 +2454,9 @@ class SanitizerReproductionRunner:
             ("binary", plan.binary_path),
             ("build_cwd", build_cwd),
         ]
+        if plan.build is not None and plan.build.steps:
+            for step_index, step in enumerate(plan.build.steps):
+                candidates.append((f"build_step_cwd[{step_index}]", step.cwd))
         if plan.harness_ref:
             candidates.append(("harness", plan.harness_ref))
         for index, ref in enumerate(plan.input_refs):
@@ -2322,63 +2598,80 @@ class SanitizerReproductionRunner:
                 # being rebound.
                 build_receipt = budget.build_receipt(plan.digest())
             if plan.build is not None and not build_receipt:
-                build_env = dict(plan.build.environment) or self._base_env(plan, workdir)
-                build_result = self._run_once(
-                    argv=(*prefix, *plan.build.argv),
-                    cwd=plan.build.cwd,
-                    env=build_env,
-                    timeout_seconds=plan.build.timeout_seconds,
-                    address_space_limit_mb=0,
-                    tag="build",
-                    workdir=workdir,
-                    rss_limit_mb=max(0, int(plan.memory_limit_mb)),
+                build_steps = plan.build.steps or (
+                    BuildStep(
+                        argv=tuple(plan.build.argv),
+                        cwd=plan.build.cwd,
+                        environment=tuple(plan.build.environment),
+                    ),
                 )
-                if build_result.timed_out:
-                    return finish(
-                        plan,
-                        started,
-                        outcome="engine_failed",
-                        detail="build_timeout",
-                        build_argv=build_argv,
-                        build_result=build_result,
-                        notes=notes,
-                        limitations=limitations + ["build_timeout"],
+                multi_step = bool(plan.build.steps)
+                if multi_step and self._budget is not None:
+                    self._budget.claim("build")
+                for step_index, step in enumerate(build_steps):
+                    build_argv = tuple(step.argv)
+                    build_env = (
+                        dict(step.environment)
+                        or dict(plan.build.environment)
+                        or self._base_env(plan, workdir)
                     )
-                if build_result.rss_exceeded or build_result.output_capped:
-                    return finish(
-                        plan,
-                        started,
-                        outcome="engine_failed",
-                        detail="build_resource_exhaustion",
-                        build_argv=build_argv,
-                        build_result=build_result,
-                        notes=notes,
-                        limitations=limitations
-                        + [
-                            (
-                                "build_memory_limit_enforced_by_rss_watchdog"
-                                if build_result.rss_exceeded
-                                else "build_output_capture_limit_reached"
+                    build_result = self._run_once(
+                        argv=(*prefix, *step.argv),
+                        cwd=step.cwd,
+                        env=build_env,
+                        timeout_seconds=plan.build.timeout_seconds,
+                        address_space_limit_mb=0,
+                        tag=f"build-step-{step_index}" if multi_step else "build",
+                        workdir=workdir,
+                        rss_limit_mb=max(0, int(plan.memory_limit_mb)),
+                    )
+                    if build_result.timed_out:
+                        return finish(
+                            plan,
+                            started,
+                            outcome="engine_failed",
+                            detail="build_timeout",
+                            build_argv=build_argv,
+                            build_result=build_result,
+                            notes=notes,
+                            limitations=limitations + ["build_timeout"],
+                        )
+                    if build_result.rss_exceeded or build_result.output_capped:
+                        return finish(
+                            plan,
+                            started,
+                            outcome="engine_failed",
+                            detail="build_resource_exhaustion",
+                            build_argv=build_argv,
+                            build_result=build_result,
+                            notes=notes,
+                            limitations=limitations
+                            + [
+                                (
+                                    "build_memory_limit_enforced_by_rss_watchdog"
+                                    if build_result.rss_exceeded
+                                    else "build_output_capture_limit_reached"
+                                ),
+                                "resource_exhaustion_is_not_a_candidate_decision",
+                            ],
+                        )
+                    if build_result.exit_code != 0:
+                        build_text = build_result.stderr_excerpt.decode("utf-8", "replace")
+                        return finish(
+                            plan,
+                            started,
+                            outcome="engine_failed",
+                            detail=(
+                                "build_failed"
+                                if _BUILD_FAILURE.search(build_text)
+                                else "build_nonzero_exit"
                             ),
-                            "resource_exhaustion_is_not_a_candidate_decision",
-                        ],
-                    )
-                if build_result.exit_code != 0:
-                    build_text = build_result.stderr_excerpt.decode("utf-8", "replace")
-                    return finish(
-                        plan,
-                        started,
-                        outcome="engine_failed",
-                        detail=(
-                            "build_failed"
-                            if _BUILD_FAILURE.search(build_text)
-                            else "build_nonzero_exit"
-                        ),
-                        build_argv=build_argv,
-                        build_result=build_result,
-                        notes=notes,
-                        limitations=limitations,
-                    )
+                            build_argv=build_argv,
+                            build_result=build_result,
+                            notes=notes,
+                            limitations=limitations,
+                        )
+                build_argv = tuple(plan.build.argv)
             actual_binary_digest = ""
             if os.path.isfile(plan.binary_path):
                 actual_binary_digest, _ = hash_file(plan.binary_path)
@@ -2670,13 +2963,20 @@ class SanitizerReproductionRunner:
                 # bounded by the sampled RSS watchdog.
                 limitations.append("memory_limit_is_per_allocation_not_total_rss")
                 limitations.append("memory_limit_total_rss_watchdog_applied")
-        else:
+        elif self.kind == "tsan":
             env["TSAN_OPTIONS"] = "halt_on_error=1:exitcode=1:history_size=2"
             if plan.memory_limit_mb > 0:
                 limitations.append("memory_limit_enforced_by_rss_watchdog")
                 limitations.append("rss_watchdog_is_sampled_not_a_kernel_limit")
             else:
                 limitations.append("memory_limit_not_enforced_for_tsan")
+        else:
+            env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1:exitcode=1"
+            if plan.memory_limit_mb > 0:
+                limitations.append("memory_limit_enforced_by_rss_watchdog")
+                limitations.append("rss_watchdog_is_sampled_not_a_kernel_limit")
+            else:
+                limitations.append("memory_limit_not_enforced_for_ubsan")
         return env, notes, limitations
 
     def _namespace_wrap(self, argv: Sequence[str]) -> tuple[tuple[str, ...], bool, list[str]]:
@@ -3082,7 +3382,7 @@ class SanitizerReproductionRunner:
                 if plan.memory_limit_mb > 0 and self.kind == "asan"
                 else (
                     "rss_watchdog"
-                    if plan.memory_limit_mb > 0 and self.kind == "tsan"
+                    if plan.memory_limit_mb > 0 and self.kind in {"tsan", "ubsan"}
                     else ("rlimit_as" if plan.memory_limit_mb > 0 else "none")
                 )
             ),
@@ -3240,6 +3540,19 @@ class TsanReproductionRunner(SanitizerReproductionRunner):
         version: str = "1",
     ) -> None:
         super().__init__("tsan", policy=policy, compiler=compiler, version=version)
+
+
+class UbsanReproductionRunner(SanitizerReproductionRunner):
+    """UndefinedBehaviorSanitizer provider (signed overflow, null, alignment, bounds)."""
+
+    def __init__(
+        self,
+        *,
+        policy: DynamicReproductionPolicy | None = None,
+        compiler: str = "",
+        version: str = "1",
+    ) -> None:
+        super().__init__("ubsan", policy=policy, compiler=compiler, version=version)
 
 
 @dataclass(frozen=True)
@@ -3978,6 +4291,8 @@ def _default_provider_runner(
         return AsanReproductionRunner(policy=policy)
     if plan.provider_kind == "tsan":
         return TsanReproductionRunner(policy=policy)
+    if plan.provider_kind == "ubsan":
+        return UbsanReproductionRunner(policy=policy)
     raise DynamicReproductionError(f"unsupported_provider_kind:{plan.provider_kind}")
 
 

@@ -701,6 +701,120 @@ class RegexMemoryBoundsIntegerRules:
 
 
 class GraphMemoryBoundsIntegerRules:
+
+    def _native_capacity_paths(self, view):
+        """Follow unchanged buffer/length parameters over at most two exact same-TU call edges."""
+        from .native_memory import NativeMemoryFacts
+
+        def model_for(owner):
+            facts = self._program_facts_for_view(owner)
+            bodies = facts.get("functions") or []
+            if (
+                not owner.build_context_id
+                or facts.get("build_context_id") != view.build_context_id
+                or not facts.get("complete")
+                or len(bodies) != 1
+                or (bodies[0].get("callable") or {}).get("usr") != owner.usr
+                or not bodies[0].get("memory_bounds")
+            ):
+                return None
+            return NativeMemoryFacts(bodies[0])
+
+        caller = model_for(view)
+        if not caller:
+            return
+        inputs = [
+            (c, c["arguments"][1].get("operand_usr"))
+            for c in caller.memory["calls"]
+            if c["callee_usr"] in caller.system
+            and c["callee"] in {"read", "recv"}
+            and len(c["arguments"]) >= 3
+            and c["arguments"][1].get("op") == "&"
+        ]
+        for parent in caller.memory["calls"]:
+            args = parent["arguments"]
+            for i, arg in enumerate(args):
+                array = caller.memory["array_decls"].get(arg.get("usr"))
+                if not array:
+                    continue
+                capacity = array["byte_size"]
+                for source, uid in inputs:
+                    if (
+                        not uid
+                        or source["location"]["offset"] >= parent["location"]["offset"]
+                        or not caller.reachable(source["block"], parent["block"])
+                    ):
+                        continue
+                    if any(
+                        s.get("target_usr") == uid
+                        and source["location"]["offset"]
+                        < s["location"]["offset"]
+                        < parent["location"]["offset"]
+                        for s in caller.memory["assignments"]
+                    ):
+                        continue
+                    for j, length in enumerate(args):
+                        if length.get("usr") != uid or caller._guarded(
+                            parent, length, capacity, {"<", "<=", "=="}
+                        ):
+                            continue
+                        cap_slots = {
+                            k for k, a in enumerate(args) if a.get("constant") == str(capacity)
+                        }
+                        work = [(parent, i, j, cap_slots, (view.name,))]
+                        for path, sink in self._forwarded_capacity_sinks(
+                            model_for, work, capacity, view.build_context_id
+                        ):
+                            yield parent, array, source, path, sink
+
+    def _forwarded_capacity_sinks(self, model_for, work, capacity, build_context_id):
+        while work:
+            edge, dst_index, len_index, caps, path = work.pop()
+            helper = self._native_views.get((edge["callee"], edge["callee_usr"]))
+            if not helper or helper.build_context_id != build_context_id or helper.name in path:
+                continue
+            model = model_for(helper)
+            if not model:
+                continue
+            params = model.body["parameters"]
+            if max(dst_index, len_index, *caps) >= len(params):
+                continue
+            dst, size = params[dst_index]["usr"], params[len_index]["usr"]
+            if any(s.get("target_usr") in {dst, size} for s in model.memory["assignments"]):
+                continue
+            for call in model.memory["calls"]:
+                actual = call["arguments"]
+                if model._guarded(call, {"usr": size}, capacity, {"<", "<=", "=="}):
+                    continue
+                if any(
+                    model._guarded(call, {"usr": size}, params[k], {"<", "<=", "=="}) for k in caps
+                ):
+                    continue
+                if call["callee_usr"] in model.system and call["callee"] in {
+                    "read",
+                    "recv",
+                    "memcpy",
+                    "memmove",
+                }:
+                    slot = 1 if call["callee"] in {"read", "recv"} else 0
+                    if (
+                        len(actual) >= 3
+                        and actual[slot].get("usr") == dst
+                        and actual[2].get("usr") == size
+                    ):
+                        yield (*path, helper.name), call
+                elif len(path) < 2:
+                    ds = [k for k, a in enumerate(actual) if a.get("usr") == dst]
+                    ns = [k for k, a in enumerate(actual) if a.get("usr") == size]
+                    cs = {
+                        k
+                        for k, a in enumerate(actual)
+                        if a.get("usr") in {params[c]["usr"] for c in caps}
+                        or a.get("constant") == str(capacity)
+                    }
+                    if len(ds) == len(ns) == 1:
+                        work.append((call, ds[0], ns[0], cs, (*path, helper.name)))
+
     @staticmethod
     def _graph_call_arguments(value: str) -> List[str]:
         arguments: List[str] = []
@@ -725,6 +839,19 @@ class GraphMemoryBoundsIntegerRules:
         view: FunctionView,
         issues: List[Dict[str, Any]],
     ) -> None:
+        for edge, array, source, path, sink in self._native_capacity_paths(view):
+            anchor = next((line for line in view.lines if line.number == edge["location"]["line"]), None)
+            if anchor:
+                issues.append(self._issue(
+                    defect_class="bounds", rule="caller_limit_indexes_fixed_local_array", view=view, line=anchor,
+                    description=f"外部读取的长度经 {' → '.join(path)} 传到 {sink['callee']}，目标数组容量为 {array['byte_size']} 字节。",
+                    root_cause="调用链使用外部输入控制内存操作长度，未见与实际数组容量绑定的上界。",
+                    suggested_fix="在内存操作前以目标数组的实际字节容量检查长度。",
+                    source=source["callee"], sink=sink["callee"], confidence=0.87, impact_level="high",
+                    positive=[f"当前编译实例中的固定数组 {array['name']} 通过参数传递到内存操作。"],
+                    evidence={"path": {"call_path": list(path), "source_location": source["location"],
+                               "sink_location": sink["location"], "buffer_usr": array["usr"],
+                               "build_context_id": view.build_context_id, "capacity_bytes": array["byte_size"]}}))
         caller_text = "\n".join(line.text for line in view.lines)
         caller_params = set(self._signature_param_names(view.signature))
         for line in view.lines:
@@ -1124,6 +1251,345 @@ class GraphMemoryBoundsIntegerRules:
 
 
 class ClangMemoryBoundsIntegerRules:
+
+    def _native_lifetime_model(self, body):
+        from .native_memory import NativeMemoryFacts
+
+        model = NativeMemoryFacts(body)
+        if self.restrict_to_semantics:
+            model.system.intersection_update(
+                c["callee_usr"]
+                for c in model.memory["calls"]
+                if any(
+                    contract.effects_trusted
+                    for contract in self.semantics.contracts.find_for_call(
+                        c["callee"], usr=c["callee_usr"]
+                    )
+                )
+            )
+        return model
+
+    def _run_native_memory_sinks(self, issues, func_name, file_path, lines, allowed_skills):
+        bodies = self.program_facts.get("functions") or []
+        if len(bodies) != 1 or not self.program_facts.get("complete"):
+            return
+        body = bodies[0]
+        if (body.get("memory_bounds") or {}).get("schema") != "zscope.memory-bounds-facts.v1":
+            return
+        model = self._native_lifetime_model(body)
+        for previous, site in model.persistent_overwrites():
+            self._emit_native_memory_site(
+                issues,
+                func_name,
+                file_path,
+                lines,
+                allowed_skills,
+                site,
+                rule="clang_cfg_slot_overwrite_without_existing_owner_cleanup",
+                defect="memory_leak",
+                message="持久指针槽连续写入了两个分配结果，两次写入之间没有读取或释放旧值。",
+                source=previous["left"]["name"],
+            )
+        if self.program_facts_provider:
+            for release, slot, reader in model.later_slot_readers():
+                target = self.program_facts_provider(reader["callee_usr"], file_path)
+                candidates = target.get("functions") or []
+                if (
+                    len(candidates) != 1
+                    or not target.get("complete")
+                    or target.get("build_context_id") != self.program_facts["build_context_id"]
+                    or (candidates[0].get("callable") or {}).get("usr") != reader["callee_usr"]
+                ):
+                    continue
+                downstream = candidates[0].get("memory_bounds") or {}
+                for use in downstream.get("derefs", []):
+                    if (
+                        use["base"].get("usr") != slot["usr"]
+                        or use["block"] < 0
+                        or any(
+                            s.get("target_usr") == slot["usr"] for s in downstream["assignments"]
+                        )
+                    ):
+                        continue
+                    issue = self._emit_native_memory_site(
+                        issues,
+                        func_name,
+                        file_path,
+                        lines,
+                        allowed_skills,
+                        reader,
+                        rule="clang_cfg_use_after_release",
+                        defect="use_after_free",
+                        message=f"{release['callee']} 之后调用的 {reader['callee']} 仍解引用同一个持久槽。",
+                        source=slot["name"],
+                    )
+                    if issue:
+                        issue["evidence_pack"]["slot_path"] = {
+                            "subject_usr": slot["usr"],
+                            "release": release["location"],
+                            "call": reader["location"],
+                            "read": use["location"],
+                        }
+        for kind, subject_path, first, site in model.lifetime_uses(self.semantics.contracts):
+            if kind == "repeated_free":
+                rule = "clang_cfg_same_object_released_twice"
+                defect, message = "double_free", "原生 CFG 上第二次释放了同一个对象。"
+            elif kind == "released_use":
+                rule = "clang_cfg_use_after_release"
+                defect, message = "use_after_free", "释放之后的路径再次使用同一个对象。"
+            else:
+                rule = "clang_cfg_alloc_result_deref_without_null_guard"
+                defect, message = "null_pointer_dereference", "分配失败的路径可到达指针解引用。"
+            self._emit_native_memory_site(
+                issues,
+                func_name,
+                file_path,
+                lines,
+                allowed_skills,
+                site,
+                rule=rule,
+                defect=defect,
+                message=message,
+                source=first["callee"],
+                lifetime_subject=subject_path,
+            )
+        for kind, origin, site in model.closed_memory_witnesses():
+            subject = origin.get("subject_usr") or origin.get("usr")
+            if not subject:
+                continue
+            if kind == "family_mismatch":
+                rule = "zscope.c_cpp.cpp_clang_cfg.resource_family_release_mismatch"
+                defect, message = "invalid_free", "同一个对象的获取与释放接口属于不同的资源族。"
+            elif kind == "nonheap_release":
+                rule = "clang_cfg_free_non_owner_pointer_expression"
+                defect, message = "invalid_free", "释放函数接收了固定数组的地址。"
+            elif kind == "exit_leak":
+                if origin["family"] in {"heap", "new_array", "new_scalar"}:
+                    rule = "clang_cfg_acquire_without_release_on_exit"
+                    defect = "memory_leak"
+                else:
+                    rule = "zscope.c_cpp.cpp_clang_cfg.typed_resource_leak"
+                    defect = "resource_leak"
+                message = "局部持有的资源在直线退出路径上没有释放或转移。"
+            elif kind == "double_release":
+                rule = "clang_cfg_same_object_released_twice"
+                defect, message = "double_free", "同一个分配结果在没有重新赋值的路径上被释放两次。"
+            elif (
+                kind == "constant_bounds"
+                and site.get("kind") == "subscript"
+                and (
+                    site.get("access") == "write"
+                    and site["index"].get("constant") == str(origin["count"])
+                )
+            ):
+                rule = "clang_cfg_sizeof_index_write"
+                defect, message = "off_by_one", "写入下标等于数组元素个数，超过最后一个有效元素。"
+            elif kind == "constant_bounds":
+                rule = "zscope.c_cpp.cpp_clang_cfg.constant_array_bounds_violation"
+                defect, message = "bounds", "编译器求得的常量下标或复制长度超出固定数组边界。"
+            else:
+                continue
+            issue = self._emit_native_memory_site(
+                issues,
+                func_name,
+                file_path,
+                lines,
+                allowed_skills,
+                site,
+                rule=rule,
+                defect=defect,
+                message=message,
+                source=origin["name"],
+                lifetime_subject=(subject,) if kind in {"double_release", "exit_leak"} else (),
+            )
+            if issue:
+                issue["evidence_pack"]["native_memory_witness"] = {
+                    "kind": kind,
+                    "subject_usr": subject,
+                    "offset": site["location"]["offset"],
+                    "origin_offset": origin["location"]["offset"],
+                    "block": site["block"],
+                    "build_context_id": self.program_facts["build_context_id"],
+                }
+        for kind, origin, site in model.allocation_sizes():
+            reason = {
+                "pointer_size": "分配大小来自指针本身，比目标对象小。",
+                "terminator": "按 strlen 分配后又用 strcpy 写入，末尾终止符没有空间。",
+                "element_bytes": "分配使用数组元素数，拷贝使用了更大的数组字节数。",
+            }[kind]
+            self._emit_native_memory_site(
+                issues,
+                func_name,
+                file_path,
+                lines,
+                allowed_skills,
+                site,
+                rule="clang_cfg_fixed_byte_limit_before_spec_count_check",
+                defect="size_limit_mismatch",
+                message=reason,
+                source=origin["callee"],
+            )
+        for origin, site in model.derived_releases():
+            self._emit_native_memory_site(
+                issues,
+                func_name,
+                file_path,
+                lines,
+                allowed_skills,
+                site,
+                rule="clang_cfg_free_derived_pointer_alias",
+                defect="invalid_free",
+                message="传给 free 的指针已偏离最后一次分配返回的基址。",
+                source=origin["callee"],
+            )
+        for kind, site in model.integer_sinks():
+            if kind == "underflow":
+                self._emit_native_memory_site(
+                    issues,
+                    func_name,
+                    file_path,
+                    lines,
+                    allowed_skills,
+                    site,
+                    rule="zscope.c_cpp.cpp_clang_cfg.unsigned_underflow_before_sink",
+                    defect="integer_overflow",
+                    message="无符号减法结果直接用作下标或内存长度。",
+                    source=site["left"]["usr"],
+                )
+            elif kind == "overflow":
+                self._emit_native_memory_site(
+                    issues,
+                    func_name,
+                    file_path,
+                    lines,
+                    allowed_skills,
+                    site,
+                    rule="clang_cfg_allocation_size_arithmetic_without_overflow_guard",
+                    defect="integer_overflow",
+                    message="无符号尺寸运算可能超过结果类型的上限。",
+                    source=site["left"]["usr"],
+                )
+            elif kind == "signed_length":
+                self._emit_native_memory_site(
+                    issues,
+                    func_name,
+                    file_path,
+                    lines,
+                    allowed_skills,
+                    site,
+                    rule="clang_cfg_negative_length_cast_to_size_t",
+                    defect="signed_unsigned",
+                    message="有符号长度进入无符号尺寸参数，路径上缺少非负约束。",
+                    source=site["from"]["usr"],
+                )
+            else:
+                self._emit_native_memory_site(
+                    issues,
+                    func_name,
+                    file_path,
+                    lines,
+                    allowed_skills,
+                    site,
+                    rule="zscope.c_cpp.cpp_clang_cfg.integer_truncation_before_sink",
+                    defect="signed_unsigned",
+                    message="整数缩窄后用作下标或内存长度。",
+                    source=site["from"]["type"],
+                )
+        for kind, var, site in model.uninitialized_reads(self.semantics.contracts):
+            if kind == "wait" and self._semantic_call_allowed("waitpid", "standard_operation"):
+                self._emit_native_memory_site(
+                    issues,
+                    func_name,
+                    file_path,
+                    lines,
+                    allowed_skills,
+                    site,
+                    rule="zscope.c_cpp.cpp_clang_cfg.waitpid_status_read_without_success_check",
+                    defect="uninitialized_read",
+                    message="waitpid 返回值被丢弃，随后读取未初始化的状态。",
+                    source=var["name"],
+                )
+            if kind in {"wait", "out_param"}:
+                self._emit_native_memory_site(
+                    issues,
+                    func_name,
+                    file_path,
+                    lines,
+                    allowed_skills,
+                    site,
+                    rule="clang_cfg_out_param_used_before_success_check",
+                    defect="bad_parameter_or_api_misuse",
+                    message="输出接口可能失败，未检查成功返回值就读取了原本没有初始化的变量。",
+                    source=var["name"],
+                )
+            if kind == "pointer":
+                self._emit_native_memory_site(
+                    issues,
+                    func_name,
+                    file_path,
+                    lines,
+                    allowed_skills,
+                    site,
+                    rule="clang_cfg_pointer_may_be_uninitialized_before_use",
+                    defect="uninitialized_pointer",
+                    message="指针声明到解引用之间存在没有赋值的 CFG 路径。",
+                    source=var["name"],
+                )
+
+    def _emit_native_memory_site(
+        self,
+        issues,
+        func_name,
+        file_path,
+        lines,
+        allowed_skills,
+        row,
+        *,
+        rule,
+        defect,
+        message,
+        source,
+        lifetime_subject=(),
+    ):
+        anchors = {line.number: line for line in lines}
+        loc = row["location"]
+        if loc["line"] not in anchors:
+            return
+        issue = self._emit(
+            issues,
+            func_name,
+            file_path,
+            lines,
+            allowed_skills,
+            rule=rule,
+            defect_class=defect,
+            line=anchors[loc["line"]],
+            description=message,
+            root_cause=message,
+            suggested_fix="在使用前检查取值范围或确认初始化成功。",
+            source=source,
+            sink=anchors[loc["line"]].text,
+            confidence=0.84,
+            positive=[message],
+            negative=[],
+            validation_required=True,
+            ast_cfg={"events": [row], "cfg_path": [row["block"]], "complete": False},
+            sink_location={"column": loc.get("column")},
+        )
+        if issue:
+            pack = issue["evidence_pack"]
+            pack["native_memory_candidate"] = True
+            if lifetime_subject:
+                # Distinct releases can occupy the same source line. The two native
+                # analyses of a single release share the same subject and sink offset.
+                pack["lifetime_subject"] = list(lifetime_subject)
+                identity = json.dumps([rule, lifetime_subject, loc["offset"]])
+                suffix = hashlib.sha256(identity.encode()).hexdigest()[:20]
+                for key in ("id", "candidate_id", "dedup_key"):
+                    issue[key] += ":" + suffix
+                pack["candidate_id"] = issue["candidate_id"]
+        return issue
+
     def _maybe_emit_unchecked_wait_status_read(
         self,
         issues: List[Dict[str, Any]],

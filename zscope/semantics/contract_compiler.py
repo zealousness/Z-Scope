@@ -99,12 +99,15 @@ def _address_of_slot(tokens: list[str], name: str) -> bool:
     return False
 
 
-def parameter_names(context: Mapping[str, Any]) -> list[str]:
-    tokens = code_tokens(str(context.get("signature") or context.get("code") or ""))
-    name = str(context.get("func_name") or "")
-    start = next(
+def parameter_opening(tokens: list[str], name: str) -> int:
+    return next(
         (i + 1 for i, token in enumerate(tokens[:-1]) if token == name and tokens[i + 1] == "("), -1
     )
+
+
+def parameter_names(context: Mapping[str, Any]) -> list[str]:
+    tokens = code_tokens(str(context.get("signature") or context.get("code") or ""))
+    start = parameter_opening(tokens, str(context.get("func_name") or ""))
     if start < 0:
         return []
     result = []
@@ -801,9 +804,11 @@ def transparent_pair_compatible(
     return any(
         a.get("transparent") is True
         and b.get("transparent") is True
-        and registry.allows(
+        and registry.allows_call(
             str(a.get("symbol", {}).get("name")),
             str(b.get("symbol", {}).get("name")),
+            acquire_usr=str(a.get("symbol", {}).get("usr") or ""),
+            release_usr=str(b.get("symbol", {}).get("usr") or ""),
         )
         for a in acquire.delegates
         for b in release.delegates
@@ -818,7 +823,9 @@ def _source_pair_compatible(
     acquire_usr: str = "",
     release_usr: str = "",
 ) -> bool:
-    return registry.allows(acquire, release) or any(
+    return registry.allows_call(
+        acquire, release, acquire_usr=acquire_usr, release_usr=release_usr
+    ) or any(
         transparent_pair_compatible(a, b, registry)
         for a in registry.find_for_call(acquire, usr=acquire_usr)
         for b in registry.find_for_call(release, usr=release_usr)
@@ -1491,9 +1498,18 @@ def compile_snapshot(
             continue
         problems = validate_contract(item, context)
         if item.get("protocol"):
-            from .retention_protocols import verify_resource_protocol
+            from .resource_protocols import verify_resource_protocol
 
-            verified = verify_resource_protocol(item, context)
+            reasons: list[str] = []
+            verified = verify_resource_protocol(item, context, reasons=reasons)
+            if reasons:
+                diagnostics.append(
+                    {
+                        "role": item.get("role"),
+                        "action": "source_protocol_unverified",
+                        "errors": reasons,
+                    }
+                )
             if verified is not None and not problems:
                 accepted.append(verified)
                 diagnostics.append(
@@ -1596,13 +1612,15 @@ def compile_snapshot(
                 if proposal_id in seen_proposals:
                     continue
                 seen_proposals.add(proposal_id)
-                from .retention_protocols import verify_resource_protocol
+                from .resource_protocols import verify_resource_protocol
 
-                verified = verify_resource_protocol(proposal, context)
+                reasons = []
+                verified = verify_resource_protocol(proposal, context, reasons=reasons)
                 discovery_audit.append(
                     {
                         "proposal": deepcopy(proposal),
                         "status": "source_verified" if verified else "unverified",
+                        **({"errors": reasons} if reasons else {}),
                     }
                 )
                 if verified is None:

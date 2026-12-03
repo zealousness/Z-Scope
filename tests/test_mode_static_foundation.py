@@ -74,7 +74,21 @@ def test_three_modes_reuse_exact_static_inventory_and_cache(native_variants, mon
                 assert analyzer._active_discovery_state["path"] == "hierarchical_contracts"
                 assert novel
                 assert all(r.disposition != "confirmed" for r in novel)
-                assert analyzer._active_discovery_state["rule_proposals"]
+                discovery = analyzer._active_discovery_state
+                assert discovery["rule_proposals"]
+                combined = analyzer.generate_combined_report(analyzer.last_instance_results())
+                capabilities = combined["metadata"]["engine_capabilities"]["__active_discovery__"]
+                assert capabilities == {
+                    "hierarchical_contracts": {
+                        "status": discovery["status"],
+                        "active": True,
+                        "profile": "deep",
+                        "path": "hierarchical_contracts",
+                        "candidate_count": len(analyzer._hierarchical_discovery_result["candidates"]),
+                        "summary_count": len(analyzer._hierarchical_discovery_result["summaries"]),
+                        "failures": discovery["gaps"],
+                    }
+                }
             else:
                 assert model_levels == []
         finally:

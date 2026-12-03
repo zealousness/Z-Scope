@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from zscope.config.config import ConfigLoader
+from zscope.config.config import ConfigLoader, resolve_scan_depth
 from zscope.orchestration.rollout import (
     ROLLOUT_MANAGEMENT_KEY_ENV,
     ROLLOUT_STATE_FILENAME,
@@ -455,25 +456,49 @@ def test_runtime_override_requires_developer_mode_and_records_provenance(
     assert len(config.runtime_provenance.sha256) == 64
 
 
-def test_runtime_override_controls_semantic_enrichment_rollout(
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("quick", "fast"), ("off", "fast"), ("disabled", "fast"), ("none", "fast"),
+        ("standard", "balanced"), ("default", "balanced"), (" Balanced ", "balanced"),
+        ("thorough", "deep"), ("full", "deep"), ("deep", "deep"),
+        ("unknown", "fast"), ("", "fast"), (None, "fast"),
+    ],
+)
+def test_resolve_scan_depth_aliases(raw, expected):
+    assert resolve_scan_depth(SimpleNamespace(scan=SimpleNamespace(depth=raw))) == expected
+
+
+def test_resolve_scan_depth_prefers_first_nonempty_analysis_setting():
+    analysis = SimpleNamespace(
+        security_discovery_profile="",
+        active_discovery_profile="default",
+        discovery_profile="full",
+    )
+    config = SimpleNamespace(analysis=analysis, scan=SimpleNamespace(depth="fast"))
+    assert resolve_scan_depth(analysis) == "balanced"
+    assert resolve_scan_depth(config) == "balanced"
+
+
+def test_runtime_override_controls_hierarchical_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config_path = _write(tmp_path, _config(tmp_path))
     override = tmp_path / "runtime.override.yaml"
     override.write_text(
-        "runtime_spec_version: 1\n" "analysis:\n" "  security_semantic_enrichment_mode: active\n",
+        "runtime_spec_version: 1\n" "analysis:\n" "  active_investigation_timeout_seconds: 15\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("Z_SCOPE_DEVELOPER_MODE", "1")
     monkeypatch.setenv("Z_SCOPE_RUNTIME_SPEC", str(override.resolve()))
     config = ConfigLoader.load(str(config_path))
-    assert config.analysis.security_semantic_enrichment_mode == "active"
+    assert config.analysis.active_investigation_timeout_seconds == 15
 
     override.write_text(
-        "runtime_spec_version: 1\n" "analysis:\n" "  security_semantic_enrichment_mode: unsafe\n",
+        "runtime_spec_version: 1\n" "analysis:\n" "  active_investigation_timeout_seconds: 0\n",
         encoding="utf-8",
     )
-    with pytest.raises(ValueError, match="must be 'shadow' or 'active'"):
+    with pytest.raises(ValueError, match="finite and positive"):
         ConfigLoader.load(str(config_path))
 
 

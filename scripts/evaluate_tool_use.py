@@ -60,8 +60,8 @@ in prose and do not call a second tool. Use only the supplied tools. When an
 exact symbol_id is supplied, pass it unchanged and do not search for it again;
 never invent a symbol_id. Partial, unsupported, and unavailable coverage do not
 prove absence. A may-flow or unvalidated finding is only an investigation lead.
-Route source reading to read_code; snapshots, contracts, claims, audit units, and
-map summaries to get_semantic_context; calls, references, callbacks, and indirect
+Route source reading to read_code; snapshots, contracts, build contexts, and program
+facts to get_semantic_context; calls, references, callbacks, and indirect
 targets to query_code_graph; value propagation to trace_data_flow; and existing
 analysis records to query_static_findings. Use search_code only to find an
 unknown symbol.
@@ -119,10 +119,7 @@ def _first_tool_scenario_prompt(scenario: dict[str, Any]) -> str:
     explicit_context = scenario.get("context")
     if isinstance(explicit_context, str) and explicit_context.strip():
         return prompt + "\n\nKnown evaluation context:\n" + explicit_context.strip()
-    semantic_map_query = scenario_id.startswith("java.semantic.") and not scenario_id.endswith(
-        ("snapshot", "contract")
-    )
-    if "zs1:" not in prompt and scenario_id.split(".", 2)[1] != "search" and not semantic_map_query:
+    if "zs1:" not in prompt and scenario_id.split(".", 2)[1] != "search":
         symbol_id = EVAL_TYPE_ID if "reference" in scenario_id else EVAL_SYMBOL_ID
         context.append(f"The exact subject symbol_id is {symbol_id}.")
     if scenario_id in {

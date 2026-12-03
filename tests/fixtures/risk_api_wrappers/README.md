@@ -41,4 +41,4 @@ LLM 审查的证据来源;`channel_up`/`channel_down`/`get_buffer`/`put_buffer`
 - `_safe_malloc/_safe_free`:全部层可识别(名称启发式)。
 - `get_buffer/put_buffer`、`mutex_enter/mutex_exit`、全部 io/net/log/cb
   包装:启发式 0 识别;无 workbook 行时规则层全部漏报。
-- `security_map` 信号层:所有包装均不命中(词边界正则)。
+- 当时的语义信号层使用词边界正则，未命中这些包装函数。

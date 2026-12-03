@@ -15,7 +15,7 @@ from typing import Any, cast
 from ..semantics.contracts import ContractRegistry, digest
 from .validation_facts import walk_ast
 
-LIFECYCLE_FACT_VERSION = "zscope.lifecycle-obligations.v3"
+LIFECYCLE_FACT_VERSION = "zscope.lifecycle-obligations.v4"
 ACQUISITIONS = {"allocator", "calloc", "reallocator", "io_acquire"}
 
 
@@ -104,6 +104,13 @@ def expression(node: dict[str, Any]) -> str:
         return str(node.get("referencedDecl", {}).get("name") or "")
     if kind in {"IntegerLiteral", "StringLiteral", "CharacterLiteral"}:
         return str(node.get("value", ""))
+    if kind == "ImplicitCastExpr" and node.get("castKind") == "IntegralCast" and len(children) == 1:
+        literal = unwrap(children[0])
+        target = node.get("type", {})
+        if (literal.get("kind") == "IntegerLiteral" and 0 <= int(literal["value"]) <= 32767
+                and (target.get("desugaredQualType") or target.get("qualType")) in
+                {"int", "unsigned int", "long", "unsigned long", "long long", "unsigned long long"}):
+            return str(literal["value"])
     if kind in {"GNUNullExpr", "CXXNullPtrLiteralExpr"}:
         return "NULL"
     if kind == "MemberExpr" and children:
@@ -355,7 +362,7 @@ class LifecycleAnalysis:
                 self.gaps.add("raii_standard_symbol_unbound")
         contracts = [
             c
-            for c in self.registry.find(name)
+            for c in self.registry.find_for_call(name)
             if not (c.source.startswith("builtin") and name in self.definitions)
         ]
         actual = [expression(arg) for arg in args]
@@ -497,7 +504,7 @@ class LifecycleAnalysis:
                 state.resources[uid] = "unknown"
                 state.transfers[uid] = name
                 self.gaps.add("container_owner_lifetime_unclosed")
-            elif self.registry.allows(acq["api"], name) and effect == "applies":
+            elif self.registry.allows_call(acq["api"], name) and effect == "applies":
                 domain = self._domain(contract, args, state)
                 if (
                     domain == "unknown:pool"
@@ -775,7 +782,21 @@ class LifecycleAnalysis:
                         if uid:
                             state.aliases[identity(decl)] = uid
             elif kind == "ReturnStmt":
-                uid = self._eval(children[0], state) if children else ""
+                value = unwrap(children[0]) if children else {}
+                operands = value.get("inner", [])
+                uid = ""
+                if value.get("kind") == "BinaryOperator" and value.get("opcode") == "+" and len(operands) == 2:
+                    base, offset = operands
+                    amount = unwrap(offset)
+                    base_uid = self._resource(base, state)
+                    extent = self.acquisitions.get(base_uid, {}).get("allocation_extent", "")
+                    if (base_uid in state.non_null and base.get("type", {}).get("qualType")
+                            in {"char *", "signed char *", "unsigned char *"}
+                            and amount.get("kind") == "IntegerLiteral" and extent.isdecimal()
+                            and 0 <= int(amount["value"]) < int(extent)):
+                        uid = base_uid
+                if not uid and children:
+                    uid = self._eval(children[0], state)
                 if uid and state.resources.get(uid) == "held":
                     state.resources[uid] = "returned"
                     state.transfers[uid] = "caller"

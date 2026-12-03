@@ -824,3 +824,228 @@ def test_graph_candidates_expand_dispatcher_sibling_branches_at_depth_cap() -> N
     recursive = next(issue for issue in issues if issue["rule"] == "cross_function_recursive_lock")
     assert recursive["function"] == "dispatch_msg"
     assert recursive["sink"] == "handle_b:31:&g_lock"
+
+
+def test_prepared_overloads_keep_their_bodies_facts_and_trace(monkeypatch):
+    from zscope.core.candidates import graph as graph_module
+    from zscope.semantics.build_scope import current_scope_symbol_usr
+    from zscope.semantics.contracts import ApiContract, ObjectBinding, SymbolIdentity
+
+    semantics = LocalPatternSemantics()
+    semantics.contracts.add(
+        ApiContract(SymbolIdentity("observe"), "copy", ObjectBinding("argument", 0))
+    )
+    generator = GraphCandidateGenerator(object(), semantics, restrict_to_semantics=True)
+    prepared = []
+    for build, usr, arg in [("A", "int", "a"), ("A", "long", "b"), ("B", "int", "c")]:
+        signature = f"void f({usr} {arg})"
+        facts = {
+            "build_context_id": build,
+            "complete": True,
+            "function_identity": {"build_context_id": build, "usr": usr},
+            "functions": [{"owner": {"usr": usr, "name": "f"}, "complete": True, "events": []}],
+        }
+        view = generator.prepare_function_view(
+            "f",
+            {
+                "file": "unit.cpp",
+                "signature": signature,
+                "code": signature + " { observe(" + arg + "); }",
+            },
+            program_facts=facts,
+        )
+        prepared.append((view, facts))
+    visited = []
+
+    def inspect(engine, phase, context):
+        if phase == "view":
+            assert "f" not in context.by_name
+            assert generator._view_for("f") is None
+            visited.append(
+                (
+                    context.view.identity,
+                    current_scope_symbol_usr("f"),
+                    generator._current_program_facts["build_context_id"],
+                )
+            )
+
+    monkeypatch.setattr(graph_module, "run_detector_plan", inspect)
+    generator.generate_for_prepared_views(prepared)
+    assert visited == [
+        (("A", "int"), "int", "A"),
+        (("A", "long"), "long", "A"),
+        (("B", "int"), "int", "B"),
+    ]
+    assert [e["arguments"] for e in generator.last_semantic_events] == [["a"], ["b"], ["c"]]
+    assert [e["caller_usr"] for e in generator.last_semantic_events] == ["int", "long", "int"]
+    monkeypatch.setattr(
+        generator.semantics.contracts, "trace_calls", lambda *_: pytest.fail("unexpected trace")
+    )
+    visited.clear()
+    generator.generate_for_prepared_views(
+        prepared, view_rule_names=[], collect_semantic_events=False
+    )
+    assert not visited and generator.last_semantic_events == []
+    with pytest.raises(ValueError, match="different owners"):
+        generator.generate_for_prepared_views([(prepared[0][0], prepared[1][1])])
+
+
+def test_batch_lock_order_keeps_both_same_file_overloads():
+    from zscope.semantics.contracts import ApiContract, ObjectBinding, SymbolIdentity
+
+    semantics = LocalPatternSemantics()
+    semantics.contracts.add(
+        ApiContract(SymbolIdentity("take"), "lock", ObjectBinding("argument", 0))
+    )
+    semantics.add_api("lock", "take", "user")
+    graph = GraphCandidateGenerator(object(), semantics, restrict_to_semantics=True)
+    prepared = []
+    for kind, first, second in [("int", "a", "b"), ("long", "b", "a")]:
+        signature = f"void f({kind} value)"
+        facts = {
+            "build_context_id": "ctx",
+            "complete": True,
+            "functions": [{"complete": True, "owner": {"name": "f", "usr": kind}, "events": []}],
+        }
+        impl = {
+            "file": "overload.cpp",
+            "signature": signature,
+            "code": f"{signature} {{\n take({first});\n take({second});\n}}",
+        }
+        view = graph.prepare_function_view("f", impl, program_facts=facts)
+        prepared.append((view, facts))
+    issues = graph.generate_for_prepared_views(
+        prepared, include_view_rules=False, collect_semantic_events=False
+    )
+    (inversion,) = [row for row in issues if row["rule"] == "cross_function_lock_order_inversion"]
+    assert inversion["function_usr"] == "long"
+    assert inversion["build_context_id"] == "ctx"
+    assert "take(b);" in inversion["code_snippet"]
+
+
+def test_unlinked_emission_cannot_leak_policy_filter_marker(monkeypatch):
+    graph = GraphCandidateGenerator(object())
+
+    def emit(views, issues):
+        issues.extend(
+            [
+                {"_zscope_rule_policy_filtered": True, "rule_id": "disabled"},
+                {"id": "kept", "rule_id": "enabled"},
+            ]
+        )
+
+    monkeypatch.setattr(graph, "_emit_factory_returned_member_cleanup_gaps", emit)
+    assert graph.generate_unlinked_factory_cleanup_candidates([]) == [
+        {"id": "kept", "rule_id": "enabled"}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("release", "leaks"),
+    [
+        ("free(a); free(b);", set()),
+        ("free(a); if (flag) free(b);", {"a", "b"}),
+        ("flag && (free(a), free(b), 1);", {"a", "b"}),
+        ("free(&a[0]); free((void *)b);", set()),
+        ("free(get(a, b));", {"a", "b"}),
+        ("free(get(x, y)); free(b);", {"a"}),
+    ],
+)
+def test_thread_argument_cleanup_on_one_line(release, leaks):
+    generator = GraphCandidateGenerator(object(), _range_semantics())
+    view = _view(
+        "start",
+        "unit.c",
+        1,
+        "\n".join(
+            [
+                "a = malloc(8);",
+                "b = malloc(8);",
+                "pthread_create(&tid, NULL, work, &a[0]);",
+                "pthread_create(&tid, NULL, work, &b[0]);",
+                release,
+            ]
+        ),
+    )
+    issues = []
+    generator._rule_thread_argument_lifetime(view, issues)
+    assert {issue["source"] for issue in issues} == leaks
+
+
+def test_paired_wrapper_checks_each_released_owner_on_the_same_line():
+    from zscope.semantics.contracts import ApiContract, ObjectBinding, SymbolIdentity
+
+    semantics = _range_semantics()
+    for name, role in [
+        ("make_nodes", "allocator"),
+        ("drop_nodes", "deallocator"),
+        ("malloc", "allocator"),
+        ("free", "deallocator"),
+    ]:
+        semantics.add_api(role, name, "user_config")
+    semantics.contracts.add(
+        ApiContract(
+            SymbolIdentity("make_nodes"),
+            "allocator",
+            ObjectBinding("return"),
+            pairs=(SymbolIdentity("drop_nodes"),),
+        )
+    )
+    generator = GraphCandidateGenerator(object(), semantics, restrict_to_semantics=True)
+    creator = _view("make_nodes", "unit.c", 1, "n->data = malloc(8);")
+
+    def check(release):
+        cleanup = _view("drop_nodes", "unit.c", 10, release)
+        issues = []
+        generator._rule_paired_member_cleanup_protocols([creator, cleanup], issues)
+        return [i for i in issues if i["rule"] == "paired_free_wrapper_omits_dynamic_member"]
+
+    findings = check("free(a->data); free(a); free(b);")
+    assert len(findings) == 1 and "`b`" in findings[0]["description"]
+    assert not check("free(a->other); free(a->data); free(a); free(b->data); free(b);")
+    assert not check("delete(a->data); free(a);")
+    assert not check("free(a); if (flag) free(b);")
+
+
+def test_prepared_callee_usr_must_identify_one_view_across_all_builds(monkeypatch):
+    from zscope.core.candidates import graph
+
+    generator = GraphCandidateGenerator(object(), _range_semantics())
+
+    def prepare(name, build, usr, events):
+        facts = {
+            "build_context_id": build,
+            "complete": True,
+            "function_identity": {"build_context_id": build, "usr": usr},
+            "functions": [
+                {"owner": {"usr": usr, "name": name}, "complete": True, "events": events}
+            ],
+        }
+        return _view(name, build + ".cpp", 1, "return;"), facts
+
+    caller = prepare(
+        "caller", "A", "caller", [{"event_kind": "call", "callee": {"name": "f", "usr": "int"}}]
+    )
+    local = prepare("f", "A", "long", [])
+    remote = prepare("f", "B", "int", [])
+    results = []
+
+    def inspect(engine, phase, context):
+        if phase == "view" and context.view.name == "caller":
+            target = generator._callee_view("f", context.by_name)
+            results.append(target.identity if target else None)
+
+    monkeypatch.setattr(graph, "run_detector_plan", inspect)
+    for extra in [[], [prepare("f", "A", "int", [])]]:
+        generator.generate_for_prepared_views(
+            [caller, local, remote, *extra],
+            view_rule_build_context_id="A",
+            include_batch_rules=False,
+            collect_semantic_events=False,
+        )
+    assert results == [("B", "int"), None]
+
+    with pytest.raises(ValueError, match="owner USR"):
+        generator.prepare_function_view(
+            "f", {"file": "a.cpp", "code": "void f() {}"}, program_facts={"build_context_id": "A"}
+        )

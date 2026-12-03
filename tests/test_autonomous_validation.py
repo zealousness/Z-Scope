@@ -15,7 +15,7 @@ def case():
     issue["source_identity"] = "base-object"
     issue["missing_fact_kinds"] = []
     fact = {
-        "fact_uid": "FACT_COUNTER",
+        "fact_uid": "FACT_V3_COUNTER",
         "fact_kind": "counterexample",
         "summary": "The deallocation consumes the allocation root, not an interior pointer.",
         "claim_scope": "candidate_premise",
@@ -29,7 +29,7 @@ def case():
     data = {
         **_rejected(),
         "pass": "investigation_synthesis",
-        "evidence_refs": ["FACT_SOURCE", "FACT_SINK", "FACT_COUNTER"],
+        "evidence_refs": ["FACT_SOURCE", "FACT_SINK", "FACT_V3_COUNTER"],
         "blocking_negative_evidence": True,
     }
     metadata = {

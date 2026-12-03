@@ -121,11 +121,16 @@ def _restricted_semantics(semantics: Optional[LocalPatternSemantics]) -> LocalPa
         contract.symbol.name
         for contract in registry.contracts
         if contract.source != "builtin_defaults"
+        and (
+            not contract.symbol.build_context_id
+            or contract.symbol.build_context_id == registry.build_context_id
+        )
     }
     eligible = [
         contract
         for contract in registry.contracts
         if contract.effects_trusted
+        and (not registry.build_context_id or registry._in_scope(contract.symbol))
         and not (
             contract.source == "builtin_defaults"
             and (
@@ -607,12 +612,18 @@ class RegexCandidateGenerator(
         ]
 
     def issue_to_ticket(self, issue: Dict[str, Any]) -> "SubAgentTicket":
+        return self.ticket_from_issue(issue, self.rule_policy)
+
+    @classmethod
+    def ticket_from_issue(
+        cls, issue: Dict[str, Any], rule_policy: Optional[Any]
+    ) -> "SubAgentTicket":
         from ...orchestration.subagents import SubAgentTicket
 
         defect_class = str(issue.get("defect_class") or issue.get("subcategory") or "unknown")
         rule_id = str(issue.get("rule_id") or issue.get("rule") or "")
         descriptor = resolve_rule_descriptor(
-            self.rule_policy,
+            rule_policy,
             rule_id,
             defect_class=defect_class,
         )
@@ -622,7 +633,7 @@ class RegexCandidateGenerator(
         evidence = dict(issue.get("evidence_pack") or {})
         evidence.setdefault("positive_evidence", issue.get("positive_evidence") or [])
         evidence.setdefault("negative_evidence", issue.get("negative_evidence") or [])
-        line = self._line_from_location(str(issue.get("location") or ""))
+        line = cls._line_from_location(str(issue.get("location") or ""))
         return SubAgentTicket(
             id=str(issue.get("candidate_id") or issue.get("id")),
             skill=skill,
@@ -634,7 +645,7 @@ class RegexCandidateGenerator(
             trigger=str(issue.get("rule") or defect_class),
             line=line,
             context_slice=str(issue.get("code_snippet") or ""),
-            priority_score=self._priority_for_issue(issue),
+            priority_score=cls._priority_for_issue(issue),
             priority_reasons=[
                 str(issue.get("candidate_source") or "regex_local_rule"),
                 defect_class,
@@ -642,7 +653,7 @@ class RegexCandidateGenerator(
             ],
             origin=str(issue.get("source") or issue.get("location") or ""),
             sink=str(issue.get("sink") or issue.get("location") or ""),
-            resource_kind=self._RESOURCE_BY_CLASS.get(defect_class, "unknown"),
+            resource_kind=cls._RESOURCE_BY_CLASS.get(defect_class, "unknown"),
             source=str(issue.get("candidate_source") or "regex_local_rule"),
             evidence=evidence,
         )

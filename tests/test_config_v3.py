@@ -175,7 +175,7 @@ def test_minimal_document_uses_declared_defaults(tmp_path: Path) -> None:
 
     assert model.scan.preset == "fast"
     assert model.scan.focus == FOCUS_AREAS
-    assert model.scan.reproduction == "auto"
+    assert model.scan.reproduction == "off"
     # A defaulted preset is not an explicit user choice and stays rollout-gateable.
     assert model.scan.mapped_depth_source == "default"
     assert model.scan.mapped_depth == "fast"
@@ -197,8 +197,8 @@ def test_wiring_notes_list_supported_and_unwired_surfaces(tmp_path: Path) -> Non
     assert states["scan.preset"] == "wired"
     assert states["project.platform"] == DECLARED_ONLY
     assert states["scan.focus"] == DECLARED_ONLY
-    assert states["scan.reproduction"] == DECLARED_ONLY
-    assert states["execution.max_workers"] == DECLARED_ONLY
+    assert states["scan.reproduction"] == "wired"
+    assert states["execution.max_workers"] == "wired"
     assert states["execution.timezone"] == "wired"
     assert states["execution.stop_at"] == "wired"
 
@@ -337,22 +337,47 @@ def test_java_overnight_preset_is_rejected_with_an_explicit_reason(tmp_path: Pat
 
 
 def test_preset_does_not_enable_shadow_experiments(tmp_path: Path) -> None:
-    path = _write(tmp_path, _document())
+    document = _document()
+    del document["scan"]["reproduction"]
+    path = _write(tmp_path, document)
 
     config = ConfigLoader.load(str(path), read_only=True)
     runtime = load_runtime_spec()
 
     assert config.analysis.dynamic_reproduction_mode == "off"
     assert config.analysis.dynamic_reproduction_mode == runtime.analysis.dynamic_reproduction_mode
-    assert config.analysis.security_semantic_enrichment_mode == (
-        runtime.analysis.security_semantic_enrichment_mode
-    )
-    assert config.analysis.active_investigation_mode == runtime.analysis.active_investigation_mode
     assert config.analysis.semantic_snapshot_candidate_mode == (
         runtime.analysis.semantic_snapshot_candidate_mode
     )
     assert config.analysis.semantic_model_demand_mode == runtime.analysis.semantic_model_demand_mode
     assert config.scan.task == ""  # legacy field untouched by the v3 intent
+
+
+def test_scan_reproduction_wiring_defaults_off_and_enables_on_auto(tmp_path: Path) -> None:
+    # Omitted -> off
+    omitted = _document()
+    del omitted["scan"]["reproduction"]
+    cfg_omitted = ConfigLoader.load(str(_write(tmp_path, omitted, "omitted.yaml")), read_only=True)
+    assert cfg_omitted.user_config_v3 is not None
+    assert cfg_omitted.user_config_v3.scan.reproduction == "off"
+    assert cfg_omitted.analysis.dynamic_reproduction_mode == "off"
+
+    # Explicit off -> off
+    explicit_off = _document(scan={"reproduction": "off"})
+    cfg_off = ConfigLoader.load(str(_write(tmp_path, explicit_off, "off.yaml")), read_only=True)
+    assert cfg_off.analysis.dynamic_reproduction_mode == "off"
+
+    # Explicit auto on c_cpp -> on
+    explicit_auto = _document(scan={"reproduction": "auto"})
+    cfg_auto = ConfigLoader.load(str(_write(tmp_path, explicit_auto, "auto.yaml")), read_only=True)
+    assert cfg_auto.analysis.dynamic_reproduction_mode == "on"
+
+    # Explicit auto on java stays off (C/C++ Linux sanitizer reproduction only)
+    java_auto = _document()
+    java_auto["project"].update(language="java", targets=[{"id": "app"}])
+    java_auto["scan"].update(preset="fast", reproduction="auto")
+    cfg_java = ConfigLoader.load(str(_write(tmp_path, java_auto, "java.yaml")), read_only=True)
+    assert cfg_java.analysis.dynamic_reproduction_mode == "off"
 
 
 def test_v3_composition_enables_entry_discovery_for_direct_scans(tmp_path: Path) -> None:
@@ -526,7 +551,7 @@ def test_v3_document_mislabeled_as_v2_reports_the_offending_section(
         ({"scan": {"preset": "overnight"}}, "scan.preset quick/overnight removed"),
         ({"scan": {"focus": ["concurrency"]}}, "scan.focus contains unknown area"),
         ({"scan": {"focus": []}}, "scan.focus must not be empty"),
-        ({"scan": {"reproduction": "off"}}, "scan.reproduction must be one of: auto"),
+        ({"scan": {"reproduction": "always"}}, "scan.reproduction must be one of: off, auto"),
         ({"project": {"platform": "windows_user"}}, "project.platform must be one of: linux_user"),
         ({"project": {"language": "python"}}, "project.language must be exactly 'c_cpp' or 'java'"),
     ],
@@ -720,7 +745,8 @@ def test_json_schema_is_generated_from_the_parsing_model() -> None:
     assert set(scan["properties"]) == set(SCAN_KEYS)
     assert scan["properties"]["preset"]["enum"] == list(SCAN_PRESETS)
     assert scan["properties"]["focus"]["items"]["enum"] == list(FOCUS_AREAS)
-    assert scan["properties"]["reproduction"]["enum"] == ["auto"]
+    assert scan["properties"]["reproduction"]["enum"] == ["off", "auto"]
+    assert scan["properties"]["reproduction"]["default"] == "off"
 
     execution = schema["properties"]["execution"]
     assert set(execution["properties"]) == set(EXECUTION_KEYS)
@@ -937,3 +963,25 @@ def test_non_empty_string_fields_declare_min_length_and_the_parser_agrees(
     path = _write(tmp_path, empty_root, name="empty-root.yaml")
     with pytest.raises(ValueError, match="project.root removed"):
         parse_user_config_v3(str(path))
+
+
+def test_worker_budget_resolves_only_unspecified_fields(tmp_path: Path) -> None:
+    doc = _document(execution={"max_workers": 8})
+    doc["llms"]["default"]["base_url_max_concurrent_requests"] = 3
+    cfg = parse_user_config_v3(str(_write(tmp_path, doc))).concurrency
+    assert (
+        cfg.entry_workers,
+        cfg.validator_workers,
+        cfg.evidence_completion_workers,
+        cfg.llm_max_inflight,
+    ) == (8, 8, 4, 3)
+    assert cfg.effective_hierarchical_workers == 8
+    doc["concurrency"] = {"validator_workers": 2, "llm_max_inflight": 5, "hierarchical_workers": 1}
+    cfg = parse_user_config_v3(str(_write(tmp_path, doc))).concurrency
+    assert (
+        cfg.entry_workers,
+        cfg.validator_workers,
+        cfg.evidence_completion_workers,
+        cfg.llm_max_inflight,
+    ) == (8, 2, 4, 5)
+    assert cfg.effective_hierarchical_workers == 1

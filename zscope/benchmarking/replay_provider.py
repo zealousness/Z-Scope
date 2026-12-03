@@ -37,6 +37,7 @@ from .replay_bundle import canonical_json_sha256
 from .validator_replay import (
     FROZEN_ACTION_SCHEMA_VERSION,
     FROZEN_QUERY_SCHEMA_VERSION,
+    V3_INVESTIGATION_TURN,
     ReplayCall,
     ValidatorReplayError,
 )
@@ -537,7 +538,7 @@ class BuiltinProviderReplayExecutor:
 
     @staticmethod
     def _schema_and_tool_name(call: ReplayCall) -> tuple[Dict[str, Any], str]:
-        if call.call_kind == "bounded_investigation_turn":
+        if call.call_kind == V3_INVESTIGATION_TURN:
             return _investigation_action_schema(), _ACTION_TOOL_NAME
         evidence_slice = call.validator_input.get("evidence_slice")
         evidence_slice = evidence_slice if isinstance(evidence_slice, Mapping) else {}
@@ -588,7 +589,7 @@ class BuiltinProviderReplayExecutor:
                 "json_schema": {
                     "name": (
                         "validator_replay_action"
-                        if call.call_kind == "bounded_investigation_turn"
+                        if call.call_kind == V3_INVESTIGATION_TURN
                         else "validator_result_v3"
                     ),
                     "strict": True,
@@ -599,7 +600,7 @@ class BuiltinProviderReplayExecutor:
             kwargs["tools"] = [
                 (
                     _action_tool_schema()
-                    if call.call_kind == "bounded_investigation_turn"
+                    if call.call_kind == V3_INVESTIGATION_TURN
                     else _terminal_tool_schema(schema)
                 )
             ]

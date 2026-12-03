@@ -26,7 +26,7 @@ _CPP_ENGINE_PREFIXES: Tuple[Tuple[str, str], ...] = (
     ("Graph", "cpp_graph"),
 )
 _CPP_FACADES: Tuple[str, ...] = ("regex.py", "clang_ast_cfg.py", "graph.py")
-_MATCHER_SOURCE = "retrieval/clang_tooling_evidence.py"
+_MATCHER_SOURCE = "core/candidates/adapters.py"
 _INTERNAL_MATCHER_FACT_IDS = frozenset(
     {
         # These are intermediate acquire/release observations.  The adapter

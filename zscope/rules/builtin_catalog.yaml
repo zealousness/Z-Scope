@@ -942,7 +942,7 @@ rules:
   cwe: CWE-252
   skill: null_and_failure
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Error Probe Can Return Success
   summary: Built-in cpp_regex detector for unchecked return.
@@ -1274,7 +1274,7 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Same Function Allocation Not Released
   summary: Built-in cpp_regex detector for memory leak.
@@ -1456,7 +1456,7 @@ rules:
   cwe: CWE-404
   skill: resource_lifecycle
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Write Without Sigpipe Handling
   summary: Built-in cpp_regex detector for sigpipe unhandled.
@@ -1471,9 +1471,9 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 12
-  status: experimental
-  default_enabled: false
+  revision: 16
+  status: stable
+  default_enabled: true
   title: Acquire Without Release On Exit
   summary: Built-in cpp_clang_cfg detector for memory leak.
   required_capabilities:
@@ -1504,9 +1504,9 @@ rules:
   cwe: CWE-476
   skill: null_and_failure
   default_severity: high
-  revision: 10
-  status: experimental
-  default_enabled: false
+  revision: 13
+  status: stable
+  default_enabled: true
   title: Alloc Result Deref Without Null Guard
   summary: Built-in cpp_clang_cfg detector for null pointer dereference.
   required_capabilities:
@@ -1537,7 +1537,7 @@ rules:
   cwe: CWE-190
   skill: bounds_and_integer
   default_severity: high
-  revision: 9
+  revision: 11
   status: stable
   title: Allocation Size Arithmetic Without Overflow Guard
   summary: Allocation size arithmetic reaches an allocator without a visible overflow guard.
@@ -1650,7 +1650,7 @@ rules:
   cwe: CWE-770
   skill: resource_lifecycle
   default_severity: high
-  revision: 9
+  revision: 12
   status: stable
   title: External Size Allocation Without Limit
   summary: Built-in cpp_clang_cfg detector for resource allocation without limits.
@@ -1714,7 +1714,7 @@ rules:
   cwe: CWE-131
   skill: bounds_and_integer
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Fixed Byte Limit Before Spec Count Check
   summary: Built-in cpp_clang_cfg detector for size limit mismatch.
@@ -1730,7 +1730,7 @@ rules:
   cwe: CWE-590
   skill: temporal_memory
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Free Derived Pointer Alias
   summary: Built-in cpp_clang_cfg detector for invalid free.
@@ -1746,7 +1746,7 @@ rules:
   cwe: CWE-590
   skill: temporal_memory
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Free Non Owner Pointer Expression
   summary: Built-in cpp_clang_cfg detector for invalid free.
@@ -1986,7 +1986,7 @@ rules:
   cwe: CWE-195
   skill: bounds_and_integer
   default_severity: high
-  revision: 8
+  revision: 10
   status: stable
   title: Negative Length Cast To Size T
   summary: Built-in cpp_clang_cfg detector for signed unsigned.
@@ -2050,9 +2050,9 @@ rules:
   cwe: CWE-252
   skill: null_and_failure
   default_severity: high
-  revision: 9
-  status: experimental
-  default_enabled: false
+  revision: 12
+  status: stable
+  default_enabled: true
   title: Out Param Used Before Success Check
   summary: Built-in cpp_clang_cfg detector for bad parameter or api misuse.
   required_capabilities:
@@ -2067,7 +2067,7 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Parent Release Without Owned Member Cleanup
   summary: Built-in cpp_clang_cfg detector for memory leak.
@@ -2148,7 +2148,7 @@ rules:
   additional_cwes: [CWE-457]
   skill: bounds_and_integer
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Pointer May Be Uninitialized Before Use
   summary: Built-in cpp_clang_cfg detector for uninitialized pointer.
@@ -2212,9 +2212,9 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 10
-  status: experimental
-  default_enabled: false
+  revision: 12
+  status: stable
+  default_enabled: true
   title: Realloc Lost Original
   summary: Built-in cpp_clang_cfg detector for realloc misuse.
   required_capabilities:
@@ -2325,9 +2325,9 @@ rules:
   cwe: CWE-415
   skill: temporal_memory
   default_severity: high
-  revision: 9
-  status: experimental
-  default_enabled: false
+  revision: 13
+  status: stable
+  default_enabled: true
   title: Same Object Released Twice
   summary: Built-in cpp_clang_cfg detector for double free.
   required_capabilities:
@@ -2390,7 +2390,7 @@ rules:
   cwe: CWE-193
   skill: bounds_and_integer
   default_severity: high
-  revision: 6
+  revision: 8
   status: stable
   title: Sizeof Index Write
   summary: Built-in cpp_clang_cfg detector for off by one.
@@ -2406,7 +2406,7 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 9
+  revision: 11
   status: stable
   title: Slot Overwrite Without Existing Owner Cleanup
   summary: Built-in cpp_clang_cfg detector for memory leak.
@@ -2582,7 +2582,7 @@ rules:
   cwe: CWE-832
   skill: concurrency_lock_order
   default_severity: high
-  revision: 11
+  revision: 13
   status: stable
   title: Unlock Without Matching Lock
   summary: Built-in cpp_clang_cfg detector for lock protocol violation.
@@ -2615,9 +2615,9 @@ rules:
   cwe: CWE-416
   skill: temporal_memory
   default_severity: high
-  revision: 9
-  status: experimental
-  default_enabled: false
+  revision: 13
+  status: stable
+  default_enabled: true
   title: Use After Release
   summary: Built-in cpp_clang_cfg detector for use after free.
   required_capabilities:
@@ -2625,6 +2625,52 @@ rules:
   - clang_structure
   aliases: []
   legacy_id: true
+- id: zscope.c_cpp.cpp_clang_cfg.unsigned_underflow_before_sink
+  language: c_cpp
+  engine: cpp_clang_cfg
+  defect_class: integer_overflow
+  cwe: CWE-191
+  skill: bounds_and_integer
+  default_severity: high
+  default_enabled: false
+  revision: 2
+  status: experimental
+  title: Unsigned Subtraction Before Memory Sink
+  summary: Unsigned subtraction supplies an array index or a memory length.
+  required_capabilities: [clang_structure]
+  aliases: []
+  legacy_id: false
+- id: zscope.c_cpp.cpp_clang_cfg.constant_array_bounds_violation
+  language: c_cpp
+  engine: cpp_clang_cfg
+  defect_class: bounds
+  cwe: CWE-119
+  additional_cwes: [CWE-125, CWE-787]
+  skill: bounds_and_integer
+  default_severity: high
+  default_enabled: false
+  revision: 2
+  status: experimental
+  title: Constant Access Outside a Fixed Array
+  summary: The compiled subscript or copy length exceeds the extent of a specific array.
+  required_capabilities: [clang_structure]
+  aliases: []
+  legacy_id: false
+- id: zscope.c_cpp.cpp_clang_cfg.integer_truncation_before_sink
+  language: c_cpp
+  engine: cpp_clang_cfg
+  defect_class: signed_unsigned
+  cwe: CWE-197
+  skill: bounds_and_integer
+  default_severity: high
+  default_enabled: false
+  revision: 2
+  status: experimental
+  title: Integer Truncation Before Memory Sink
+  summary: A narrowing integer conversion supplies an array index or a memory length.
+  required_capabilities: [clang_structure]
+  aliases: []
+  legacy_id: false
 - id: zscope.c_cpp.cpp_clang_cfg.waitpid_status_read_without_success_check
   language: c_cpp
   engine: cpp_clang_cfg
@@ -2634,7 +2680,7 @@ rules:
   skill: bounds_and_integer
   default_severity: medium
   default_enabled: false
-  revision: 1
+  revision: 2
   status: experimental
   title: Waitpid Status Read Without Success Check
   summary: Detects wait-status macro reads after an unchecked waitpid call may leave status uninitialized.
@@ -2698,7 +2744,7 @@ rules:
   cwe: CWE-78
   skill: string_and_format
   default_severity: high
-  revision: 2
+  revision: 3
   status: stable
   title: Command String Control
   summary: Built-in cpp_clang_matcher detector for command injection.
@@ -2713,7 +2759,7 @@ rules:
   cwe: CWE-125
   skill: bounds_and_integer
   default_severity: high
-  revision: 2
+  revision: 4
   status: stable
   title: Copy Size Relation
   summary: Built-in cpp_clang_matcher detector for bounds.
@@ -2728,7 +2774,7 @@ rules:
   cwe: CWE-134
   skill: string_and_format
   default_severity: high
-  revision: 2
+  revision: 3
   status: stable
   title: Format String Control
   summary: Built-in cpp_clang_matcher detector for format string.
@@ -2743,7 +2789,7 @@ rules:
   cwe: CWE-416
   skill: temporal_memory
   default_severity: high
-  revision: 3
+  revision: 5
   status: stable
   title: Release Then Call Argument Use
   summary: Detects a released value reused by a later call, including a released member alias whose owner is handed to a pthread worker without clearing the retained member.
@@ -2758,7 +2804,7 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 2
+  revision: 4
   status: stable
   title: Resource Balance Summary
   summary: Built-in cpp_clang_matcher detector for memory leak.
@@ -2773,7 +2819,7 @@ rules:
   cwe: CWE-415
   skill: temporal_memory
   default_severity: high
-  revision: 3
+  revision: 4
   status: stable
   title: Same Argument Released Twice
   summary: Built-in matcher detector for double free using current native object identities or an explicit Clang AST matcher receipt.
@@ -2788,7 +2834,7 @@ rules:
   cwe: CWE-125
   skill: bounds_and_integer
   default_severity: high
-  revision: 2
+  revision: 3
   status: stable
   title: Unbounded Copy Sink
   summary: Built-in cpp_clang_matcher detector for bounds.
@@ -2819,10 +2865,10 @@ rules:
   cwe: CWE-762
   skill: ownership_contract
   default_severity: high
-  revision: 6
+  revision: 7
   status: stable
   title: Callback Allocator Pair Not Enforced
-  summary: Built-in cpp_graph detector for alloc free mismatch.
+  summary: Checks allocator callback pairing and direct compiler-confirmed resource family mismatches.
   required_capabilities:
   - source_text
   - call_graph
@@ -2867,7 +2913,7 @@ rules:
   cwe: CWE-125
   skill: bounds_and_integer
   default_severity: high
-  revision: 8
+  revision: 10
   status: stable
   title: Caller Limit Indexes Fixed Local Array
   summary: Built-in cpp_graph detector for bounds.
@@ -3123,7 +3169,7 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Heap Thread Argument Not Released
   summary: Built-in cpp_graph detector for memory leak.
@@ -3235,7 +3281,7 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 11
+  revision: 12
   status: stable
   title: Paired Free Wrapper Omits Dynamic Member
   summary: Detects omitted cleanup for dynamically owned members across paired wrappers and C++ factory/constructor/destructor chains.
@@ -3620,7 +3666,7 @@ rules:
   cwe: CWE-762
   skill: temporal_memory
   default_severity: high
-  revision: 7
+  revision: 8
   status: experimental
   default_enabled: false
   title: Resource Family Release Mismatch
@@ -3637,7 +3683,7 @@ rules:
   cwe: CWE-772
   skill: resource_lifecycle
   default_severity: high
-  revision: 8
+  revision: 9
   status: experimental
   default_enabled: false
   title: Typed Resource Leak
@@ -3654,7 +3700,7 @@ rules:
   cwe: CWE-672
   skill: ownership_contract
   default_severity: high
-  revision: 1
+  revision: 2
   status: experimental
   default_enabled: false
   title: Retained Slot After Resource Return
@@ -3672,7 +3718,7 @@ rules:
   additional_cwes: [CWE-672, CWE-772, CWE-911, CWE-416]
   skill: ownership_contract
   default_severity: high
-  revision: 15
+  revision: 16
   status: experimental
   default_enabled: false
   title: Object Protocol Across a Concrete Call Path

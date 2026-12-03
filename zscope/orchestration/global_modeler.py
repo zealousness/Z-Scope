@@ -36,7 +36,6 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .semantic_demand import SemanticDemandHint
-    from ..semantics.security_map import AuditUnit, SecuritySemanticMap
 
 MAX_FAILED_FUNCTIONS_FOR_STAGE = 0
 
@@ -179,8 +178,6 @@ class GlobalModeler:
         max_workers: Optional[int] = None,
         scheduler: Optional[ScanScheduler] = None,
         demand_hints: Sequence["SemanticDemandHint"] = (),
-        demand_security_map: Optional["SecuritySemanticMap"] = None,
-        demand_audit_units: Sequence["AuditUnit"] = (),
     ) -> None:
         self.config = config
         self.code_index = code_index
@@ -190,8 +187,6 @@ class GlobalModeler:
         self.attach_contract = attach_contract or (lambda context, agent_name: None)
         self.scheduler = scheduler
         self.demand_hints = demand_hints
-        self.demand_security_map = demand_security_map
-        self.demand_audit_units = demand_audit_units
         configured_inflight = max(
             1,
             int(getattr(config.concurrency, "llm_max_inflight", 1) or 1),

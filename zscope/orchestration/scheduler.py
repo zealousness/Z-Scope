@@ -7,6 +7,7 @@ import queue
 import threading
 from concurrent.futures import Future
 from dataclasses import dataclass
+from ..common.scan_profile import bind_profile, current_profile
 from typing import Any, Callable, Dict, Optional
 
 
@@ -82,7 +83,7 @@ class ScanScheduler:
             future: Future[Any] = Future()
             # PriorityQueue sorts low values first; larger domain priority runs first.
             self._queues[role].put(
-                (-int(priority), next(self._sequence), future, fn, args, kwargs)
+                (-int(priority), next(self._sequence), future, fn, args, kwargs, current_profile())
             )
             return future
 
@@ -101,7 +102,7 @@ class ScanScheduler:
                     )
                     for _ in range(worker_count):
                         task_queue.put(
-                            (float("inf"), next(self._sequence), None, None, (), {})
+                            (float("inf"), next(self._sequence), None, None, (), {}, None)
                         )
         if wait:
             for thread in self._threads:
@@ -127,14 +128,15 @@ class ScanScheduler:
     def _worker(self, role: str) -> None:
         task_queue = self._queues[role]
         while True:
-            _priority, _sequence, future, fn, args, kwargs = task_queue.get()
+            _priority, _sequence, future, fn, args, kwargs, profile = task_queue.get()
             try:
                 if future is None or fn is None:
                     return
                 if not future.set_running_or_notify_cancel():
                     continue
                 try:
-                    result = fn(*args, **kwargs)
+                    with bind_profile(profile):
+                        result = fn(*args, **kwargs)
                 except BaseException as exc:
                     future.set_exception(exc)
                 else:

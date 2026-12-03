@@ -76,101 +76,223 @@ def clang_native_matcher_candidates_from_program_facts(
     *,
     allowed_skills: Optional[List[str]] = None,
     rule_policy: Optional[Any] = None,
+    restrict_to_semantics: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Adapt exact native call identities into stable matcher candidates.
-
-    The optional textual Clang tooling pass used to be the only producer for
-    ``clang_ast_same_argument_released_twice``.  Fast already owns stronger
-    batch-indexer facts, so requiring a second AST process both wasted time and
-    made the stable rule disappear when that optional process was disabled.
-    This adapter grants no semantics by spelling: every release must resolve
-    through the current instance ContractRegistry using the native callee USR,
-    and the released object must have an exact native declaration identity.
-    """
-
-    registry = getattr(semantics, "contracts", None)
-    if registry is None or not isinstance(program_facts, Mapping):
+    """Generate governed candidates from calls in one compiled function."""
+    bodies = program_facts.get("functions") or []
+    if len(bodies) != 1 or not program_facts.get("complete"):
         return []
+    body = bodies[0]
+    events = body.get("events") or []
+    memory = body.get("memory_bounds") or {}
+    typed_calls = {(c["location"]["offset"], c["callee_usr"]): c for c in memory.get("calls", ())}
+    from .cpp_domains.native_memory import NativeMemoryFacts
 
-    events: List[Dict[str, Any]] = []
-    seen_events: Set[tuple[Any, ...]] = set()
-    for function in program_facts.get("functions") or []:
-        if not isinstance(function, Mapping):
-            continue
-        for raw_event in function.get("events") or []:
-            if not isinstance(raw_event, dict) or raw_event.get("event_kind") != "call":
-                continue
-            callee = _as_dict(raw_event.get("callee"))
-            location = _as_dict(raw_event.get("location"))
-            key = (
-                str(callee.get("usr") or callee.get("referenced_usr") or ""),
-                int(location.get("offset") or 0),
-                int(location.get("line") or 0),
-                int(location.get("column") or 0),
-                str(raw_event.get("expression") or raw_event.get("operation") or ""),
-            )
-            if key in seen_events:
-                continue
-            seen_events.add(key)
-            events.append(raw_event)
-    events.sort(key=_native_event_source_order)
+    def argument_id(event, index):
+        objects = event.get("argument_objects") or []
+        if index >= len(objects):
+            return ()
+        obj = objects[index]
+        key = (event.get("location", {}).get("offset"), (event.get("callee") or {}).get("usr"))
+        typed_args = typed_calls.get(key, {}).get("arguments") or []
+        if index < len(typed_args):
+            return NativeMemoryFacts._object(typed_args[index])
+        if (
+            obj.get("usr")
+            and obj.get("value_kind") != "field"
+            and obj.get("identity_complete") is not False
+        ):
+            return (obj["usr"],)
+        return ()
 
-    released: Dict[str, Dict[str, Any]] = {}
+    by_block: Dict[int, List[Dict[str, Any]]] = {}
+    successors: Dict[int, List[int]] = {}
+    for edge in body.get("cfg_edges", ()):
+        successors.setdefault(edge["from"], []).append(edge["to"])
     matcher_facts: List[Dict[str, Any]] = []
+    releases = []
+    acquires = {}
+    model = NativeMemoryFacts(body) if memory.get("schema") and "cfg_entry" in body else None
+    seen_calls = set()
     for event in events:
-        callee = _as_dict(event.get("callee"))
-        name = str(callee.get("name") or callee.get("qualified_name") or "")
-        usr = str(callee.get("usr") or callee.get("referenced_usr") or "")
-        if not name or not usr:
+        block = event.get("block")
+        if block is None:
             continue
-        contracts = registry.find_for_call(name, "deallocator", usr=usr)
-        arguments = [str(value) for value in event.get("arguments") or []]
-        trusted = [
-            contract
-            for contract in contracts
-            if getattr(contract, "effects_trusted", False)
-            and contract.applicability(arguments, str(event.get("return_value") or ""), event)
+        if event.get("event_kind") != "call":
+            by_block.setdefault(block, []).append(event)
+            continue
+        callee = event.get("callee") or {}
+        name, usr = callee.get("name"), callee.get("usr")
+        loc = event["location"]
+        key = (loc.get("offset"), usr)
+        if not name or not usr or key in seen_calls:
+            continue
+        seen_calls.add(key)
+        position = len(by_block.setdefault(block, []))
+        by_block[block].append(event)
+        args = event.get("arguments", [])
+        contracts = [
+            c
+            for c in semantics.contracts.find_for_call(name, usr=usr)
+            if c.effects_trusted
+            and not (callee.get("has_definition") and c.source == "builtin_defaults")
+            and c.applicability(args, str(event.get("return_value") or ""), event)
             != "does_not_apply"
         ]
-        if not trusted:
+        typed = typed_calls.get(key, {})
+        operands = typed.get("arguments", [])
+        base = {
+            "line": loc.get("line", 0),
+            "callee": name,
+            "callee_usr": usr,
+            "block": block,
+            "event_id": event.get("event_id"),
+            "argument_count": len(args),
+        }
+        roles = {c.role for c in contracts}
+        for contract in contracts:
+            slot = contract.carrier.argument_index
+            objects = event.get("argument_objects") or []
+            if contract.role == "deallocator" and slot is not None and slot < len(objects):
+                obj = objects[slot]
+                identity = argument_id(event, slot)
+                if identity:
+                    releases.append((block, position, identity, base, obj.get("name")))
+        # A direct returned acquisition transfers the value to the caller.
+        if (
+            roles & {"allocator", "reallocator", "calloc"}
+            and typed.get("context", {}).get("kind") != "return"
+        ):
+            acquires[key] = base
+        if not typed:
             continue
-        argument_objects = event.get("argument_objects") or []
-        resource = argument_objects[0] if argument_objects else {}
-        if not isinstance(resource, Mapping) or resource.get("identity_complete") is False:
-            continue
-        resource_usr = str(resource.get("usr") or resource.get("referenced_usr") or "")
-        if not resource_usr:
-            continue
-        location = _as_dict(event.get("location"))
-        previous = released.get(resource_usr)
-        if previous is not None:
-            previous_location = _as_dict(previous.get("location"))
+        system = callee.get("is_system_header") and not callee.get("has_definition")
+        system = system and (not restrict_to_semantics or "standard_operation" in roles)
+        sizes = memory.get("array_decls", {})
+        if system and name in {"strcpy", "strcat", "sprintf", "gets"}:
+            if name == "strcpy" and len(operands) == 2:
+                capacity = sizes.get(operands[0].get("usr"), {}).get("byte_size")
+                literal_size = operands[1].get("literal_bytes")
+                if capacity is not None and literal_size is not None and literal_size <= capacity:
+                    continue
             matcher_facts.append(
-                {
-                    "rule_id": "clang_ast_same_argument_released_twice",
-                    "category": "double_free",
-                    "callee": name,
-                    "callee_usr": usr,
-                    "line": int(location.get("line") or 0),
-                    "resource_symbol": str(
-                        resource.get("qualified_name")
-                        or resource.get("name")
-                        or resource.get("expression")
-                        or resource_usr
-                    ),
-                    "resource_usr": resource_usr,
-                    "first_release_line": int(previous_location.get("line") or 0),
-                    "second_release_line": int(location.get("line") or 0),
-                    "first_event_id": str(previous.get("event_id") or ""),
-                    "second_event_id": str(event.get("event_id") or ""),
-                    "semantic_authority": "current_instance_contract_and_native_usr",
-                    "validation": (
-                        "Native call identities show the same exact object released twice; "
-                        "Validator must confirm control-flow feasibility."
-                    ),
-                }
+                {**base, "rule_id": "clang_ast_unbounded_copy_sink", "category": "bounds"}
             )
-        released[resource_usr] = event
+        if (system or "copy" in roles) and name in {"memcpy", "memmove", "strncpy", "snprintf"}:
+            slot = 1 if name == "snprintf" else 2
+            buffers = operands[:1] if name == "snprintf" else operands[:2]
+            capacities = [
+                sizes.get(arg.get("usr"), {}).get("byte_size", arg.get("literal_bytes"))
+                for arg in buffers
+            ]
+            if (
+                name == "strncpy"
+                and len(buffers) == 2
+                and buffers[1].get("literal_bytes") is not None
+            ):
+                capacities = capacities[:1]  # a terminated source is padded, not overread
+            known = [n for n in capacities if n is not None]
+            if model and model.copy_length_risk(typed, slot, min(known, default=None)):
+                matcher_facts.append(
+                    {**base, "rule_id": "clang_ast_copy_size_relation", "category": "bounds"}
+                )
+        for role, descriptor in (
+            (
+                "format_sink",
+                {"rule_id": "clang_ast_format_string_control", "category": "format_string"},
+            ),
+            (
+                "command_sink",
+                {"rule_id": "clang_ast_command_string_control", "category": "command_injection"},
+            ),
+        ):
+            slots = {
+                c.carrier.argument_index
+                for c in contracts
+                if c.role == role and c.carrier.kind == "argument"
+            }
+            if (
+                system
+                and role == "format_sink"
+                and name in {"printf", "fprintf", "sprintf", "snprintf", "syslog"}
+            ):
+                slots.add({"printf": 0, "snprintf": 2}.get(name, 1))
+            if (
+                system
+                and role == "command_sink"
+                and name in {"system", "popen", "execl", "execlp", "execle", "execv", "execvp"}
+            ):
+                slots.add(0)
+            if any(
+                i is not None and i < len(operands) and operands[i].get("kind") != "StringLiteral"
+                for i in slots
+            ):
+                matcher_facts.append({**base, **descriptor})
+    if model and acquires:
+        for kind, origin, _ in model.closed_memory_witnesses():
+            acquire = acquires.get(
+                (origin["location"]["offset"], (origin.get("callee") or {}).get("usr"))
+            )
+            if kind == "exit_leak" and acquire:
+                matcher_facts.append(
+                    {
+                        **acquire,
+                        "rule_id": "clang_ast_resource_balance_summary",
+                        "resource_usr": origin["subject_usr"],
+                        "acquire_call_count": 1,
+                        "release_call_count": 0,
+                    }
+                )
+    release_sites = {(b, pos, uid) for b, pos, uid, _, _ in releases}
+    for block, pos, uid, release, symbol in releases:
+        work = [(block, pos + 1)]
+        visited = set()
+        while work:
+            b, start = work.pop()
+            if (b, start) in visited:
+                continue
+            visited.add((b, start))
+            for j, event in enumerate(by_block.get(b, [])[start:], start):
+                if event.get("event_kind") == "call":
+                    objects = event.get("argument_objects") or []
+                    repeated = (b, j, uid) in release_sites
+                    used = any(argument_id(event, i) == uid for i in range(len(objects)))
+                    if repeated or used:
+                        location = event["location"]
+                        fact = {
+                            **release,
+                            "line": location["line"],
+                            "resource_usr": uid[-1],
+                            "resource_path": list(uid),
+                            "resource_symbol": symbol,
+                            "callee": event["callee"].get("name"),
+                            "first_release_line": release["line"],
+                            "first_event_id": release["event_id"],
+                            "second_event_id": event.get("event_id"),
+                        }
+                        if repeated:
+                            matcher_facts.append(
+                                {
+                                    **fact,
+                                    "rule_id": "clang_ast_same_argument_released_twice",
+                                    "category": "double_free",
+                                    "second_release_line": location["line"],
+                                }
+                            )
+                        else:
+                            matcher_facts.append(
+                                {
+                                    **fact,
+                                    "rule_id": "clang_ast_release_then_call_argument_use",
+                                    "category": "use_after_free",
+                                    "use_line": location["line"],
+                                }
+                            )
+                        break
+                if any(d.get("usr") in uid for d in event.get("defs", ())):
+                    break
+            else:
+                work.extend((dest, 0) for dest in successors.get(b, ()))
 
     if not matcher_facts:
         return []
@@ -221,18 +343,6 @@ def clang_native_matcher_candidates_from_program_facts(
         path["backend"] = "current native AST call/object identities"
         path["complete_in_function"] = False
     return issues
-
-
-def _native_event_source_order(event: Mapping[str, Any]) -> tuple[int, int, int, str]:
-    location = event.get("location")
-    location = location if isinstance(location, Mapping) else {}
-    offset = int(location.get("offset") or 0)
-    return (
-        0 if offset else 1,
-        offset if offset else int(location.get("line") or 0),
-        int(location.get("column") or 0),
-        str(event.get("event_id") or ""),
-    )
 
 
 def defect_class_from_clang_matcher_fact(fact: Dict[str, Any]) -> str:

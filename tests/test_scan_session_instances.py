@@ -349,3 +349,106 @@ def test_java_resume_keeps_its_semantic_phase(tmp_path, monkeypatch) -> None:
 
     assert semantic_calls == ["semantic"]
     assert handled is False
+
+
+def test_multifile_scan_profile_smoke(tmp_path, monkeypatch):
+    """Run one offline native scan through the normal session/report entry point."""
+    from zscope.common.scan_profile import GAUGES, TOP, TOOLS
+
+    if not os.environ.get("Z_SCOPE_TEST_CLANG_INDEXER"):
+        pytest.skip("requires the native clang indexer")
+    rows = []
+    for group, filename in enumerate(("unit.c", "other.c")):
+        path = tmp_path / filename
+        source = "#include <stdlib.h>\n"
+        for i in range(3):
+            name = "f" if (group, i) == (0, 0) else f"routine_{group}_{i}"
+            source += f"void {name}(int n) {{\n"
+            for variable in (("p", "q", "r") if i == 0 else ()):
+                source += f" char *{variable} = malloc(4);\n if (!{variable}) return;\n"
+                source += f" free({variable});\n if (n) free({variable});\n"
+            source += "}\n"
+        path.write_text(source, encoding="utf-8")
+        rows.append(
+            {"file": str(path), "directory": str(tmp_path), "arguments": ["clang", "-c", str(path)]}
+        )
+    (tmp_path / "compile_commands.json").write_text(json.dumps(rows))
+    config = _config(tmp_path, single=False, entry_list=True)
+    from types import SimpleNamespace
+    from requests import Response
+    from zscope.config.config import AgentConfig, LLMConfig
+    from zscope.framework.llm_client import LLMClient
+    from test_validation_runner import _validator_v3_result
+
+    def local_response(_url, *, json: dict, **kwargs):
+        import json as codec
+        import time
+
+        time.sleep(0.005)  # Give sub-millisecond mock requests a measurable duration.
+        message = json["messages"][-1]["content"]
+        if "\n\nEvidence:\n" in message:
+            evidence = codec.loads(message.split("\n\nEvidence:\n", 1)[1])
+            verdict = _validator_v3_result(stop_reason="no_evidence_gain")
+            verdict.update(
+                {k: evidence["obligation"][k] for k in ("candidate_uid", "validation_cluster_uid")}
+            )
+        else:
+            verdict = {"explanation": "Offline test response."}
+        chunk = {
+            "choices": [
+                {
+                    "delta": {"role": "assistant", "content": codec.dumps(verdict)},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+        }
+        response = Response()
+        response.status_code = 200
+        response._content = ("data: " + codec.dumps(chunk) + "\n\ndata: [DONE]\n\n").encode()
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(
+        LLMClient, "_session_for_thread", lambda self: SimpleNamespace(post=local_response)
+    )
+    config.llms["default"] = LLMConfig(base_url="http://127.0.0.1/v1", models=["offline-stub"])
+    config.project.agents.append(AgentConfig(name="validator_agent", task="audit", enabled=True))
+    ScanSessionRunner(config).run()
+    path = tmp_path / "zscope_batch_report.json"
+    report = _read_report(path)
+    metadata = report["metadata"]
+    accounting = {
+        k: metadata[k]
+        for k in (
+            "scan_wall_seconds",
+            "phase_timings_seconds",
+            "effective_concurrency",
+            "concurrency_profile",
+            "subprocess_profile",
+        )
+    }
+    print("SCAN_PROFILE_SAMPLE=" + json.dumps(accounting, sort_keys=True))
+    phases = accounting["phase_timings_seconds"]
+    assert sum(phases[p] for p in TOP) + phases["unaccounted_gap_s"] == pytest.approx(
+        metadata["scan_wall_seconds"]
+    )
+    assert phases["indexing_and_clang_s"] > 0 and phases["static_candidate_pass_s"] > 0
+    assert phases["project_semantics_ready_s"] > 0
+    assert phases["instance_input_checks_s"] > 0
+    assert phases["entry_instance_orchestration_s"] > 0
+    assert set(TOOLS) <= accounting["subprocess_profile"].keys()
+    assert all("avg_" + gauge in accounting["concurrency_profile"] for gauge in GAUGES)
+    assert metadata["effective_concurrency"]["entry_workers"] == config.concurrency.entry_workers
+    assert (
+        json.loads(path.with_suffix(".timings.json").read_text())["scan_wall_seconds"]
+        >= metadata["scan_wall_seconds"]
+    )
+    ledger = metadata["llm_wait_and_errors"]
+    assert ledger["provider_reported_tokens"] > 0 and ledger["estimated_failed_tokens"] == 0
+    assert ledger["conservation_passed"] and ledger["http_error_breakdown"] == {}
+    assert accounting["concurrency_profile"]["effective_llm_parallelism"] > 0
+    print("SCAN_USAGE=" + json.dumps(ledger, sort_keys=True))
+    count = len(report["candidate_terminal_states"])
+    print("SCAN_TERMINAL_RECORDS=" + str(count))
+    assert 10 <= count <= 15

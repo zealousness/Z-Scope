@@ -1567,6 +1567,16 @@ def test_link_group_semantics_projects_only_member_contracts_with_exact_usr() ->
         }
     ]
 
+    ambiguous, records = ParallelAnalyzer._project_link_group_semantics(
+        target_id="app",
+        member_build_context_ids=["ctx-locks", "ctx-main"],
+        base_semantics=member,
+        semantics_by_build=[member],
+        ambiguous_symbols={("project_lock", "c:@F@project_lock")},
+    )
+    assert not records
+    assert not ambiguous.contracts.find_for_call("project_lock", usr="c:@F@project_lock")
+
 
 def test_navigation_body_must_match_the_native_source_range(tmp_path: Path) -> None:
     source = _write(tmp_path, "unit.c", "int f(void){return 0;}\n")
@@ -1934,3 +1944,79 @@ def test_native_summary_and_initial_reuse_matches_fresh_after_edit_and_repair(
                 )
         if stage == "repaired":
             assert not any("model_gap" in row for row in current["candidates"])
+
+
+def test_link_group_runs_homonyms_once_with_their_member_semantics(tmp_path, monkeypatch):
+    from test_link_targets import build_project
+    from test_single_slot_pool import native_index
+    from zscope.core.candidates import graph
+    from zscope.orchestration.entry_instances import plan_entry_instances
+    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
+
+    config = _native_config(tmp_path, tmp_path / "compile_commands.json")
+    cdb, _, _ = build_project(
+        tmp_path,
+        {
+            "a.c": "static int helper(void) {return 1;}\nint other(void);\nint main(void) {return helper()+other();}\n",
+            "b.c": "static int helper(void) {return 2;}\nint other(void) {return helper();}\n",
+        },
+    )
+    backend, index = native_index(tmp_path, tmp_path / "a.c", cdb)
+    from zscope.semantics.contracts import ApiContract, ObjectBinding, SymbolIdentity
+
+    visited, batches = [], []
+    project = ParallelAnalyzer._project_link_group_semantics
+
+    def record_projection(**kwargs):
+        result, receipts = project(**kwargs)
+        for build, semantics in zip(
+            kwargs["member_build_context_ids"], kwargs["semantics_by_build"]
+        ):
+            if semantics is kwargs["base_semantics"]:
+                result.contracts.add(
+                    ApiContract(
+                        SymbolIdentity("member_" + build), "copy", ObjectBinding("argument", 0)
+                    )
+                )
+        return result, receipts
+
+    monkeypatch.setattr(
+        ParallelAnalyzer, "_project_link_group_semantics", staticmethod(record_projection)
+    )
+    run = graph.run_detector_plan
+
+    def record_run(engine, phase, context):
+        member = next(
+            (
+                c.symbol.name.removeprefix("member_")
+                for c in context.generator.semantics.contracts.contracts
+                if c.symbol.name.startswith("member_")
+            ),
+            "",
+        )
+        if member and phase == "view" and context.view.name == "helper":
+            visited.append((context.view.identity, member))
+        if member and phase == "batch":
+            batches.append({v.identity for v in context.instance_views if v.name == "helper"})
+        return run(engine, phase, context)
+
+    monkeypatch.setattr(graph, "run_detector_plan", record_run)
+    parallel = ParallelAnalyzer(config, code_index=index, semantic_result=_semantic_stub())
+    try:
+        expected = {
+            (ctx["build_context_id"], row["owner"]["usr"])
+            for ctx in index.get_build_contexts()
+            for row in index.get_compilation_facts(
+                ctx["build_context_id"], kinds=("program_function",)
+            )
+            if row["owner"]["name"] == "helper"
+        }
+        assert len(expected) == 2
+        plan = plan_entry_instances(index, [FunctionEntry("main", file_path="a.c")])
+        assert parallel.analyze_entry_instances(plan).status == "analyzed"
+        assert sorted(visited) == sorted((identity, identity[0]) for identity in expected)
+        assert batches == [expected]
+        assert parallel._fast_static_scan_state["link_group_graph_units"] == 1
+    finally:
+        parallel.close()
+        backend.close()

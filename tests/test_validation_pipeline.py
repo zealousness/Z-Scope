@@ -689,7 +689,7 @@ def test_validation_pipeline_accepts_engine_verified_rejection_proof() -> None:
         "build_context_id": "build-safe",
         "engine_proof_id": "CFG_PROOF_1",
         "rule_id": "clang_cfg_acquire_without_release_on_exit",
-        "rule_revision": 11,
+        "rule_revision": 16,
         "decision_fact_slice": {
             "fact_uids": ["FACT_GUARD"],
             "edge_uids": [],

@@ -1,8 +1,9 @@
 import json
-import shutil
 from copy import deepcopy
 
 import pytest
+
+from cpp_memory_tools import compiler as native_compiler
 
 from zscope.retrieval.validation_facts import CompleteFactStore, split_cfg, macro_branches
 from zscope.core.validation.review_checks import (
@@ -16,9 +17,7 @@ from zscope.core.validation.proofs import deterministic_decision_proof
 
 @pytest.fixture
 def compile_facts(tmp_path):
-    clang = shutil.which("clang")
-    if not clang:
-        pytest.skip("compiler integration requires clang")
+    clang = native_compiler()
 
     def compile_source(code, defines=()):
         path = tmp_path / "subject.c"
@@ -370,3 +369,42 @@ def test_implicit_cpp_cleanup_paths_remain_unknown(compile_facts):
     code = "extern void *malloc(unsigned long); extern void free(void *);\nstruct Guard { ~Guard() noexcept(false); };\nvoid f(void) { void *node = malloc(8); { Guard g; } free(node); }\n"
     store, _, path = compile_facts(code, ["-x", "c++", "-std=c++17"])
     assert checked(store, issue(path))["status"] == "unknown"
+
+
+def test_fact_collection_single_flight_and_source_invalidation(
+    tmp_path, compile_facts, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from collections import Counter
+    from zscope.common.scan_profile import command_kind
+
+    original, _, source = compile_facts("int f(void) { return 1; }")
+    store = CompleteFactStore(
+        tmp_path, original.compile_commands, tmp_path / "second", clang=original.clang
+    )
+    counts = Counter()
+    real_run = store._run
+
+    def counted(args, cwd):
+        counts[command_kind([store.clang, *args])] += 1
+        return real_run(args, cwd)
+
+    from zscope.retrieval import validation_facts
+    probe = validation_facts.preprocessor_current
+    def checked_probe(receipt):
+        counts["lookup_revalidation"] += 1
+        return probe(receipt)
+    monkeypatch.setattr(validation_facts, "preprocessor_current", checked_probe)
+    monkeypatch.setattr(store, "_run", counted)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(lambda _: store.collect(str(source), build_context_id="debug"), range(8))
+        )
+    ids = {r["fact_store_id"] for r in results}
+    assert len(ids) == 1 and counts["clang_ast_dump"] == counts["clang_cfg_dump"] == 1
+    assert counts["clang_preprocessor_probe"] == counts["lookup_revalidation"] == 1
+    old = ids.pop()
+    source.write_text("int f(void) { return 2; }", encoding="utf-8")
+    assert not store.load(old)["complete"]
+    assert store.collect(str(source), build_context_id="debug")["fact_store_id"] != old
+    assert counts["clang_ast_dump"] == 2

@@ -16,11 +16,8 @@ import pytest
         "scripts/describe_validator_replay_provider.py",
         "scripts/evaluate_release_candidate.py",
         "scripts/export_validator_replay_bundle.py",
-        "scripts/plan_discovery_ablation.py",
-        "scripts/run_discovery_ablation_request.py",
         "scripts/run_validator_replay.py",
         "scripts/score_validator_replay_experiment.py",
-        "scripts/score_discovery_ablation_experiment.py",
         "scripts/verify_balanced_default_attestation.py",
     ),
 )

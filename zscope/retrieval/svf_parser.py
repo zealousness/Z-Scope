@@ -372,13 +372,37 @@ class SvfOutputMapper:
         count = 0
         for bug in bugs:
             command_id, attribution = self.attribution(bug.get("file"))
+            source_func = bug.get("source_func", "")
+            if (
+                not source_func
+                and attribution == "exact"
+                and bug.get("source_line")
+                and self._normalize_signal_path(bug.get("source_file"))
+                == self._normalize_signal_path(bug.get("file"))
+            ):
+                source_func = self.db.unique_function_name_at(
+                    self._normalize_signal_path(bug["source_file"]), bug["source_line"]
+                )
             inserted = self.db.insert_taint_signature(
-                source_func="",
-                sink_func="",
+                source_func=source_func,
+                sink_func=bug.get("sink_func", ""),
                 bug_type=bug.get("type", ""),
                 file_path=bug.get("file", ""),
                 line=bug.get("line", 0),
                 tool="saber",
+                backend_evidence={
+                    key: bug[key]
+                    for key in (
+                        "backend_path",
+                        "raw_warning",
+                        "parse_completeness",
+                        "source_file",
+                        "source_line",
+                        "sink_file",
+                        "sink_line",
+                    )
+                    if key in bug
+                },
                 svf_group=self.svf_group,
                 command_id=command_id,
                 attribution=attribution,

@@ -6,6 +6,7 @@
 - [实际实施记录与剩余边界](agent-scanning/21_IMPLEMENTATION_STATUS.md)
 - [后续开发接手说明](agent-scanning/17_CODING_AGENT_HANDOFF.md)
 - [专业扫描设计](agent-scanning/19_PROFESSIONAL_SCANNING.md)
+- [增量扫描误报治理与实验计划](2026-12-02-incremental-scan-fp-optimization-plan.md)
 
 规划目标不代表已经实现；当前接口以[使用指南](../guides/README.md)、[模块文档](../modules/README.md)及源码为准。clangd 优化的剩余真实规模验收见[专题说明](../development/clangd-derived-index.md)。
 

@@ -131,6 +131,31 @@ def source_lines(text: str) -> list[str]:
     return re.findall(r"[^\r\n]*(?:\r\n|\r|\n|$)", text)[:-1]
 
 
+_INPUT_NAME = (
+    r"(?:read|pread|recv|recvfrom|recvmsg|fread|fgets|getenv|scanf|fscanf|getline|getdelim)"
+)
+_INPUT_CALL = re.compile(
+    r"(?:\A|[;{}=,]|&&|\|\||\breturn\s+|\b(?:if|while)\s*\()\s*(?:!\s*)*"
+    r"(?:\(\s*[\w\s*]+\)\s*)*(?P<api>" + _INPUT_NAME + r")\s*\("
+)
+_C_TRIVIA = re.compile(
+    r'/\*[\s\S]*?(?:\*/|\Z)|//[^\r\n]*|"(?:\\.|[^"\\])*"|'
+    r"'(?:\\.|[^'\\])*'|^[ \t]*\#[^\r\n]*(?:\\\r?\n[^\r\n]*)*",
+    re.M,
+)
+
+
+def has_external_input_call(text: str, start: int = 0, end: int | None = None) -> bool:
+    """Recognize an input expression whose API name occurs inside the returned window."""
+    if not re.search(r"\b" + _INPUT_NAME + r"\b", text[start:end]):
+        return False
+    masked = _C_TRIVIA.sub(lambda m: " " * len(m[0]), text)
+    return any(
+        start <= call.start("api") < (end if end is not None else len(text))
+        for call in _INPUT_CALL.finditer(masked)
+    )
+
+
 class ProjectSourceAccess:
     def __init__(self, root: Path, *, excluded: Any = (), limits: SearchLimits | None = None):
         self.root = Path(root).resolve()
@@ -273,7 +298,10 @@ class ProjectSourceAccess:
         if start > len(lines):
             return None
         stop = min(len(lines), end, start + max_lines - 1)
+        begin_offset = sum(map(len, lines[:start - 1]))
+        end_offset = begin_offset + sum(map(len, lines[start - 1:stop]))
         return {
+            "external_input_call": has_external_input_call(text, begin_offset, end_offset),
             "file": relative.replace("\\", "/"),
             "start_line": start,
             "end_line": stop,

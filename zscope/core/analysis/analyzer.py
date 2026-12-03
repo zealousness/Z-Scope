@@ -33,9 +33,10 @@ if TYPE_CHECKING:
     from ...semantics.instance_semantics import InstanceSemanticsSnapshot
 
 from ...config.config import ZScopeConfig, minimum_optional_positive_seconds
-from ...config.function_entry import FunctionEntry
+from ...config.function_entry import FunctionEntry, entry_root_context
 from ...config.user_config_store import UserConfigStore
 from ...common.utils import normalize_path
+from ...common.scan_profile import timed
 from ...retrieval.code_index import CodeIndex
 from ...retrieval.instance_index import InstanceScope, wrap_scoped_code_index
 from ...snapshots.store import SnapshotStore
@@ -57,6 +58,7 @@ from ..candidates.adapters import (
     candidate_source_name,
     candidate_symbols,
     clang_matcher_fact_to_candidate,
+    clang_native_matcher_candidates_from_program_facts,
     clang_tooling_matcher_candidates_from_evidence,
     compact_clang_tooling_evidence,
     dedupe_rule_candidates,
@@ -97,7 +99,6 @@ from ..candidates.java_rules import JavaRuleCandidateGenerator
 from ...rules.extensions import RuleContext, preflight_rules
 from ...rules.catalog import serialize_effective_rules
 from ...semantics.models import LocalPatternSemantics
-from ...semantics.security_map import SQLiteSecurityMapStore, ZeroLLMSecurityMapBuilder
 from ..candidates.graph import GraphCandidateGenerator
 from ...orchestration.history_reconciler import HistoryReconciler
 from ..candidates.svf_value_flow import SvfValueFlowCandidateGenerator
@@ -163,7 +164,6 @@ from ...common.issue_identity import (
 from ...reporting.assembler import ReportAssembler
 from ...common.cancellation import CancellationError, CancellationToken, bind_cancellation_token
 from ...orchestration.workflow_runner import WorkflowRunner
-from ...orchestration.bounded_investigation import make_investigation_runner
 from ...common.utils import extract_json_blocks
 from ..._version import __version__
 from ...orchestration.specs import SpecRegistry, WorkflowStep
@@ -173,21 +173,7 @@ from ...orchestration.workflow_executor import (
     workflow_steps_for_scope,
 )
 from ...orchestration.subagents import SubAgentOrchestrator, SubAgentTicket
-from ...orchestration.active_discovery import (
-    ActiveDiscoveryAgent,
-    ActiveDiscoveryCoordinator,
-    SemanticEnrichmentAgent,
-    SemanticMapEnricher,
-    candidate_coverage_keys,
-    historical_variant_keys,
-    make_agent_report_runner,
-    make_semantic_enrichment_runner,
-    resolve_discovery_profile,
-)
-from ...orchestration.rollout import (
-    rollout_active_discovery_mode,
-    rollout_runtime_policy,
-)
+from ...orchestration.rollout import rollout_runtime_policy
 from ...orchestration.candidates import CandidateLedger, CandidateRegistrar
 from ...orchestration.candidate_envelope import (
     CANDIDATE_SCHEMA_VERSION,
@@ -771,6 +757,8 @@ class Analyzer:
                         str(self.config.project.entry_function or ""),
                         file_path=self.config.project.entry_file_path,
                         signature=self.config.project.entry_signature,
+                        exposure=getattr(self.config.project, "entry_exposure", None),
+                        diff_focus=getattr(self.config.project, "entry_diff_focus", None),
                     )
                 ]
             with bind_cancellation_token(self.cancellation_token):
@@ -1130,11 +1118,26 @@ class Analyzer:
             semantic_model_input["user_config_context"] = user_config_context
 
         diff_focus = getattr(self.config.project, "entry_diff_focus", None)
+        entry_prompt = next(
+            (
+                getattr(agent, "entry_custom_prompt", "")
+                for agent in self.config.project.agents
+                if agent.name == "vulnerability_analyzer"
+            ),
+            "",
+        )
+        root_context = entry_root_context(
+            getattr(self.config.project, "entry_exposure", "") or "",
+            diff_focus or {},
+            entry_prompt or "",
+        )
+        agent_context.update(root_context)
         if isinstance(diff_focus, dict) and diff_focus:
             agent_context["diff_focus"] = self._build_diff_focus_agent_context(diff_focus)
             semantic_model_input["diff_focus"] = agent_context["diff_focus"]
 
         state = {
+            **root_context,
             "entry_func": entry_func,
             "entry_signature": entry_signature or str(semantic_model_input.get("signature") or ""),
             "entry_file_path": str(semantic_model_input.get("file_path") or entry_file_path),
@@ -1240,6 +1243,7 @@ class Analyzer:
                         "start_line": impl.get("start_line", item.get("start_line", 0)),
                         "end_line": impl.get("end_line", item.get("end_line", 0)),
                         "changed_lines": list(item.get("changed_lines") or []),
+                        "diff_hunks": list(item.get("diff_hunks") or []),
                         "code": self._trim_code(str(impl.get("code") or ""), max_lines=80),
                     }
                 )
@@ -1252,7 +1256,7 @@ class Analyzer:
         context["analysis_requirements"] = [
             "Inspect changed_function_snippets and affected_paths before concluding.",
             "Do not rely on caller exploration depth alone to decide whether changed code is relevant.",
-            "Keep findings even when they appear pre-existing; mark diff relevance in reasoning.",
+            "Compare diff_hunks before and after. Verify upstream guards and paired cleanup before attributing a defect to the change.",
         ]
         return context
 
@@ -1833,11 +1837,15 @@ class Analyzer:
             continue
 
         if not getattr(self, "defer_validation_to_scan", False):
-            self._run_single_entry_active_discovery(state)
+            state["active_discovery"] = {
+                "enabled": False,
+                "status": "coordinator_owned",
+                "reason": "hierarchical_contract_discovery_requires_project_inventory",
+            }
             self._register_snapshot_shadow_candidates(state)
 
     def _register_snapshot_shadow_candidates(self, state: Dict[str, Any]) -> None:
-        """Register opt-in observations only after candidate-blind discovery."""
+        """Register opt-in snapshot observations before validation."""
         mode = getattr(self.config.analysis, "semantic_snapshot_candidate_mode", "off")
         if mode != "shadow" or state.get("snapshot_shadow_attempted"):
             return
@@ -1870,251 +1878,6 @@ class Analyzer:
         )
         state.setdefault("pending_new_issues", []).extend(issues)
 
-    def _run_single_entry_active_discovery(self, state: Dict[str, Any]) -> None:
-        """Run the shared map/discovery stage before local validation."""
-
-        # Production discovery belongs to the exact project inventory. The
-        # former navigation-map finder is retained only for offline controls.
-        if not getattr(self, "_legacy_discovery_offline", False):
-            state["active_discovery"] = {"enabled": False, "status": "coordinator_owned",
-                "reason": "hierarchical_contract_discovery_requires_project_inventory"}
-            return
-
-        if state.get("active_discovery_attempted"):
-            return
-        state["active_discovery_attempted"] = True
-        profile = resolve_discovery_profile(self.config)
-        discovery_mode = rollout_active_discovery_mode(self.config)
-        if profile.name == "fast" or discovery_mode == "disabled":
-            state["active_discovery"] = {
-                "enabled": False,
-                "profile": profile.name,
-                "status": (
-                    "disabled_by_profile" if profile.name == "fast" else "disabled_by_rollout"
-                ),
-                "visibility_mode": discovery_mode,
-                "rollout": rollout_runtime_policy(self.config),
-                "llm_semantic_model_calls": 0,
-                "llm_discovery_call_count": 0,
-            }
-            return
-
-        snapshot_dir = Path(self.config.analysis.snapshot_dir)
-        sidecar_path = snapshot_dir / "security_map.db"
-        export_path = snapshot_dir / "security_semantic_map.json"
-        ledger = state.get("candidate_ledger")
-        if not isinstance(ledger, CandidateLedger):
-            state["active_discovery"] = {
-                "enabled": True,
-                "profile": profile.name,
-                "status": "failed",
-                "failures": [{"reason": "candidate ledger unavailable"}],
-            }
-            return
-        before_clusters = {record.validation_cluster_uid for record in ledger.records()}
-        started = time.monotonic()
-        try:
-            entry = FunctionEntry(
-                function_name=str(state.get("entry_func") or self.config.project.entry_function),
-                file_path=str(state.get("entry_file_path") or "") or None,
-                signature=str(state.get("entry_signature") or "") or None,
-                diff_focus=(
-                    dict(state.get("diff_focus") or {})
-                    if isinstance(state.get("diff_focus"), dict)
-                    else None
-                ),
-            )
-            semantic_map = ZeroLLMSecurityMapBuilder(
-                self.code_index,
-                project_id=str(
-                    getattr(self.config.project, "project_id", "")
-                    or self.config.project.project_root.name
-                ),
-                revision=str(getattr(ledger, "revision", "") or ""),
-                profile=profile.name,
-                semantic_overlay=self._get_semantic_overlay(),
-                project_root=self.config.project.project_root,
-                max_functions=int(
-                    getattr(
-                        self.config.analysis,
-                        "security_map_max_functions",
-                        15_000 if profile.name == "deep" else 5_000,
-                    )
-                ),
-            ).build([entry])
-            store = SQLiteSecurityMapStore(sidecar_path)
-            registrar = CandidateRegistrar(
-                ledger,
-                project_id=str(
-                    getattr(self.config.project, "project_id", "")
-                    or self.config.project.project_root.name
-                ),
-                project_root=str(self.config.project.project_root),
-                revision=str(getattr(ledger, "revision", "") or ""),
-                run_id=str(state.get("run_id") or ""),
-                decision_fact_cache=self.decision_fact_cache,
-            )
-            discovery_llm_client = self._scan_role_llm_client("analysis")
-            modeling_llm_client = self._scan_role_llm_client("modeling")
-            report_runner = None
-            semantic_enricher = None
-            if discovery_llm_client is not None:
-                report_runner = make_agent_report_runner(ActiveDiscoveryAgent(discovery_llm_client))
-            if modeling_llm_client is not None:
-                semantic_enricher = SemanticMapEnricher(
-                    profile=profile,
-                    store=store,
-                    model_identity=str(
-                        (getattr(modeling_llm_client, "models", None) or ["unknown"])[0]
-                    ),
-                    user_semantics_fingerprint=str(
-                        semantic_map.fingerprints.get("semantic_overlay") or ""
-                    ),
-                    report_runner=make_semantic_enrichment_runner(
-                        SemanticEnrichmentAgent(modeling_llm_client)
-                    ),
-                    mode=str(
-                        getattr(
-                            self.config.analysis,
-                            "security_semantic_enrichment_mode",
-                            "shadow",
-                        )
-                        or "shadow"
-                    ),
-                )
-            planned_map, discovery_state = ActiveDiscoveryCoordinator(
-                profile=profile,
-                store=store,
-                registrar=registrar,
-                report_runner=report_runner,
-                investigation_runner=make_investigation_runner(
-                    self.config,
-                    semantic_map,
-                    discovery_llm_client,
-                    cancellation=getattr(self, "cancellation_token", None),
-                ),
-                semantic_enricher=semantic_enricher,
-                visibility_mode=discovery_mode,
-                rollout_stage=str(rollout_runtime_policy(self.config).get("stage") or "unmanaged"),
-            ).run(
-                semantic_map,
-                covered_keys=candidate_coverage_keys(ledger, semantic_map=semantic_map),
-                known_variant_keys=historical_variant_keys(
-                    (
-                        state.get("historical_report", {}).get("issues", [])
-                        if isinstance(state.get("historical_report"), dict)
-                        else []
-                    )
-                ),
-                export_path=export_path,
-            )
-            discovery_state.update(
-                {
-                    "sidecar_path": str(sidecar_path),
-                    "json_export_path": str(export_path),
-                    "duration_seconds": round(time.monotonic() - started, 4),
-                }
-            )
-            planned_units = list(planned_map.audit_units)
-            missing_modeling = modeling_llm_client is None and bool(planned_units)
-            missing_discovery = discovery_llm_client is None and int(
-                discovery_state.get("completed_report_count", 0) or 0
-            ) < len(planned_units)
-            if missing_modeling or missing_discovery:
-                discovery_state["status"] = "planned_no_llm_client"
-                missing_roles = [
-                    role
-                    for role, missing in (
-                        ("modeling", missing_modeling),
-                        ("analysis", missing_discovery),
-                    )
-                    if missing
-                ]
-                discovery_state.setdefault("failures", []).append(
-                    {
-                        "reason": (
-                            "No LLM client was configured for required scan role(s): "
-                            + ", ".join(missing_roles)
-                        )
-                    }
-                )
-                discovery_state["uncovered_unit_ids"] = list(
-                    dict.fromkeys(
-                        [
-                            *list(discovery_state.get("uncovered_unit_ids") or []),
-                            *(unit.unit_id for unit in planned_units),
-                        ]
-                    )
-                )
-            state["active_discovery"] = discovery_state
-            for record in ledger.records():
-                if record.validation_cluster_uid in before_clusters:
-                    continue
-                evidence = (
-                    record.ticket.evidence if isinstance(record.ticket.evidence, dict) else {}
-                )
-                payload = evidence.get("candidate_payload")
-                if not isinstance(payload, dict):
-                    continue
-                if str(payload.get("candidate_source") or "") != "active_discovery":
-                    continue
-                issue = deepcopy(payload)
-                issue["evidence_pack"] = deepcopy(evidence)
-                issue.setdefault("code_snippet", record.ticket.context_slice)
-                state["pending_new_issues"].append(issue)
-            state["candidate_ledger_context"] = ledger.to_context()
-            state["candidate_ledger_summary"] = ledger.summary()
-            state["total_context_tokens"] += int(discovery_state.get("context_tokens", 0) or 0)
-            state["total_cumulative_prompt_tokens"] += int(
-                discovery_state.get("cumulative_prompt_tokens", 0) or 0
-            )
-            state["total_cumulative_completion_tokens"] += int(
-                discovery_state.get("cumulative_completion_tokens", 0) or 0
-            )
-            state["total_cumulative_total_tokens"] += int(
-                discovery_state.get("cumulative_total_tokens", 0) or 0
-            )
-        except Exception as exc:
-            state["active_discovery"] = {
-                "enabled": True,
-                "profile": profile.name,
-                "status": "failed",
-                "sidecar_path": str(sidecar_path),
-                "json_export_path": str(export_path),
-                "duration_seconds": round(time.monotonic() - started, 4),
-                "failures": [{"reason": f"{type(exc).__name__}: {exc}"}],
-            }
-            logger.exception("[active-discovery] single-entry stage failed")
-        discovery_status = str(
-            (state.get("active_discovery") or {}).get("status") or "failed"
-        ).lower()
-        capability_status = (
-            "partial"
-            if discovery_status
-            in {
-                "partial",
-                "planned_no_llm_client",
-            }
-            else ("complete" if discovery_status in {"complete", "semantic_only"} else "failed")
-        )
-        discovery_failures = (state.get("active_discovery") or {}).get("failures") or []
-        discovery_reason = ""
-        if isinstance(discovery_failures, list) and discovery_failures:
-            first_failure = discovery_failures[0]
-            discovery_reason = (
-                str(first_failure.get("reason") or "")
-                if isinstance(first_failure, dict)
-                else str(first_failure)
-            )
-        self._record_engine_capability(
-            "security_semantic_map.active_discovery",
-            status=capability_status,
-            reason=discovery_reason,
-            active=True,
-            profile=profile.name,
-            stage_status=discovery_status,
-        )
-
     def _scan_role_llm_client(self, role: str) -> Optional[LLMClient]:
         """Resolve the public scan role mapping ahead of legacy Agent fields."""
 
@@ -2138,9 +1901,6 @@ class Analyzer:
             )
         configured_ref = configured_ref or "default"
         return self.llm_clients.get(configured_ref, self.llm_clients.get("default"))
-
-    def _security_discovery_llm_client(self) -> Optional[LLMClient]:
-        return self._scan_role_llm_client("analysis")
 
     def _record_llm_iteration_budget(
         self,
@@ -2353,17 +2113,7 @@ class Analyzer:
             )
             issues.extend(clang_generator.generate_issues(entry_func, code, file_path))
             issues.extend(
-                self._clang_tooling_matcher_candidates_from_evidence(
-                    entry_func,
-                    file_path,
-                    self._clang_tooling_evidence_for(
-                        func_name=entry_func,
-                        file_path=file_path,
-                        start_line=int(impl.get("start_line") or 0),
-                        end_line=int(impl.get("end_line") or 0),
-                    ),
-                    rule_policy=getattr(self, "rule_policy", None),
-                )
+                self._current_clang_matcher_candidates(clang_generator, entry_func, file_path, impl)
             )
             issues.extend(
                 self._detect_direct_callee_rule_candidates(
@@ -2394,7 +2144,7 @@ class Analyzer:
                     1
                     for issue in issues
                     if str(issue.get("candidate_source") or "")
-                    in {"clang_ast_cfg", "clang_ast_matcher"}
+                    in {"clang_ast_cfg", "clang_ast_matcher", "clang_native_fact"}
                 ),
             )
         return self._annotate_candidate_issues(
@@ -2611,7 +2361,7 @@ class Analyzer:
                 if java_generator is not None
                 else (
                     clang_generator.issue_to_ticket(issue)
-                    if issue.get("candidate_source") == "clang_ast_cfg"
+                    if issue.get("candidate_source") in {"clang_ast_cfg", "clang_native_fact"}
                     and clang_generator is not None
                     else (
                         generator
@@ -2897,23 +2647,15 @@ class Analyzer:
             )
             if isinstance(generator, ClangAstCfgCandidateGenerator):
                 callee_issues.extend(
-                    self._clang_tooling_matcher_candidates_from_evidence(
-                        callee,
-                        callee_file,
-                        self._clang_tooling_evidence_for(
-                            func_name=callee,
-                            file_path=callee_file,
-                            start_line=int(callee_impl.get("start_line") or 0),
-                            end_line=int(callee_impl.get("end_line") or 0),
-                        ),
-                        allowed_skills=allowed_skills,
-                        rule_policy=getattr(self, "rule_policy", None),
+                    self._current_clang_matcher_candidates(
+                        generator, callee, callee_file, callee_impl, allowed_skills=allowed_skills
                     )
                 )
             issues.extend(
                 self._lift_internal_sink_candidate(
                     issue,
                     entry_func=root,
+                    root_context=state,
                     call_path=call_path,
                     call_path_edges=self._call_path_argument_evidence(call_path, impl_cache),
                 )
@@ -3098,6 +2840,7 @@ class Analyzer:
         *,
         entry_func: str,
         call_path: List[str],
+        root_context: Optional[Dict[str, Any]] = None,
         call_path_edges: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         if not entry_func or not call_path:
@@ -3123,6 +2866,18 @@ class Analyzer:
         if not isinstance(pack, dict):
             pack = {}
             issue["evidence_pack"] = pack
+        pack.update(
+            {
+                k: root_context[k]
+                for k in (
+                    "entry_origin",
+                    "entry_exposure",
+                    "entry_is_external_root",
+                    "is_internal_diff_root",
+                )
+                if root_context and k in root_context
+            }
+        )
         pack["entry_function"] = entry_func
         pack["sink_function"] = sink_func
         pack["call_path"] = normalized_path
@@ -3508,6 +3263,27 @@ class Analyzer:
                 reason=f"{type(exc).__name__}: {exc}",
             )
             return {}
+
+    def _current_clang_matcher_candidates(
+        self, generator: ClangAstCfgCandidateGenerator, function: str, file_path: str,
+        impl: Dict[str, Any], *, allowed_skills: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        from ...semantics.build_scope import bind_candidate_build_scope
+
+        native = clang_native_matcher_candidates_from_program_facts(
+            function, file_path, generator.program_facts, generator.semantics,
+            allowed_skills=allowed_skills, rule_policy=generator.rule_policy,
+            restrict_to_semantics=generator.restrict_to_semantics,
+        )
+        bind_candidate_build_scope(native, {"program_facts": generator.program_facts,
+                                            "code": impl.get("code") or ""})
+        debug = self._clang_tooling_evidence_for(
+            func_name=function, file_path=file_path, start_line=int(impl.get("start_line") or 0),
+            end_line=int(impl.get("end_line") or 0),
+        )
+        return native + self._clang_tooling_matcher_candidates_from_evidence(
+            function, file_path, debug, allowed_skills=allowed_skills, rule_policy=generator.rule_policy,
+        )
 
     @staticmethod
     def _clang_tooling_matcher_candidates_from_evidence(
@@ -5062,6 +4838,19 @@ class Analyzer:
                 decision_fact_cache=getattr(self, "decision_fact_cache", None),
             )
             evidence = dict(issue.get("evidence_pack") or {})
+            if issue.get("entry_identity") == entry_identity:
+                evidence.update(
+                    {
+                        key: state[key]
+                        for key in (
+                            "entry_exposure",
+                            "entry_origin",
+                            "entry_is_external_root",
+                            "is_internal_diff_root",
+                        )
+                        if key in state
+                    }
+                )
             evidence.update(
                 {
                     "candidate_id": str(issue.get("candidate_id") or issue.get("id") or ""),
@@ -6147,6 +5936,7 @@ class Analyzer:
     def _compact_snapshot(snapshot: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         return compact_snapshot(snapshot)
 
+    @timed("report_dedup_and_persist_s")
     def _build_final_report(self, state: Dict[str, Any]) -> None:
         state.setdefault("_report_tail_started", time.monotonic())
         ledger = state.get("candidate_ledger")
@@ -6820,6 +6610,7 @@ class Analyzer:
         version = getattr(db, "SCHEMA_VERSION", "") if db is not None else ""
         return str(version or "")
 
+    @timed("report_dedup_and_persist_s")
     def _persist_final_report(self, state: Dict[str, Any]) -> Dict[str, Any]:
         return self.report_assembler.persist(
             state,

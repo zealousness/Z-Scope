@@ -237,7 +237,10 @@ def test_helper_replay_default_rule_and_current_contract(helper_project):
     assert not candidates(helper_project, "nested_uaf", policy)
     registry = default_local_pattern_semantics().contracts
     (contract,) = registry.find_for_call("pthread_mutex_unlock")
-    registry.add(replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]))
+    registry.add(
+        replace(contract, effect_cases=[{"when": {"op": "true"}, "effect": "unknown"}]),
+        replace_slot=True,
+    )
     assert analyze((*helper_project[:2], registry), "nested_uaf")["gaps"] == [
         "async_standard_contract_unverified"
     ]

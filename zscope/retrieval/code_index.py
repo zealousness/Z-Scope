@@ -1518,6 +1518,18 @@ class CodeIndex:
         except OSError:
             return f"{key}|missing"
 
+    def function_body_cache_token(self, func_name: str) -> tuple[Any, ...]:
+        """Identify the current navigation records and source revisions for a body lookup."""
+        matches = self._find_function_matches(func_name)
+        return (
+            self._index_epoch,
+            tuple(
+                (key, self._source_fingerprint(path))
+                for key, row in matches
+                if (path := row.get("file") or row.get("file_path"))
+            ),
+        )
+
     def _source_fingerprint(self, file_path: Union[str, Path]) -> str:
         return f"epoch={self._index_epoch}|source={self._file_cache_key(file_path)}"
 
@@ -1806,6 +1818,11 @@ class CodeIndex:
             self._job_runtime_outputs = None
             raise
         return scope
+
+    def get_build_context(self, build_context_id: str) -> Optional[Dict[str, Any]]:
+        backend = getattr(self._backend, "_clang", None) or self._backend
+        getter = getattr(backend, "get_build_context", None)
+        return getter(build_context_id) if callable(getter) else None
 
     def get_build_contexts(self, file_path: str = "") -> List[Dict[str, Any]]:
         backend = getattr(self._backend, "_clang", None) or self._backend

@@ -379,6 +379,9 @@ class ScopedCodeIndex:
 
         return str(self.scope.build_context_id or "")
 
+    def function_body_cache_token(self, func_name: str) -> tuple[str, str]:
+        return self.pinned_build_context_id, self.scope.usr
+
     # -- scoped program facts ---------------------------------------------
 
     def get_function_program_facts(
@@ -1599,6 +1602,12 @@ class ScopedCodeIndex:
         bodies = [body for body in (facts.get("functions") or []) if isinstance(body, dict)]
         owner = self._row_owner(bodies[0]) if len(bodies) == 1 else {}
         return self._owner_receipt(owner)
+
+    def get_build_context(self, build_context_id: str) -> Optional[Dict[str, Any]]:
+        if build_context_id != self.scope.build_context_id:
+            return None
+        context = self._base.get_build_context(build_context_id)
+        return context if isinstance(context, dict) else None
 
     def get_build_contexts(self, file_path: str = "") -> List[Dict[str, Any]]:
         base = self._base.get_build_contexts(file_path)
