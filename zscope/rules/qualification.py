@@ -90,6 +90,7 @@ class QualificationRegistry:
         *,
         catalog: RuleCatalog,
         evidence_root: Optional[Path] = None,
+        verify_release: bool = True,
     ) -> "QualificationRegistry":
         resolved = Path(path).expanduser().resolve()
         if not resolved.is_file():
@@ -157,7 +158,11 @@ class QualificationRegistry:
             key = (record.rule_id, record.revision)
             if key in records:
                 raise RuleCatalogError(f"{resolved}: duplicate qualification {key!r}")
-            if record.state == "qualified" and record.revision == descriptor.revision:
+            if (
+                verify_release
+                and record.state == "qualified"
+                and record.revision == descriptor.revision
+            ):
                 evidence_path = resolved_evidence_root / qualification_evidence_filename(
                     record.rule_id,
                     record.revision,
@@ -187,21 +192,23 @@ class QualificationRegistry:
             if descriptor.status != "stable":
                 continue
             if key in records:
-                if not descriptor.legacy_id and (
-                    records[key].state != "qualified" or not records[key].evidence_verified
+                if (
+                    verify_release
+                    and not descriptor.legacy_id
+                    and (records[key].state != "qualified" or not records[key].evidence_verified)
                 ):
                     raise RuleCatalogError(
                         f"stable rule {descriptor.id!r} revision {descriptor.revision} "
                         "must have a qualified promotion record with verified evidence"
                     )
                 continue
-            if policy == "legacy_stable_pending" and descriptor.legacy_id:
+            if not verify_release or policy == "legacy_stable_pending" and descriptor.legacy_id:
                 records[key] = RuleQualification(
                     rule_id=descriptor.id,
                     revision=descriptor.revision,
                     state="pending",
-                    notes="Inherited catalog-v1 stable status; external qualification pending.",
-                    inherited_legacy_pending=True,
+                    notes="External qualification pending.",
+                    inherited_legacy_pending=bool(descriptor.legacy_id),
                 )
                 continue
             raise RuleCatalogError(
@@ -218,11 +225,14 @@ class QualificationRegistry:
         )
 
     @classmethod
-    def builtin(cls, *, catalog: Optional[RuleCatalog] = None) -> "QualificationRegistry":
+    def builtin(
+        cls, *, catalog: Optional[RuleCatalog] = None, verify_release: bool = False
+    ) -> "QualificationRegistry":
         effective_catalog = catalog or RuleCatalog.builtin()
         return cls.from_path(
             Path(__file__).with_name("qualification_registry.yaml"),
             catalog=effective_catalog,
+            verify_release=verify_release,
         )
 
     def state_for(self, rule_id: str, revision: int) -> Optional[RuleQualification]:

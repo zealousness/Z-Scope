@@ -131,10 +131,29 @@ def test_incomplete_or_ambiguous_compilation_never_proves_source_effects(facts):
     )
 
 
-def test_unexpanded_source_and_mismatched_receipt_cannot_prove_effects():
-    ctx = context()
-    ctx["code"] = "void dispose(void *p) {\n#ifdef RELEASE\nfree(p);\n#endif\n}"
-    assert derive_contracts(ctx, registry()) == []
+@pytest.mark.parametrize("enabled", [False, True])
+def test_conditional_contract_follows_the_compiled_branch(tmp_path, enabled):
+    import json
+    from cpp_memory_tools import compiler
+    from test_single_slot_pool import native_context, native_index
+
+    source = tmp_path / "conditional.c"
+    source.write_text("#include <stdlib.h>\nvoid dispose(void *p) {\n#ifdef RELEASE\nfree(p);\n#endif\n}\n")
+    database = tmp_path / "compile_commands.json"
+    flags = ["-DRELEASE"] if enabled else []
+    database.write_text(json.dumps([{"directory": str(tmp_path), "file": str(source),
+                                    "arguments": [compiler(), *flags, "-c", str(source)]}]))
+    backend, index = native_index(tmp_path, source, database)
+    try:
+        ctx = native_context(index, source, "dispose")
+        contracts = derive_contracts(ctx, registry())
+        assert any(raw["role"] == "deallocator" and raw["symbol"]["build_context_id"] ==
+                   ctx["program_facts"]["build_context_id"] for raw in contracts) == enabled
+    finally:
+        backend.close()
+
+
+def test_mismatched_receipt_cannot_prove_effects():
     ctx = context()
     ctx["build_context_id"] = "b"
     assert derive_contracts(ctx, registry()) == []

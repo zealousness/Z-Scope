@@ -37,10 +37,7 @@ from ..semantics.instance_semantics import (
     InstanceSemanticsSnapshot,
     SemanticsDependencies,
     SemanticsUnavailable,
-    _HOST_GLIBC_FEATURES,
-    _HOST_GLIBC_STDLIB,
     _is_sha256_hex,
-    _trusted_host_header,
     authorized_standard_headers_current,
     builtin_semantics_fingerprint,
     build_instance_semantics,
@@ -343,9 +340,6 @@ def _native_inputs_current(context: Mapping[str, Any]) -> bool:
     dependencies = context.get("dependencies")
     if not isinstance(dependencies, Mapping):
         return False
-    for header in (_HOST_GLIBC_STDLIB, _HOST_GLIBC_FEATURES):
-        if str(header) in dependencies and not _trusted_host_header(header):
-            return False
     return True
 
 
@@ -425,8 +419,6 @@ def _batch_input_admissions_bound(
 
     admissions: dict[str, _InstanceInputAdmission] = {}
     failures: dict[str, str] = {}
-    if runtime is not None and not runtime.native_current():
-        return {}, {scope.identity: "native_inputs_not_current" for scope in scopes}
     try:
         contexts = {
             str(row.get("build_context_id") or ""): dict(row)
@@ -441,6 +433,9 @@ def _batch_input_admissions_bound(
     native_status: dict[str, bool] = {}
     tool_status: dict[str, bool] = {}
     for build in sorted({scope.build_context_id for scope in scopes if scope.build_context_id}):
+        if runtime is not None and not runtime.native_current({build}):
+            build_status[build] = "native_inputs_not_current"
+            continue
         context = contexts.get(build)
         if context is None:
             build_status[build] = "unknown_build_context"
@@ -531,23 +526,30 @@ class InstanceSemanticsContext:
     def is_frozen(self, snapshot: InstanceSemanticsSnapshot) -> bool:
         return self.snapshots.get(snapshot.scope.identity) is snapshot
 
-    def _link_ids(self) -> set[str]:
-        return {
-            str(link_id)
-            for contract in self.project_semantics_rebind.get("contracts", []) or []
-            if isinstance(contract, Mapping)
-            for link_id in contract.get("link_target_ids", []) or []
-            if str(link_id)
-        } | {
-            str(link_id)
-            for snapshot in self.snapshots.values()
-            for link_id in json.loads(bytes(snapshot.effect_payload))
-            .get("automatic_derivation", {})
-            .get("link_target_ids", [])
-        }
+    def _import_inputs(self, builds: set[str] | None) -> tuple[set[str], set[str]]:
+        definitions: set[str] = set()
+        links: set[str] = set()
+        for row in self.project_semantics_rebind.get("contracts", ()):
+            if not isinstance(row, Mapping):
+                continue
+            if builds is None or builds.intersection(row.get("consumer_build_context_ids", ())):
+                definitions.update(row.get("definition_build_context_ids", ()))
+                links.update(row.get("link_target_ids", ()))
+        seen: set[str] = set()
+        for snapshot in self.snapshots.values():
+            build = snapshot.scope.build_context_id
+            if build in seen or (builds is not None and build not in builds):
+                continue
+            seen.add(build)
+            automatic = json.loads(bytes(snapshot.effect_payload)).get("automatic_derivation", {})
+            links.update(automatic.get("link_target_ids", ()))
+            for row in automatic.get("contracts", ()):
+                producer = row.get("verification", {}).get("definition_build_context_id")
+                if producer:
+                    definitions.add(producer)
+        return definitions, links
 
-    def _links_current(self) -> bool:
-        link_ids = self._link_ids()
+    def _links_current(self, link_ids: set[str]) -> bool:
         if not link_ids:
             return True
         linked_factory = getattr(self.code_index, "linked_targets", None)
@@ -569,8 +571,10 @@ class InstanceSemanticsContext:
             # Imported effects depend on definition builds as well as the
             # caller. Recheck the whole frozen batch, including native tools
             # and authorized system declarations in those producer builds.
-            if self._link_ids():
-                self.require_all()
+            build = snapshot.scope.build_context_id
+            definitions, link_ids = self._import_inputs({build})
+            if definitions - {build} or link_ids:
+                self.require_all({build})
                 return True
             runtime = (
                 self.code_index._job_runtime_outputs
@@ -586,14 +590,12 @@ class InstanceSemanticsContext:
                 if (
                     isinstance(runtime, _JobRuntimeOutputs)
                     and runtime._active
-                    and not runtime.native_current()
+                    and not runtime.native_current({build})
                 ):
                     return False
                 if current_dependencies(self.config) != self.dependencies:
                     return False
                 if _freeze_authority(self.workbook_path) != self.workbook:
-                    return False
-                if not self._links_current():
                     return False
                 receipt = self.native_input_receipts.get(snapshot.scope.identity)
                 if receipt is None:
@@ -606,7 +608,7 @@ class InstanceSemanticsContext:
         except Exception:
             return False
 
-    def require_all(self) -> None:
+    def require_all(self, builds: set[str] | None = None) -> None:
         """Revalidate one frozen manifest with shared per-batch input caches.
 
         Common policy, YAML and link inputs are checked once.  Build input
@@ -617,6 +619,9 @@ class InstanceSemanticsContext:
         """
 
         try:
+            definitions, link_ids = self._import_inputs(builds)
+            if builds is not None:
+                builds = builds | definitions
             runtime = (
                 self.code_index._job_runtime_outputs
                 if isinstance(self.code_index, CodeIndex)
@@ -631,14 +636,14 @@ class InstanceSemanticsContext:
                 if (
                     isinstance(runtime, _JobRuntimeOutputs)
                     and runtime._active
-                    and not runtime.native_current()
+                    and not runtime.native_current(builds)
                 ):
                     raise ValueError("instance_semantics_native_membership_changed")
                 if current_dependencies(self.config) != self.dependencies:
                     raise ValueError("instance_semantics_dependencies_changed")
                 if _freeze_authority(self.workbook_path) != self.workbook:
                     raise ValueError("instance_semantics_project_file_changed")
-                if not self._links_current():
+                if not self._links_current(link_ids):
                     raise ValueError("instance_semantics_link_inputs_changed")
 
                 contexts = {
@@ -651,6 +656,8 @@ class InstanceSemanticsContext:
                 native_statuses: dict[str, bool] = {}
                 header_statuses: dict[bytes, bool] = {}
                 for snapshot in self.snapshots.values():
+                    if builds is not None and snapshot.scope.build_context_id not in builds:
+                        continue
                     if not self.is_frozen(snapshot):
                         raise ValueError("instance_semantics_snapshot_replaced")
                     scope = snapshot.scope
@@ -797,6 +804,30 @@ def freeze_instance_context(
             snapshots[scope.identity] = value
             native_input_receipts[scope.identity] = bytes(admission.context_receipt)
             templates_by_build.setdefault(scope.build_context_id, value)
+    if (
+        _freeze_authority(
+            authority_path,
+            allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+        )
+        != workbook
+        or current_dependencies(config) != dependencies
+    ):
+        raise ValueError("instance_semantics_dependencies_changed_during_freeze")
+    post_admissions, post_failures = _batch_input_admissions(
+        code_index, [snapshot.scope for snapshot in snapshots.values()]
+    )
+    for identity in list(snapshots):
+        post = post_admissions.get(identity)
+        if (
+            post is None
+            or bytes(post.context_receipt) != native_input_receipts[identity]
+            or bytes(post.program_facts) != bytes(admissions[identity].program_facts)
+        ):
+            snapshots.pop(identity)
+            native_input_receipts.pop(identity)
+            unavailable[identity] = post_failures.get(
+                identity, "instance_semantics_exact_inputs_changed_during_freeze"
+            )
     snapshots = compose_linked_automatic_templates(snapshots, code_index)
     context = InstanceSemanticsContext(
         config=config,
@@ -811,34 +842,13 @@ def freeze_instance_context(
         effective_project_document=FrozenJSON(canonical_bytes(effective_project_document)),
         project_semantics_rebind=MappingProxyType(project_rebind),
     )
-    # A change during construction is a miss, never a partially frozen batch.
-    if (
-        _freeze_authority(
-            authority_path,
-            allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
-        )
-        != workbook
-        or current_dependencies(config) != dependencies
-    ):
-        raise ValueError("instance_semantics_dependencies_changed_during_freeze")
-    post_admissions, post_failures = _batch_input_admissions(
-        code_index, [snapshot.scope for snapshot in snapshots.values()]
-    )
-    if post_failures or any(
-        identity not in post_admissions
-        or bytes(post_admissions[identity].context_receipt) != native_input_receipts[identity]
-        or bytes(post_admissions[identity].program_facts)
-        != bytes(admissions[identity].program_facts)
-        for identity in snapshots
-    ):
-        raise ValueError("instance_semantics_exact_inputs_changed_during_freeze")
     runtime = code_index._job_runtime_outputs if isinstance(code_index, CodeIndex) else None
     if isinstance(runtime, _JobRuntimeOutputs):
         # All original strict raw/S01 checks have finished before the live
         # factory allowance can be activated under the exact owner binding.
         runtime.activate(context)
         try:
-            context.require_all()
-        except ValueError:
-            raise ValueError("instance_semantics_runtime_activation_not_current")
+            runtime.require_current()
+        except ValueError as exc:
+            raise ValueError("instance_semantics_runtime_activation_not_current") from exc
     return context

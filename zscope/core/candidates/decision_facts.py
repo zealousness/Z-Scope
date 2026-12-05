@@ -386,7 +386,7 @@ class DecisionFactGraph:
         for event in ast_cfg.get("events") or []:
             if not isinstance(event, Mapping):
                 continue
-            kind = str(event.get("kind") or "event").strip().lower()
+            kind = str(event.get("kind") or event.get("event_kind") or "event").strip().lower()
             subject = (
                 event.get("access_path")
                 or event.get("field_path")
@@ -409,6 +409,44 @@ class DecisionFactGraph:
             add_fact("source", subject=source_identity, attributes={"identity": source_identity})
         if sink_identity not in (None, "", {}, []):
             add_fact("sink", subject=sink_identity, attributes={"identity": sink_identity})
+
+        witness = _mapping(pack.get("native_memory_witness"))
+        if witness.get("subject_usr") and isinstance(witness.get("offset"), int):
+            subject = issue.get("resource_identity") or witness["subject_usr"]
+            witness_kind = witness.get("kind")
+
+            def native_fact(fact_kind: str, observation: str) -> None:
+                add_fact(
+                    fact_kind,
+                    subject=subject,
+                    producer="clang_native_fact",
+                    attributes={**witness, "observation": observation, "scope": "witness_path"},
+                )
+
+            native_fact("object_identity", "native_object_usr")
+            if witness_kind in {"released_use", "repeated_free", "double_release"}:
+                native_fact("cleanup_coverage", "release_on_witness_path")
+                native_fact("source_sink_reachability", "ordered_native_cfg_events")
+            if witness_kind == "exit_leak":
+                native_fact("cleanup_coverage", "exit_without_cleanup")
+                native_fact("ownership_transfer", "acquired_object_does_not_escape")
+                native_fact("caller_contract", "local_acquisition_not_returned")
+            if witness_kind in {"wait", "out_param"}:
+                native_fact("caller_contract", "output_initialized_only_after_success")
+
+        direct_input = _mapping(pack.get("direct_allocation_input"))
+        if direct_input:
+            for kind, observation in (
+                ("source_controllability", "public_parameter"),
+                ("guard_dominance", "no_branch_before_allocation"),
+            ):
+                add_fact(
+                    kind,
+                    subject=direct_input["parameter"],
+                    attributes={**direct_input, "observation": observation},
+                    node=direct_input["location"]["line"],
+                    producer="clang_native_fact",
+                )
 
         for guard in ast_cfg.get("condition_guards") or pack.get("guards") or []:
             guard_data = _mapping(guard)
@@ -791,7 +829,7 @@ def _canonical_source_for_obligation(
     normalized_subject = normalize_subject(subject_uid)
     ranked: list[tuple[int, str, str]] = []
     for event in events:
-        kind = str(event.get("kind") or "").strip().lower()
+        kind = str(event.get("kind") or event.get("event_kind") or "").strip().lower()
         if source_kinds and kind not in source_kinds:
             continue
         event_subject = normalize_subject(
@@ -910,7 +948,7 @@ def deterministic_proofs_from_facts(
     code_hash = next(iter(fact_slice.dependency_code_hashes), "")
     if not complete or not code_hash:
         return []
-    event_kinds = {str(event.get("kind") or "").strip().lower() for event in events}
+    event_kinds = {str(event.get("kind") or event.get("event_kind") or "").strip().lower() for event in events}
     subject = obligation.subject_uid or obligation.source_uid
     fact_ids = list(fact_slice.fact_uids)
     if not fact_ids:
@@ -964,7 +1002,7 @@ def deterministic_proofs_from_facts(
             line = 0
         normalized_events.append(
             (
-                str(event.get("kind") or "").lower(),
+                str(event.get("kind") or event.get("event_kind") or "").lower(),
                 normalize_subject(
                     event.get("access_path")
                     or event.get("field_path")

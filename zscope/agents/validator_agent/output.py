@@ -12,16 +12,19 @@ from ...common.validator_protocol import (
 
 
 def is_incomplete(result: dict[str, Any]) -> bool:
-    # 普通对话可以直接用文字作答。这时即使工具显示“未通过”，文字答案仍可能完整。
-    rejected = result.get("terminal_tool_valid") is False and result.get(
-        "terminal_tool_name", "required"
-    )
-    return bool(rejected or result.get("truncated")) or result.get("finish_reason") in {
-        "length",
-        "context_window_exceeded",
-        "content_filter",
-        "error",
-    }
+    if result.get("truncated") or result.get("finish_reason") in {
+        "length", "context_window_exceeded", "content_filter", "error",
+    }:
+        return True
+    if result.get("terminal_tool_valid") is False and result.get("terminal_tool_name", "required"):
+        message = current_message(result)
+        return not (
+            result.get("finish_reason") == "stop"
+            and not message.get("tool_calls")
+            and isinstance(message.get("content"), str)
+            and message["content"].strip()
+        )
+    return False
 
 
 def current_message(result: dict[str, Any]) -> dict[str, Any]:
@@ -46,9 +49,9 @@ def _decode_object(value: Any) -> dict[str, Any] | None:
 
 def terminal_payload(result: dict[str, Any], tool_name: str) -> dict[str, Any] | None:
     """只收一份完整明确的回答，同时交几份就无法确定哪份算数。"""
+    message = current_message(result)
     if is_incomplete(result):
         return None
-    message = current_message(result)
     calls = message.get("tool_calls")
     if calls:
         if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
@@ -63,6 +66,10 @@ def terminal_payload(result: dict[str, Any], tool_name: str) -> dict[str, Any] |
     if not isinstance(text, str):
         return None
     text = text.strip()
+    if "```" in text and not text.startswith("```"):
+        prefix, fence, remainder = text.partition("```")
+        if "{" not in prefix and "}" not in prefix:
+            text = fence + remainder
     if text.startswith("```"):
         header, separator, body = text.partition("\n")
         if (

@@ -17,7 +17,8 @@ async function contract() {
   const state = app(); state.applyAcceptance(payload());
   assert.equal(state.instanceRows().length, 2);
   assert.equal(state.instanceRows()[0].candidate_count, 0);
-  assert.match(state.instanceCandidateLabels(state.instanceRows()[1]), /double_free/);
+  assert.match(state.instanceCandidateText(state.instanceRows()[0]), /本实例未产生候选/);
+  assert.equal(state.instanceCandidateKinds(state.instanceRows()[1]).join(','), 'double_free');
   assert.equal(state.instanceCount(state.instanceJob.executed_instances), '1');
   assert.equal(state.instanceCompleteness(state.instancePlan.scan_coverage_complete), '不完整');
   for (const value of [undefined, null, -1, '2', true, NaN, Infinity, 0.5]) assert.equal(state.instanceCount(value), '未测量');
@@ -77,23 +78,30 @@ async function browser() {
     assert.equal(plan.scan_coverage_complete,true);
     assert.equal(plan.instance_analysis.instance_scope_complete,true);
     assert.equal(plan.instance_analysis.consumer_scope_complete,true);
-    // Selected-instance execution can complete while whole-build/link coverage
-    // remains explicitly incomplete. Never conflate those two measurements.
-    assert.equal(envelope.findings.coverage.build_coverage.scan_complete,false);
+    // The fixture scans both compiled variants. Link target coverage is a separate measurement.
+    assert.equal(envelope.findings.coverage.build_coverage.scan_complete,true);
+    assert.ok(envelope.findings.coverage.build_coverage.reasons.includes('link_targets_unverified'));
     const gaps=envelope.findings.coverage.gaps;
     assert.ok(!gaps.some(gap=>gap.kind==='entry_instance_coverage_incomplete'));
-    assert.ok(!gaps.some(gap=>gap.kind==='entry_instance_analysis_unwired')); 
-    assert.deepEqual(plan.instance_analysis.instances.map(row=>row.candidate_count).sort(),[0,1]);
+    assert.ok(!gaps.some(gap=>gap.kind==='entry_instance_analysis_unwired'));
     fs.writeFileSync(`${output}/http-result.json`,JSON.stringify(envelope,null,2));
     await page.goto(base,{waitUntil:'networkidle'});
     await page.evaluate(async id => {const state=Alpine.$data(document.querySelector('[x-data]')); await state.loadJob(id); await state.openJobResult();},id);
     await page.getByRole('navigation',{name:'主导航',exact:true}).getByRole('button',{name:'覆盖与诊断',exact:true}).click();
     const panel=page.locator('section[aria-labelledby="wb-instance-title"]');
     await panel.waitFor({state:'visible'});
-    assert.match(await panel.innerText(),/本实例未产生候选/);
-    assert.match(await panel.innerText(),/double_free/);
+    for (const instance of plan.instance_analysis.instances) {
+      const card=panel.locator('article').filter({has:page.getByText(instance.build_context_id,{exact:true})});
+      assert.equal(await card.count(),1);
+      const countText=instance.candidate_count === 0 ? '本实例未产生候选' : instance.candidate_count+' 个候选；';
+      assert.ok((await card.innerText()).includes(countText));
+      const expectedKinds=[...new Set(instance.candidates.map(candidate=>candidate.defect_class))].sort();
+      const shownKinds=await card.locator('.ui-card-tags [title]').evaluateAll(tags=>tags.map(tag=>tag.title).sort());
+      assert.deepEqual(shownKinds,expectedKinds);
+    }
+    assert.equal(await panel.getByText('重复释放',{exact:true}).getAttribute('title'),'double_free');
     assert.match(await panel.innerText(),/完整/);
-    assert.match(await page.locator('body').innerText(),/构建扫描覆盖\s*覆盖不完整/);
+    assert.match(await page.locator('body').innerText(),/构建扫描覆盖\s*覆盖已完成/);
     assert.doesNotMatch(await page.locator('body').innerText(),/逐编译实例的分析与验证尚未接入/);
     for (const [label,field] of [['本轮实际执行','executed_instances'],['本轮复用结果','cached_instances']]) {
       const value=envelope.findings.report.metadata.job?.[field];

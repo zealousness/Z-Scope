@@ -12,7 +12,14 @@ import re
 from typing import Any, Mapping
 
 from .build_scope import context_build_id
-from .resource_protocols import single_slot_body
+from .resource_protocols import (
+    observed_macro_constants,
+    protocol_event_tokens,
+    supported_protocol_event,
+    protocol_log,
+    protocol_matches,
+    single_slot_body,
+)
 from .contract_conditions import compare, conjunction, negate
 from .contracts import (
     ApiContract,
@@ -37,19 +44,12 @@ def verify_single_slot_pool(
     if body is None:
         return None
     name = str(context.get("func_name") or "")
-    events = body.get("events") or []
+    events = [e for e in body.get("events", ()) if not protocol_log(e)]
+    constants = observed_macro_constants(body)
     if not events or any(
         not event.get("event_id")
         or event.get("event_kind") in {"call", "implicit_release", "compound_assignment"}
-        or "contains_macro" not in event
-        or (
-            event.get("contains_macro")
-            and not (
-                event.get("null_pointer_constant") is True
-                and "".join(code_tokens(str(event.get("expression") or "")))
-                in {"NULL", "returnNULL"}
-            )
-        )
+        or not supported_protocol_event(event, constants)
         for event in events
     ):
         return None
@@ -108,7 +108,6 @@ def verify_single_slot_pool(
         declaration = declarations[index]
         if declaration.count("*") != 1 or declaration[-1] != parameters[index]:
             return None
-        implementation = "".join(tokens[end + 1 :])
     except (ValueError, IndexError):
         return None
     pool = parameters[index]
@@ -118,31 +117,31 @@ def verify_single_slot_pool(
     if contract.role == "allocator":
         if carrier != ObjectBinding("return"):
             return None
-        increment = ""
-        if paths["generation_path"]:
-            counter = re.escape(pool + paths["generation_path"])
-            increment = rf"(?P<increment>{counter}\+\+|\+\+{counter});"
-        address = re.escape("&" + slot)
-        pattern = (
-            r"\{if\("
-            + re.escape(live)
-            + r"(?:!=0)?\)(?:\{return(?P<braced>NULL|0);\}|return(?P<plain>NULL|0);)"
-            + re.escape(live + "=1;")
-            + increment
-            + rf"return(?P<address>{address}|\({address}\));\}}"
+        increment = pool + paths["generation_path"] + "++" if paths["generation_path"] else ""
+        null_return = next(
+            (
+                event
+                for event in events
+                if event.get("event_kind") == "return"
+                and event.get("null_pointer_constant") is True
+            ),
+            None,
         )
-        match = re.fullmatch(pattern, implementation)
-        if not match:
-            reasons.append("unsupported_pool_acquire_implementation")
+        if not null_return:
             return None
-        null = match["braced"] or match["plain"]
-        expected_returns = {"return" + null, "return" + match["address"]}
+        null = "".join(protocol_event_tokens(null_return, constants)[1:])
+        expected_returns = {"return" + null, "return&" + slot}
         if not any(
-            event.get("event_kind") == "return"
-            and "".join(code_tokens(str(event.get("expression") or ""))) == "return" + null
-            and event.get("null_pointer_constant") is True
-            for event in events
+            protocol_matches(
+                context,
+                f"{{ if ({guard}) return {null}; {live} = 1; "
+                + (increment + ";" if increment else "")
+                + f"return &{slot}; }}",
+                failure_returns=(null,),
+            )
+            for guard in (live, live + "!=0")
         ):
+            reasons.append("unsupported_pool_acquire_implementation")
             return None
         assignment = live + "=1"
         applied = compare({"kind": "return"}, "!=", None)
@@ -156,7 +155,7 @@ def verify_single_slot_pool(
             }
         ]
         if increment:
-            increments.append(match["increment"])
+            increments.append(increment)
             actions.append(
                 {
                     "kind": "advance_generation",
@@ -181,14 +180,18 @@ def verify_single_slot_pool(
             pool + paths["invalid_return_path"] + "++;" if paths["invalid_return_path"] else ""
         )
         mismatch, idle = node + "!=&" + slot, "!" + live
-        failure_return = "return0" if return_status else "return"
+        failure_return = "return 0" if return_status else "return"
         failure = invalid + failure_return + ";"
         branches = ["{" + failure + "}"]
         if not invalid:
             branches.append(failure)
-        tail = live + "=0;" + ("return1;}" if return_status else "}")
+        tail = live + "=0;" + ("return 1;}" if return_status else "}")
         if not any(
-            implementation == "{if(" + guard + ")" + branch + tail
+            protocol_matches(
+                context,
+                "{if(" + guard + ")" + branch + tail,
+                failure_returns=("0" if return_status else "",),
+            )
             for guard in (mismatch + "||" + idle, idle + "||" + mismatch)
             for branch in branches
         ):
@@ -221,12 +224,23 @@ def verify_single_slot_pool(
     by_kind: dict[str, list[str]] = {}
     for event in events:
         by_kind.setdefault(str(event.get("event_kind")), []).append(
-            "".join(code_tokens(str(event.get("expression") or "")))
+            "".join(protocol_event_tokens(event, constants))
         )
+    from .contract_compiler import unparen
+
+    def canonical_event(expression):
+        words = code_tokens(expression)
+        if words[:1] in (["++"], ["--"]):
+            return "".join(words[1:] + words[:1])
+        if expression.startswith("return"):
+            return "return" + "".join(unparen(code_tokens(expression[6:])))
+        return expression
+
     if (
         by_kind.get("assignment") != [assignment]
-        or sorted(by_kind.get("increment_decrement", [])) != sorted(increments)
-        or set(by_kind.get("return", [])) != expected_returns
+        or sorted(map(canonical_event, by_kind.get("increment_decrement", [])))
+        != sorted(increments)
+        or set(map(canonical_event, by_kind.get("return", []))) != expected_returns
     ):
         return None
     identity = {

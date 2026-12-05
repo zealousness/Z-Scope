@@ -1000,28 +1000,19 @@ def test_validation_runner_v2_recheck_sees_all_required_typed_fact_deltas_once()
 
     _runner(agent).run(state)
 
-    assert len(agent.inputs) == 2
-    assert set(agent.inputs[0]["evidence_slice"]["allowed_missing_fact_kinds"]) == {
-        "guard_dominance",
-        "value_range",
-    }
-    initial_delta = agent.inputs[0]["evidence_slice"]["evidence_delta"]
-    assert {fact["fact_uid"] for fact in initial_delta["facts"]} == {
+    assert len(agent.inputs) == 1
+    evidence = agent.inputs[0]["evidence_slice"]
+    assert not evidence["allowed_missing_fact_kinds"]
+    assert {f["fact_uid"] for f in evidence["evidence_delta"]["facts"]} == {
         "FACT_RANGE",
         "FACT_GUARD",
     }
-    assert agent.inputs[1]["validation_pass"] == "evidence_recheck"
-    delta = agent.inputs[1]["evidence_slice"]["evidence_delta"]
-    # Pre-LLM completion already supplied every obligation fact.  A model
-    # that nevertheless asks for one fact receives only that requested delta
-    # on the bounded recheck; facts are not recomputed as a second broad pass.
-    assert {fact["fact_uid"] for fact in delta["facts"]} == {"FACT_RANGE"}
-    assert delta["fact_kinds"] == ["value_range"]
-    assert issue["validator_fact_resolution"]["status"] == "resolved"
-    assert issue["validator_pass_history"][-1]["pass"] == "evidence_recheck"
-    # Two provider-backed obligation facts were attempted before the initial
-    # LLM call, followed by one bounded recheck for the requested fact.
-    assert issue["evidence_completion_attempt_count"] == 3
+    assert {r["fact_kind"] for r in evidence["completed_local_provider_requests"]} == {
+        "value_range",
+        "guard_dominance",
+    }
+    assert issue["validator_fact_resolution"]["phase"] == "pre_llm"
+    assert issue["evidence_completion_attempt_count"] == 2
 
 
 def test_validation_runner_does_not_recheck_without_evidence_delta() -> None:
@@ -2582,3 +2573,279 @@ def test_v3_stop_reasons_reach_terminal_only_and_historical_reports(monkeypatch)
         )
         row["validator_pass_history"].append({"pass": "v2b_adjudication", "stop_reason": "later"})
     assert counts(terminal) == expected
+
+
+@pytest.mark.parametrize("case", ["sql", "xss", "pack", "svf"])
+def test_governed_candidates_reach_fast_validator(tmp_path, case):
+    from test_rule_extensions import _pack
+    from zscope.core.candidates.java_rules import JavaRuleCandidateGenerator
+    from zscope.core.candidates.svf_value_flow import SvfValueFlowCandidateGenerator
+    from zscope.orchestration.candidate_envelope import annotate_issue_identity
+    from zscope.rules.extensions import RuleContext, RuleRegistry
+
+    if case in {"sql", "xss"}:
+        code, rule = (
+            (
+                'public String f(String name) {\nString sql = "SELECT id FROM t WHERE name=" + name;\nreturn stmt.executeQuery(sql);\n}',
+                "java_jdbc_concatenated_sql",
+            )
+            if case == "sql"
+            else (
+                "public String f(String payload) {\nreturn payload;\n}",
+                "java_reflected_xss_response_body",
+            )
+        )
+        rows = JavaRuleCandidateGenerator().generate_issues("f", code, "Controller.java")
+        issue = next(row for row in rows if row["rule"] == rule)
+    elif case == "pack":
+        registry = RuleRegistry()
+        registry.load_pack(_pack(tmp_path / "rules.yaml"), known_skills=["bounds_and_integer"])
+        code = "void f(char *src) { char dst[4]; strcpy(dst, src); }"
+        context = RuleContext(
+            language="c_cpp", function="f", file_path="f.c", project_root=tmp_path, code=code
+        )
+        issue = registry.evaluate(context)[0].to_issue()
+    else:
+        code = "int f(void) { int *p = 0; return *p; }"
+        issue = SvfValueFlowCandidateGenerator().bug_to_issue(
+            {
+                "bug_type": "null_dereference",
+                "file_path": "f.c",
+                "line": 1,
+                "func_name": "f",
+                "source_func": "p = 0",
+                "sink_func": "*p",
+            }
+        )
+    issue.update(decision_fact_graph_v1=True, decision_context_v31=True, code_snippet=code)
+    annotate_issue_identity(
+        issue, project_id="sample", project_root=str(tmp_path), entry_function="f"
+    )
+
+    class CitingValidator:
+        def run(self, request):
+            catalog = request["evidence_slice"]["evidence_ref_catalog"]
+            ref = next(k for k, v in catalog.items() if v["kind"] == "decision_fact")
+            return AgentResponse(
+                success=True,
+                data={
+                    **_validator_v3_result(verdict="verified"),
+                    "candidate_uid": request["finding_uid"],
+                    "validation_cluster_uid": request["validation_cluster_uid"],
+                    "evidence_refs": [ref],
+                    "positive_evidence": [code],
+                },
+            )
+
+    state = _state(issue)
+    state["agent_context"].update(func_name="f", code=code)
+    _runner(CitingValidator(), scan=SimpleNamespace(depth="fast")).run(state)
+    assert issue["candidate_disposition"] == "confirmed", (
+        issue.get("validation_resolution_reason"),
+        issue.get("validator_decision_readiness"),
+        issue.get("validator_claim_replay"),
+        issue.get("missing_fact_kinds"),
+        state["notes"],
+    )
+
+
+def _nonnative_candidate(tmp_path, case, *, literal_response=False):
+    from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
+    from zscope.core.candidates.java_rules import JavaRuleCandidateGenerator
+    from zscope.core.candidates.regex import RegexCandidateGenerator
+    from zscope.core.candidates.svf_value_flow import SvfValueFlowCandidateGenerator
+    from zscope.retrieval.knowledge_db import KnowledgeDB
+    from zscope.retrieval.svf_parser import SvfOutputMapper
+    from zscope.retrieval.svf_runner import SvfRunner
+    from zscope.rules.extensions import RuleContext, RuleRegistry
+
+    file = tmp_path / ("Example.java" if case.startswith("java") else "unit.c")
+    if case == "java_close":
+        code = 'int f(String path) throws Exception {\nFileInputStream input = new FileInputStream(path);\nreturn input.read();\n}'
+        rows = JavaRuleCandidateGenerator().generate_issues("f", code, str(file))
+        issue = next(i for i in rows if i["rule"] == "java_manual_close_resource")
+    elif case == "java_extension":
+        code = 'String f(String data) {\nresponse.getWriter().print(data);\nreturn data;\n}'
+        if literal_response:
+            code = code.replace("print(data)", 'print("constant")')
+        pack = tmp_path / "extension.yaml"
+        pack.write_text("""rule_pack_version: 1
+name: custom
+rules:
+  - id: custom.response_output
+    language: java
+    cwe: CWE-79
+    defect_class: xss
+    severity: high
+    match:
+      pattern: 'getWriter\\(\\)\\.print\\('
+    evidence:
+      rationale: writes input directly to the response
+    skill: java_web_security
+""")
+        registry = RuleRegistry()
+        registry.load_pack(pack, known_skills=["java_web_security"])
+        issue = registry.evaluate(RuleContext(language="java", function="f", file_path=str(file),
+                                              project_root=tmp_path, code=code))[0].to_issue()
+    elif case in {"svf_leak", "svf_uaf"}:
+        if case == "svf_leak":
+            import os
+            import shutil
+            import subprocess
+
+            from cpp_memory_tools import compiler
+
+            saber = os.environ.get("Z_SCOPE_TEST_SABER") or shutil.which("saber")
+            if not saber:
+                pytest.skip("requires Saber")
+            code = "#include <stdlib.h>\nint main(void) {\nvoid *slots[] = {malloc(8)};\nreturn slots[0] == NULL;\n}\n"
+            file.write_text(code)
+            bitcode = tmp_path / "unit.bc"
+            clang = os.environ.get("Z_SCOPE_TEST_BITCODE_CLANG") or compiler()
+            subprocess.run([clang, "-c", "-g", "-emit-llvm", file, "-o", bitcode], check=True)
+            result = SvfRunner(os.path.dirname(saber), timeout=30).run_saber(bitcode, tmp_path / "reports")
+            assert result.success, result.stderr
+            bugs = [row for row in result.bugs if row["type"] == "Memory Leak"]
+            assert len(bugs) == 1
+            function = "main"
+        else:
+            # The packaged Saber has no UAF checker. Exercise the supported UAF diagnostic
+            # format at the import boundary, including both reported source locations.
+            function = "f"
+            code = "int f(void) {\nint *p = malloc(sizeof *p);\nif (!p) return 0;\nfree(p);\nreturn *p;\n}"
+            release = json.dumps({"ln": 4, "fl": str(file), "fn": function})
+            use = json.dumps({"ln": 5, "fl": str(file), "fn": function})
+            report = f"UseAfterFree : Source (CallICFGNode: {release})\n  Sink (RetICFGNode: {use})"
+            bugs = SvfRunner._parse_saber_output(report)
+        db = KnowledgeDB(str(tmp_path / "signals.db"))
+        try:
+            SvfOutputMapper(db).import_saber_bugs(bugs)
+            issue, = SvfValueFlowCandidateGenerator().generate_issues(
+                db.get_enriched_taint_bugs(), entry_func=function
+            )
+        finally:
+            db.close()
+    elif case in {"regex_probe", "clang_probe"}:
+        code = (
+            "int f(int fd) {\nint flag = 1;\nint rc = recv(fd, &flag, sizeof flag, 0);\n"
+            'if (rc != 0 || flag) {\nprintf("probe failed");\nreturn rc;\n}\nreturn 0;\n}'
+        )
+        if case == "regex_probe":
+            generator = RegexCandidateGenerator()
+            rule = "error_probe_can_return_success"
+        else:
+            generator = ClangAstCfgCandidateGenerator()
+            rule = "clang_cfg_probe_error_branch_can_return_success_status"
+        issue = next(i for i in generator.generate_issues("f", code, str(file)) if i["rule"] == rule)
+    elif case == "unchecked":
+        code = "int f(void) {\nint *p = malloc(sizeof *p);\np[0] = 1;\nfree(p);\nreturn 0;\n}"
+        rows = ClangAstCfgCandidateGenerator().generate_issues("f", code, str(file))
+        issue = next(i for i in rows if i["rule"] == "clang_cfg_allocation_result_used_without_null_check")
+    else:
+        assert case == "invalid_release"
+        code = "void f(char *p) {\nfree(p + 1);\n}"
+        rows = RegexCandidateGenerator().generate_issues("f", code, str(file))
+        issue = next(i for i in rows if i["rule"] == "free_non_owner_pointer")
+    file.write_text(code)
+    return issue, code
+
+
+@pytest.mark.parametrize("case,profile", [
+    ("java_close", "resource_lifecycle"), ("java_extension", "web_taint_sink"),
+    ("svf_leak", "resource_lifecycle"), ("svf_uaf", "temporal_memory"),
+    ("unchecked", "unchecked_result"), ("regex_probe", "unchecked_result"),
+    ("clang_probe", "unchecked_result"), ("invalid_release", "invalid_release"),
+])
+def test_non_native_candidates_confirm_with_current_evidence(tmp_path, case, profile):
+    from zscope.core.validation.claims import replay_positive_claim
+    from zscope.orchestration.candidate_envelope import annotate_issue_identity
+
+    issue, code = _nonnative_candidate(tmp_path, case)
+    function = issue["function"]
+    issue.update(decision_fact_graph_v1=True, decision_context_v31=True, code_snippet=code)
+    annotate_issue_identity(issue, project_root=str(tmp_path), project_id="unit", entry_function=function)
+    decisions = []
+
+    class CitingValidator:
+        def run(self, request):
+            catalog = request["evidence_slice"]["evidence_ref_catalog"]
+            refs = [ref for ref, value in catalog.items() if value["kind"] == "decision_fact"]
+            assert refs
+            result = {
+                **_validator_v3_result(verdict="verified"), "candidate_uid": request["finding_uid"],
+                "validation_cluster_uid": request["validation_cluster_uid"],
+                "evidence_refs": refs, "positive_evidence": [code],
+            }
+            decisions.append(result)
+            return AgentResponse(success=True, data=result)
+
+    state = _state(issue)
+    state["entry_func"] = function
+    state["agent_context"].update(func_name=function, code=code)
+    depth = "balanced" if case == "svf_leak" else "fast"
+    _runner(CitingValidator(), scan=SimpleNamespace(depth=depth)).run(state)
+    if case == "clang_probe" and not decisions:
+        # A closed CFG can decide this rule before V1. Replay a source-backed
+        # Validator claim against the very same detector output as well.
+        from zscope.core.validation.evidence import build_validator_evidence_slice_v3
+        from zscope.core.validation.evidence_completion import EvidenceCompletionQueue
+
+        batch = EvidenceCompletionQueue().resolve_required_facts(issue, validator_data={"verdict": "uncertain"})
+        evidence = build_validator_evidence_slice_v3(issue, issue["evidence_pack"], code, evidence_delta=batch.evidence_delta)
+        issue["validator_evidence_ref_catalog"] = evidence["evidence_ref_catalog"]
+        CitingValidator().run({"evidence_slice": evidence, "finding_uid": issue["candidate_uid"],
+                                       "validation_cluster_uid": issue["validation_cluster_uid"]})
+    assert [value["candidate_uid"] for value in decisions] == [issue["candidate_uid"]], (issue.get("validator_decision_readiness"), state["notes"])
+    assert issue["obligation_profile_id"] == profile
+    assert issue["candidate_disposition"] == "confirmed", issue.get("validator_claim_replay")
+    assert not issue["missing_fact_kinds"]
+    replay = replay_positive_claim(issue, decisions[0])
+    assert replay.accepted, replay.failures
+    assert not replay_positive_claim(issue, {**decisions[0], "evidence_refs": []}).accepted
+
+
+def test_nonvariant_semantic_counter_claim_replays_a_real_source_read(tmp_path):
+    from zscope.agents.validator_agent.agent import ValidatorAgent
+    from zscope.core.validation.claims import replay_semantic_counter_claim
+    from zscope.core.validation.evidence import build_validator_evidence_slice_v3
+    from zscope.orchestration.candidate_envelope import annotate_issue_identity
+    from zscope.tools.read_code import ReadCodeTool
+    from zscope.tools.source_access import ProjectSourceAccess
+
+    issue, code = _nonnative_candidate(tmp_path, "java_extension", literal_response=True)
+    issue.update(validation_mode="balanced", code_snippet=code, decision_fact_graph_v1=True,
+                 decision_context_v31=True)
+    annotate_issue_identity(issue, project_root=str(tmp_path), project_id="unit", entry_function="f")
+    evidence = build_validator_evidence_slice_v3(issue, issue["evidence_pack"], code)
+    issue["validator_evidence_ref_catalog"] = evidence["evidence_ref_catalog"]
+    subject = issue["security_obligation"]["subject_uid"]
+    class SourceReader:
+        def run_conversation_with_tools(self, **kwargs):
+            executor = kwargs["tool_executor"]
+            read = executor("read_code", {"file_path": "Example.java", "start_line": 2, "end_line": 2})
+            assert 'print("constant")' in str(read)
+            recorded = executor(executor.fact_tool_name, {
+                "fact_kind": "counterexample", "summary": "The response writes a fixed string.",
+                "claim_scope": "candidate_premise", "subject_uid": subject,
+                "evidence_refs": [read["evidence_ref"]],
+            })
+            assert recorded["success"]
+            payload = {
+                **_validator_v3_result(verdict="rejected", validation_pass="investigation_synthesis"),
+                "candidate_uid": issue["candidate_uid"], "validation_cluster_uid": issue["validation_cluster_uid"],
+                "negative_evidence": ["The value at the output site is a literal."],
+                "positive_evidence": [], "blocking_negative_evidence": True,
+                "evidence_refs": [recorded["fact"]["fact_uid"]],
+            }
+            assert kwargs["terminal_tool_handler"](payload)["valid"]
+            return {"content": json.dumps(payload), "iterations": 1, "terminal_tool_valid": True}
+
+    reader = ReadCodeTool(None, None, source_access=ProjectSourceAccess(tmp_path))
+    response = ValidatorAgent(SourceReader(), [reader]).investigate({
+        "autonomous_validation": True, "candidate_subject_uid": subject, "evidence_slice": evidence,
+    })
+    ValidationRunner._apply_v3_investigation_facts(issue, response.data, response.metadata)
+    replay = replay_semantic_counter_claim(issue, response.data)
+    assert replay.accepted, replay.failures
+    assert not issue.get("build_context_id")
+    assert not replay_semantic_counter_claim(issue, {**response.data, "evidence_refs": []}).accepted

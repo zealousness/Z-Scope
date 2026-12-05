@@ -185,30 +185,29 @@ def test_native_bytes_change_revokes_frozen_authority(
 
 
 @pytest.mark.parametrize("header", ["stdlib.h", "features.h"])
-@pytest.mark.parametrize("change", ["uid", "group_write", "other_write", "symlink", "missing"])
-def test_physical_glibc_header_trust_loss_revokes_authority(
+@pytest.mark.parametrize("change", ["uid", "group_write", "other_write"])
+def test_header_ownership_and_modes_do_not_revoke_compiler_evidence(
     native_context, monkeypatch, header, change
 ):
     trust_view(monkeypatch, Path("/usr/include") / header, change)
-    if change in {"symlink", "missing"}:
-        # The pre-existing namespace scan already observes these views (and can
-        # raise while reading the physical non-symlink fixture). Public currency
-        # must remain fail closed. These are existing-rejection controls, not new
-        # evidence for the missing uid/mode/tool revocation fixed in this change.
-        assert not native_context.context.is_current(native_context.snapshot)
-        with pytest.raises(ValueError, match="instance_semantics_not_current"):
-            native_context.context.require(native_context.snapshot.scope)
-    else:
-        assert_revoked(native_context)
+    assert native_context.context.require(native_context.snapshot.scope) is native_context.snapshot
 
 
 @pytest.mark.parametrize("component", ["/usr/include", "/usr", "/"])
-@pytest.mark.parametrize("change", ["uid", "group_write", "symlink", "missing"])
-def test_physical_glibc_parent_trust_loss_revokes_authority(
+@pytest.mark.parametrize("change", ["uid", "group_write"])
+def test_parent_ownership_and_modes_do_not_revoke_compiler_evidence(
     native_context, monkeypatch, component, change
 ):
     trust_view(monkeypatch, Path(component), change)
-    assert_revoked(native_context)
+    assert native_context.context.require(native_context.snapshot.scope) is native_context.snapshot
+
+
+@pytest.mark.parametrize("observed", ["missing", "0" * 64])
+def test_declaration_content_change_revokes_the_model(native_context, monkeypatch, observed):
+    digest_view(monkeypatch, Path("/usr/include/stdlib.h"), observed)
+    assert not native_context.context.is_current(native_context.snapshot)
+    with pytest.raises(ValueError, match="instance_semantics_not_current"):
+        native_context.context.require(native_context.snapshot.scope)
 
 
 @pytest.mark.parametrize(
@@ -251,7 +250,7 @@ def test_actual_consumer_guard_and_collection_cannot_keep_old_effects(
             batch, identity=native.snapshot.scope.identity
         )
         if change == "header":
-            trust_view(monkeypatch, Path("/usr/include/features.h"), "group_write")
+            digest_view(monkeypatch, Path("/usr/include/stdlib.h"), "0" * 64)
         else:
             path = Path(
                 native.binary["path"]
@@ -287,7 +286,7 @@ def test_actual_analyzer_constructor_and_recovery_identity_recheck(
     )
     assert before.semantics_digest == native.context.manifest_digest()
     if change == "header":
-        trust_view(monkeypatch, Path("/usr/include/stdlib.h"), "uid")
+        digest_view(monkeypatch, Path("/usr/include/stdlib.h"), "0" * 64)
     else:
         path = Path(
             native.binary["path"]
@@ -324,7 +323,7 @@ def test_real_store_queue_rejects_revoked_native_guard(
     native = native_context
     native.parallel.require_current_instance_inputs()
     if change == "header":
-        trust_view(monkeypatch, Path("/usr/include/features.h"), "other_write")
+        digest_view(monkeypatch, Path("/usr/include/stdlib.h"), "0" * 64)
     else:
         path = Path(
             native.binary["path"]

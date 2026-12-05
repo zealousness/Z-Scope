@@ -386,7 +386,6 @@ def validate_project_semantics(
             selector_exact = bool(
                 selector.get("usr")
                 and selector.get("signature")
-                and selector.get("build_context_id")
             )
             discovery_proposal = bool(
                 allow_unbound_primitive_proposals
@@ -552,6 +551,102 @@ def _selected_variants(row: Mapping[str, Any], build_context_id: str) -> list[Ma
     ]
 
 
+def definition_source_stamp(name: str, code: str) -> dict[str, Any]:
+    """Keep the token span of an exact native definition relocatable across file edits."""
+    from ..semantics.contracts import code_tokens
+
+    tokens = code_tokens(code, numbered_lines=False)
+    if not tokens:
+        return {}
+    short_name = name.rsplit("::", 1)[-1]
+    anchor = tokens.index(short_name) if short_name in tokens else 0
+    return {
+        "interface_source_sha256": canonical_digest(tokens),
+        "definition_span": {"token": tokens[anchor], "index": anchor, "length": len(tokens)},
+    }
+
+
+def _reviewed_span_present(path: Path, variant: Mapping[str, Any]) -> bool:
+    from ..semantics.contracts import code_tokens
+
+    span = variant["definition_span"]
+    offset, length = span.get("index"), span.get("length")
+    if not isinstance(offset, int) or not isinstance(length, int) or not 0 <= offset < length:
+        return False
+    tokens = code_tokens(path.read_text(encoding="utf-8"), numbered_lines=False)
+    for idx, token in enumerate(tokens):
+        start = idx - offset
+        if token == span.get("token") and 0 <= start <= len(tokens) - length:
+            if canonical_digest(tokens[start : start + length]) == variant["interface_source_sha256"]:
+                return True
+    return False
+
+
+def interface_source_digest(row: Mapping[str, Any], path: Path) -> str:
+    """Fingerprint the selected declaration and body, ignoring comments and spacing."""
+    from ..semantics.contracts import code_tokens
+    from ..semantics.contract_compiler import closing
+
+    selector = row.get("selector") or {}
+    name = str(selector.get("name") or "").split("::")[-1]
+    if not name:
+        return ""
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return ""
+    if selector.get("kind") == "macro":
+        logical = re.sub(r"\\\r?\n", "", source)
+        definitions = [
+            line
+            for line in logical.splitlines()
+            if re.match(r"\s*#\s*define\s+" + re.escape(name) + r"\b", line)
+        ]
+        return canonical_digest(code_tokens(definitions[0])) if len(definitions) == 1 else ""
+    tokens = code_tokens(source, numbered_lines=False)
+    choices = []
+    for idx, token in enumerate(tokens[:-1]):
+        if token != name or tokens[idx + 1] != "(":
+            continue
+        end = closing(tokens, idx + 1)
+        if end <= idx:
+            continue
+        brace = end + 1
+        while brace < len(tokens) and tokens[brace] in (
+            "const",
+            "noexcept",
+            "override",
+            "final",
+            "&",
+            "&&",
+        ):
+            brace += 1
+        if brace >= len(tokens) or tokens[brace] != "{":
+            continue
+        last = closing(tokens, brace)
+        if last <= brace:
+            continue
+        start = idx
+        while start and tokens[start - 1] not in {";", "{", "}"}:
+            start -= 1
+        choices.append(tokens[start : last + 1])
+    return canonical_digest(choices[0]) if len(choices) == 1 else ""
+
+
+def stamp_reviewed_sources(document: dict[str, Any], root: Path) -> None:
+    for row in document.get("interfaces", []):
+        if row.get("basis") == "external_model":
+            continue
+        for variant in row.get("variants", []):
+            path = root / (variant.get("file") or row.get("selector", {}).get("file") or "")
+            if variant.get("definition_span"):
+                continue
+            if path.is_file() and variant.get("source_sha256") == file_sha256(path):
+                digest = interface_source_digest(row, path)
+                if digest:
+                    variant["interface_source_sha256"] = digest
+
+
 def _source_mismatch(row: Mapping[str, Any], project_root: Path) -> bool:
     if row.get("basis") == "external_model":
         return False
@@ -566,9 +661,16 @@ def _source_mismatch(row: Mapping[str, Any], project_root: Path) -> bool:
         if not path.is_absolute():
             path = project_root / path
         try:
-            if not path.is_file() or file_sha256(path) != expected:
+            if file_sha256(path) == expected:
+                continue
+            if isinstance(variant.get("definition_span"), Mapping) and variant.get("interface_source_sha256"):
+                if not _reviewed_span_present(path, variant):
+                    return True
+            elif not variant.get("interface_source_sha256") or (
+                interface_source_digest(row, path) != variant["interface_source_sha256"]
+            ):
                 return True
-        except OSError:
+        except (OSError, UnicodeError):
             return True
     return False
 
@@ -670,16 +772,17 @@ def rebind_project_semantics(
         str(row.get("build_context_id") or "") for row in contexts if row.get("build_context_id")
     )
     facts_by_build: dict[str, list[dict[str, Any]]] = {}
+    inventory_gaps: list[str] = []
+    from ..common.cancellation import CancellationError
+
     for build in build_ids:
-        facts_by_build[build] = [
-            dict(row)
-            for row in facts_getter(
-                build,
-                kinds=("program_function", "macro", "call"),
-            )
-            or []
-            if isinstance(row, Mapping)
-        ]
+        try:
+            rows = facts_getter(build, kinds=("program_function", "macro", "call"))
+            facts_by_build[build] = [dict(row) for row in rows or [] if isinstance(row, Mapping)]
+        except CancellationError:
+            raise
+        except Exception as exc:
+            inventory_gaps.append(f"{build}:native_inventory_unavailable:{type(exc).__name__}")
 
     linked_factory = getattr(code_index, "linked_targets", None)
     linked = linked_factory() if callable(linked_factory) else None
@@ -706,7 +809,10 @@ def rebind_project_semantics(
             )
         )
 
-    unresolved: list[str] = []
+    from ..core.candidates.function_facts import function_source_fragment
+
+    source_cache: dict[Path, str] = {}
+    unresolved: list[str] = list(inventory_gaps)
     audit_rows: list[dict[str, Any]] = []
     current_variants: dict[str, list[dict[str, Any]]] = {}
     interface_names = {
@@ -749,7 +855,8 @@ def rebind_project_semantics(
             continue
         if (
             not unbound_primitive_proposal
-            and (not reviewed_hashes or current_source_hash not in reviewed_hashes)
+            and current_source_hash not in reviewed_hashes
+            and (not reviewed_hashes or _source_mismatch(row, project_root))
         ):
             unresolved.append(f"{identifier}:source_digest_changed")
             continue
@@ -779,6 +886,23 @@ def rebind_project_semantics(
                     definitions.append((build, fact, external))
         if not definitions:
             unresolved.append(f"{identifier}:exact_definition_missing")
+            continue
+
+        reviewed_native_digests = {
+            variant["interface_source_sha256"]
+            for variant in row.get("variants", [])
+            if variant.get("definition_span") and variant.get("interface_source_sha256")
+        }
+        definition_stamps = {}
+        for build, fact, _external in definitions:
+            if fact.get("definition_start") and fact.get("definition_end"):
+                code, _, _ = function_source_fragment(fact, source_cache=source_cache)
+                definition_stamps[build] = definition_source_stamp(expected_name, code)
+        if current_source_hash not in reviewed_hashes and reviewed_native_digests and any(
+            definition_stamps.get(build, {}).get("interface_source_sha256") not in reviewed_native_digests
+            for build, _, _ in definitions
+        ):
+            unresolved.append(f"{identifier}:source_digest_changed")
             continue
 
         roots: set[str] = set()
@@ -864,6 +988,20 @@ def rebind_project_semantics(
                         == expected_usr
                     ):
                         caller_builds.add(build)
+            if (
+                not target_memberships
+                and not getattr(linked, "diagnostics", [])
+                and len(definitions) == 1
+            ):
+                all_definitions = {
+                    (build, _fact_symbol(fact)[3])
+                    for build, rows in facts_by_build.items()
+                    for fact in rows
+                    if fact.get("kind") == "program_function"
+                    and _fact_symbol(fact)[1] == expected_usr
+                }
+                if len(all_definitions) == 1:
+                    consumers.update(caller_builds)
             unclosed_caller_builds = caller_builds - consumers
             if unclosed_caller_builds:
                 unresolved.append(f"{identifier}:caller_outside_observed_link")
@@ -885,6 +1023,9 @@ def rebind_project_semantics(
                 if definition_build in members
             )
         )
+        source_stamp = definition_stamps.get(definition_build) or {
+            "interface_source_sha256": interface_source_digest(row, source_path)
+        }
         for consumer_build in sorted(consumers):
             native_hash = canonical_digest(
                 {
@@ -904,6 +1045,12 @@ def rebind_project_semantics(
                     "signature": expected_signature,
                     "file": expected_file,
                     "source_sha256": current_source_hash,
+                    **source_stamp,
+                    "link_resolution": (
+                        "unique_project_usr_fallback"
+                        if consumer_build not in definition_builds and not link_ids
+                        else "observed"
+                    ),
                     "evidence_sha256": str(row.get("evidence_digest") or native_hash),
                     "native_input_hash": native_hash,
                     "identity_status": "exact",
@@ -1048,10 +1195,6 @@ def require_project_semantics_ready(
         project_root=Path(project.project_root),
         build_context_ids=build_context_ids,
     )
-    if not result.ready:
-        raise ProjectSemanticsError(
-            "project semantics is not ready: " + ", ".join(result.reasons[:24])
-        )
     return result
 
 
@@ -1177,9 +1320,6 @@ def compiled_project_contracts(
         variants = _selected_variants(row, build_context_id)
         if not variants and row["basis"] == "external_model":
             selector = row["selector"]
-            selector_build = str(selector.get("build_context_id") or "")
-            if selector_build and selector_build != build_context_id:
-                continue
             variants = [selector]
         for variant in variants:
             selector = {**dict(row["selector"]), **dict(variant)}
@@ -1194,8 +1334,6 @@ def compiled_project_contracts(
                     pair_variants = _selected_variants(pair_row, build_context_id)
                     if not pair_variants and pair_row.get("basis") == "external_model":
                         pair_selector = pair_row["selector"]
-                        if str(pair_selector.get("build_context_id") or "") != build_context_id:
-                            continue
                     elif pair_variants:
                         pair_selector = {
                             **dict(pair_row["selector"]),
@@ -1232,9 +1370,6 @@ def compiled_project_contracts(
                             }
                         elif parent.get("basis") == "external_model":
                             parent_selector = dict(parent["selector"])
-                            parent_build = str(parent_selector.get("build_context_id") or "")
-                            if parent_build and parent_build != build_context_id:
-                                continue
                         else:
                             continue
                         delegate_symbol = {

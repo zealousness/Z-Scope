@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import copy
 import io
 import json
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlencode
 import zipfile
 
@@ -19,6 +20,7 @@ from ..reporting.issue_markdown import (
     parse_document,
     review_revision,
     review_state,
+    same_issue_revision,
 )
 from ..reporting.views import findings_for_view
 
@@ -61,21 +63,31 @@ class ReportReviewService:
     def catalog(
         self,
     ) -> tuple[dict[str, Any], str, dict[str, dict[str, Any]], dict[str, list[str]], set[str]]:
-        report = self.feedback.load_report()
-        report_id = report_identity(report, self.feedback.report_filename)
-        issues: dict[str, dict[str, Any]] = {}
-        views: dict[str, list[str]] = {}
-        ambiguous: set[str] = set()
-        for view in VIEWS:
-            views[view] = []
-            for issue in findings_for_view(report, view):
-                key = issue_identity(issue)
-                if key in issues and review_revision(issues[key]) != review_revision(issue):
-                    ambiguous.add(key)
-                issues.setdefault(key, issue)
-                if key not in views[view]:
-                    views[view].append(key)
-        return report, report_id, issues, views, ambiguous
+        def _build(
+            report: dict[str, Any],
+        ) -> tuple[dict[str, Any], str, dict[str, dict[str, Any]], dict[str, list[str]], set[str]]:
+            report_id = report_identity(report, self.feedback.report_filename)
+            issues: dict[str, dict[str, Any]] = {}
+            views: dict[str, list[str]] = {}
+            ambiguous: set[str] = set()
+            for view in VIEWS:
+                views[view] = []
+                for issue in findings_for_view(report, view):
+                    key = issue_identity(issue)
+                    if key in issues and not same_issue_revision(issues[key], issue):
+                        ambiguous.add(key)
+                    issues.setdefault(key, issue)
+                    if key not in views[view]:
+                        views[view].append(key)
+            return report, report_id, issues, views, ambiguous
+
+        cached = getattr(self.feedback, "cached_report_value", None)
+        if callable(cached):
+            return cast(
+                tuple[dict[str, Any], str, dict[str, dict[str, Any]], dict[str, list[str]], set[str]],
+                cached("review_catalog", _build),
+            )
+        return _build(self.feedback.load_report())
 
     def _snippet(self, location: dict[str, Any]) -> dict[str, Any] | None:
         if self.snippets is None:
@@ -148,7 +160,11 @@ class ReportReviewService:
             "answers",
         }:
             raise ValueError("业务前提保存参数无效")
-        self.feedback._report_cache_key = None
+        invalidate = getattr(self.feedback, "invalidate_report_cache", None)
+        if callable(invalidate):
+            invalidate()
+        else:
+            self.feedback._report_cache_key = None
         _, report_id, issues, _, ambiguous = self.catalog()
         key = payload["issue_id"]
         if (
@@ -296,66 +312,72 @@ class ReportReviewService:
             except (ValueError, TypeError) as exc:
                 parsed.append(None)
                 result.update(status="invalid", message=str(exc))
-        # The HTTP server serializes requests. Read after parsing the entire import so the
-        # optimistic check also sees report changes made on disk during a large parse.
-        self.feedback._report_cache_key = None
-        _, report_id, issues, _, ambiguous = self.catalog()
-        updates = []
-        for index, parsed_document in enumerate(parsed):
-            if parsed_document is None:
-                continue
-            data = parsed_document
-            result = results[index]
-            meta = data["metadata"]
-            key = meta["issue_id"]
-            if not data["user_rebuttal"]:
-                result.update(status="skipped_empty", message="本次人工说明为空，未更新")
-                continue
-            if len(occurrences[key]) > 1:
-                result.update(
-                    status="invalid", message="同一批次包含重复 issue，请只保留一个复核版本"
+        # Serialize optimistic review imports against concurrent report updates, reading
+        # after parsing the entire import so disk changes made during a large parse are seen.
+        lock = getattr(self.feedback, "_report_cache_lock", None) or nullcontext()
+        with lock:
+            invalidate = getattr(self.feedback, "invalidate_report_cache", None)
+            if callable(invalidate):
+                invalidate()
+            else:
+                self.feedback._report_cache_key = None
+            _, report_id, issues, _, ambiguous = self.catalog()
+            updates = []
+            for index, parsed_document in enumerate(parsed):
+                if parsed_document is None:
+                    continue
+                data = parsed_document
+                result = results[index]
+                meta = data["metadata"]
+                key = meta["issue_id"]
+                if not data["user_rebuttal"]:
+                    result.update(status="skipped_empty", message="本次人工说明为空，未更新")
+                    continue
+                if len(occurrences[key]) > 1:
+                    result.update(
+                        status="invalid", message="同一批次包含重复 issue，请只保留一个复核版本"
+                    )
+                    continue
+                if meta["report_id"] != report_id or key not in issues or key in ambiguous:
+                    result.update(status="unmatched", message="报告或 issue 身份不匹配，无法自动回写")
+                    continue
+                current = issues[key]
+                desired = {
+                    "validation_status": meta["validation_status"],
+                    "user_rebuttal": data["user_rebuttal"],
+                }
+                if review_state(current) == desired:
+                    result.update(status="unchanged", message="相同复核已存在，未重复写入")
+                    continue
+                expected = (
+                    documents[index].get("expected_revision") if resolve else meta["base_revision"]
                 )
-                continue
-            if meta["report_id"] != report_id or key not in issues or key in ambiguous:
-                result.update(status="unmatched", message="报告或 issue 身份不匹配，无法自动回写")
-                continue
-            current = issues[key]
-            desired = {
-                "validation_status": meta["validation_status"],
-                "user_rebuttal": data["user_rebuttal"],
-            }
-            if review_state(current) == desired:
-                result.update(status="unchanged", message="相同复核已存在，未重复写入")
-                continue
-            expected = (
-                documents[index].get("expected_revision") if resolve else meta["base_revision"]
-            )
-            revision = review_revision(current)
-            if not expected or expected != revision:
-                result.update(
-                    status="conflict",
-                    message="线上结果或证据已变化",
-                    expected_revision=revision,
-                    baseline={
-                        "validation_status": meta["base_status"],
-                        "user_rebuttal": meta["base_user_rebuttal"],
-                    },
-                    current=review_state(current),
-                    incoming=desired,
-                    context_changed=meta["base_context"] != context_revision(current),
-                    validation_reasoning=str(current.get("validation_reasoning") or ""),
+                revision = review_revision(current)
+                if not expected or expected != revision:
+                    result.update(
+                        status="conflict",
+                        message="线上结果或证据已变化",
+                        expected_revision=revision,
+                        baseline={
+                            "validation_status": meta["base_status"],
+                            "user_rebuttal": meta["base_user_rebuttal"],
+                        },
+                        current=review_state(current),
+                        incoming=desired,
+                        context_changed=meta["base_context"] != context_revision(current),
+                        validation_reasoning=str(current.get("validation_reasoning") or ""),
+                    )
+                    continue
+                update = copy.deepcopy(current)
+                update.update(desired)
+                updates.append(update)
+                result.update(status="updated", message="已回写本次人工复核")
+            persistence = None
+            if updates:
+                # Only server-owned findings reach the existing report/snapshot/baseline pipeline.
+                persistence = self.feedback.save_validation_feedback(
+                    updates, save_scope="offline_import"
                 )
-                continue
-            update = copy.deepcopy(current)
-            update.update(desired)
-            updates.append(update)
-            result.update(status="updated", message="已回写本次人工复核")
-        persistence = None
-        if updates:
-            # Only server-owned findings reach the existing report/snapshot/baseline pipeline.
-            persistence = self.feedback.save_validation_feedback(
-                updates, save_scope="offline_import"
-            )
         for result in results:
             counts[result["status"]] = counts.get(result["status"], 0) + 1
         return {"success": True, "results": results, "counts": counts, "persistence": persistence}

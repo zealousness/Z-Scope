@@ -18,9 +18,8 @@ def test_graph_keeps_pointer_and_address_lock_obligations_distinct():
     assert len(held) == 1
     uncertain = set()
     assert graph._release_held_lock("pthread_mutex_unlock(p);", held, uncertain)
-    # A hidden return status identifies the correct object but cannot discharge it.
-    assert len(held) == 1
-    assert uncertain == {"p"}
+    assert not held
+    assert not uncertain
 
 
 @pytest.fixture(scope="module")

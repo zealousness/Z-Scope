@@ -7,6 +7,9 @@
 - [后续开发接手说明](agent-scanning/17_CODING_AGENT_HANDOFF.md)
 - [专业扫描设计](agent-scanning/19_PROFESSIONAL_SCANNING.md)
 - [增量扫描误报治理与实验计划](2026-12-02-incremental-scan-fp-optimization-plan.md)
+- [过度防御实现清理与整改方案](2026-12-03-over-defensive-remediation-plan.md)
+- [`fast` 模式低成本提精确率实施计划](2026-12-05-fast-precision-optimization-plan.md)
+- [零摩擦自适应扫描与外部 Coding Agent 协助接入方案设计（讨论稿 v1）](2026-12-05-zero-friction-adaptive-scan-and-agent-integration-design.md)
 
 规划目标不代表已经实现；当前接口以[使用指南](../guides/README.md)、[模块文档](../modules/README.md)及源码为准。clangd 优化的剩余真实规模验收见[专题说明](../development/clangd-derived-index.md)。
 

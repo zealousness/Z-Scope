@@ -164,16 +164,6 @@ class ClangTypedResourceRules:
                 )
                 if var in aliases:
                     state = resources[aliases[var]]
-                    if (
-                        closed
-                        and state.get("acquire_api")
-                        and self.semantics.contracts.release_in_text(
-                            state["acquire_api"], closed[1], text, var
-                        )
-                        != "applies"
-                    ):
-                        state["uncertain_release"] = line
-                        continue
                     if not family:
                         family = state["family"]
                     if state["family"] == "custom":
@@ -192,7 +182,20 @@ class ClangTypedResourceRules:
                             line=line,
                             reason="Resource acquisition and release families do not match.",
                         )
-                    elif state["released"] or line.block_id in state.get(
+                        state["uncertain_release"] = line
+                        continue
+                    if (
+                        closed
+                        and state.get("acquire_api")
+                        and self.semantics.contracts.release_in_text(
+                            state["acquire_api"], closed[1], text, var,
+                            acquired_family=state["family"],
+                        )
+                        != "applies"
+                    ):
+                        state["uncertain_release"] = line
+                        continue
+                    if state["released"] or line.block_id in state.get(
                         "released_branches", set()
                     ):
                         self._emit_typed_resource_issue(

@@ -221,3 +221,25 @@ def test_v3_slice_keeps_every_wiki_selected_constraint() -> None:
     assert len(projected) == MAX_WIKI_CONSTRAINTS
     kept_ids = {item.get("constraint_id") for item in projected}
     assert kept_ids == {f"CON_{index:02d}" for index in range(MAX_WIKI_CONSTRAINTS)}
+
+
+def test_only_readable_payloads_enter_the_citation_catalog():
+    issue = _issue(0)
+    issue["positive_evidence"] = ["source and sink " * 120]
+    issue["decision_fact_slice"]["facts"] = [{"fact_uid": "FACT_1", "fact_kind": "source"}]
+    from zscope.core.validation.evidence import build_validator_evidence_slice_v3
+
+    result = build_validator_evidence_slice_v3(
+        issue,
+        {"evidence_refs": [f"opaque_{i}" for i in range(200)]},
+        "",
+        evidence_delta={
+            "facts": [{"fact_uid": "latest", "summary": "read the current assignment"}],
+            "evidence_refs": ["latest", "unknown"],
+        },
+    )
+    catalog = result["evidence_ref_catalog"]
+    assert {"FACT_1", "latest"} <= catalog.keys()
+    assert all(row["summary"] for row in catalog.values())
+    assert not {"opaque_0", "unknown"} & catalog.keys()
+    assert "evidence.positive" not in result.get("decision_critical_omissions", [])

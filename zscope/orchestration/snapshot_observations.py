@@ -244,20 +244,14 @@ def observation_project_inputs(
 ) -> str | None:
     """Bounded local input receipt, not a TU or effects certificate.
 
-    The initial scope deliberately excludes compiled TU databases, Java class
-    paths and unresolved/external includes. It also rejects incomplete scans;
-    a partial corpus is never called current.
+    Hash the visible project inputs to invalidate advisory snapshot observations.
+    System headers and library contents are checked by native analysis where applicable.
     Callers add their mutable model/schema/publication identity separately.
     """
     access = ProjectSourceAccess(Path(project_root), excluded=excluded)
     try:
         view = access._scan("files", "", "")
         if view["missing"]:
-            return None
-        if any(
-            not directory and Path(path).suffix.lower() in {".java", ".jar", ".class"}
-            for path, directory, _identity in view["watched"]
-        ):
             return None
         files = {row["file"]: row["revision"] for row in view["matches"]}
         for value in required_paths:
@@ -268,38 +262,6 @@ def observation_project_inputs(
                 return None
             if not access.allowed(relative):
                 return None
-        if any(Path(relative).name == "compile_commands.json" for relative in files):
-            # No independently current TU receipt is available to this adapter.
-            # A database's own bytes do not bind response files, preincludes,
-            # sysroots or compiler identity. Do not invent another TU parser.
-            return None
-        # Program includes are inputs even when no declaration was referenced
-        # in the model context. Missing/project-external includes fail closed.
-        for relative, expected in files.items():
-            if Path(relative).suffix.lower() not in {
-                ".c",
-                ".cc",
-                ".cpp",
-                ".cxx",
-                ".h",
-                ".hh",
-                ".hpp",
-                ".hxx",
-                ".inc",
-            }:
-                continue
-            text, revision, _ = access.read(relative)
-            if revision != expected:
-                return None
-            for line in text.splitlines():
-                if not re.match(r"\s*#\s*include\b", line):
-                    continue
-                match = re.match(r'\s*#\s*include\s*[<"]([^>"]+)[>"]', line)
-                if not match:
-                    return None
-                candidates = (Path(relative).parent / match[1], Path(match[1]))
-                if not any(candidate.as_posix() in files for candidate in candidates):
-                    return None
         if not access._unchanged(view):
             return None
         # Only hashes leave this helper. Include environment identity using the
@@ -307,10 +269,6 @@ def observation_project_inputs(
         from ..retrieval.indexing_identity import environment_identity
 
         environment = environment_identity()
-        if environment:
-            # Stable environment strings do not bind external header/toolchain
-            # contents. Implicit compiler inputs need a future verified receipt.
-            return None
         return _digest({"files": files, "environment": environment})
     except (OSError, ValueError, TypeError, SourceAccessError):
         return None

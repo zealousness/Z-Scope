@@ -8,7 +8,13 @@ effect: the object-path consumer must execute its current implementation.
 from __future__ import annotations
 
 from dataclasses import asdict
-from pathlib import PurePath
+from .resource_protocols import (
+    observed_macro_constants,
+    protocol_event_tokens,
+    supported_protocol_event,
+    protocol_log,
+    protocol_matches,
+)
 import re
 from typing import Any, Mapping
 
@@ -25,7 +31,7 @@ def verify_refcount_contract(
     proposal = raw.get("protocol")
     if not isinstance(proposal, dict) or proposal.get("kind") != "non_atomic_refcount":
         return None
-    if source_scope_problem(context) or PurePath(str(context.get("file_path"))).suffix != ".c":
+    if source_scope_problem(context):
         return None
     facts = context.get("program_facts") or {}
     bodies = facts.get("functions") or []
@@ -70,10 +76,11 @@ def verify_refcount_contract(
     if operation not in {"init", "retain", "drop"} or not re.fullmatch(r"->[A-Za-z_]\w*", path):
         return None
     counter = parameters[index] + path
-    events = body.get("events") or []
+    events = [e for e in body.get("events", ()) if not protocol_log(e)]
+    constants = observed_macro_constants(body)
     if not events or any(
         not e.get("event_id")
-        or e.get("contains_macro") is not False
+        or not supported_protocol_event(e, constants)
         or e.get("event_kind") in {"implicit_release", "compound_assignment"}
         for e in events
     ):
@@ -98,11 +105,6 @@ def verify_refcount_contract(
     ):
         return None
     tokens = code_tokens(str(context.get("code") or ""))
-    try:
-        end = closing(tokens, tokens.index(name) + 1)
-        implementation = "".join(tokens[end + 1 :]).replace("{return0;}", "return0;")
-    except (ValueError, IndexError):
-        return None
     calls = {
         ((e.get("location") or {}).get("offset"), e.get("expression")): e
         for e in events
@@ -121,7 +123,7 @@ def verify_refcount_contract(
         if operation == "retain":
             guard += "||" + counter + "==2147483647"
         change = counter + ("++" if operation == "retain" else "--")
-        prefix = "{if(" + guard + ")return0;" + change + ";"
+        prefix = "{if(" + guard + ")return 0;" + change + ";"
         middle = ""
         if operation == "drop" and calls:
             if len(calls) != 1:
@@ -137,15 +139,18 @@ def verify_refcount_contract(
                 "arguments": arguments,
                 "effect": "requires_current_path_replay",
             }
-        expected = prefix + middle + "return1;}"
+        expected = prefix + middle + "return 1;}"
         returns, increment, assignment = {"return0", "return1"}, [change], []
-    if implementation != expected or (calls and not terminal):
+    if not protocol_matches(
+        context, expected, failure_returns=("0",) if operation != "init" else ("",)
+    ) or (calls and not terminal):
         return None
     by_kind: dict[str, list[str]] = {}
     for event in events:
-        by_kind.setdefault(str(event.get("event_kind")), []).append(
-            "".join(code_tokens(str(event.get("expression") or "")))
-        )
+        words = protocol_event_tokens(event, constants)
+        if words[:1] in (["++"], ["--"]):
+            words = words[1:] + words[:1]
+        by_kind.setdefault(str(event.get("event_kind")), []).append("".join(words))
     if (
         by_kind.get("assignment", []) != assignment
         or by_kind.get("increment_decrement", []) != increment

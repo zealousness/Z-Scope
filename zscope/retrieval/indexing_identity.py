@@ -997,7 +997,7 @@ class _RuntimeInputValidator(InputValidator):
     def __init__(self, view: _RuntimeNamespaceView, owner: Any) -> None:
         from .code_index import _JobRuntimeOutputs
 
-        if not isinstance(owner, _JobRuntimeOutputs) or view not in owner._views.values():
+        if not isinstance(owner, _JobRuntimeOutputs) or view not in owner._all_namespace_views:
             raise ValueError("job_runtime_output_factory_validator_required")
         owner._issued()
         super().__init__(view.excludes)

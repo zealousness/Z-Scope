@@ -46,27 +46,6 @@ _CURRENT_FACT_REF_KINDS = frozenset(
     }
 )
 
-# Local detector events for these rules are useful discovery evidence, but a
-# verified model verdict must cite facts that close the actual mechanism.
-# This prevents the Validator from turning a declaration/use pair, arbitrary
-# size addition, or runtime-looking stack expression into a confirmed issue
-# without the corresponding path/range proof.
-_RULE_POSITIVE_FACT_REQUIREMENTS = {
-    "clang_cfg_pointer_may_be_uninitialized_before_use": {
-        "uninitialized_on_reachable_path",
-    },
-    "clang_cfg_unlock_without_matching_lock": {"unheld_lock_at_reported_unlock"},
-    "clang_cfg_size_addition_without_overflow_guard": {
-        "overflow_value_reachable",
-        "overflow_reaches_security_sink",
-    },
-    "clang_cfg_unbounded_vla_or_stack_array": {
-        "runtime_bound_controllable",
-        "safe_upper_bound_absent",
-    },
-}
-
-
 @dataclass(frozen=True)
 class ClaimReplayResult:
     accepted: bool
@@ -110,6 +89,8 @@ def _fact_kinds(issue: Mapping[str, Any]) -> set[str]:
     for fact in fact_slice.get("facts") or []:
         if not isinstance(fact, Mapping):
             continue
+        if fact.get("provider_outcome") == "proven_absent" and fact.get("exhaustive") is True:
+            result.add("absent:" + str(fact.get("requested_fact_kind") or ""))
         if (fact.get("condition_outcome") == "refuted" or fact.get("provider_outcome") == "proven_absent"
                 or fact.get("polarity") == "negative"):
             continue
@@ -153,7 +134,7 @@ def _role_presence(issue: Mapping[str, Any]) -> set[str]:
         roles.add("path")
     if issue.get("guard") or issue.get("guards") or issue.get("path_constraints"):
         roles.add("guard")
-    if {"guard_dominance", "safe_upper_bound_absent"} & fact_kinds:
+    if "guard_dominance" in fact_kinds:
         roles.add("guard")
     # A complete local source/sink slice plus explicit Validator discussion of
     # negative evidence can represent the absence of the required guard.  The
@@ -161,29 +142,72 @@ def _role_presence(issue: Mapping[str, Any]) -> set[str]:
     # absent guard into a free-form model assertion.
     if {"source", "sink"} <= roles and str(fact_slice.get("coverage") or "") == "complete":
         roles.add("guard")
-    if issue.get("resource_identity") or "object_identity" in fact_kinds:
+    # Roles identify questions addressed by current evidence. An exhaustive negative
+    # answer can support a claim when the Validator cites and explains the source path.
+    if issue.get("resource_identity") or {"object_identity", "absent:object_identity"} & fact_kinds:
         roles.add("object_identity")
-    if {"ownership_transfer", "event:acquire"} & fact_kinds:
+    if {
+        "ownership_transfer",
+        "ownership_transition",
+        "absent:ownership_transfer",
+        "event:acquire",
+        "event:allocation",
+        "event:fd_open",
+        "event:realloc_assign",
+    } & fact_kinds or (
+        issue.get("resource_identity")
+        and {"source", "sink"} <= roles
+        and fact_slice.get("coverage") == "complete"
+    ):
         roles.add("ownership")
-    if {"cleanup_coverage", "event:release"} & fact_kinds:
-        roles.update({"release", "exit"})
+    if {
+        "event:exit",
+        "event:exit_without_release",
+        "event:return_without_release",
+        "cleanup_path",
+        "cleanup_coverage",
+        "absent:cleanup_coverage",
+    } & fact_kinds:
+        roles.add("exit")
+    if {
+        "event:release",
+        "event:free",
+        "event:deallocate",
+        "absent:cleanup_coverage",
+        "event:destroy",
+        "cleanup_path",
+        "cleanup_coverage",
+    } & fact_kinds:
+        roles.add("release")
     if issue.get("lock_identity"):
         roles.add("lock")
-    if {"lockset", "happens_before", "event:lock"} & fact_kinds:
+    if {"lockset", "happens_before", "event:lock", "event:unlock"} & fact_kinds:
         roles.update({"synchronization", "lock"})
-    if {"event:shared_state_access", "shared_state_access", "access"} & fact_kinds:
+    if {"absent:lockset", "absent:happens_before"} & fact_kinds:
+        roles.add("synchronization")
+    if (
+        source
+        or sink
+        or {"event:shared_state_access", "shared_state_access", "access"} & fact_kinds
+    ):
         roles.add("access")
     if (
-        issue.get("protocol_state")
-        or issue.get("state_identity")
-        or {
-            "protocol_state",
-            "state_transition",
-        }
-        & fact_kinds
+        {"source", "sink", "path"} <= roles
+        or {"caller_contract", "source_sink_reachability"} & fact_kinds
+        or any(kind.startswith("event:") for kind in fact_kinds)
     ):
         roles.add("state")
-    if issue.get("contract_identity") or {"caller_contract", "contract"} & fact_kinds:
+    if {
+        "caller_contract",
+        "contract",
+        "contract_precondition",
+        "contract_postcondition",
+        "event:use_before_status_guard",
+        "event:unchecked_allocation_use",
+        "event:probe_status",
+        "absent:caller_contract",
+        "caller_responsibility",
+    } & fact_kinds:
         roles.add("contract")
     return roles
 
@@ -243,8 +267,20 @@ def _identity_checks(issue: Mapping[str, Any], val_data: Mapping[str, Any]) -> l
         or str(val_data.get("validation_cluster_uid") or "") != expected_cluster
     ):
         failures.append("validation_cluster_uid_mismatch")
-    if not issue_build_context_id(issue):
+    build = issue_build_context_id(issue)
+    scoped = str(issue.get("scoped_build_context_id") or "")
+    if (scoped or issue.get("instance_scoped")) and not build:
         failures.append("build_context_missing")
+    elif (scoped and build != scoped) or _mapping(issue.get("evidence_pack")).get(
+        "build_context_id"
+    ) not in (None, "", build):
+        failures.append("build_context_mismatch")
+    elif any(
+        fact.get("build_context_id") and fact["build_context_id"] != build
+        for fact in _mapping(issue.get("decision_fact_slice")).get("facts") or []
+        if isinstance(fact, Mapping)
+    ):
+        failures.append("build_context_mismatch")
     return failures
 
 
@@ -267,22 +303,21 @@ def _remaining_assumptions(issue: Mapping[str, Any], verdict: Mapping[str, Any])
         ref = str(witness.get("source_ref") or "")
         observation = _mapping(observations.get(ref))
         if (
-            build
-            and fact.get("producer_engine") == "validator_readonly_tool_session"
-            and fact.get("build_context_id") == build
+            fact.get("producer_engine") == "validator_readonly_tool_session"
+            and (fact.get("build_context_id") or "") == build
             and fact.get("condition_outcome") != "refuted"
             and fact.get("dependency_code_hash") in dependencies
             and ref in (fact.get("evidence_refs") or ())
             and observation.get("tool_name") == "read_code"
-            and observation.get("build_context_ids") == [build]
             and observation.get("source_revision") == observation.get("dependency_code_hash")
             and observation.get("source_revision")
-            and witness.get("source_line_hash") in observation.get("source_line_hashes", ())
+            and witness.get("source_line_hash")
             and current_read_line(
                 str(observation.get("read_receipt") or ""),
                 build,
                 str(observation["source_revision"]),
                 str(witness["source_line_hash"]),
+                str(witness.get("source_quote") or ""),
             )
         ):
             remaining.discard(str(witness.get("assumption") or ""))
@@ -323,7 +358,7 @@ def replay_positive_claim(
     if issue.get("build_scope_rejection"):
         failures.append("build_context_not_current")
     omissions = _strings(issue.get("validator_decision_critical_omissions"))
-    if omissions:
+    if omissions and _mapping(issue.get("v3_evidence_closure")).get("complete") is not True:
         failures.append("decision_critical_omissions:" + ",".join(omissions))
     missing = normalize_missing_fact_kinds(
         issue.get("missing_fact_kinds")
@@ -347,26 +382,6 @@ def replay_positive_claim(
     missing_roles = sorted(required_roles - present_roles)
     if missing_roles:
         failures.append("required_roles_not_replayable:" + ",".join(missing_roles))
-
-    rule_id = str(issue.get("rule_id") or issue.get("rule") or "")
-    if binding and binding.profile.profile_id == "availability" and (
-        issue.get("cwe") in {"CWE-770", "CWE-789"} or
-        issue.get("defect_class") in {"excessive_allocation", "resource_allocation_without_limits"}
-        or rule_id == "clang_cfg_external_size_allocation_without_limit"
-    ):
-        cited_facts = [f for f in fact_slice.get("facts") or [] if isinstance(f, Mapping)
-                       and f.get("fact_uid") in cited_refs]
-        trusted = [f for f in cited_facts if f.get("external_source_observed") is True]
-        if "source_controllability" not in _fact_kinds({"decision_fact_slice": {"facts": trusted}}):
-            failures.append("quota_external_source_not_established")
-    required_positive_facts = _RULE_POSITIVE_FACT_REQUIREMENTS.get(rule_id, set())
-    replay_facts = issue
-    if rule_id == "clang_cfg_unlock_without_matching_lock":
-        replay_facts = {"decision_fact_slice": {"facts": [f for f in fact_slice.get("facts", ())
-                        if isinstance(f, Mapping) and f.get("fact_uid") in cited_refs]}}
-    missing_positive_facts = sorted(required_positive_facts - _fact_kinds(replay_facts))
-    if missing_positive_facts:
-        failures.append("rule_positive_facts_not_replayable:" + ",".join(missing_positive_facts))
 
     if str(val_data.get("pass") or "") == "investigation_synthesis":
         closure = _mapping(issue.get("v3_evidence_closure"))
@@ -417,7 +432,10 @@ def replay_semantic_counter_claim(
         failures.append("unresolved_semantic_hypothesis_assumptions")
     if issue.get("evidence_conflict") or issue.get("build_scope_rejection"):
         failures.append("evidence_conflict_or_stale_build")
-    if issue.get("validator_decision_critical_omissions"):
+    if (
+        issue.get("validator_decision_critical_omissions")
+        and _mapping(issue.get("v3_evidence_closure")).get("complete") is not True
+    ):
         failures.append("decision_critical_omissions")
     closure = _mapping(issue.get("v3_evidence_closure"))
     admitted = set(closure.get("fact_uids") or [])
@@ -429,8 +447,11 @@ def replay_semantic_counter_claim(
                 and f.get("producer_engine") == "validator_readonly_tool_session"]
     subject = str(_mapping(issue.get("security_obligation")).get("subject_uid")
                   or issue.get("resource_identity") or issue.get("source_identity") or "")
-    if not subject or any(f.get("subject_uid") != subject or
-                          f.get("build_context_id") != issue_build_context_id(issue) for f in counters):
+    if not subject or any(
+        f.get("subject_uid") != subject
+        or (f.get("build_context_id") or "") != issue_build_context_id(issue)
+        for f in counters
+    ):
         failures.append("counterclaim_object_or_build_mismatch")
     if not counters or any(f.get("claim_scope") != "candidate_premise" for f in counters):
         failures.append("concrete_candidate_refutation_missing_or_universal_scope")
@@ -438,6 +459,64 @@ def replay_semantic_counter_claim(
         accepted=not failures, claim_kind="semantic_counter",
         checker="evidence_grounded_llm.v1", cited_refs=refs,
         replayed_roles=("candidate_premise",) if counters else (),
+        failures=tuple(dict.fromkeys(failures)),
+    )
+
+
+def replay_local_semantic_counter_claim(
+    issue: Mapping[str, Any], val_data: Mapping[str, Any]
+) -> ClaimReplayResult:
+    """Admit a grounded single-pass rejection in ``fast`` mode for complete local slices.
+
+    Unlike V3 autonomous refutation (``replay_semantic_counter_claim``), ``fast``
+    runs single-pass V1 validation without read-only tool sessions.  When the
+    local decision slice is already complete with no missing facts, no omissions,
+    and no unresolved assumptions, a ``rejected`` verdict with explicit blocking
+    negative evidence and valid readable citations can close clear local FPs as
+    ``rejected_with_evidence`` rather than piling them into ``needs_review``.
+    """
+    failures = _identity_checks(issue, val_data)
+    refs, catalog_failures = _catalog_checks(issue, val_data)
+    failures.extend(catalog_failures)
+    if binding_for_issue(issue) is None:
+        failures.append("validation_obligation_profile_missing")
+    if issue.get("validation_mode") != "fast":
+        failures.append("not_fast_validation_mode")
+    if val_data.get("schema_version") != VALIDATOR_RESULT_VERSION:
+        failures.append("validator_protocol_not_current")
+    if validation_verdict(dict(val_data)) != "rejected":
+        failures.append("validator_verdict_not_rejected")
+    if str(val_data.get("pass") or "") != "initial":
+        failures.append("not_initial_local_pass")
+    if val_data.get("stop_reason") not in {"decision_complete", "investigation_complete"}:
+        failures.append("investigation_not_complete")
+    if val_data.get("missing_fact_request") is not None:
+        failures.append("validator_still_requests_fact")
+    if not _strings(val_data.get("negative_evidence")):
+        failures.append("counter_claim_missing")
+    if val_data.get("blocking_negative_evidence") is not True:
+        failures.append("blocking_negative_evidence_not_asserted")
+    if not refs:
+        failures.append("evidence_refs_missing")
+    fact_slice = _mapping(issue.get("decision_fact_slice"))
+    if str(fact_slice.get("coverage") or "") != "complete":
+        failures.append("local_slice_incomplete")
+    if normalize_missing_fact_kinds(issue.get("missing_fact_kinds")) or normalize_missing_fact_kinds(
+        fact_slice.get("missing_fact_kinds")
+    ):
+        failures.append("missing_decision_facts")
+    if _remaining_assumptions(issue, val_data):
+        failures.append("unresolved_semantic_hypothesis_assumptions")
+    if issue.get("evidence_conflict") or issue.get("build_scope_rejection"):
+        failures.append("evidence_conflict_or_stale_build")
+    if issue.get("validator_decision_critical_omissions"):
+        failures.append("decision_critical_omissions")
+    return ClaimReplayResult(
+        accepted=not failures,
+        claim_kind="local_semantic_counter",
+        checker="evidence_grounded_llm_local.v1",
+        cited_refs=refs,
+        replayed_roles=("local_slice_refutation",) if not failures else (),
         failures=tuple(dict.fromkeys(failures)),
     )
 

@@ -145,9 +145,7 @@ def test_feature_measurement_flags_injected_on_live_and_replay(compile_facts, tm
     runner.config.project.compile_commands_path = store.compile_commands
     runner.run(_state(candidate))
     keys = (
-        "validation_uncertain_replay_review",
         "validation_demote_source_lifecycle_confirm",
-        "validation_obligation_infunction_release_guard",
         "validation_checked_proofs",
     )
     for key in keys:

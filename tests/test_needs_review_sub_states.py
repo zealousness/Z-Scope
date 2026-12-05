@@ -40,7 +40,7 @@ def test_uncertain_without_facts_is_policy_pending() -> None:
         blocking_negative_evidence=False,
     )
 
-    assert needs_review_sub_state(issue) == "policy_pending_promotion"
+    assert needs_review_sub_state(issue) == "model_uncertain"
 
 
 def test_uncertain_with_missing_facts_is_model_uncertain() -> None:
@@ -96,7 +96,7 @@ def test_review_view_annotates_sub_states_and_presentation() -> None:
     assert "补齐缺失证据" in presentation["suggested_action"]
     assert presentation["missing_fact_kinds"] == ["event:acquire"]
     assert by_id["R2"]["needs_review_sub_state"] == "model_uncertain"
-    assert by_id["R3"]["needs_review_sub_state"] == "policy_pending_promotion"
+    assert by_id["R3"]["needs_review_sub_state"] == "model_uncertain"
     assert views["with_needs_review"]["unproven_rejection_dismissed_count"] == 0
 
 

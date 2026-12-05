@@ -146,7 +146,7 @@ def test_paths_rejected(tmp_path, path):
         ".env.local",
         "GROUND_TRUTH.md",
         "benchmark/ground_truth.json",
-        "reports/result.json",
+        "reports/report.json",
         "AGENTS.md",
         "docs/handoffs/task.md",
         ".zscope_snapshots/f.json",
@@ -174,7 +174,9 @@ def test_sensitive_contents_and_conclusion_keys_but_not_source_words(tmp_path):
     rt = runtime(tmp_path)
     result = rt.execute_tool("search_code", {"scope": "text", "query": "candidate_rule"})
     assert len(result["data"]["matches"]) == 1
-    for path in ("settings.txt", "output.json", "output.jsonl"):
+    masked = rt.execute_tool("read_code", {"file_path": "settings.txt", "start_line": 1})
+    assert "[REDACTED]" in str(masked) and "private-value" not in str(masked)
+    for path in ("output.json", "output.jsonl"):
         assert (
             rt.execute_tool("read_code", {"file_path": path, "start_line": 1})["status"]
             == "forbidden"
@@ -295,3 +297,23 @@ def test_output_trims_complete_lines_and_keeps_a_usable_continuation(tmp_path):
     assert 1 < source["end_line"] < 300
     assert source["next_start_line"] == source["end_line"] + 1
     assert source["code"].endswith("\n")
+
+
+def test_source_directories_and_business_values_remain_readable(tmp_path):
+    path = "src/report/records/ReportService.java"
+    write(
+        tmp_path,
+        path,
+        'password = req.pass;\nsecret = derive_key(buf);\nString token = "sk-0123456789abcdef";',
+    )
+    result = runtime(tmp_path).execute_tool("read_code", {"file_path": path, "start_line": 1})
+    snippet = result["data"]["source"]["code"]
+    assert "req.pass" in snippet and "derive_key(buf)" in snippet
+    assert "[REDACTED]" in snippet and "sk-0123456789abcdef" not in snippet
+    write(tmp_path, "src/key.c", "-----BEGIN PRIVATE KEY-----")
+    assert (
+        runtime(tmp_path).execute_tool("read_code", {"file_path": "src/key.c", "start_line": 1})[
+            "status"
+        ]
+        == "forbidden"
+    )

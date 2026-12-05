@@ -211,7 +211,8 @@ class _InvestigationLLM:
             same_round = executor("read_validation_fact", {"query": "empty-same-round"})
             assert executor._zscope_start_iteration(2) is False
             second = executor("read_validation_fact", {"query": "empty-two"})
-            assert executor._zscope_start_iteration(3) is True
+            assert executor._zscope_start_iteration(3) is False
+            assert executor._zscope_start_iteration(4) is True
             stopped = executor("read_validation_fact", {"query": "after-stop"})
             self.executor_results = [first, same_round, second, duplicate, stopped]
             payload = _result(
@@ -304,7 +305,8 @@ def test_validator_provider_schema_keeps_full_shape_without_gateway_hostile_oneo
     assert "oneOf" in contract
     assert "oneOf" not in provider
     assert provider["required"] == contract["required"]
-    assert set(provider["properties"]) == set(contract["properties"])
+    assert set(provider["properties"]) == set(contract["required"])
+    assert "corrected_category" in contract["properties"]
 
 
 def test_validator_provider_schema_enforces_candidate_missing_fact_policy() -> None:
@@ -714,7 +716,9 @@ def test_validator_v3_investigation_uses_one_50_turn_session_and_records_tool_fa
     assert response.metadata["tool_call_count"] == 3
 
 
-def test_validator_v3_investigation_stops_after_two_no_gain_rounds_and_rejects_duplicate() -> None:
+def test_validator_v3_investigation_stops_after_three_no_gain_rounds_and_rejects_duplicate() -> (
+    None
+):
     llm = _InvestigationLLM(no_gain=True)
 
     response = ValidatorAgent(llm, [_ReadOnlyEvidenceTool()]).investigate(
@@ -734,7 +738,7 @@ def test_validator_v3_investigation_stops_after_two_no_gain_rounds_and_rejects_d
     assert duplicate["error"] == "validator_v3_duplicate_tool_query"
     assert stopped["error"] == "validator_v3_no_new_evidence_fact_stop; emit the final result"
     assert response.metadata["validator_no_new_evidence_fact_stop"] is True
-    assert response.metadata["consecutive_no_new_evidence_fact_iterations"] == 2
+    assert response.metadata["consecutive_no_new_evidence_fact_iterations"] == 3
 
 
 def test_validator_window_failure_keeps_facts_but_cannot_accept_earlier_decision() -> None:
@@ -823,3 +827,77 @@ def test_dynamic_reproduction_v4_contract_is_reserved_but_not_dispatched() -> No
 
     assert request.to_dict()["decision_level"] == "V4"
     assert request.to_dict()["dispatch_status"] == "reserved_not_implemented"
+
+
+def test_compact_decision_bounded_text_and_optional_fields():
+    from zscope.common.validator_protocol import bind_validator_decision
+
+    fields = {
+        "verdict": "verified",
+        "reasoning": "x" * 4500,
+        "positive_evidence": [" ", "y" * 1200],
+        "evidence_refs": ["F"],
+        "blocking_negative_evidence": False,
+        "confidence_score": 0.9,
+    }
+    scope = dict(
+        candidate_uid="C",
+        validation_cluster_uid="V",
+        expected_pass="initial",
+        allowed_evidence_refs=["F"],
+    )
+    result = bind_validator_decision(fields, **scope)
+    assert (
+        result and result.reasoning.endswith("[truncated]") and len(result.positive_evidence) == 1
+    )
+    assert (
+        result.positive_evidence[0].endswith("[truncated]") and result.missing_fact_request is None
+    )
+    assert not bind_validator_decision({**fields, "evidence_refs": ["unknown"]}, **scope)
+
+
+def test_compact_dsml_parameters_and_final_message_json():
+    from zscope.common.validator_protocol import normalize_validator_provider_payload_v3
+    from zscope.agents.validator_agent.output import terminal_payload
+    import json
+
+    row = {
+        "verdict": "verified",
+        "reasoning": "checked",
+        "positive_evidence": ["current source"],
+        "negative_evidence": [],
+        "blocking_negative_evidence": False,
+        "evidence_refs": ["F"],
+        "missing_fact_request": None,
+    }
+    close = "</｜DSML｜parameter>"
+    parameters = "".join(
+        f'<｜DSML｜parameter name="{key}" string="{str(isinstance(value,str)).lower()}">'
+        + (value if isinstance(value, str) else json.dumps(value))
+        + close
+        for key, value in row.items()
+        if key != "verdict"
+    )
+    damaged = {"verdict": "verified" + close + parameters + "</｜DSML｜invoke>"}
+    assert normalize_validator_provider_payload_v3(damaged) == row
+    message = {
+        "role": "assistant",
+        "content": "Result\n" + chr(96) * 3 + "json\n" + json.dumps(row) + "\n" + chr(96) * 3,
+    }
+    outer = {"message": message, "terminal_tool_valid": False, "finish_reason": "stop"}
+    assert terminal_payload(outer, "emit_validator_result_v3") == row
+    assert (
+        terminal_payload({**outer, "finish_reason": "length"}, "emit_validator_result_v3") is None
+    )
+
+def test_rejection_can_carry_a_category_for_targeted_recheck():
+    from zscope.common.validator_protocol import bind_validator_decision
+
+    decision = _result(verdict="rejected", corrected_category="memory_leak")
+    result = bind_validator_decision(
+        decision, candidate_uid="CAND_1", validation_cluster_uid="VAL_1",
+        expected_pass="initial", allowed_evidence_refs={"FACT_1"},
+    )
+    assert result and result.to_dict()["corrected_category"] == "memory_leak"
+    assert parse_validator_result_v3(result.to_dict()) == result
+    assert parse_validator_result_v3({**decision, "verdict": "verified"}) is None

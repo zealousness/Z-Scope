@@ -11,7 +11,7 @@ import hashlib
 from copy import deepcopy
 from functools import lru_cache
 import re
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ...semantics.models import LocalPatternSemantics
 from .cpp_domains.models import CodeLine
@@ -145,9 +145,10 @@ def _restricted_semantics(semantics: Optional[LocalPatternSemantics]) -> LocalPa
         for name in list(bucket):
             if not any(c.symbol.name == name and c.role == role for c in eligible):
                 del bucket[name]
-    names = {contract.symbol.name for contract in eligible}
     registry.pairs = [
-        pair for pair in registry.pairs if pair.acquire.name in names and pair.release.name in names
+        pair
+        for pair in registry.pairs
+        if {pair.acquire.name, pair.release.name}.isdisjoint(registry.shadowed_symbols)
     ]
     return result
 
@@ -169,107 +170,11 @@ def _semantic_call_allowed(
 @lru_cache(maxsize=1)
 def _builtin_pattern_roles() -> Dict[str, frozenset[str]]:
     """Spelling identifies a slot to restrict, never an allowed operation."""
-    from ...semantics.defaults import default_checker_api_names
+    from ...semantics.c_linux_catalog import active_contracts
 
     roles: Dict[str, set[str]] = {}
-    for contract in default_local_semantics().contracts.contracts:
-        roles.setdefault(contract.symbol.name, set()).add(contract.role)
-    for checker, role in {
-        "extended_allocators": "allocator",
-        "string_copy_sinks": "copy",
-        "extended_lock_apis": "lock",
-        "extended_unlock_apis": "unlock",
-        "graph_release_apis": "deallocator",
-        "extended_send_sinks": "send_sink",
-        "extended_recv_sources": "recv_source",
-        "extended_format_sinks": "format_sink",
-        "extended_io_acquirers": "io_acquire",
-        "extended_io_releasers": "io_release",
-        "extended_callback_registrars": "callback_register",
-    }.items():
-        for name in default_checker_api_names(checker):
-            roles.setdefault(name, set()).add(role)
-    # Historical lexical alternatives without a packaged contract must also
-    # fail closed. These entries confer no role on the instance registry.
-    for name, role in {
-        "kfree": "deallocator",
-        "kmalloc": "allocator",
-        "kzalloc": "allocator",
-        "refcount_dec_and_test": "standard_operation",
-        "atomic_dec_and_test": "standard_operation",
-    }.items():
-        roles.setdefault(name, set()).add(role)
-    for name in (
-        "strncmp",
-        "memcmp",
-        "fstat",
-        "sleep",
-        "usleep",
-        "nanosleep",
-        "poll",
-        "select",
-        "va_start",
-        "__builtin_add_overflow",
-        "__builtin_mul_overflow",
-        "__builtin_ctz",
-        "__builtin_ctzll",
-        "__sync_bool_compare_and_swap",
-        "__atomic_fetch_add",
-        "__atomic_fetch_sub",
-        "be16toh",
-        "be32toh",
-        "be64toh",
-        "bswap",
-        "__builtin_bswap",
-        "__builtin_bswap16",
-        "__builtin_bswap32",
-        "__builtin_bswap64",
-        "min",
-        "MIN",
-        "ARRAY_SIZE",
-        "FAILED",
-        "IS_ERR",
-        "SUCCEEDED",
-        "OK",
-        "access",
-        "stat",
-        "lstat",
-        "faccessat",
-        "fstatat",
-        "ftok",
-        "getenv",
-        "system",
-        "strlen",
-        "strchr",
-        "strcmp",
-        "chmod",
-        "fchmod",
-        "fcntl",
-        "ioctl",
-        "__atomic_store_n",
-        "eventfd_write",
-        "notify",
-        "trigger",
-        "wakeup",
-        "file_exists",
-    ):
-        roles.setdefault(name, set()).add("standard_operation")
-    for name, role in {
-        "memset": "copy",
-        "strlcpy": "copy",
-        "snprintf": "format_sink",
-        "mmap": "io_acquire",
-        "shm_open": "io_acquire",
-        "accept4": "io_acquire",
-        "munmap": "io_release",
-        "UnmapViewOfFile": "io_release",
-        "pthread_create": "thread_create",
-        "pthread_cond_signal": "condition_signal",
-        "pthread_cond_broadcast": "condition_signal",
-        "pthread_cond_init": "condition_init",
-        "pthread_rwlock_init": "lock_init",
-    }.items():
-        roles.setdefault(name, set()).add(role)
+    for contract in active_contracts():
+        roles.setdefault(contract["symbol"]["name"], set()).add(contract["role"])
     return {name: frozenset(values) for name, values in roles.items()}
 
 
@@ -383,6 +288,7 @@ class RegexCandidateGenerator(
         program_facts_provider: Optional[Any] = None,
         *,
         restrict_to_semantics: bool = False,
+        callee_facts_provider: Optional[Callable[[str, str], Mapping[str, Any]]] = None,
     ):
         self.restrict_to_semantics = restrict_to_semantics
         self.semantics = (
@@ -392,6 +298,7 @@ class RegexCandidateGenerator(
             self.semantics.merge(semantics)
         self.rule_policy = rule_policy
         self.program_facts_provider = program_facts_provider
+        self.callee_facts_provider = callee_facts_provider
         self.program_facts: Dict[str, Any] = {}
         self._compile_patterns()
 

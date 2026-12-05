@@ -115,6 +115,8 @@ evidence references or source identity.
 ## 必须保持的不变量
 
 - `report_views.default` 与 `report_views.with_needs_review` 的语义和计数必须一致且可复算。
+- 同位点投影在同一构建、缺陷家族、文件、函数和 sink 文件内比较。每组以最早 sink 为锚，行距最多 8 行，且新成员须与组内每条记录对齐。具体对象冲突、独立获取源和不同成员路径各自保留。主体缺失时，只有同一来源位置或同一行的同一操作才能折叠。
+- 展示主项优先保留 confirmed 和完整证明，汇总成员的 CWE、类别、来源和 occurrence。成员以 `deduplicated_alias` 保留自身身份与主项引用。
 - 报告 schema 变更必须保持明确版本、向后兼容策略和对应测试。
 - 默认 JSON 使用自包含的 `zscope.shared-json.v1` 存储封套：根对象与按内容摘要寻址的对象表保留完整逻辑数据和顺序。`reporting/json_io.py` 统一读取新旧格式；消费者不得直接对报告使用 `json.load`。对象校验拒绝缺失引用、摘要错误和环。共享对象按访问懒加载，修改隔离；从磁盘读取不会恢复进程内证明权限。
 - 共享视图的只读缓存不代表内容变化；嵌套写入使自身及祖先失效，未修改的投影仍复用内容引用。dataclass 输出保留共享视图的独立副本，不通过字典子类构造或展开全部证据完成转换。
@@ -153,6 +155,8 @@ Dashboard 轻量 findings 在压缩前从完整证据生成 `acceptance`，区�
 对象协议候选的 `business_conditional`（业务前提待核实）与 `protocol_pending`（技术证据未闭合）是现有 `needs_review` 的程序投影，不改变确认结果统计。JSON、汇总 Markdown 和 WebUI 共用的单条 Markdown 保留 `protocol_assessment` 的适用范围、来源、未确认前提及技术缺口。问题在验收阶段集中展示，不在夜间扫描中逐条询问。历史报告可显示当时的结果，但重新扫描必须重新取得当前重放收据；单独保存的状态字段没有证明权限。
 
 `GET /api/issue_report` 的 `business_review` 同时返回最新回答与版本。`POST /api/business_review` 只接受当前报告/问题/上下文版本及回答 ID、yes/no/unknown、来源说明、预期回答版本；适用范围由服务端报告取得，不能从客户端覆盖。同一问题的多条回答事务提交，冲突返回 409；保存不会调用原通用 finding feedback，也不直接改写历史报告。前端保留切换问题时的草稿和失败提交，拒绝失效证据草稿提交，迟到的读取/保存响应不能覆盖当前问题。页面明确提示下次扫描重验；普通离线复核导入仍不写业务回答。确认结果的 Markdown 保留用户声明与来源，避免丢失成立条件。
+
+同一函数内聚合发现时，报告同时比较主体、资源和调用位置。每组的行号容差从第一处位置计算。外部 SARIF 告警的代码流随证据传给 Validator，跨函数调查可以读取源码。有可引用源码支撑的否决会计入 rejected，缺少依据的告警保留待复核。
 
 ## 对应测试与验证命令
 
@@ -213,6 +217,20 @@ Dashboard 默认进入项目概览，以扫描任务、问题工作台、覆盖�
 
 `dashboard_redesign.css` 提供本地自有样式；新模块进入静态资源摘要锁。桌面问题页采用列表与详情两栏，低于 1100px 切换列表/详情，手机使用抽屉导航。原报告 Markdown、离线导入导出与业务模型能力保留。`docs/design/webui/` 的原型、匹配截图、录屏和取舍清单使用显式合成数据，与真实 HTTP/SQLite 的回归证据分开记录。
 
+### 状态词汇与问题工作台修正（2026-12-04）
+
+Dashboard 分开展示两个维度：系统结论来自 `acceptance`（已确认 / 待确认 / 业务前提待确认 / 已排除），验证状态来自 `validation_status`（已验证 / 需复核 / 误报 / 不确定 / 待处理 / 未验证），并附来源角标。来源优先取人工保存（Web 保存与离线导入写入 issue 及快照的 `validation_source: "human"`，旧报告以非空 `user_rebuttal` 推断），否则取 `attribution.decided_by`（validator_llm→AI、deterministic_proof→规则、dynamic_reproduction→复现）。`validation_source` 只是展示来源，不参与 `context_revision`、复核基线或验收投影；轻量 findings 额外携带 `validation_source` 与 `attribution`。筛选标签按其余已生效条件显示分面计数，“状态说明”与告警页解释已验证与已确认数量的差异。
+
+hash 中的 `tab` 在项目与原语引导加载前同步决定首屏页签，报告与 issue 绑定仍由 `restoreNavigationRoute()` 核验。顶栏面包屑与侧栏分组同名，二级显示子页；设置子导航不再重复“项目原语”入口。单条 Markdown 将同一文件的绝对/相对坐标视为同一位置：已有当前源码摘录覆盖的坐标不再提示读取失败；扫描片段与当前源码逐行一致时只保留当前摘录并注明一致，不一致时保留并标注“与当前源码不同”；纯函数名调用路径渲染为 `a → b` 链，其他形状保留原始 JSON。第一方静态资源修改后运行 `scripts/portable/web_assets.py --refresh-first-party` 离线刷新锁。
+
+问题工作台布局（2026-12-05）：顶部只保留一行报告工具栏（报告编号可复制、视图名、刷新/导入导出/保存草稿/快捷键），列表与详情占据其余视口；断点只保留 `dashboard_redesign.css` 的 1100/768 两档。列表头显示计数与“筛选”开关，搜索、系统结论和已生效条件常驻，验证状态、严重度、范围、高级检索、排序与状态说明收进筛选面板。卡片显示严重度、验证状态与来源、系统结论、标题和一行“工程相对路径:行 · 函数”；完整路径、函数和 BuildContext 在悬停提示中，同一 `文件:行` 存在多个构建时才显示构建角标。工程根依次取准备结果、项目登记的 YAML 目录，或由同一问题的绝对坐标与相对 `sink_loc/source_loc` 推断，仅用于显示。详情头为标题、可复制位置、标签行、分页（`n / 总数`）和 source → sink 数据流行。章节导航在 ≥1440px 为左侧目录并随滚动高亮，较窄时为“跳转到章节”下拉。快捷键 `j/k`、`/`、`f`、`1/2/3`、`?`、`Esc` 只在问题工作台生效，输入框内或带修饰键时不触发。单条 Markdown 的“分析说明”只在显示时省略与 Source/Sink/正反证据逐字重复的 `来源/汇点/正向证据/反向证据/验证说明` 行，存储的 `reasoning` 不变；代码块行高收紧为 1.55。
+
+### Dashboard 视觉与交互约定
+
+Dashboard 使用随包提供的 Tailwind 工具类、Alpine.js 和项目自有 CSS。颜色、字号、间距、圆角、阴影与系统字体栈集中在 `dashboard_redesign.css`。侧栏使用内联 SVG。按钮用 `wb-button`，严重度、系统结论和验证状态用各自数据生成的 `ui-tag`，加载、空列表与错误提示共用 `ui-state`。样式变动涉及 Tailwind 工具类时应重新生成 `vendor/tailwind.css` 并更新摘要锁；仅修改第一方资源时可离线刷新摘要。
+
+规则目录可以从链接直接打开，刷新时会重新读取当前工程的规则。视口宽度达到 1280px 时并排显示可滚动的规则表和详情。更窄时选中规则会打开模态抽屉，可按 Esc、点击关闭按钮或背景返回。规则 ID、CWE 保留以便检索；类别、引擎、验证状态等字段用中文显示，筛选仍提交原值。概览集中列出工程根目录，工程内的路径按根目录缩短，悬停或复制时使用完整位置。用词与截图见[第四档界面文案及对照](../design/webui/visual-system.md)。
+
 ### 工程选择与时间计划（2026-10-24）
 
 `zscope --web`（保留 `--dashboard` 别名）可以不传配置，先进入最近工程、执行机目录浏览与创建向导。`ProjectLibrary` 的 registry 是执行用户的 `~/.zscope/web/projects.json`，只记录配置路径、工程身份与最近打开时间，不另存模型或密钥。`/api/projects`、`/api/projects/browse` 与打开／创建接口只负责定位、校验和创建 YAML；browse 展示服务器实际运行机器上的目录，不能误称为浏览器本地上传或本机文件授权。创建只接受现有工程目录和工程内相对编译数据库路径，以独占创建写入 YAML，不覆盖旧文件。
@@ -225,7 +243,7 @@ Dashboard 默认进入项目概览，以扫描任务、问题工作台、覆盖�
 
 执行仍由 `ScanJobService` 与独立 owner 负责，日历协调器只在有效窗口保留／启动动作；下一窗口同 job 使用新 run、owner token 和未来截止，旧窗口不继承。启动与消费前核对实际输入，外部 rearm 或源码／构建变化阻止自动接管。请求幂等、计划版本、取消竞争和本轮 job/run/input 身份共同约束操作；默认取消同时请求停止仍匹配的当前运行，显式 `stop_running=false` 只撤未来窗口。续作只承诺复用经核对的可恢复状态，不承诺精确仅剩余队列。日历／后台细节见[执行与编排](execution-orchestration.md)。
 
-问题工作台保留首轮已接入能力，本轮仍待用户取舍，没有作为本轮重新设计完成。追加原型 `docs/design/webui/followup.html` 与实际产品、历史对照截图分别标注；原型不发 API 或执行扫描。2026-10-24 的真实 native 双宏 fixture 已通过 ScanSession → detached owner → SQLite → HTTP → 桌面／手机链路，证据在 `artifacts/ui-redesign-validation/py313/native-current/`；它不等于全工程扫描、模型效果或正式 benchmark 验收。历史失败记录保留于首轮交付文档，本轮结果见 [FOLLOWUP-VALIDATION](../design/webui/FOLLOWUP-VALIDATION.md)。
+2026-10-24 的追加原型保留了当时的问题工作台。当前产品布局见上方“状态词汇与问题工作台修正”。追加原型 `docs/design/webui/followup.html` 与实际产品、历史对照截图分别标注；原型不发 API 或执行扫描。2026-10-24 的真实 native 双宏 fixture 已通过 ScanSession → detached owner → SQLite → HTTP → 桌面／手机链路，证据在 `artifacts/ui-redesign-validation/py313/native-current/`；它不等于全工程扫描、模型效果或正式 benchmark 验收。历史失败记录保留于首轮交付文档，本轮结果见 [FOLLOWUP-VALIDATION](../design/webui/FOLLOWUP-VALIDATION.md)。
 
 Dashboard 从当前报告投影中的 `metadata.entry_instances` 展示精确 BuildContext 与 native USR 对应的实例结果；作业结果始终来自同轮绑定快照，不能借当前报告补齐旧任务的数据。轻量投影保留固定的实例与 `metadata.job` 字段，展示元数据不替代外层 job/run/input/report 绑定权限。
 

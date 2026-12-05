@@ -125,7 +125,7 @@ window.ZScopeDashboardReports = {
       if (item.status === 'conflict') this.appendReviewConflict(row, item, documents[item.index]);
       dialog.append(row);
     }
-    const close = document.createElement('button'); close.className = 'btn btn-sm'; close.textContent = '关闭'; close.onclick = () => dialog.close(); dialog.append(close);
+    const close = document.createElement('button'); close.className = 'wb-button wb-button-sm'; close.textContent = '关闭'; close.onclick = () => dialog.close(); dialog.append(close);
     document.body.append(dialog); dialog.showModal();
   },
   appendReviewConflict(row, item, documentValue) {
@@ -140,9 +140,9 @@ window.ZScopeDashboardReports = {
       const text = document.createElement('pre'); text.style.whiteSpace = 'pre-wrap'; text.textContent = item.validation_reasoning;
       details.append(summary, text); row.append(details);
     }
-    const keep = document.createElement('button'); keep.className = 'btn btn-sm'; keep.textContent = '保留线上';
+    const keep = document.createElement('button'); keep.className = 'wb-button wb-button-sm'; keep.textContent = '保留线上';
     keep.onclick = () => { row.textContent = '已保留线上结果'; };
-    const apply = document.createElement('button'); apply.className = 'btn btn-primary btn-sm'; apply.textContent = '采用离线复核';
+    const apply = document.createElement('button'); apply.className = 'wb-button wb-button-primary wb-button-sm'; apply.textContent = '采用离线复核';
     apply.onclick = async () => {
       apply.disabled = true; keep.disabled = true;
       try {

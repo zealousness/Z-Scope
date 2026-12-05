@@ -12,7 +12,14 @@ import re
 from typing import Any, Mapping
 
 from .build_scope import context_build_id
-from .resource_protocols import single_slot_body
+from .resource_protocols import (
+    observed_macro_constants,
+    protocol_event_tokens,
+    supported_protocol_event,
+    protocol_log,
+    protocol_matches,
+    single_slot_body,
+)
 from .resource_protocols import verify_resource_protocol as verify_resource_protocol
 from .contract_conditions import compare
 from .contracts import (
@@ -38,9 +45,10 @@ def verify_retention_contract(
     if body is None:
         return None
     name = str(context.get("func_name") or "")
-    events = body.get("events") or []
+    events = [e for e in body.get("events", ()) if not protocol_log(e)]
+    constants = observed_macro_constants(body)
     if not events or any(
-        event.get("contains_macro") is not False or event.get("event_kind") == "call"
+        not supported_protocol_event(event, constants) or event.get("event_kind") == "call"
         for event in events
     ):
         return None
@@ -93,39 +101,48 @@ def verify_retention_contract(
             assert binding.argument_index is not None
             if declarations[binding.argument_index].count("*") != 1:
                 return None
-        implementation = "".join(tokens[end + 1 :])
         assert domain.argument_index is not None and carrier.argument_index is not None
         slot = parameters[domain.argument_index] + slot_path
         node = parameters[carrier.argument_index]
     except (ValueError, IndexError):
         return None
-    # One conditional early return followed by a single pointer store and a
-    # distinct success result. Unsupported control flow remains a proposal.
-    pattern = (
-        r"\{if\((?P<guard>[^(){};]+)\)(?:\{return(?P<braced>-?\d+);\}|return(?P<plain>-?\d+);)"
-        + re.escape(slot + "=" + node + ";")
-        + r"return(?P<success>-?\d+);\}"
-    )
-    match = re.fullmatch(pattern, implementation)
-    if not match:
-        reasons.append("unsupported_retention_implementation")
+    outcomes = {
+        int(m[1])
+        for event in events
+        if event.get("event_kind") == "return"
+        if (
+            m := re.fullmatch(
+                r"return(-?\d{1,20})", "".join(protocol_event_tokens(event, constants))
+            )
+        )
+    }
+    if len(outcomes) != 2:
         return None
-    guard = match["guard"]
     allowed_guards = {slot}
     for parameter in parameters:
         if parameter not in {parameters[domain.argument_index], node}:
             allowed_guards.update({parameter + "||" + slot, slot + "||" + parameter})
-    statuses = (match["braced"] or match["plain"], match["success"])
-    if any(len(value.lstrip("-")) > 20 for value in statuses):
-        reasons.append("retention_status_requires_conversion")
+    cases = [
+        (failure, success)
+        for failure in outcomes
+        for success in outcomes
+        if failure != success
+        if any(
+            protocol_matches(
+                context,
+                f"{{ if ({guard}) return {failure}; {slot} = {node}; return {success}; }}",
+                failure_returns=(str(failure),),
+            )
+            for guard in allowed_guards
+        )
+    ]
+    if len(cases) != 1:
+        reasons.append("unsupported_retention_guard_or_status")
         return None
-    failure, success = map(int, statuses)
+    failure, success = cases[0]
     lower, upper = (0, (1 << bits) - 1) if unsigned else (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
     if not all(lower <= value <= upper for value in (failure, success)):
         reasons.append("retention_status_requires_conversion")
-        return None
-    if guard not in allowed_guards or failure == success:
-        reasons.append("unsupported_retention_guard_or_status")
         return None
     stores = [event for event in events if event.get("event_kind") == "assignment"]
     if (
@@ -135,7 +152,7 @@ def verify_retention_contract(
     ):
         return None
     returns = {
-        "".join(code_tokens(str(event.get("expression") or "")))
+        "".join(protocol_event_tokens(event, constants))
         for event in events
         if event.get("event_kind") == "return"
     }

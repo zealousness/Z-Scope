@@ -234,6 +234,55 @@ def test_source_coordinates_and_unknown_ids(tmp_path):
     assert parse_location({"file": "a.java", "line": 3})["path"] == "a.java"
 
 
+def _excerpt_reader(text_by_line):
+    def read(loc):
+        if loc["path"].startswith("/"):
+            return None  # scan-machine absolute path is not readable here
+        return {"lines": [{"no": n, "text": t} for n, t in sorted(text_by_line.items())]}
+
+    return read
+
+
+def test_absolute_and_relative_coordinates_render_one_excerpt_without_contradiction():
+    issue = finding()
+    issue["location"] = "/scan/run/cache/project/src/demo.c:7"
+    issue["sink_loc"] = "src/demo.c:7"
+    issue["code_snippet"] = "6 | free(p);\n7 | use(p);"
+    reader = _excerpt_reader({5: "init(p);", 6: "free(p);", 7: "use(p);", 8: "return;"})
+    raw = build_document(issue, digest("report"), snippet_reader=reader)
+    assert "未能读取" not in raw
+    assert raw.count("```c zscope:") == 1
+    assert "当前源码摘录（与扫描报告片段一致）" in raw
+    assert '"highlight":[7]' in raw
+
+
+def test_differing_snippet_stays_labelled_and_unreadable_location_reported_once():
+    issue = finding()
+    issue["location"] = "/scan/run/cache/project/src/demo.c:7"
+    issue["sink_loc"] = "/scan/run/cache/project/src/demo.c:7"
+    issue["code_snippet"] = "7 | use(old_p);"
+    raw = build_document(issue, digest("report"), snippet_reader=_excerpt_reader({}))
+    assert raw.count("当前源码未能读取") == 1
+    assert "扫描报告原始片段" in raw
+    changed = build_document(
+        {**issue, "sink_loc": "src/demo.c:7"},
+        digest("report"),
+        snippet_reader=_excerpt_reader({7: "use(p);"}),
+    )
+    assert "扫描报告原始片段（与当前源码不同）" in changed
+    assert changed.count("```c zscope:") == 2 and "未能读取" not in changed
+
+
+def test_call_paths_render_as_readable_chains_and_keep_unknown_shapes():
+    single = build_document({**finding(), "call_path": ["entry", "helper"]}, digest("r"))
+    assert "`entry` → `helper`" in single
+    many = build_document({**finding(), "call_paths": [["a", "b"], ["c", "d", "e"]]}, digest("r"))
+    assert "1. `a` → `b`" in many and "2. `c` → `d` → `e`" in many
+    edges = [{"caller": "a", "callee": "b"}]
+    raw = build_document({**finding(), "call_path": edges}, digest("r"))
+    assert '"caller": "a"' in raw
+
+
 def test_export_structure_all_views_and_embedded_assets(service):
     archive = zipfile.ZipFile(io.BytesIO(service.offline_report()))
     names = archive.namelist()
@@ -327,3 +376,21 @@ def test_import_updates_legacy_nested_reports(service):
     assert service.import_reviews({"documents": [doc]})["counts"] == {"updated": 1}
     saved = service.feedback.load_report()["results"]["entry"]["issues"][0]
     assert saved["user_rebuttal"] == "旧格式也按条回写"
+
+
+def test_analysis_drops_only_lines_repeating_rendered_evidence():
+    issue = {
+        **finding(),
+        "source": "getenv at line 221",
+        "sink": "strcat(full_cmd, env_value);",
+        "positive_evidence": ["line 221: `env` read", "`full_cmd` is returned"],
+        "negative_evidence": ["Validator must confirm the sink."],
+        "reasoning": "检查器生成了候选。\n来源: getenv at line 221\n汇点: strcat(full_cmd, env_value);\n"
+        "正向证据: line 221: `env` read | `full_cmd` is returned\n验证说明: Validator must confirm the sink.\n"
+        "来源: 另一处未展示的来源",
+    }
+    raw = build_document(issue, digest("r"))
+    analysis = raw.split("## 分析说明", 1)[1].split("## 根因与影响", 1)[0]
+    assert "检查器生成了候选。" in analysis and "来源: 另一处未展示的来源" in analysis
+    assert "汇点:" not in analysis and "正向证据:" not in analysis and "验证说明:" not in analysis
+    assert issue["reasoning"].count("来源:") == 2  # stored text is untouched

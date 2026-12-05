@@ -99,7 +99,7 @@ def test_refuting_rejection_is_not_positive_evidence_and_v3_remains_compatible()
         "location": "a.c:1",
         "review_disposition_reason": reason,
     }
-    pipeline = ValidationPipeline(SimpleNamespace(), uncertain_confirm_threshold=0.95)
+    pipeline = ValidationPipeline(SimpleNamespace())
     result = pipeline.apply_validator_result(
         item,
         {**decision, "confidence_score": 1.0},

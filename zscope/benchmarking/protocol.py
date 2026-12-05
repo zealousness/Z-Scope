@@ -72,8 +72,26 @@ FP_AUDIT_NEEDS_REVIEW_ONLY = "needs_review_only"
 FP_AUDIT_FALSE_POSITIVE_SUPPRESS = "false_positive_suppress"
 FP_AUDIT_SAME_PRODUCT_ROOT = "same_product_root"
 FP_AUDIT_TRUTH_COVERED_ADDITIONAL = "truth_covered_additional"
+FP_AUDIT_TRUTH_COVERED_DISTINCT_ANCHOR = "truth_covered_distinct_anchor"
 FP_AUDIT_CROSS_ANCHOR_OVERLAP = "cross_anchor_overlap"
 FP_AUDIT_WEAK_LEGACY_OVERLAP = "weak_legacy_overlap"
+
+_NON_FINDING_CATALOG_KEYS = frozenset(
+    {
+        "semantic_contracts",
+        "semantic_overlays",
+        "semantic_overlay_evidence",
+        "validator_evidence_ref_catalog",
+        "decision_fact_graph_v1",
+        "decision_context_v31",
+        "decision_context_v32",
+        "decision_context_v33",
+        "validator_audit_trail",
+        "validator_pass_history",
+        "rule_catalog",
+        "fast_static_scan_v1",
+    }
+)
 
 CONDITION_PURE_LLM_ENTRY = "pure_llm_entry_source"
 CONDITION_PURE_LLM_REPO = "pure_llm_repo_context"
@@ -240,6 +258,11 @@ def issue_identity_record(issue: Dict[str, Any]) -> Dict[str, Any]:
 
     pack = _as_dict(issue.get("evidence_pack"))
     stable = stable_issue_fingerprint(issue)
+    file_path = str(issue.get("file_path") or _location_file(issue) or "")
+    line = _location_line(issue)
+    location = str(issue.get("location") or "")
+    if not location and file_path and line:
+        location = f"{file_path}:{line}"
     return {
         "identity": issue_identity(issue),
         "stable_fingerprint": stable,
@@ -248,6 +271,12 @@ def issue_identity_record(issue: Dict[str, Any]) -> Dict[str, Any]:
         "candidate_source": issue.get("candidate_source")
         or pack.get("candidate_source")
         or issue.get("finding_kind"),
+        "category": issue.get("category") or issue.get("defect_class") or issue.get("type"),
+        "rule": issue.get("rule") or issue.get("rule_id"),
+        "file": file_path or None,
+        "function": issue.get("function") or issue.get("func_name"),
+        "line": line,
+        "location": location or None,
         "baseline_match_strategy": issue.get("baseline_match_strategy"),
         "suppression_source": issue.get("suppression_source"),
         "attribution": finding_attribution(issue),
@@ -834,6 +863,7 @@ def false_positive_audit_summary(
     fp_audit_classifier: Optional[FalsePositiveClassifier] = None,
     *,
     truth_covered_additional_records: Sequence[Dict[str, Any]] = (),
+    truth_covered_distinct_anchor_records: Sequence[Dict[str, Any]] = (),
     overlap_records: Sequence[Dict[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Return the matcher-v2 split without conflating truth overlap and product roots."""
@@ -857,9 +887,26 @@ def false_positive_audit_summary(
         }
         for record in truth_covered_additional_records
     ]
+    audited_distinct_anchors = [
+        {
+            **dict(record),
+            "fp_audit_classification": FP_AUDIT_TRUTH_COVERED_DISTINCT_ANCHOR,
+            "fp_audit_reason": (
+                "strong structured match to a distinct secondary/additional function anchor "
+                "of an already covered multi-anchor truth"
+            ),
+        }
+        for record in truth_covered_distinct_anchor_records
+    ]
     audited_overlaps = [dict(record) for record in overlap_records]
     audited_effective = [classifier(record) for record in effective_records]
-    all_records = audited_duplicates + audited_additional + audited_overlaps + audited_effective
+    all_records = (
+        audited_duplicates
+        + audited_distinct_anchors
+        + audited_additional
+        + audited_overlaps
+        + audited_effective
+    )
     counts: Dict[str, int] = {}
     for record in all_records:
         key = str(record.get("fp_audit_classification") or FP_AUDIT_NEEDS_REVIEW_ONLY)
@@ -871,6 +918,7 @@ def false_positive_audit_summary(
         "duplicate_of_matched_records": audited_duplicates,
         "same_product_root_records": audited_duplicates,
         "truth_covered_additional_records": audited_additional,
+        "truth_covered_distinct_anchor_records": audited_distinct_anchors,
         "overlap_records": audited_overlaps,
     }
 
@@ -1343,7 +1391,7 @@ def _mechanism_match_reason(
             if str(value).strip()
         )
     if related:
-        candidate_text = _flatten(candidate).lower()
+        candidate_text = _flatten_issue_text(candidate).lower()
         if not any(function.lower() in candidate_text for function in related):
             return False, "required_related_endpoint_missing"
     return True, "mechanism_profile_roles_and_endpoints_match"
@@ -1616,7 +1664,15 @@ def score_report(
     fp_audit_classifier: Optional[FalsePositiveClassifier] = None,
 ) -> Dict[str, Any]:
     issues = report_issues(report, view)
-    issue_texts = [_flatten(issue).lower().replace("\\", "/") for issue in issues]
+    issue_texts = [_flatten_issue_text(issue).lower().replace("\\", "/") for issue in issues]
+    issue_category_texts = [
+        text.replace("_", " ").replace("-", " ") for text in issue_texts
+    ]
+    issue_anchors_list = [_issue_structured_anchors(issue) for issue in issues]
+    issue_categories_list = [_issue_explicit_categories(issue) for issue in issues]
+    issue_cwes_list = [_issue_cwes(issue) for issue in issues]
+    issue_func_anchors_list = [_issue_function_anchors(issue) for issue in issues]
+    issue_line_ranges_list = [_issue_line_ranges(issue) for issue in issues]
     truth_contract = summarize_truth_contract(truth)
     if truth_contract["present"]:
         vulns = truth_records_for_contract(
@@ -1632,13 +1688,25 @@ def score_report(
     weak_pairs: List[Dict[str, Any]] = []
     for truth_index, vuln in enumerate(vulns):
         truth_id = str(vuln.get("id") or truth_index)
+        truth_anchors = _truth_structured_anchors(vuln)
+        truth_category = _normalize_category(vuln.get("category"))
+        truth_cwes = _cwe_values([vuln.get("cwe")])
+        truth_func_anchors = _truth_function_anchors(vuln)
+        truth_line_ranges = _truth_line_ranges(vuln)
         for issue_index, issue in enumerate(issues):
-            issue_text = issue_texts[issue_index]
-            match_detail = issue_match_detail(
-                issue,
-                vuln,
-                line_tolerance,
-                preflattened_text=issue_text,
+            category_reason = _structured_category_match_reason_precomputed(
+                issue_categories_list[issue_index],
+                issue_cwes_list[issue_index],
+                truth_category,
+                truth_cwes,
+            )
+            match_detail, issue_anchor_key, truth_anchor_key = (
+                _issue_match_detail_precomputed(
+                    category_reason,
+                    issue_anchors_list[issue_index],
+                    truth_anchors,
+                    line_tolerance,
+                )
             )
             if match_detail is not None:
                 potential_pairs.append(
@@ -1648,20 +1716,26 @@ def score_report(
                         "issue_index": issue_index,
                         "issue": issue,
                         "match": match_detail,
+                        "issue_anchor_key": issue_anchor_key,
+                        "truth_anchor_key": truth_anchor_key,
                         "score": _issue_match_score(
                             issue,
                             vuln,
                             match_detail,
-                            preflattened_text=issue_text,
+                            preflattened_text=issue_texts[issue_index],
                         ),
                     }
                 )
                 continue
-            weak_detail = _legacy_issue_match_detail(
-                issue,
+            weak_detail = _legacy_issue_match_detail_precomputed(
+                issue_texts[issue_index],
+                issue_category_texts[issue_index],
+                issue_func_anchors_list[issue_index],
+                issue_line_ranges_list[issue_index],
                 vuln,
+                truth_func_anchors,
+                truth_line_ranges,
                 line_tolerance,
-                preflattened_text=issue_text,
             )
             if weak_detail is not None:
                 weak_pairs.append(
@@ -1670,7 +1744,11 @@ def score_report(
                         "truth_id": truth_id,
                         "issue_index": issue_index,
                         "match": weak_detail,
-                        "classification": _weak_pair_classification(issue, vuln),
+                        "classification": (
+                            "cross_anchor_overlap"
+                            if category_reason
+                            else "weak_legacy_overlap"
+                        ),
                     }
                 )
 
@@ -1683,6 +1761,7 @@ def score_report(
     )
     matched_truth_indices: Set[int] = set()
     matched_issue_by_truth_index: Dict[int, int] = {}
+    matched_pair_by_truth_index: Dict[int, Dict[str, Any]] = {}
     selected_pairs = _select_multi_tp_pairs(potential_pairs, len(vulns), len(issues))
     for pair in selected_pairs:
         truth_index = int(pair.get("truth_index") or 0)
@@ -1696,6 +1775,7 @@ def score_report(
         matched_truth[truth_id] = issue_index
         matched_issues.add(issue_index)
         matched_issue_by_truth_index[truth_index] = issue_index
+        matched_pair_by_truth_index[truth_index] = pair
         raw_issue = pair.get("issue")
         issue = raw_issue if isinstance(raw_issue, dict) else issues[issue_index]
         matched_pairs.append(
@@ -1727,11 +1807,17 @@ def score_report(
         matched_issues,
         matched_truth_indices,
         matched_issue_by_truth_index,
+        matched_pair_by_truth_index=matched_pair_by_truth_index,
     )
     same_product_root_indices = {
         index
         for index, record in unmatched_classifications.items()
         if record.get("classification") == "same_product_root"
+    }
+    truth_covered_distinct_anchor_indices = {
+        index
+        for index, record in unmatched_classifications.items()
+        if record.get("classification") == "truth_covered_distinct_anchor"
     }
     truth_covered_additional_indices = {
         index
@@ -1748,7 +1834,10 @@ def score_report(
         for index, record in unmatched_classifications.items()
         if record.get("classification") == "weak_legacy_overlap"
     }
-    raw_fp = max(0, len(issues) - len(matched_issues))
+    actionable_matched_issues = matched_issues | truth_covered_distinct_anchor_indices
+    total_issues = len(issues)
+    actionable_matched_count = len(actionable_matched_issues)
+    raw_fp = max(0, total_issues - actionable_matched_count)
     root_covered_indices = same_product_root_indices | truth_covered_additional_indices
     effective_fp = (
         raw_fp if count_duplicate_of_matched_as_fp else max(0, raw_fp - len(root_covered_indices))
@@ -1758,7 +1847,7 @@ def score_report(
     fp = effective_fp
     fn = max(0, len(vulns) - tp)
     precision = tp / (tp + fp) if tp + fp else 0.0
-    actionable_precision = tp / (tp + raw_fp) if tp + raw_fp else 0.0
+    actionable_precision = actionable_matched_count / total_issues if total_issues else 0.0
     recall = tp / len(vulns) if vulns else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
     actionable_f1 = (
@@ -1767,7 +1856,7 @@ def score_report(
         else 0.0
     )
     false_discovery_rate = fp / (tp + fp) if tp + fp else 0.0
-    actionable_false_discovery_rate = raw_fp / (tp + raw_fp) if tp + raw_fp else 0.0
+    actionable_false_discovery_rate = raw_fp / total_issues if total_issues else 0.0
     safe_entries = [item for item in truth.get("safe_entries", []) if isinstance(item, dict)]
     alerted_safe_entries = _alerted_safe_entry_identities(issues, safe_entries)
     standard_false_positive_rate = (
@@ -1776,7 +1865,9 @@ def score_report(
     issue_ids = [issue_identity(issue) for issue in issues]
     issue_records = [issue_identity_record(issue) for issue in issues]
     raw_fp_indices = [
-        index for index, _identity in enumerate(issue_ids) if index not in matched_issues
+        index
+        for index, _identity in enumerate(issue_ids)
+        if index not in actionable_matched_issues
     ]
     effective_fp_indices = [
         index
@@ -1801,6 +1892,9 @@ def score_report(
             "duplicate_of_matched": True,
         }
         for index in sorted(same_product_root_indices)
+    ]
+    truth_covered_distinct_anchor_records = [
+        classified_record(index) for index in sorted(truth_covered_distinct_anchor_indices)
     ]
     truth_covered_additional_records = [
         classified_record(index) for index in sorted(truth_covered_additional_indices)
@@ -1828,6 +1922,7 @@ def score_report(
         duplicate_records,
         fp_audit_classifier=fp_audit_classifier,
         truth_covered_additional_records=truth_covered_additional_records,
+        truth_covered_distinct_anchor_records=truth_covered_distinct_anchor_records,
         overlap_records=overlap_records,
     )
     high_critical_truth = [
@@ -1864,7 +1959,9 @@ def score_report(
         "benchmark": truth.get("benchmark", "unknown"),
         "suite": truth.get("suite", "unknown"),
         "view": view,
-        "report_issue_count": len(issues),
+        "report_issue_count": total_issues,
+        "matched_issue_count": len(matched_issues),
+        "actionable_matched_issue_count": actionable_matched_count,
         "ground_truth_count": len(vulns),
         "truth_contract": truth_contract,
         "required_confirmed_tp": int(truth_contract["required_confirmed_tp"]),
@@ -1885,6 +1982,7 @@ def score_report(
         # that can mention an already covered truth.
         "duplicate_of_matched_count": len(same_product_root_indices),
         "same_product_root_count": len(same_product_root_indices),
+        "truth_covered_distinct_anchor_count": len(truth_covered_distinct_anchor_indices),
         "truth_covered_additional_count": len(truth_covered_additional_indices),
         "cross_anchor_overlap_count": len(cross_anchor_overlap_indices),
         "weak_legacy_overlap_count": len(weak_legacy_overlap_indices),
@@ -1921,6 +2019,7 @@ def score_report(
             if str(vuln.get("id") or idx) not in matched_truth
         ],
         "matched_issue_indices": sorted(matched_issues),
+        "actionable_matched_issue_indices": sorted(actionable_matched_issues),
         "issue_identities": issue_ids,
         "issue_identity_records": issue_records,
         "true_positive_truth_ids": sorted(matched_truth),
@@ -1930,6 +2029,7 @@ def score_report(
         "false_positive_issue_records_raw": raw_fp_issue_records,
         "duplicate_of_matched_issue_records": duplicate_records,
         "same_product_root_issue_records": duplicate_records,
+        "truth_covered_distinct_anchor_issue_records": truth_covered_distinct_anchor_records,
         "truth_covered_additional_issue_records": truth_covered_additional_records,
         "cross_anchor_overlap_issue_records": [
             classified_record(index) for index in sorted(cross_anchor_overlap_indices)
@@ -1943,7 +2043,7 @@ def score_report(
         "false_positive_audit": fp_audit,
         "attribution": attribution_summary(
             issues,
-            matched_issue_indices=matched_issues,
+            matched_issue_indices=actionable_matched_issues,
             raw_false_positive_indices=raw_fp_indices,
         ),
         "match_diagnostics": _match_diagnostics(
@@ -2100,6 +2200,18 @@ def _match_diagnostics(
     }
 
 
+def _same_anchor_site(
+    left: tuple[str, str],
+    right: tuple[str, str],
+) -> bool:
+    return bool(
+        left[1]
+        and right[1]
+        and left[1].lower() == right[1].lower()
+        and _same_source_path(left[0], right[0])
+    )
+
+
 def _classify_unmatched_issues(
     issues: List[Dict[str, Any]],
     potential_pairs: List[Dict[str, Any]],
@@ -2107,6 +2219,8 @@ def _classify_unmatched_issues(
     matched_issues: Set[int],
     matched_truth_indices: Set[int],
     matched_issue_by_truth_index: Dict[int, int],
+    *,
+    matched_pair_by_truth_index: Optional[Mapping[int, Dict[str, Any]]] = None,
 ) -> Dict[int, Dict[str, Any]]:
     """Classify every unmatched issue without equating truth overlap and roots."""
 
@@ -2129,6 +2243,7 @@ def _classify_unmatched_issues(
                 matched_by_root.setdefault(root_uid, (truth_index, issue_index))
 
     result: Dict[int, Dict[str, Any]] = {}
+    remaining_unmatched: List[int] = []
 
     for issue_index, issue in enumerate(issues):
         if issue_index in matched_issues:
@@ -2160,6 +2275,81 @@ def _classify_unmatched_issues(
                 "aggregation_uid": str(issue.get("aggregation_uid") or ""),
                 "pair_strength": "explicit_product_root",
                 "reason": f"explicit {root_field} equals the matched primary root",
+            }
+            continue
+        remaining_unmatched.append(issue_index)
+
+    # For multi-function truths (e.g., distinct primary and secondary repair
+    # functions), allow at most one best strong issue per distinct
+    # (truth_index, truth_anchor_file, truth_anchor_function) outside the
+    # primary matched anchor/function so reporting both required repair sites
+    # is not penalized as a duplicate false positive.  Any second alert on the
+    # same anchor still stays ``truth_covered_additional``.
+    distinct_anchor_by_issue: Dict[int, Dict[str, Any]] = {}
+    if matched_pair_by_truth_index:
+        best_distinct_by_anchor: Dict[tuple[int, str, str], Dict[str, Any]] = {}
+        for issue_index in remaining_unmatched:
+            for pair in potentials_by_issue.get(issue_index, []):
+                truth_index = int(pair.get("truth_index") or 0)
+                if truth_index not in matched_truth_indices:
+                    continue
+                primary_pair = matched_pair_by_truth_index.get(truth_index)
+                if primary_pair is None:
+                    continue
+                t_key = pair.get("truth_anchor_key")
+                p_t_key = primary_pair.get("truth_anchor_key")
+                i_key = pair.get("issue_anchor_key")
+                p_i_key = primary_pair.get("issue_anchor_key")
+                if not (
+                    isinstance(t_key, tuple)
+                    and isinstance(p_t_key, tuple)
+                    and isinstance(i_key, tuple)
+                    and isinstance(p_i_key, tuple)
+                    and len(t_key) == 2
+                    and len(p_t_key) == 2
+                    and len(i_key) == 2
+                    and len(p_i_key) == 2
+                ):
+                    continue
+                if _same_anchor_site(t_key, p_t_key) or _same_anchor_site(i_key, p_i_key):
+                    continue
+                anchor_bucket = (truth_index, str(t_key[0]), str(t_key[1]))
+                incumbent = best_distinct_by_anchor.get(anchor_bucket)
+                challenger_rank = (-int(pair.get("score") or 0), issue_index)
+                if incumbent is None or challenger_rank < (
+                    -int(incumbent.get("score") or 0),
+                    int(incumbent.get("issue_index") or 0),
+                ):
+                    best_distinct_by_anchor[anchor_bucket] = pair
+
+        for pair in sorted(
+            best_distinct_by_anchor.values(),
+            key=lambda item: (
+                -int(item.get("score") or 0),
+                int(item.get("truth_index") or 0),
+                int(item.get("issue_index") or 0),
+            ),
+        ):
+            distinct_anchor_by_issue.setdefault(int(pair.get("issue_index") or 0), pair)
+
+    for issue_index in remaining_unmatched:
+        issue = issues[issue_index]
+        root_uid = str(issue.get("finding_root_uid") or "")
+        distinct_pair = distinct_anchor_by_issue.get(issue_index)
+        if distinct_pair is not None:
+            truth_index = int(distinct_pair.get("truth_index") or 0)
+            result[issue_index] = {
+                "classification": "truth_covered_distinct_anchor",
+                "matched_truth_index": truth_index,
+                "matched_truth_id": str(distinct_pair.get("truth_id") or truth_index),
+                "matched_primary_issue_index": matched_issue_by_truth_index.get(truth_index),
+                "finding_root_uid": root_uid,
+                "pair_strength": "strong_structured",
+                "match": dict(distinct_pair.get("match") or {}),
+                "reason": (
+                    "strong structured match to a distinct secondary/additional function "
+                    "anchor of an already covered multi-anchor truth"
+                ),
             }
             continue
 
@@ -2266,38 +2456,32 @@ def issue_matches(issue: Dict[str, Any], truth: Dict[str, Any], line_tolerance: 
     return issue_match_detail(issue, truth, line_tolerance) is not None
 
 
-def issue_match_detail(
-    issue: Dict[str, Any],
-    truth: Dict[str, Any],
+def _issue_match_detail_precomputed(
+    category_reason: str,
+    issue_anchors: Sequence[Mapping[str, Any]],
+    truth_anchors: Sequence[Mapping[str, Any]],
     line_tolerance: int,
-    *,
-    preflattened_text: Optional[str] = None,
-) -> Optional[Dict[str, str]]:
-    """Return a matcher-v2 pair only for one coherent structured anchor."""
-
-    del preflattened_text
-    category_reason = _structured_category_match_reason(issue, truth)
+) -> tuple[Optional[Dict[str, str]], Optional[tuple[str, str]], Optional[tuple[str, str]]]:
     if not category_reason:
-        return None
-    issue_anchors = _issue_structured_anchors(issue)
-    truth_anchors = _truth_structured_anchors(truth)
-    matches: List[tuple[tuple[int, int, int], Dict[str, str]]] = []
+        return None, None, None
+    matches: List[
+        tuple[tuple[int, int, int], Dict[str, str], tuple[str, str], tuple[str, str]]
+    ] = []
     truth_priority = {"primary": 0, "secondary": 1, "sibling": 2, "additional": 3}
     issue_priority = {"primary": 0, "sink": 1, "source": 2, "fact": 3}
     for issue_anchor in issue_anchors:
+        issue_file = str(issue_anchor.get("file") or "")
+        issue_func = str(issue_anchor.get("function") or "").lower()
+        issue_start = int(issue_anchor.get("start") or 0)
+        issue_end = int(issue_anchor.get("end") or issue_start)
+        issue_kind = str(issue_anchor.get("kind") or "fact")
         for truth_anchor in truth_anchors:
-            if not _same_source_path(
-                str(issue_anchor.get("file") or ""),
-                str(truth_anchor.get("file") or ""),
-            ):
+            truth_file = str(truth_anchor.get("file") or "")
+            if not _same_source_path(issue_file, truth_file):
                 continue
-            if (
-                str(issue_anchor.get("function") or "").lower()
-                != str(truth_anchor.get("function") or "").lower()
-            ):
+            truth_func = str(truth_anchor.get("function") or "").lower()
+            if issue_func != truth_func:
                 continue
-            issue_start = int(issue_anchor.get("start") or 0)
-            issue_end = int(issue_anchor.get("end") or issue_start)
             truth_start = int(truth_anchor.get("start") or 0)
             truth_end = int(truth_anchor.get("end") or truth_start)
             truth_line_known = truth_start > 1
@@ -2313,7 +2497,6 @@ def issue_match_detail(
                 if truth_line_known
                 else 0
             )
-            issue_kind = str(issue_anchor.get("kind") or "fact")
             truth_kind = str(truth_anchor.get("kind") or "additional")
             matches.append(
                 (
@@ -2337,11 +2520,71 @@ def issue_match_detail(
                         "issue_anchor": _anchor_label(issue_anchor),
                         "truth_anchor": _anchor_label(truth_anchor),
                     },
+                    (issue_file, issue_func),
+                    (truth_file, truth_func),
                 )
             )
     if not matches:
+        return None, None, None
+    best = sorted(matches, key=lambda item: item[0])[0]
+    return best[1], best[2], best[3]
+
+
+def issue_match_detail(
+    issue: Dict[str, Any],
+    truth: Dict[str, Any],
+    line_tolerance: int,
+    *,
+    preflattened_text: Optional[str] = None,
+) -> Optional[Dict[str, str]]:
+    """Return a matcher-v2 pair only for one coherent structured anchor."""
+
+    del preflattened_text
+    category_reason = _structured_category_match_reason(issue, truth)
+    detail, _issue_key, _truth_key = _issue_match_detail_precomputed(
+        category_reason,
+        _issue_structured_anchors(issue),
+        _truth_structured_anchors(truth),
+        line_tolerance,
+    )
+    return detail
+
+
+def _legacy_issue_match_detail_precomputed(
+    text: str,
+    category_text: str,
+    issue_func_anchors: Set[str],
+    issue_line_ranges: Sequence[tuple[int, int]],
+    truth: Dict[str, Any],
+    truth_func_anchors: Sequence[tuple[str, str]],
+    truth_line_ranges: Sequence[tuple[str, int, int]],
+    line_tolerance: int,
+) -> Optional[Dict[str, str]]:
+    """Return the matcher-v1 text pair for audit only, never official TP."""
+
+    category_reason = _category_match_reason_lowered(category_text, truth)
+    if not category_reason:
         return None
-    return sorted(matches, key=lambda item: item[0])[0][1]
+    function_reason = _function_match_reason_precomputed(
+        issue_func_anchors, text, truth_func_anchors
+    )
+    if not function_reason:
+        return None
+    file_reason = _file_match_reason(text, truth)
+    if not file_reason:
+        return None
+    line_reason = _line_match_reason_precomputed(
+        issue_line_ranges, truth_line_ranges, line_tolerance
+    )
+    if not line_reason:
+        return None
+    return {
+        "category": category_reason,
+        "function": function_reason,
+        "file": file_reason,
+        "line": line_reason,
+        "pair_strength": "weak_legacy",
+    }
 
 
 def _legacy_issue_match_detail(
@@ -2356,27 +2599,19 @@ def _legacy_issue_match_detail(
     text = (
         preflattened_text
         if preflattened_text is not None
-        else _flatten(issue).lower().replace("\\", "/")
+        else _flatten_issue_text(issue).lower().replace("\\", "/")
     )
-    category_reason = _category_match_reason(text, truth)
-    if not category_reason:
-        return None
-    function_reason = _function_match_reason(issue, text, truth)
-    if not function_reason:
-        return None
-    file_reason = _file_match_reason(text, truth)
-    if not file_reason:
-        return None
-    line_reason = _line_match_reason(issue, truth, line_tolerance)
-    if not line_reason:
-        return None
-    return {
-        "category": category_reason,
-        "function": function_reason,
-        "file": file_reason,
-        "line": line_reason,
-        "pair_strength": "weak_legacy",
-    }
+    category_text = text.replace("_", " ").replace("-", " ")
+    return _legacy_issue_match_detail_precomputed(
+        text,
+        category_text,
+        _issue_function_anchors(issue),
+        _issue_line_ranges(issue),
+        truth,
+        _truth_function_anchors(truth),
+        _truth_line_ranges(truth),
+        line_tolerance,
+    )
 
 
 def _issue_match_score(
@@ -2406,6 +2641,10 @@ _STRUCTURED_CATEGORY_FAMILIES: Dict[str, frozenset[str]] = {
             "out_of_bounds_write",
             "buffer_overflow",
             "heap_overflow",
+            "stack_overflow",
+            "off_by_one",
+            "signed_unsigned",
+            "signed_unsigned_conversion",
             "out_of_range_pointer_offset",
             "buffer_overread",
             "buffer_over_read",
@@ -2440,6 +2679,7 @@ _STRUCTURED_CATEGORY_FAMILIES: Dict[str, frozenset[str]] = {
             "race",
             "data_race",
             "shared_state_race",
+            "unsynchronized_shared_state",
             "refcount_race",
             "signal_race",
             "lock_protocol_violation",
@@ -2487,9 +2727,24 @@ _STRUCTURED_CATEGORY_FAMILIES: Dict[str, frozenset[str]] = {
 }
 
 
-def _structured_category_match_reason(issue: Mapping[str, Any], truth: Mapping[str, Any]) -> str:
-    issue_categories = _issue_explicit_categories(issue)
-    truth_category = _normalize_category(truth.get("category"))
+def _issue_cwes(issue: Mapping[str, Any]) -> Set[str]:
+    evidence_pack = _as_dict(issue.get("evidence_pack"))
+    return _cwe_values(
+        [
+            issue.get("cwe"),
+            issue.get("cwes"),
+            evidence_pack.get("cwe"),
+            evidence_pack.get("cwes"),
+        ]
+    )
+
+
+def _structured_category_match_reason_precomputed(
+    issue_categories: Set[str],
+    issue_cwes: Set[str],
+    truth_category: str,
+    truth_cwes: Set[str],
+) -> str:
     if truth_category and truth_category in issue_categories:
         return f"category_exact:{truth_category}"
     # A domain category/family is stronger evidence than a shared CWE.  Check
@@ -2501,20 +2756,19 @@ def _structured_category_match_reason(issue: Mapping[str, Any], truth: Mapping[s
         for family, members in _STRUCTURED_CATEGORY_FAMILIES.items():
             if truth_category in members and issue_categories.intersection(members):
                 return f"category_family:{family}"
-    evidence_pack = _as_dict(issue.get("evidence_pack"))
-    issue_cwes = _cwe_values(
-        [
-            issue.get("cwe"),
-            issue.get("cwes"),
-            evidence_pack.get("cwe"),
-            evidence_pack.get("cwes"),
-        ]
-    )
-    truth_cwes = _cwe_values([truth.get("cwe")])
     common_cwes = sorted(issue_cwes & truth_cwes)
     if common_cwes:
         return f"cwe_exact:{common_cwes[0]}"
     return ""
+
+
+def _structured_category_match_reason(issue: Mapping[str, Any], truth: Mapping[str, Any]) -> str:
+    return _structured_category_match_reason_precomputed(
+        _issue_explicit_categories(issue),
+        _issue_cwes(issue),
+        _normalize_category(truth.get("category")),
+        _cwe_values([truth.get("cwe")]),
+    )
 
 
 def _label_list(value: Any) -> List[Any]:
@@ -4314,12 +4568,27 @@ def _flatten(value: Any) -> str:
     return str(value)
 
 
+def _flatten_issue_text(value: Any) -> str:
+    """Flatten finding-local fields without pulling in repo-wide contract catalogs."""
+
+    if isinstance(value, dict):
+        return " ".join(
+            _flatten_issue_text(item)
+            for key, item in value.items()
+            if str(key) not in _NON_FINDING_CATALOG_KEYS
+        )
+    if isinstance(value, list):
+        return " ".join(_flatten_issue_text(item) for item in value)
+    if value is None:
+        return ""
+    return str(value)
+
+
 def _text_has_category(text: str, truth: Dict[str, Any]) -> bool:
     return bool(_category_match_reason(text, truth))
 
 
-def _category_match_reason(text: str, truth: Dict[str, Any]) -> str:
-    lowered = text.replace("_", " ").replace("-", " ").lower()
+def _category_match_reason_lowered(lowered: str, truth: Dict[str, Any]) -> str:
     category = str(truth.get("category") or "").lower()
     cwe = str(truth.get("cwe") or "").lower()
     aliases = _category_aliases(category, cwe)
@@ -4332,6 +4601,11 @@ def _category_match_reason(text: str, truth: Dict[str, Any]) -> str:
     if keyword_hits >= 2:
         return f"keyword_hits:{keyword_hits}"
     return ""
+
+
+def _category_match_reason(text: str, truth: Dict[str, Any]) -> str:
+    lowered = text.replace("_", " ").replace("-", " ").lower()
+    return _category_match_reason_lowered(lowered, truth)
 
 
 def _category_aliases(category: str, cwe: str) -> List[str]:
@@ -4828,12 +5102,14 @@ def _issue_function(issue: Dict[str, Any]) -> str:
     return str(issue.get("function") or issue.get("func_name") or "").lower()
 
 
-def _function_match_reason(issue: Dict[str, Any], text: str, truth: Dict[str, Any]) -> str:
-    expected = _truth_function_anchors(truth)
+def _function_match_reason_precomputed(
+    anchors: Set[str],
+    text: str,
+    expected: Sequence[tuple[str, str]],
+) -> str:
     if not expected:
         return "no_expected_function"
 
-    anchors = _issue_function_anchors(issue)
     for kind, func in expected:
         if func in anchors:
             return f"{kind}:structured_anchor"
@@ -4841,6 +5117,14 @@ def _function_match_reason(issue: Dict[str, Any], text: str, truth: Dict[str, An
         if func in text:
             return f"{kind}:text_anchor"
     return ""
+
+
+def _function_match_reason(issue: Dict[str, Any], text: str, truth: Dict[str, Any]) -> str:
+    return _function_match_reason_precomputed(
+        _issue_function_anchors(issue),
+        text,
+        _truth_function_anchors(truth),
+    )
 
 
 def _truth_function_anchors(truth: Dict[str, Any]) -> List[tuple[str, str]]:
@@ -4967,15 +5251,13 @@ def _file_match_reason(text: str, truth: Dict[str, Any]) -> str:
     return ""
 
 
-def _line_match_reason(
-    issue: Dict[str, Any],
-    truth: Dict[str, Any],
+def _line_match_reason_precomputed(
+    actual_ranges: Sequence[tuple[int, int]],
+    expected_ranges: Sequence[tuple[str, int, int]],
     line_tolerance: int,
 ) -> str:
-    expected_ranges = _truth_line_ranges(truth)
     if not expected_ranges:
         return "no_expected_line"
-    actual_ranges = _issue_line_ranges(issue)
     if not actual_ranges:
         return "no_issue_line"
     for actual_start, actual_end in actual_ranges:
@@ -4983,6 +5265,18 @@ def _line_match_reason(
             if start - line_tolerance <= actual_end and actual_start <= end + line_tolerance:
                 return f"{label}:within_tolerance"
     return ""
+
+
+def _line_match_reason(
+    issue: Dict[str, Any],
+    truth: Dict[str, Any],
+    line_tolerance: int,
+) -> str:
+    return _line_match_reason_precomputed(
+        _issue_line_ranges(issue),
+        _truth_line_ranges(truth),
+        line_tolerance,
+    )
 
 
 def _truth_line_ranges(truth: Dict[str, Any]) -> List[tuple[str, int, int]]:
@@ -5070,6 +5364,14 @@ def _issue_line_ranges(issue: Dict[str, Any]) -> List[tuple[int, int]]:
             if match:
                 add_range(match.group(1), match.group(2) or match.group(1))
 
+    # Inspect top-level primary location fields first so _location_line_range()
+    # cannot be hijacked by nested evidence dictionaries.
+    if isinstance(issue, dict):
+        if "line" in issue or "start_line" in issue:
+            add_range(issue.get("line") or issue.get("start_line"), issue.get("end_line"))
+        for key in ("location", "primary_location", "file"):
+            add_location(issue.get(key))
+
     def walk(value: Any) -> None:
         if isinstance(value, dict):
             if "line" in value or "start_line" in value:
@@ -5083,7 +5385,9 @@ def _issue_line_ranges(issue: Dict[str, Any]) -> List[tuple[int, int]]:
                 "secondary_location",
             ):
                 add_location(value.get(key))
-            for nested in value.values():
+            for nested_key, nested in value.items():
+                if str(nested_key) in _NON_FINDING_CATALOG_KEYS:
+                    continue
                 walk(nested)
         elif isinstance(value, list):
             for item in value:

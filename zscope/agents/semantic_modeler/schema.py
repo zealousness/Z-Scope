@@ -783,7 +783,7 @@ _interface_schema["required"] = [
     "confidence",
     "evidence",
 ]
-_interface_schema["properties"]["conditions"] = {"type": "array", "maxItems": 0}
+_interface_schema["properties"].pop("conditions")
 _interface_schema["properties"]["preconditions"] = {"$ref": "#/$defs/predicate"}
 _interface_schema["properties"]["effect_cases"] = {
     "type": "array",
@@ -818,59 +818,71 @@ _interface_schema["properties"]["protocol"] = {
         "kind": {
             "type": "string",
             "minLength": 1,
-              "description": "intrusive_freelist for head/link storage; single_slot_pool for an embedded slot with a live flag; single_slot_retention for conditional pointer storage (not ownership); non_atomic_refcount for signed 32-bit guarded init/retain/drop; bounded_handle_table for fixed integer descriptor slots with open/close/dup using standard_operation; other kinds remain unverified",
+            "description": "intrusive_freelist for head/link storage; single_slot_pool for an embedded slot with a live flag; single_slot_retention for conditional pointer storage (not ownership); non_atomic_refcount for signed 32-bit guarded init/retain/drop; bounded_handle_table for fixed integer descriptor slots with open/close/dup using standard_operation; other kinds remain unverified",
         },
         "head_path": {
             "type": "string",
-            "pattern": r"^->[A-Za-z_]\w*$",
+            "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$",
             "description": "Pointer member access including the -> operator, e.g. ->available, never bare available.",
         },
         "link_path": {
             "type": "string",
-            "pattern": r"^->[A-Za-z_]\w*$",
+            "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$",
             "description": "Node pointer member access including ->, e.g. ->next, never bare next.",
         },
         "slot_path": {
             "type": "string",
-            "pattern": r"^->[A-Za-z_]\w*$",
+            "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$",
             "description": "Receiver pointer slot including ->, e.g. ->pending. A stored reference alone never proves ownership transfer.",
         },
         "live_path": {
             "type": "string",
-            "pattern": r"^->[A-Za-z_]\w*$",
+            "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$",
             "description": "Single-slot pool availability flag, e.g. ->live.",
         },
         "generation_path": {
             "type": "string",
-            "pattern": r"^->[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?$",
+            "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$",
             "description": "Optional incremented generation counter; no assumption of nonwrapping uniqueness.",
         },
         "invalid_return_path": {
             "type": "string",
-            "pattern": r"^->[A-Za-z_]\w*$",
+            "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$",
             "description": "Optional counter incremented on an invalid return, e.g. ->duplicate_returns.",
         },
         "return_status": {
             "type": "boolean",
             "description": "Single-slot return reports 1 on actual return, 0 on rejected membership/live guard. Omit for void APIs.",
         },
-          "operation": {"enum": ["init", "retain", "drop", "open", "close", "dup"]},
-          "handle_slots": {
-              "type": "array", "minItems": 2, "maxItems": 4,
-              "items": {"type": "object", "required": ["value", "live_path", "object_path"],
-                        "properties": {"value": {"type": "integer", "minimum": 0, "maximum": 2147483647},
-                            "live_path": {"type": "string", "pattern": r"^->[A-Za-z_]\w*$"},
-                            "object_path": {"type": "string", "pattern": r"^->[A-Za-z_]\w*$"}},
-                        "additionalProperties": False},
-              "description": "bounded_handle_table: fixed integer descriptors with separate live and backing object fields; standard_operation only.",
-          },
-          "sequence_path": {"type": "string", "pattern": r"^->[A-Za-z_]\w*$",
-                            "description": "Open only: guarded signed 32-bit backing identity counter."},
-          "close_failure": {"enum": ["preserves", "consumes"],
-                            "description": "Close only: effect on a valid descriptor when the explicit failure argument is nonzero, checked from source."},
+        "operation": {"enum": ["init", "retain", "drop", "open", "close", "dup"]},
+        "handle_slots": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 4,
+            "items": {
+                "type": "object",
+                "required": ["value", "live_path", "object_path"],
+                "properties": {
+                    "value": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+                    "live_path": {"type": "string", "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$"},
+                    "object_path": {"type": "string", "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$"},
+                },
+                "additionalProperties": False,
+            },
+            "description": "bounded_handle_table: fixed integer descriptors with separate live and backing object fields; standard_operation only.",
+        },
+        "sequence_path": {
+            "type": "string",
+            "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$",
+            "description": "Open only: guarded signed 32-bit backing identity counter.",
+        },
+        "close_failure": {
+            "enum": ["preserves", "consumes"],
+            "description": "Close only: effect on a valid descriptor when the explicit failure argument is nonzero, checked from source.",
+        },
         "count_path": {
             "type": "string",
-            "pattern": r"^->[A-Za-z_]\w*$",
+            "pattern": r"^(?:(?:->|\.)[A-Za-z_]\w*)+$",
             "description": "Non-atomic signed 32-bit counter on the resource carrier; drop is not terminal destruction.",
         },
     },

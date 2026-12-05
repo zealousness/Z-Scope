@@ -100,6 +100,26 @@ def review_revision(issue: dict[str, Any]) -> str:
     return digest({**review_state(issue), "context": context_revision(issue)})
 
 
+def same_issue_revision(left: Any, right: Any) -> bool:
+    """Fast equality check before hashing identical shared-JSON issue occurrences."""
+    if left is right:
+        return True
+    from .shared_objects import SharedDict
+
+    if (
+        isinstance(left, SharedDict)
+        and isinstance(right, SharedDict)
+        and not left._dirty
+        and not right._dirty
+        and left._decoder is right._decoder
+        and left._body is right._body
+    ):
+        return True
+    left_dict = left if isinstance(left, dict) else dict(left)
+    right_dict = right if isinstance(right, dict) else dict(right)
+    return review_revision(left_dict) == review_revision(right_dict)
+
+
 class _ReviewLoader(yaml.SafeLoader):
     def compose_node(self, parent: Any, index: Any) -> Any:
         if self.check_event(yaml.AliasEvent):
@@ -338,6 +358,80 @@ def _fenced(text: str, info: str) -> str:
     return f"{fence}{info}\n{text.rstrip(chr(10))}\n{fence}\n"
 
 
+def _same_source_file(left: str, right: str) -> bool:
+    """Whether two coordinates name one file, allowing a project-relative suffix.
+
+    Reports often carry both the scan-machine absolute path and the project-relative
+    path for the same line; they must not be rendered as two different locations.
+    """
+    a = str(left or "").replace("\\", "/").rstrip("/")
+    b = str(right or "").replace("\\", "/").rstrip("/")
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    short = short.removeprefix("./")
+    return bool(short) and not short.startswith("/") and long.endswith("/" + short)
+
+
+_ANALYSIS_ECHO = re.compile(r"^\s*(来源|汇点|正向证据|反向证据|验证说明|Source|Sink)\s*[:：]\s*(.+?)\s*$")
+
+
+def _dedupe_analysis(value: Any, issue: dict[str, Any], pack: dict[str, Any]) -> Any:
+    """Drop analysis lines that only repeat Source/Sink/evidence shown above.
+
+    Display-only: the stored reasoning is untouched, and any line carrying text
+    not already rendered elsewhere in the document is kept verbatim.
+    """
+    if not isinstance(value, str):
+        return value
+
+    def norm(text: Any) -> str:
+        # Inline-code markers differ between fields; compare the visible words.
+        return re.sub(r"\s+", " ", str(text or "").replace("`", "")).strip()
+
+    known: set[str] = {norm(issue.get("source")), norm(issue.get("sink"))}
+    for field in ("positive_evidence", "negative_evidence"):
+        values = issue.get(field) or pack.get(field) or []
+        if isinstance(values, list):
+            items = [str(item) for item in values if isinstance(item, str)]
+            known.update(norm(item) for item in items)
+            known.add(norm(" | ".join(items)))
+        elif isinstance(values, str):
+            known.add(norm(values))
+    known.discard("")
+    kept = [
+        line
+        for line in value.replace("\r\n", "\n").split("\n")
+        if not ((match := _ANALYSIS_ECHO.match(line)) and norm(match[2]) in known)
+    ]
+    return "\n".join(kept).strip()
+
+
+def _call_path_markdown(value: Any) -> str | None:
+    """Readable call chains for plain function-name paths; ``None`` keeps raw JSON."""
+    paths = value
+    if isinstance(paths, (list, tuple)) and paths and all(isinstance(p, str) for p in paths):
+        paths = [paths]
+    if not isinstance(paths, (list, tuple)) or not paths:
+        return None
+    chains: list[str] = []
+    for path in paths:
+        if not isinstance(path, (list, tuple)) or not path:
+            return None
+        names: list[str] = []
+        for step in path:
+            name = step.strip() if isinstance(step, str) else ""
+            if not name or "`" in name or "\n" in name or REVIEW_START in name or REVIEW_END in name:
+                return None
+            names.append(f"`{name}`")
+        chains.append(" → ".join(names))
+    if len(chains) == 1:
+        return chains[0] + "\n"
+    return "\n".join(f"{index}. {chain}" for index, chain in enumerate(chains, 1)) + "\n"
+
+
 def build_document(
     issue: dict[str, Any],
     report_id: str,
@@ -419,6 +513,7 @@ def build_document(
         )
 
     snippet = str(issue.get("code_snippet") or "").replace("\r\n", "\n").rstrip("\n")
+    snippet_block: tuple[str, str, list[int]] | None = None
     if snippet:
         numbered = [re.match(r"^\s*(\d+)\s*\| ?(.*)$", line) for line in snippet.split("\n")]
         has_numbers = all(numbered)
@@ -429,31 +524,72 @@ def build_document(
         if not snippet_location:
             nums = []
             code = snippet
-        parts.append(add_code(code, path, nums, [], "扫描报告原始片段"))
-    for loc in locations:
-        payload = snippet_reader(loc) if snippet_reader else None
+        snippet_block = (code, path, nums)
+    resolved = [(loc, snippet_reader(loc) if snippet_reader else None) for loc in locations]
+    readable = [(loc, payload) for loc, payload in resolved if payload and payload.get("lines")]
+
+    def current_lines(path: str) -> dict[int, str] | None:
+        for loc, payload in readable:
+            if _same_source_file(path, loc["path"]):
+                return {line["no"]: str(line["text"]) for line in payload["lines"]}
+        return None
+
+    # A scan-time snippet identical to the current excerpt is shown once, as the
+    # current excerpt; a differing one stays visible with an explicit label.
+    snippet_matches = False
+    snippet_source = "扫描报告原始片段"
+    if snippet_block and snippet_block[2]:
+        current = current_lines(snippet_block[1])
+        if current is not None:
+            original = snippet_block[0].split("\n")
+            snippet_matches = len(original) == len(snippet_block[2]) and all(
+                number in current and current[number].rstrip() == text.rstrip()
+                for number, text in zip(snippet_block[2], original)
+            )
+            if not snippet_matches:
+                snippet_source = "扫描报告原始片段（与当前源码不同）"
+    if snippet_block and not snippet_matches:
+        parts.append(add_code(snippet_block[0], snippet_block[1], snippet_block[2], [], snippet_source))
+    unreadable_shown: list[dict[str, Any]] = []
+    for loc, payload in resolved:
         if payload and payload.get("lines"):
             lines = payload["lines"]
             numbers = [line["no"] for line in lines]
+            source = "导出 / 查看时的当前源码摘录"
+            if snippet_matches and snippet_block and _same_source_file(snippet_block[1], loc["path"]):
+                source += "（与扫描报告片段一致）"
             parts.append(
                 add_code(
                     "\n".join(line["text"] for line in lines),
                     loc["path"],
                     numbers,
                     [n for n in numbers if loc["start"] <= n <= loc["end"]],
-                    "导出 / 查看时的当前源码摘录",
+                    source,
                 )
             )
             anchors[digest(loc)] = f"code-{block_number}"
-        else:
-            parts.append(f"\n源码未能读取：`{loc['path']}:{loc['start']}`；保留位置供复核。\n")
+            continue
+        covered = any(
+            _same_source_file(loc["path"], other["path"])
+            and any(line["no"] == loc["start"] for line in other_payload["lines"])
+            for other, other_payload in readable
+        ) or any(
+            _same_source_file(loc["path"], shown["path"]) and loc["start"] == shown["start"]
+            for shown in unreadable_shown
+        )
+        if covered:
+            continue
+        unreadable_shown.append(loc)
+        parts.append(f"\n当前源码未能读取：`{loc['path']}:{loc['start']}`；保留位置供复核。\n")
     if not snippet and not locations:
         parts.append("\n未提供代码片段或可定位的源码坐标。\n")
     if issue.get("call_path") or issue.get("call_paths"):
+        raw_paths = issue.get("call_paths") or issue.get("call_path")
+        chains = _call_path_markdown(raw_paths)
         parts.extend(
             [
                 "### 调用路径\n",
-                _fenced(_text(issue.get("call_paths") or issue.get("call_path")), "text"),
+                chains if chains else _fenced(_text(raw_paths), "text"),
             ]
         )
     parts.append("### 证据引用\n")
@@ -504,7 +640,12 @@ def build_document(
         ),
     ):
         parts.append("\n## " + heading + "\n")
-        present = [_text(issue[field]) for field in fields if issue.get(field)]
+        present = [
+            _text(_dedupe_analysis(issue[field], issue, pack) if field == "reasoning" else issue[field])
+            for field in fields
+            if issue.get(field)
+        ]
+        present = [text for text in present if text.strip()]
         if heading == "Validator 验证结果" and verdict_chunks:
             present.append("**判定结论**：" + "；".join(verdict_chunks))
         parts.append("\n\n".join(present) if present else "未提供")

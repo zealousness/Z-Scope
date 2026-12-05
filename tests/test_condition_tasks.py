@@ -359,7 +359,7 @@ def test_current_contradiction_replaces_a_ready_condition_and_its_terminal_ref()
     ]["enum"]
     assert "CONDITION_R1" not in refs
     assert current.investigation_facts[-1]["fact_uid"] in refs
-    assert ref not in refs
+    assert ref in refs
 
 
 def ready_batch(*, stale_second_build=False):
@@ -492,7 +492,8 @@ def test_new_conditions_count_as_progress_but_rephrasing_existing_conditions_doe
     assert record("first", "对第一个条件的重新表述")["success"]
     assert not session._zscope_start_iteration(5)
     assert record("second", "对第二个条件的重新表述")["success"]
-    assert session._zscope_start_iteration(6)
+    assert not session._zscope_start_iteration(6)
+    assert session._zscope_start_iteration(7)
     assert session.fact_progress == progress
     assert len(session.investigation_facts) == 5
 
@@ -514,7 +515,8 @@ def test_new_condition_outcome_is_progress_and_repeated_outcomes_are_not():
                 "condition_outcome": outcome,
             }
         )["success"]
-    assert session._zscope_start_iteration(5)
+    assert not session._zscope_start_iteration(5)
+    assert session._zscope_start_iteration(6)
     assert len(session.fact_progress) == 2
 
 
@@ -630,6 +632,7 @@ def test_downstream_uses_current_direction_and_cannot_relabel_an_old_negative_fa
     refs = [old["fact_uid"]] if cite_old_refutation else [latest["fact_uid"]]
     assert current.accept_result(terminal(current, refs))["valid"] is (not cite_old_refutation)
     issue = {
+        "build_context_id": current.build_context_id,
         "obligation_positive_conditions": ["resource_acquired"],
         "missing_fact_kinds": ["ownership_transfer"],
     }
@@ -665,6 +668,7 @@ def test_corrected_direction_is_consistent_when_both_historical_fact_refs_are_ci
     refs = [old["fact_uid"], latest["fact_uid"]]
     assert current.accept_result(terminal(current, refs))["valid"]
     issue = {
+        "build_context_id": current.build_context_id,
         "obligation_positive_conditions": ["resource_acquired"],
         "missing_fact_kinds": ["ownership_transfer"],
     }
@@ -686,6 +690,7 @@ def test_refuted_witness_can_still_support_a_semantic_rejection():
     rejected.update(verdict="rejected", blocking_negative_evidence=True)
     assert current.accept_result(rejected)["valid"]
     issue = {
+        "build_context_id": current.build_context_id,
         "obligation_positive_conditions": ["resource_acquired"],
         "missing_fact_kinds": ["ownership_transfer"],
     }

@@ -1,8 +1,6 @@
 """Replay the R3 high-confidence-band confirmation policy over a frozen trial.
 
-Implements the exact ``_high_confidence_uncertain_confirms`` predicate from
-``zscope.core.validation.pipeline`` as an offline measurement (zero LLM cost)
-and scores each candidate threshold against the plan's FDR gate:
+Evaluates the historical confidence-threshold proposal offline and scores each candidate threshold against the plan's FDR gate:
 
     uncertain verdict
     AND final_score >= 0.6
@@ -39,7 +37,7 @@ def _load_json(path: Path) -> Dict[str, Any]:
 
 
 def _tau_predicate(issue: Dict[str, Any], tau: float) -> bool:
-    """Mirror ``ValidationPipeline._high_confidence_uncertain_confirms``."""
+    """Evaluate the historical threshold on one archived outcome."""
 
     if str(issue.get("validator_verdict") or "") != "uncertain":
         return False

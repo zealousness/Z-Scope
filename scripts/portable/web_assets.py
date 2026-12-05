@@ -1,6 +1,8 @@
 """Maintain pinned, locally served WebUI assets; no Node.js is shipped.
 
 Run --update explicitly to download upstream assets and regenerate Tailwind CSS.
+Run --refresh-first-party after editing Dashboard sources; it only rehashes
+first-party files and needs no network.
 Normal release builds only verify the committed files against their SHA-256 lock.
 """
 
@@ -44,8 +46,6 @@ SOURCES = {
         "3.4.17",
         "https://raw.githubusercontent.com/tailwindlabs/tailwindcss/v3.4.17/LICENSE",
     ),
-    "daisyui.css": ("4.4.19", "https://cdn.jsdelivr.net/npm/daisyui@4.4.19/dist/full.css"),
-    "daisyui.LICENSE": ("4.4.19", "https://cdn.jsdelivr.net/npm/daisyui@4.4.19/LICENSE"),
     "alpine.js": ("3.14.9", "https://cdn.jsdelivr.net/npm/alpinejs@3.14.9/dist/cdn.min.js"),
     "alpine.LICENSE": (
         "3.14.9",
@@ -95,6 +95,17 @@ def verify(root=ROOT):
         if digest(root / VENDOR.parent / name) != expected:
             raise ValueError(f"WebUI application asset differs from its lock: {name}")
     return lock
+
+
+def refresh_first_party(root=ROOT):
+    """Rehash application files only; pinned vendor entries stay untouched."""
+    lock = json.loads((root / LOCK).read_text())
+    lock["first_party"] = {
+        name: {"sha256": digest(root / VENDOR.parent / name), "license": "MIT"}
+        for name in FIRST_PARTY
+    }
+    (root / LOCK).write_text(json.dumps(lock, indent=2) + "\n")
+    return verify(root)
 
 
 def update(root=ROOT):
@@ -158,5 +169,11 @@ def update(root=ROOT):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--update", action="store_true")
+    parser.add_argument("--refresh-first-party", action="store_true")
     args = parser.parse_args()
-    update() if args.update else verify()
+    if args.update:
+        update()
+    elif args.refresh_first_party:
+        refresh_first_party()
+    else:
+        verify()

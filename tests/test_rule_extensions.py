@@ -139,7 +139,10 @@ def test_rule_pack_enforces_language_skill_and_disabled_ids(tmp_path: Path) -> N
     )
 
 
-def test_entry_point_provider_must_return_standard_candidates(monkeypatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize("status,enabled", [("stable", True), ("experimental", False)])
+def test_entry_point_provider_must_return_standard_candidates(
+    monkeypatch, tmp_path: Path, status, enabled
+) -> None:
     class Rule:
         descriptor = RuleDescriptor(
             id="acme.provider",
@@ -150,7 +153,9 @@ def test_entry_point_provider_must_return_standard_candidates(monkeypatch, tmp_p
             skill="java_injection",
             default_severity="high",
             revision=3,
-            status="stable",
+            status=status,
+            default_enabled=enabled,
+            additional_cwes=("CWE-88",),
             title="Command execution",
             summary="Test provider command execution rule.",
             required_capabilities=("source_text",),
@@ -180,12 +185,14 @@ def test_entry_point_provider_must_return_standard_candidates(monkeypatch, tmp_p
     monkeypatch.setattr(
         RuleRegistry, "_provider_entry_points", staticmethod(lambda: {"acme": EntryPoint()})
     )
-    registry = RuleRegistry()
+    registry = RuleRegistry(enabled_ids=["acme.provider"])
     registry.load_providers(["acme"])
     candidates = registry.evaluate(
         RuleContext("java", tmp_path, "Demo.run", "Demo.java", "Runtime.exec(value)")
     )
     assert [item.rule_id for item in candidates] == ["acme.provider"]
+    assert candidates[0].descriptor.default_enabled is enabled
+    assert candidates[0].descriptor.additional_cwes == ("CWE-88",)
     assert candidates[0].descriptor.engine == "python_provider"
     assert candidates[0].descriptor.source == "provider:acme"
     issue = candidates[0].to_issue()
@@ -569,3 +576,54 @@ def test_rules_cli_validate_and_test(tmp_path: Path) -> None:
     result = runner.invoke(main, ["test", str(path)])
     assert result.exit_code == 0, result.output
     assert "PASS" in result.output
+
+
+def test_minimal_yaml_pack_uses_match_for_validator_evidence(tmp_path):
+    import yaml
+
+    file = _pack(tmp_path / "minimal.yml")
+    spec = yaml.safe_load(file.read_text(encoding="utf-8"))
+    rule = spec["rules"][0]
+    del rule["guards"], rule["evidence"]
+    rule.update(
+        title="Unbounded copy", summary="Check destination size.", additional_cwes=["CWE-787"]
+    )
+    file.write_text(yaml.safe_dump(spec), encoding="utf-8")
+    registry = RuleRegistry()
+    loaded = registry.load_pack(file, known_skills=["bounds_and_integer"])
+    assert not run_pack_tests(loaded, registry)
+    (candidate,) = registry.evaluate(
+        RuleContext("c_cpp", tmp_path, "f", "f.c", "strcpy(dst, input);")
+    )
+    assert candidate.to_issue()["source"] and candidate.to_issue()["sink"]
+
+
+def test_java_yaml_rule_attaches_web_obligations_to_its_match(tmp_path):
+    from zscope.rules.validation_obligations import attach_obligation_binding
+
+    source = tmp_path / "Page.java"
+    source.write_text("class Page { void render(String message) { sendText(message); } }\n")
+    path = tmp_path / "web.yaml"
+    path.write_text(
+        "rule_pack_version: 1\nname: web\nrules:\n"
+        "  - id: web.output\n    language: java\n    cwe: CWE-79\n"
+        "    defect_class: xss\n    severity: medium\n    skill: java_web_security\n"
+        "    match:\n      pattern: 'sendText\\(message\\)'\n"
+        "    evidence:\n      rationale: inspect output context\n"
+    )
+    registry = RuleRegistry()
+    registry.load_pack(path, known_skills=["java_web_security"])
+    effective = EffectiveRuleSet.build(
+        registry.effective_catalog,
+        language="java",
+        backend="java_source",
+        extension_registry=registry,
+    )
+    registry.bind_effective_rules(effective)
+    candidates = registry.evaluate(
+        RuleContext("java", tmp_path, "render", str(source), source.read_text())
+    )
+    (candidate,) = candidates
+    issue = effective.policy.enrich_issue(candidate.to_issue())
+    binding = attach_obligation_binding(issue)
+    assert binding and binding.profile.profile_id == "web_taint_sink"

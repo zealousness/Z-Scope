@@ -50,3 +50,28 @@ def test_numbered_source_fragment_preserves_absolute_native_lines() -> None:
         "42 |   sink();",
         "43 | }",
     ]
+
+
+def test_legacy_fragment_skips_braced_initializers_and_defaults(tmp_path):
+    source = tmp_path / "unit.cpp"
+    for declaration in ("Foo::Foo() : x{1}, y{2}", "void f(Opts opts = {})"):
+        definition = declaration + " { int *p = new int; delete p; delete p; }"
+        source.write_text(definition + "\nvoid other() {}", encoding="utf-8")
+        body = {"owner": {"file": str(source), "line": 1}}
+        assert function_source_fragment(body, source_cache={}) == (definition, 1, 1)
+
+
+def test_candidate_keeps_the_selected_build_with_conditional_source():
+    from zscope.semantics.build_scope import bind_candidate_build_scope
+
+    for selected, expected in (("dbg", "dbg"), ("other", None)):
+        issue = {}
+        bind_candidate_build_scope(
+            [issue],
+            {
+                "build_context_id": selected,
+                "program_facts": {"build_context_id": "dbg", "complete": True},
+                "code": "void f(void) {\n#ifdef DEBUG\nlog_debug();\n#endif\n}",
+            },
+        )
+        assert issue.get("build_context_id") == expected

@@ -41,6 +41,15 @@ RULE_FIELDS = {
     "evidence",
     "skill",
 }
+OPTIONAL_RULE_FIELDS = {
+    "guards",
+    "evidence",
+    "title",
+    "summary",
+    "status",
+    "default_enabled",
+    "additional_cwes",
+}
 PACK_FIELDS = {"rule_pack_version", "name", "rules", "tests"}
 
 
@@ -75,7 +84,7 @@ class Candidate:
         compare=False,
     )
 
-    def _bind(self, descriptor: RuleDescriptor) -> "Candidate":
+    def _bind(self, descriptor: RuleDescriptor, context: RuleContext) -> "Candidate":
         if self.rule_id != descriptor.id:
             raise RulePackError(f"rule {descriptor.id!r} returned candidate for {self.rule_id!r}")
         if not isinstance(self.function, str) or not isinstance(self.file_path, str):
@@ -88,12 +97,19 @@ class Candidate:
             )
         if not isinstance(self.evidence, Mapping):
             raise RulePackError(f"rule {descriptor.id!r} candidate evidence must be a mapping")
+        evidence = dict(self.evidence)
+        if self.file_path == context.file_path and not evidence.get("matched_text"):
+            for offset, line in enumerate(context.code.splitlines(), 1):
+                numbered = re.match(r"^\s*(\d+)\s*\|\s?(.*)$", line)
+                if (int(numbered[1]) if numbered else offset) == self.line:
+                    evidence["matched_text"] = numbered[2] if numbered else line
+                    break
         bound = Candidate(
             rule_id=self.rule_id,
             function=self.function,
             file_path=self.file_path,
             line=self.line,
-            evidence=dict(self.evidence),
+            evidence=evidence,
         )
         object.__setattr__(bound, "_descriptor", descriptor)
         return bound
@@ -120,7 +136,17 @@ class Candidate:
             "rule_status": descriptor.status,
             "skill": descriptor.skill,
         }
+        occurrence = (
+            descriptor.id,
+            self.function,
+            self.file_path,
+            self.line,
+            self.evidence.get("match_span"),
+        )
+        candidate_id = "EXT_" + hashlib.sha256(repr(occurrence).encode()).hexdigest()[:24]
         return {
+            "id": candidate_id,
+            "candidate_id": candidate_id,
             "rule": descriptor.id,
             "rule_id": descriptor.id,
             "category": descriptor.defect_class,
@@ -132,6 +158,8 @@ class Candidate:
             "file": self.file_path,
             "line": self.line,
             "location": location,
+            "source": self.evidence.get("source") or self.evidence.get("matched_text") or location,
+            "sink": self.evidence.get("sink") or self.evidence.get("matched_text") or location,
             "candidate_source": candidate_source,
             "candidate_kind": "deterministic_rule",
             "validation_required": True,
@@ -510,6 +538,8 @@ class RuleRegistry:
                         source=source,
                         revision=forced.revision,
                         status=forced.status,
+                        default_enabled=forced.default_enabled,
+                        additional_cwes=forced.additional_cwes,
                         required_capabilities=forced.required_capabilities,
                         aliases=forced.aliases,
                     )
@@ -573,7 +603,7 @@ class RuleRegistry:
                     raise RulePackError(
                         f"rule {descriptor.id!r} returned candidate for {candidate.rule_id!r}"
                     )
-                candidates.append(candidate._bind(descriptor))
+                candidates.append(candidate._bind(descriptor, context))
         return candidates
 
     @staticmethod
@@ -699,10 +729,10 @@ class RuleRegistry:
         field_path = f"{path}:rules[{index}]"
         if not isinstance(raw, dict):
             raise RulePackError(f"{field_path}: each rule must be a mapping")
-        unknown = sorted(set(raw) - RULE_FIELDS)
+        unknown = sorted(set(raw) - RULE_FIELDS - OPTIONAL_RULE_FIELDS)
         if unknown:
             raise RulePackError(f"{field_path}: unknown rule fields: {', '.join(unknown)}")
-        missing = sorted(RULE_FIELDS - set(raw))
+        missing = sorted(RULE_FIELDS - OPTIONAL_RULE_FIELDS - set(raw))
         if missing:
             raise RulePackError(f"{field_path}: missing rule fields: {', '.join(missing)}")
         rule_id = raw["id"]
@@ -754,7 +784,7 @@ class RuleRegistry:
             re.compile(pattern, flags)
         except re.error as exc:
             raise RulePackError(f"{field_path}: invalid pattern for {rule_id!r}: {exc}") from exc
-        guards = raw["guards"]
+        guards = raw.get("guards", [])
         if not isinstance(guards, list) or any(not isinstance(item, str) for item in guards):
             raise RulePackError(f"{field_path}: guards must be a string list")
         for guard in guards:
@@ -762,7 +792,7 @@ class RuleRegistry:
                 re.compile(guard, flags)
             except re.error as exc:
                 raise RulePackError(f"{field_path}: invalid guard for {rule_id!r}: {exc}") from exc
-        evidence = raw["evidence"]
+        evidence = raw.get("evidence", {})
         if not isinstance(evidence, dict):
             raise RulePackError(f"{field_path}: evidence must be a mapping")
         severity = raw["severity"]
@@ -770,8 +800,12 @@ class RuleRegistry:
         defect_class = raw["defect_class"]
         if not all(isinstance(value, str) for value in (severity, cwe, defect_class)):
             raise RulePackError(f"{field_path}: severity, cwe, and defect_class must be strings")
-        title = str(evidence.get("title") or rule_id)
-        summary = str(evidence.get("rationale") or f"YAML rule {rule_id} from pack {pack_name}.")
+        title = str(raw.get("title") or evidence.get("title") or rule_id)
+        summary = str(
+            raw.get("summary")
+            or evidence.get("rationale")
+            or f"YAML rule {rule_id} from pack {pack_name}."
+        )
         try:
             descriptor = external_descriptor(
                 rule_id=rule_id,
@@ -784,6 +818,9 @@ class RuleRegistry:
                 title=title,
                 summary=summary,
                 source=str(path),
+                status=raw.get("status", "stable"),
+                default_enabled=raw.get("default_enabled", raw.get("status", "stable") == "stable"),
+                additional_cwes=raw.get("additional_cwes", ()),
             )
         except RuleCatalogError as exc:
             raise RulePackError(f"{field_path}: {exc}") from exc

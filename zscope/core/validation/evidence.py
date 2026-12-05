@@ -765,7 +765,8 @@ def build_validator_evidence_slice_v2(
             "evidence." + key,
             original,
             result["evidence"][key],
-            decision_critical=True,
+            decision_critical=key == "path_constraints"
+            or len(original) > len(result["evidence"][key]),
         )
     record_projection(
         result,
@@ -1052,27 +1053,14 @@ def build_validator_evidence_slice_v3(
 
     def add_ref(ref: Any, kind: str, summary: Any = "") -> None:
         normalized = str(ref or "").strip()
-        if not normalized or len(catalog) >= 128:
+        if not normalized or summary in (None, "", {}, []):
             return
-        compact = _compact_validation_value(summary, max_string_chars=600)
-        existing = catalog.get(normalized)
-        if existing is None:
-            catalog[normalized] = {"kind": kind, "summary": compact}
-            return
-        # UIDs are registered before their payloads are visited.  Upgrade the
-        # placeholder instead of leaving a valid reference with an empty
-        # human-readable summary.
-        if existing.get("summary") in (None, "", {}, []) and compact not in (None, "", {}, []):
-            existing["kind"] = kind
-            existing["summary"] = compact
+        catalog.setdefault(
+            normalized,
+            {"kind": kind, "summary": _compact_validation_value(summary, max_string_chars=600)},
+        )
 
     decision = result.get("decision_facts") or {}
-    for ref in decision.get("fact_uids") or []:
-        add_ref(ref, "decision_fact")
-    for ref in decision.get("edge_uids") or []:
-        add_ref(ref, "path_edge")
-    for ref in decision.get("dependency_code_hashes") or []:
-        add_ref(ref, "code_hash")
     for fact in decision.get("facts") or []:
         if not isinstance(fact, Mapping):
             continue
@@ -1095,8 +1083,6 @@ def build_validator_evidence_slice_v3(
         for ref in proof.get("fact_ids") or []:
             add_ref(ref, "proof_fact", proof.get("summary"))
         add_ref(proof.get("code_hash"), "code_hash", proof.get("summary"))
-    for ref in pack.get("evidence_refs") or []:
-        add_ref(ref, "candidate_evidence")
     for index, value in enumerate(result.get("evidence", {}).get("positive") or []):
         add_ref(f"evidence:positive:{index}", "positive_evidence", value)
     for index, value in enumerate(result.get("evidence", {}).get("negative") or []):
@@ -1115,8 +1101,6 @@ def build_validator_evidence_slice_v3(
             add_ref(ref, "semantic_claim_evidence", claim.get("kind"))
     delta = result.get("evidence_delta")
     if isinstance(delta, Mapping):
-        for ref in delta.get("evidence_refs") or []:
-            add_ref(ref, "evidence_delta")
         for fact in delta.get("facts") or []:
             if isinstance(fact, Mapping):
                 add_ref(
@@ -1124,7 +1108,6 @@ def build_validator_evidence_slice_v3(
                     "evidence_delta_fact",
                     fact,
                 )
-    result["evidence_ref_catalog"] = catalog
     knowledge = result.get("project_knowledge")
     if isinstance(knowledge, Mapping):
         for item in knowledge.get("constraints") or []:
@@ -1135,6 +1118,9 @@ def build_validator_evidence_slice_v3(
         for item in knowledge.get("source_excerpts") or []:
             if isinstance(item, Mapping):
                 add_ref(item.get("ref_id"), "project_document_ref", item.get("relative_path"))
+    for ref in decision.get("dependency_code_hashes") or []:
+        add_ref(ref, "code_hash", ref)
+    result["evidence_ref_catalog"] = catalog
     return result
 
 

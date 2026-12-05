@@ -136,7 +136,7 @@ v14 提案逐函数裁决并精简重复证据，支持目标参数名和受限 
 
 recv_source、send_sink、command_sink 和 I/O 获取/释放提案还必须有该目标证据图中已解析的对应根；普通输入缓冲的读取或复制、变量名和业务消息分派不能生成外部来源。该检查只约束证据可采纳性，不证明对象别名。反向 no_effect 覆盖同对象的全部相关操作：失败前写入、结构体清零影响其成员、负数转长度和返回值截断均不能忽略；UB 不授权“无效果”。本次分配对象的初始化不能绑定成传入旧对象的 pre 阶段 copy。
 
-宏传入 `&global` 时保留地址身份，条件求值需要地址对象事实，不能拿全局变量的存储值代替地址。宏所在 TU 与函数实现的 BuildContext 可以不同；传播要求真实链接组内唯一实现及当前调用方的精确 callee USR，同名、未知链接或多个实现不能授权。派生宏保留调用方自己的构建身份。系统 ABI 目录 v2 额外接受实测 glibc strict-C 的 accept sockaddr 指针声明，仍逐构建核验标准来源和 USR，不放宽为按名称授权。
+宏传入 `&global` 时保留地址身份，条件求值需要地址对象事实，不能拿全局变量的存储值代替地址。宏所在 TU 与函数实现的 BuildContext 可以不同；传播使用当前调用方的精确 callee USR，有链接记录时核对目标成员，没有记录时要求项目内唯一定义。派生宏保留调用方自己的构建身份。系统 ABI 目录 v2 额外接受实测 glibc strict-C 的 accept sockaddr 指针声明，仍逐构建核验标准来源和 USR，不放宽为按名称授权。
 
 public v3 不暴露 legacy `entry_function` / `entry_functions_list`，组合到执行配置时默认启用确定性入口发现，使 `zscope-init` 生成的单 target 文档可直接扫描。入口只提供可达性和暴露面归因；C/C++ fast 的项目级静态候选发现仍覆盖全部当前函数实例。`--discover-entries` 可显式请求同一行为，`--plan-entries` 只预览并退出。
 
@@ -203,6 +203,8 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 
 `configuration_requirements` 区分完整效果命题相同、仅对象边界相同但条件/协议不同，以及未自动推导。只有完整命题等价才标记当前条款可由自动事实替代；不根据函数同名或有同一种 role 建议删除。它不宣称全工程最小配置。实际必要性还要比较规则消费和候选差异，使用 `scripts/audit_semantic_configuration.py --config <工程配置> --output <新文件.json>`；该命令执行内置、内置加自动推导、再加已确认配置三组 native 本地候选及 call-effect 对照，不执行 LLM，不改写 YAML，不属于正式 unified 评分。
 ## 必须保持的不变量
+
+普通扫描读取已完成的语义审阅状态，随后按接口和编译单元重新绑定。新审阅记录保存函数声明和正文的 token 摘要。C++ 重载按 Clang 记录的定义范围取摘要，扫描时用精确 USR 核对当前定义。改注释或同文件的无关函数可沿用审阅，接口本身发生变化则单独记为待审。旧记录在下次审阅时补齐摘要。源码证明的分配、释放包装器可按当前构建中的精确 USR 传播。调用方保留定义构建的依赖，定义变化会使旧语义失效。
 
 - 注册表按当前构建决定项目同名接口是否遮蔽内置接口。没有构建身份且存在项目同名记录时，内置效果保持未知。协议发现可按名称查询有向配对，实际释放需分别核对获取端与释放端的身份、对象及资源域。注册表摘要包含配对来源的授权类别。
 - 同一接口的不同条件或资源域可以共同发布。显式配置刷新一个效果时，先撤销被覆盖的旧变体及其独占配对，再安装本次配置中的变体。
@@ -347,7 +349,7 @@ coverage 对 cond_wait 单独标识 `caller_matched_wait_predicate_recheck` 和�
 
 精确实例语义通过 `instance_semantics` 的进程内工厂签发，并绑定 BuildContext、入口 USR、项目 YAML 摘要、catalog、业务回答、有效规则和消费者源码。保存的标签、自洽摘要和重建 dataclass 不授予执行权；Analyzer/Validator 各消费独立副本，消费前后重新核验当前依赖。当前 `builtin_current_confirmed_project_current.v2` 只消费当前 native 验证的 builtin 与证据仍匹配的 confirmed project contract；项目同名 shadow、来源或 ABI 未核验的根保留 deny/缺口，LLM suggestion 和 pending/rejected/stale 行不产生效果。
 
-标准来源核验面由版本化 Linux/glibc LP64 catalog 驱动；每个 active 项都必须有精确 ABI、规范来源与至少一个规则消费者。调用仍须绑定当前系统声明、external linkage、无项目同名定义、精确 USR/签名、BuildContext、头文件和工具摘要；任一项缺失或变化都撤回效果。neutral 是已审计无现有安全域效果，unsupported 明确记录能力缺口；项目实际调用但未分类的系统接口会阻止 formal readiness。
+标准库契约跟随当前编译实例中 Clang 记录的系统声明。系统头里的内联实现、C++ 标准库和平台签名差异都可以使用同一份契约。系统头目录（含解析后的软链）不计入项目源码根。标准清理和锁操作的正常分支由接口契约描述。透明包装器直接返回系统调用状态或经同类型局部变量原样返回时，可以继承该契约。项目自定义实现或声明覆盖同名接口时，覆盖只作用于该符号。一个文件只调用了获取函数时，配对表仍保留对应的释放函数。Linux/glibc 的实测 ABI 单列在目录审计中。
 
 `v3_preparation.prepare_saved_config` 返回与既有准备字段兼容的机器数据；默认 Web saved-config 准备通过同一后端读取 v3。v3 扩展完整列出目标、平台、preset 到现有 depth 的映射、一次窗口的解析值及未消费声明。多个 target 保留全部身份并禁止启动，不把首目标投影为全部；显式服务端 depth override 暂走旧 effective-config 组合路径，多目标仍拒绝。独立 v3 编辑器保留原始 document 的全部 targets/profiles、相对路径和环境变量引用；空密码不覆盖已有值，失败或迟到响应不丢失草稿，保存后重新准备。旧 v2 builder 已移除。配置保存尚无 revision/CAS；浏览器 409 情景仅验证合同响应下的草稿保护。准备只检查配置/路径/工具存在，不执行扫描、模型、构建或索引。
 

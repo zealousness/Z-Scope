@@ -58,7 +58,8 @@ def observation_view(result: Mapping[str, Any]) -> dict[str, Any]:
     data = view.get("data")
     source = data.get("source") if isinstance(data, dict) else None
     if isinstance(source, dict):
-        source.pop("revision", None)
+        for key in ("revision", "read_receipt", "build_context_id"):
+            source.pop(key, None)
     if isinstance(data, dict) and isinstance(data.get("matches"), list):
         # Search view IDs address this run's pagination. Keep the entire page,
         # membership, match contents and coverage, excluding only these handles.
@@ -260,9 +261,7 @@ class ConditionTable:
                 if not scopes or any(value["coverage"] != "complete" for value in scopes):
                     row["status"] = "scope_pending"
         # An input decision fact has no repeatable tool query in the saved recipe.
-        if len(backing) != len(fact["evidence_refs"]) or any(
-            ref in fact["summary"] for ref in self.runtime_ids | set(catalog)
-        ):
+        if len(backing) != len(fact["evidence_refs"]):
             return
         inputs = {
             qid: observation
@@ -283,8 +282,7 @@ class ConditionTable:
                 "summary": fact["summary"],
                 "claim_scope": fact.get("claim_scope") or "",
                 "evidence_queries": backing,
-                # Retain every successful observation visible to this claim.
-                "input_queries": list(inputs),
+                "input_queries": list(dict.fromkeys(backing)),
             }
         )
 

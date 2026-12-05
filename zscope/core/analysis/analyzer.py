@@ -363,9 +363,6 @@ class Analyzer:
         self.validation_pipeline = ValidationPipeline(
             self.user_config,
             enable_deterministic_proof_routing=True,
-            uncertain_confirm_threshold=getattr(
-                config.analysis, "validation_uncertain_confirm_threshold", None
-            ),
         )
         self.candidate_pipeline = CandidatePipeline(
             local_detector=lambda state: self._observe_instance_collection(
@@ -2083,7 +2080,7 @@ class Analyzer:
                 )
             )
             issues.extend(self._detect_java_project_file_rule_candidates(java_generator))
-        elif profile == "regex":
+        elif profile in {"regex", "clang", "unified"}:
             regex_generator = RegexCandidateGenerator(
                 program_facts_provider=getattr(self.code_index, "get_function_program_facts", None),
                 semantics=self._get_local_pattern_semantics(),
@@ -2198,7 +2195,18 @@ class Analyzer:
             ),
             metadata={"backend_profile": self._candidate_backend_profile()},
         )
-        return [candidate.to_issue() for candidate in registry.evaluate(context)]
+        issues = [candidate.to_issue() for candidate in registry.evaluate(context)]
+        scope = getattr(self, "instance_scope", None)
+        if issues and scope is not None:
+            from ...semantics.build_scope import bind_candidate_build_scope
+
+            facts = self.code_index.get_function_program_facts(
+                context.function, context.file_path, build_context_id=scope.build_context_id
+            )
+            bind_candidate_build_scope(
+                issues, {"program_facts": facts, "build_context_id": scope.build_context_id}
+            )
+        return issues
 
     def _detect_graph_rule_candidates(self, state: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Seed cross-function graph/protocol candidates before LLM validation."""
@@ -4719,7 +4727,7 @@ class Analyzer:
         governed: List[Dict[str, Any]] = []
         for raw_issue in issues:
             issue = raw_issue
-            if path_kind == "backend_signal":
+            if path_kind == "backend_signal" or issue.get("candidate_kind") == "backend_signal":
                 issue["candidate_kind"] = "backend_signal"
                 issue.setdefault(
                     "signal_source",

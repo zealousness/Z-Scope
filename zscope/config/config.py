@@ -602,7 +602,6 @@ class AnalysisConfig:
     # docs/archive/design-plans/balanced_confirmed_tp_plan.md
     # All default to off so the shipped pipeline behavior is unchanged; pilots
     # enable them individually so each rung's TP contribution stays measurable.
-    validation_uncertain_confirm_threshold: Optional[float] = None
     validation_v1_thinking_mode: str = "default"
     validation_v3_selection_policy: str = "all"
     # Set False only for R1-only reference runs (plan M5 differential rows).
@@ -618,23 +617,8 @@ class AnalysisConfig:
     validation_positive_case: bool = False
     validation_related_findings: bool = False
     validation_review_checkpoint: bool = False
-    # FP-suppression guards (M1/M2/M3').  Tri-state: ``None`` resolves by
-    # scan depth — enabled for ``balanced`` scans (where the balanced
-    # confirmed-TP pilot verified their effect), disabled elsewhere.  An
-    # explicit True/False always wins.
-    # M1: an R3 replay escalation that starts from ``uncertain`` and ends
-    # ``verified`` no longer auto-confirms; it is held in needs_review with
-    # review_disposition_reason=uncertain_confirm_hold.
-    validation_uncertain_replay_review: Optional[bool] = None
-    # M2: the source_lifecycle_acquire_without_release proof loses its
-    # confirm authority (measured 0TP/1FP on the frozen balanced run); it
-    # becomes diagnostic-only and the item routes through the normal ladder.
+    # Explicitly demote heuristic source lifecycle proofs when requested.
     validation_demote_source_lifecycle_confirm: Optional[bool] = None
-    # M3': a cfg-obligation confirm whose function body itself releases the
-    # obligation object (free/SAFE_FREE of a sink-argument token) is
-    # self-contradictory and is not produced; the item routes through the
-    # normal ladder (measured on the frozen run: 1 FP removed, 0 TP touched).
-    validation_obligation_infunction_release_guard: Optional[bool] = None
 
     def __post_init__(self) -> None:
         self.validation_cache_entries = _bounded_cache_entries(
@@ -713,13 +697,6 @@ class AnalysisConfig:
             self.llm_decision_explanation_budget = max(0, int(self.llm_decision_explanation_budget))
         except (TypeError, ValueError):
             self.llm_decision_explanation_budget = 50
-        if self.validation_uncertain_confirm_threshold is not None:
-            threshold = float(self.validation_uncertain_confirm_threshold)
-            if not 0.5 < threshold <= 1.0:
-                raise ValueError(
-                    "validation_uncertain_confirm_threshold must be None or in (0.5, 1.0]"
-                )
-            self.validation_uncertain_confirm_threshold = threshold
         if self.validation_v1_thinking_mode not in {"default", "low", "disabled"}:
             raise ValueError("invalid validation_v1_thinking_mode")
         if self.validation_v3_selection_policy not in {"all", "closable_or_high_risk"}:

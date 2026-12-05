@@ -19,16 +19,16 @@ from ...retrieval.validation_facts import CompleteFactStore, digest, walk_ast
 
 CHECKER_VERSION = "zscope.review-checkers.v8"
 RULE_CONTRACT_REVISIONS = {
-    "clang_cfg_external_size_allocation_without_limit": {12},
+    "clang_cfg_external_size_allocation_without_limit": {12, 13},
     "unsynchronized_shared_flag_or_counter": {9, 10},
     "clang_cfg_unsynchronized_shared_flag_or_counter": {9, 10},
     "clang_cfg_parent_release_without_owned_member_cleanup": {1, 7, 8, 9, 10},
-    "clang_cfg_acquire_without_release_on_exit": {1, 10, 11, 14, 15, 16},
+    "clang_cfg_acquire_without_release_on_exit": {1, 10, 11, 14, 15, 16, 17, 18},
     "clang_cfg_unchecked_insert_after_ownership_handoff": {1, 8, 9},
     "clang_cfg_unbounded_count_indexes_fixed_array": {1, 6, 7, 8},
     "clang_cfg_nonliteral_format_string": {1, 6, 7, 8},
     "clang_cfg_narrowed_allocation_original_length_copy": {1, 6, 7, 8},
-    "clang_cfg_return_with_lock_held": {1, 8, 9, 10},
+    "clang_cfg_return_with_lock_held": {1, 8, 9, 10, 11, 12},
     "clang_cfg_fd_open_return_without_close": {1, 8, 9, 10, 11},
     "clang_cfg_allocation_result_used_without_null_check": {1, 6, 7},
 }
@@ -520,19 +520,20 @@ class ReviewClaimChecker:
                 continue
             if issue.get("contract_version") and issue["contract_version"] != registry_version:
                 return
-            bounded_new = self._bounded_builtin_new(fn, origin)
+            allocation = origin["allocation_origin"] if kind == "double_release" else origin
+            bounded_new = self._bounded_builtin_new(fn, allocation)
             # The native witness already checked a unique normal continuation in each block.
             # Clang can split even a primitive new/delete sequence at its exceptional exit.
-            if guard_only and not origin.get("checked_null_exit"):
+            if guard_only and not allocation.get("checked_null_exit"):
                 continue
             if not single_block and not bounded_new and not guard_only:
                 continue
             if kind in {"exit_leak", "double_release", "family_mismatch"}:
-                api = (origin.get("callee") or {}).get("name")
+                api = (allocation.get("callee") or {}).get("name")
                 # These calls have a feasible success path without a caller-supplied pointer,
                 # file name, or external descriptor. A checked null branch needs a separate witness.
-                args = origin.get("arguments") or []
-                operands = typed_calls.get(origin["location"]["offset"], {}).get("arguments", [])
+                args = allocation.get("arguments") or []
+                operands = typed_calls.get(allocation["location"]["offset"], {}).get("arguments", [])
                 size = operands[0].get("constant") if len(operands) == 1 else None
                 small_malloc = api == "malloc" and isinstance(size, str) and size.isdecimal() and 0 < int(size) <= 65536
                 if not (bounded_new or small_malloc or (api == "tmpfile" and not args)):

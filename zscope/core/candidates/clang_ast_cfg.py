@@ -303,10 +303,38 @@ class ClangAstCfgCandidateGenerator(
                         if use["kind"] == "read" and use["block"] == call["block"]:
                             cover("use_before_status_guard", use["location"], "", var["name"], uid)
 
+        witnesses = {
+            (item["rule"], w["subject_usr"], w["origin_offset"], w["offset"])
+            for item in issues
+            if item["evidence_pack"].get("native_memory_candidate")
+            for w in [item["evidence_pack"].get("native_memory_witness")]
+            if w
+        }
+
+        blocks = {
+            row["location"]["offset"]: row["block"]
+            for rows in (body["events"], memory["derefs"], memory["calls"])
+            for row in rows
+            if row["block"] >= 0
+        }
+
+        escaped_sites: set[tuple] = set()
+        if any(i["rule"] == "clang_cfg_acquire_without_release_on_exit" for i in fallback):
+            for _ in model.closed_memory_witnesses(escaped_sites=escaped_sites):
+                pass
+
         def native_covers(issue):
             events = issue["evidence_pack"].get("ast_cfg", {}).get("events", ())
             if len(events) != 2:
                 return False
+            first_event = events[0]
+            if issue["rule"] == "clang_cfg_acquire_without_release_on_exit":
+                origins = covered.get((first_event.get("kind"), first_event.get("line"),
+                                       first_event.get("api"), first_event.get("variable")), ())
+                if len(origins) == 1:
+                    _, _, offset = next(iter(origins))
+                    if (first_event.get("line"), first_event.get("variable"), offset) in escaped_sites:
+                        return True
             sites = []
             for event in events:
                 key = (
@@ -330,9 +358,14 @@ class ClangAstCfgCandidateGenerator(
             (first, origin), (second, sink) = sites
             if first != second or origin == sink:
                 return False
-            if issue["rule"] == "clang_cfg_acquire_without_release_on_exit":
-                return (first, origin, sink) in leak_pairs
-            return True
+            if (issue["rule"], first, origin, sink) in witnesses:
+                return True
+            # A pair of mutually exclusive branches cannot execute in this order.
+            return (
+                origin in blocks
+                and sink in blocks
+                and not model.reachable(blocks[origin], blocks[sink])
+            )
 
         replaced = {id(item) for item in fallback if native_covers(item)}
         return [item for item in issues if id(item) not in replaced]
@@ -878,7 +911,7 @@ class ClangAstCfgCandidateGenerator(
             return None
         api = call.group("api")
         obj = self.semantics.contracts.resolve_object(
-            api, "lock", self._split_args(call.group("args"))
+            api, "lock", self.semantics.contracts.call_arguments(api, text) or []
         )
         return (api, obj) if obj else None
 
@@ -888,7 +921,7 @@ class ClangAstCfgCandidateGenerator(
             return None
         api = call.group("api")
         obj = self.semantics.contracts.resolve_object(
-            api, "unlock", self._split_args(call.group("args"))
+            api, "unlock", self.semantics.contracts.call_arguments(api, text) or []
         )
         return (api, obj) if obj else None
 

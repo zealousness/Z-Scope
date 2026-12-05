@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import hashlib
 import json
 import re
 from .source_events import (
+    _TOKEN,
     has_terminating_guard,
+    strip_comments_preserve_literals,
     null_rejection_condition,
     ordered_lines,
     overflow_rejection_condition,
@@ -138,13 +141,15 @@ class RegexMemoryBoundsIntegerRules:
                     )
 
             alloc_call = self._match_call(clean, self._allocator_names, "expr")
-            if alloc_call:
+            if alloc_call and not self._is_function_signature_match(clean, alloc_call):
                 # Comments such as ``mmap(/*addr=*/nullptr, size, ...)`` are
                 # not arithmetic.  Treating the ``*`` in a block comment as a
                 # multiplication operator produced an integer-overflow lead
                 # with no arithmetic operation in the source expression.
                 expr = re.sub(r"/\*.*?\*/|//.*$", "", alloc_call.group("expr")).strip()
-                if not re.search(r"[+*]", expr) or not self._is_high_risk_size_expr(expr, params):
+                if not self._has_size_arithmetic(expr) or not self._is_high_risk_size_expr(
+                    expr, params
+                ):
                     continue
                 identifiers = [
                     item
@@ -168,41 +173,99 @@ class RegexMemoryBoundsIntegerRules:
                         negative=self._guard_evidence(lines, line.index, identifiers),
                     )
 
-        for line in lines:
-            clean = line.text
-            call = self._match_call(clean, self._calloc_names, "args", until=";")
-            if not call:
+        self._emit_calloc_products(lines, emit)
+
+    def _emit_calloc_products(self, lines: List[CodeLine], emit: Callable[..., Any]) -> None:
+        names = self._calloc_names - {"calloc"}  # libc checks the product internally
+        if not names or not any(any(name in line.text for name in names) for line in lines):
+            return
+        source = strip_comments_preserve_literals(
+            "\n".join(self._LINE_RE.sub(r"\2", line.raw) for line in lines)
+        )
+        # Keep offsets so that literals, comments and nested commas never move a call's anchor.
+        masked = _TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
+        starts = [0, *(m.end() for m in re.finditer("\n", source))]
+        typed_calls: Dict[tuple[str, int], list] = {}
+        bodies = self.program_facts.get("functions") or []
+        if (
+            self.program_facts.get("complete")
+            and not self.program_facts.get("reason")
+            and len(bodies) == 1
+        ):
+            for event in (bodies[0].get("memory_bounds") or {}).get("calls", []):
+                name = event.get("callee")
+                number = (event.get("location") or {}).get("line")
+                if isinstance(name, str) and isinstance(number, int):
+                    typed_calls.setdefault((name, number), []).append(event)
+        pattern = re.compile(rf"\b({self._names_pattern(names)})\s*\(")
+        for call in pattern.finditer(masked):
+            index = bisect_right(starts, call.start()) - 1
+            line = lines[index]
+            row_start = starts[index]
+            row = masked[row_start : starts[index + 1] if index + 1 < len(starts) else None]
+            local = pattern.match(row, call.start() - row_start)
+            if local and self._is_function_signature_match(row, local):
                 continue
-            called = re.search(rf"\b(?P<api>{self._names_pattern(self._calloc_names)})\s*\(", clean)
-            # ISO/POSIX calloc performs the nmemb*size overflow check itself.
-            # Keep the rule for configured calloc-like wrappers whose contract
-            # does not establish that property, but do not report libc calloc.
-            if called and called.group("api") == "calloc":
-                continue
-            args = call.group("args")
-            identifiers = [
-                item
-                for item in self._IDENT_RE.findall(args)
-                if item not in {"calloc", "sizeof", "NULL"}
-            ]
-            if (
-                len(identifiers) >= 2
-                and any(item in params for item in identifiers)
-                and not self._has_pre_overflow_guard(lines, line.index, identifiers)
+            args = self._balanced_product_args(source, masked, call.end())
+            if len(args) < 2 or any(
+                not value or '"' in value or "'" in value for value in args[:2]
             ):
-                emit(
-                    defect_class="integer_overflow",
-                    rule="calloc_product_overflow",
-                    line=line,
-                    description="类 calloc 的分配对两个由调用方决定大小的操作数相乘，且缺少可见的预先检查。",
-                    root_cause="元素个数与大小的乘积可能在分配前溢出。",
-                    suggested_fix="在调用 calloc 之前检查 `count <= SIZE_MAX / elem_size`，或依赖已被证明的带检查的封装。",
-                    source=args.strip(),
-                    sink=clean.strip(),
-                    confidence=0.67,
-                    positive=[f"line {line.number}: calloc-like call `{clean.strip()}`"],
-                    negative=self._guard_evidence(lines, line.index, identifiers),
-                )
+                continue
+            candidates = typed_calls.get((call[1], line.number), [])
+            column = len(source[starts[index] : call.start()].encode("utf-8")) + 1
+            exact = [c for c in candidates if c["location"].get("column") == column]
+            if not exact and len(candidates) == 1 and not candidates[0]["location"].get("column"):
+                if sum(m[1] == call[1] for m in pattern.finditer(row)) == 1:
+                    exact = candidates
+            operands = exact[0].get("arguments", [])[:2] if len(exact) == 1 else []
+            if any(arg.get("is_pointer") or "*" in str(arg.get("type", "")) for arg in operands):
+                continue
+            if len(operands) == 2 and all(arg.get("constant") is not None for arg in operands):
+                continue
+            dynamic = re.sub(
+                r"\bsizeof\s*\(\s*(?:\w+\s*)+\**\s*\)|\b(?:0[xX][\da-fA-F]+|\d+)[uUlL]*\b",
+                "",
+                " ".join(args[:2]),
+            )
+            identifiers = self._IDENT_RE.findall(dynamic)
+            if not identifiers or self._has_pre_overflow_guard(lines, line.index, identifiers):
+                continue
+            expression = ", ".join(args)
+            emit(
+                defect_class="integer_overflow",
+                rule="calloc_product_overflow",
+                line=line,
+                description="类 calloc 分配的大小乘积缺少可见的溢出检查。",
+                root_cause="元素个数与大小的乘积可能在分配前溢出。",
+                suggested_fix="乘法前检查上界，或使用已证明会检查乘积的分配接口。",
+                source=expression,
+                sink=f"{call[1]}({expression})",
+                confidence=0.67,
+                positive=[
+                    f"line {line.number}: calloc-like call with factors {args[0]} and {args[1]}"
+                ],
+                negative=self._guard_evidence(lines, line.index, identifiers),
+            )
+
+    @staticmethod
+    def _balanced_product_args(source: str, masked: str, start: int) -> List[str]:
+        args: List[str] = []
+        closing = [")"]
+        delimiters = {"(": ")", "{": "}", "[": "]"}
+        for match in re.compile(r"[()[\]{},;]").finditer(masked, start):
+            char = match[0]
+            if char in delimiters:
+                closing.append(delimiters[char])
+            elif char == closing[-1]:
+                closing.pop()
+                if not closing:
+                    return [*args, source[start : match.start()].strip()]
+            elif char in ")]}" or (len(closing) == 1 and char == ";"):
+                break
+            elif char == "," and len(closing) == 1:
+                args.append(source[start : match.start()].strip())
+                start = match.end()
+        return []
 
     def _rule_double_and_invalid_free(self, lines: List[CodeLine], emit) -> None:
         lines = ordered_lines(lines, CodeLine)
@@ -295,7 +358,9 @@ class RegexMemoryBoundsIntegerRules:
             )
             if create:
                 for var, decl in locals_seen.items():
-                    if f"&{var}" in create.group("args") and decl.index < line.index:
+                    if decl.index < line.index and re.search(
+                        rf"&\s*{re.escape(var)}\b(?!\s*->)", create.group("args")
+                    ):
                         emit(
                             defect_class="stack_escape",
                             rule="stack_address_to_thread",
@@ -316,7 +381,9 @@ class RegexMemoryBoundsIntegerRules:
             retaining_call = self._retaining_address_call(line.text)
             if retaining_call:
                 for var, decl in locals_seen.items():
-                    if decl.index < line.index and re.search(rf"&\s*{re.escape(var)}\b", line.text):
+                    if decl.index < line.index and re.search(
+                        rf"&\s*{re.escape(var)}\b(?!\s*->)", line.text
+                    ):
                         emit(
                             defect_class="stack_escape",
                             rule="stack_address_to_retaining_api",
@@ -363,6 +430,28 @@ class RegexMemoryBoundsIntegerRules:
             return ""
         name = match.group("name").split("->")[-1].split(".")[-1]
         lower = name.lower()
+        if re.match(
+            r"^(?:pthread_(?:mutex|rwlock|cond|spin|barrier|attr|once|key|sigmask)_|"
+            r"mtx_|cnd_|sem_(?:init|destroy|wait|trywait|timedwait|post)$)",
+            lower,
+        ):
+            return ""
+        if lower.endswith(
+            (
+                "_init",
+                "_destroy",
+                "_lock",
+                "_unlock",
+                "_trylock",
+                "_wait",
+                "_signal",
+                "_broadcast",
+                "_cleanup",
+                "_free",
+                "_close",
+            )
+        ):
+            return ""
         retaining_terms = (
             "register",
             "retain",
@@ -401,6 +490,42 @@ class RegexMemoryBoundsIntegerRules:
         if any(term in lower for term in synchronous_out_param_terms):
             return ""
         return ""
+
+    @staticmethod
+    def _is_function_signature_match(text: str, match: re.Match[str]) -> bool:
+        """Return True when ``_match_call`` matched a C/C++ function declaration/definition."""
+        prefix = text[: match.start()].strip()
+        if not prefix:
+            return False
+        if any(ch in prefix for ch in ("=", "(", ",", "?", ":", "{", ";")):
+            return False
+        if re.search(r"\b(?:return|else|do|case|new|delete|sizeof|co_return)\s*$", prefix):
+            return False
+        return bool(
+            re.fullmatch(
+                r"(?:(?:static|inline|extern|virtual|constexpr|const|volatile|unsigned|signed|"
+                r"struct|union|enum|class)\s+)*[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*\s*\*?",
+                prefix,
+            )
+        )
+
+    @staticmethod
+    def _has_size_arithmetic(expr: str) -> bool:
+        """Ignore pointer stars in sizeof(...), C casts, and parameter declarations."""
+        stripped = re.sub(r"\bsizeof\s*\([^()]*\)", " 1 ", expr)
+        stripped = re.sub(
+            r"\(\s*(?:(?:const|volatile|struct|union|enum|unsigned|signed)\s+)*"
+            r"[A-Za-z_][\w\s:]*\*+\s*\)",
+            " ",
+            stripped,
+        )
+        stripped = re.sub(
+            r"\b(?:const|volatile|struct|union|enum|void|char|short|int|long|float|double|"
+            r"unsigned|signed|size_t|ssize_t|uint\d+_t|int\d+_t)\b[^,()]*\*+",
+            " ",
+            stripped,
+        )
+        return bool(re.search(r"[+*]", stripped))
 
     def _rule_signed_unsigned(self, lines: List[CodeLine], emit) -> None:
         signed_reads: Dict[str, CodeLine] = {}
@@ -1022,8 +1147,6 @@ class GraphMemoryBoundsIntegerRules:
         view: FunctionView,
         issues: List[Dict[str, Any]],
     ) -> None:
-        array_size_allowed = self._semantic_call_allowed("ARRAY_SIZE", "standard_operation")
-        array_size_name = "ARRAY_SIZE" if array_size_allowed else "(?!)"
         local_arrays: Dict[str, Tuple[str, GraphLine]] = {}
         for line in view.lines:
             match = re.search(
@@ -1078,8 +1201,8 @@ class GraphMemoryBoundsIntegerRules:
                 )
                 array_limit, array_line = local_arrays[array_name]
                 guard_text = "\n".join(item.text for item in view.lines[max(0, idx - 8) : idx + 1])
-                if (array_size_allowed and "ARRAY_SIZE" in guard_text) or re.search(
-                    rf"\b{re.escape(limit_name)}\s*<=\s*(?:{re.escape(array_limit)}|{array_size_name}|sizeof)",
+                if re.search(
+                    rf"\b{re.escape(limit_name)}\s*<=\s*(?:{re.escape(array_limit)}|ARRAY_SIZE\b|sizeof)",
                     guard_text,
                 ):
                     continue
@@ -1105,8 +1228,8 @@ class GraphMemoryBoundsIntegerRules:
                 )
                 return
             guard_text = "\n".join(item.text for item in view.lines[max(0, idx - 5) : idx + 1])
-            if (array_size_allowed and "ARRAY_SIZE" in guard_text) or re.search(
-                rf"\b{re.escape(limit_name)}\s*<=\s*(?:{array_size_name}|sizeof)", guard_text
+            if re.search(
+                rf"\b{re.escape(limit_name)}\s*<=\s*(?:ARRAY_SIZE\b|sizeof)", guard_text
             ):
                 continue
             issues.append(
@@ -1330,29 +1453,7 @@ class ClangMemoryBoundsIntegerRules:
                             "call": reader["location"],
                             "read": use["location"],
                         }
-        for kind, subject_path, first, site in model.lifetime_uses(self.semantics.contracts):
-            if kind == "repeated_free":
-                rule = "clang_cfg_same_object_released_twice"
-                defect, message = "double_free", "原生 CFG 上第二次释放了同一个对象。"
-            elif kind == "released_use":
-                rule = "clang_cfg_use_after_release"
-                defect, message = "use_after_free", "释放之后的路径再次使用同一个对象。"
-            else:
-                rule = "clang_cfg_alloc_result_deref_without_null_guard"
-                defect, message = "null_pointer_dereference", "分配失败的路径可到达指针解引用。"
-            self._emit_native_memory_site(
-                issues,
-                func_name,
-                file_path,
-                lines,
-                allowed_skills,
-                site,
-                rule=rule,
-                defect=defect,
-                message=message,
-                source=first["callee"],
-                lifetime_subject=subject_path,
-            )
+        # Keep the allocation-bound compiler witness when both models report the same release.
         for kind, origin, site in model.closed_memory_witnesses():
             subject = origin.get("subject_usr") or origin.get("usr")
             if not subject:
@@ -1400,7 +1501,19 @@ class ClangMemoryBoundsIntegerRules:
                 defect=defect,
                 message=message,
                 source=origin["name"],
-                lifetime_subject=(subject,) if kind in {"double_release", "exit_leak"} else (),
+                lifetime_subject=(subject,),
+                origin=origin,
+                origin_kind={
+                    "family_mismatch": "acquire",
+                    "exit_leak": "acquire",
+                    "double_release": "release",
+                }.get(kind, "declaration"),
+                site_kind={
+                    "exit_leak": "exit_without_release",
+                    "double_release": "release",
+                    "family_mismatch": "release",
+                    "nonheap_release": "release",
+                }.get(kind, "access"),
             )
             if issue:
                 issue["evidence_pack"]["native_memory_witness"] = {
@@ -1410,6 +1523,39 @@ class ClangMemoryBoundsIntegerRules:
                     "origin_offset": origin["location"]["offset"],
                     "block": site["block"],
                     "build_context_id": self.program_facts["build_context_id"],
+                }
+        for kind, subject_path, first, site in model.lifetime_uses(self.semantics.contracts):
+            if kind == "repeated_free":
+                rule = "clang_cfg_same_object_released_twice"
+                defect, message = "double_free", "原生 CFG 上第二次释放了同一个对象。"
+            elif kind == "released_use":
+                rule = "clang_cfg_use_after_release"
+                defect, message = "use_after_free", "释放之后的路径再次使用同一个对象。"
+            else:
+                rule = "clang_cfg_alloc_result_deref_without_null_guard"
+                defect, message = "null_pointer_dereference", "分配失败的路径可到达指针解引用。"
+            issue = self._emit_native_memory_site(
+                issues,
+                func_name,
+                file_path,
+                lines,
+                allowed_skills,
+                site,
+                rule=rule,
+                defect=defect,
+                message=message,
+                source=first["callee"],
+                lifetime_subject=subject_path,
+                origin=first,
+                origin_kind="acquire" if kind == "null_deref" else "release",
+                site_kind="release" if kind == "repeated_free" else "access",
+            )
+            if issue and len(subject_path) == 1:
+                issue["evidence_pack"]["native_memory_witness"] = {
+                    "kind": kind,
+                    "subject_usr": subject_path[0],
+                    "origin_offset": first["location"]["offset"],
+                    "offset": site["location"]["offset"],
                 }
         for kind, origin, site in model.allocation_sizes():
             reason = {
@@ -1510,7 +1656,7 @@ class ClangMemoryBoundsIntegerRules:
                     source=var["name"],
                 )
             if kind in {"wait", "out_param"}:
-                self._emit_native_memory_site(
+                issue = self._emit_native_memory_site(
                     issues,
                     func_name,
                     file_path,
@@ -1521,7 +1667,16 @@ class ClangMemoryBoundsIntegerRules:
                     defect="bad_parameter_or_api_misuse",
                     message="输出接口可能失败，未检查成功返回值就读取了原本没有初始化的变量。",
                     source=var["name"],
+                    lifetime_subject=(var["id"],),
+                    site_kind="use_before_status_guard",
                 )
+                if issue:
+                    issue["evidence_pack"]["native_memory_witness"] = {
+                        "kind": kind,
+                        "subject_usr": var["id"],
+                        "origin_offset": site["origin_offset"],
+                        "offset": site["location"]["offset"],
+                    }
             if kind == "pointer":
                 self._emit_native_memory_site(
                     issues,
@@ -1550,11 +1705,29 @@ class ClangMemoryBoundsIntegerRules:
         message,
         source,
         lifetime_subject=(),
+        origin=None,
+        origin_kind="",
+        site_kind="",
     ):
         anchors = {line.number: line for line in lines}
         loc = row["location"]
         if loc["line"] not in anchors:
             return
+        subject = ".".join(lifetime_subject)
+
+        def observed(event, kind):
+            kind = kind or event.get("event_kind") or event.get("kind")
+            if not kind:
+                kind = "call" if event.get("callee") else event.get("op") or "expression"
+            result = {**event, "kind": kind, "line": event["location"]["line"]}
+            if subject:
+                result["access_path"] = subject
+            if "block" in event:
+                result["cfg_node"] = event["block"]
+            return result
+
+        events = [observed(origin, origin_kind)] if origin is not None else []
+        events.append(observed(row, site_kind))
         issue = self._emit(
             issues,
             func_name,
@@ -1573,13 +1746,18 @@ class ClangMemoryBoundsIntegerRules:
             positive=[message],
             negative=[],
             validation_required=True,
-            ast_cfg={"events": [row], "cfg_path": [row["block"]], "complete": False},
+            ast_cfg={
+                "events": events,
+                "cfg_path": [event["block"] for event in events if "block" in event],
+                "complete": False,
+            },
             sink_location={"column": loc.get("column")},
         )
         if issue:
             pack = issue["evidence_pack"]
             pack["native_memory_candidate"] = True
             if lifetime_subject:
+                issue["resource_identity"] = subject
                 # Distinct releases can occupy the same source line. The two native
                 # analyses of a single release share the same subject and sink offset.
                 pack["lifetime_subject"] = list(lifetime_subject)
@@ -2899,6 +3077,33 @@ class ClangMemoryBoundsIntegerRules:
             ),
         )
 
+    def _direct_allocation_input(self, api: str, size: str, line_number: int) -> dict:
+        """Identify a public argument passed straight to an allocation in a branch-free body."""
+        bodies = self.program_facts.get("functions") or []
+        if not self.program_facts.get("complete") or len(bodies) != 1:
+            return {}
+        body = bodies[0]
+        if not body.get("complete") or not (body.get("callable") or {}).get("external_linkage"):
+            return {}
+        memory = body.get("memory_bounds") or {}
+        calls = memory.get("calls") or []
+        if len(calls) != 1 or memory.get("assignments") or memory.get("arith_ops"):
+            return {}
+        call = calls[0]
+        if call["callee"] != api or call["location"]["line"] != line_number:
+            return {}
+        if any(edge.get("condition") for edge in body.get("cfg_edges", ())):
+            return {}
+        parameter_usrs = {p["usr"] for p in body.get("parameters", ()) if p.get("name") == size}
+        if not any(a.get("usr") in parameter_usrs for a in call["arguments"]):
+            return {}
+        return {
+            "parameter": size,
+            "function_usr": body["owner"]["usr"],
+            "allocation": api,
+            "location": call["location"],
+        }
+
     def _maybe_emit_unbounded_heap_allocation(
         self,
         issues: List[Dict[str, Any]],
@@ -2914,12 +3119,13 @@ class ClangMemoryBoundsIntegerRules:
             count_expr = self._allocation_count_expression(api, args)
             if not count_expr:
                 continue
+            direct_input = self._direct_allocation_input(api, count_expr, line.number)
             resolved_count_expr = count_expr
-            if not self._looks_external_size_expr(resolved_count_expr):
+            if not direct_input and not self._looks_external_size_expr(resolved_count_expr):
                 resolved = self._resolve_recent_assignment_expr(lines, line, resolved_count_expr)
                 if resolved and self._looks_external_size_expr(resolved):
                     resolved_count_expr = resolved
-            if not self._looks_external_size_expr(resolved_count_expr):
+            if not direct_input and not self._looks_external_size_expr(resolved_count_expr):
                 continue
             guard_window = "\n".join(
                 item.text for item in lines[max(0, line.index - 12) : line.index]
@@ -2934,7 +3140,7 @@ class ClangMemoryBoundsIntegerRules:
                 continue
             if self._allocation_has_total_local_lifetime_proof(lines, line, resolved_count_expr):
                 continue
-            self._emit(
+            issue = self._emit(
                 issues,
                 func_name,
                 file_path,
@@ -2965,6 +3171,8 @@ class ClangMemoryBoundsIntegerRules:
                     [line.number],
                 ),
             )
+            if direct_input and issue is not None:
+                issue["evidence_pack"]["direct_allocation_input"] = direct_input
             return
 
     def _maybe_emit_thread_stack_escape(

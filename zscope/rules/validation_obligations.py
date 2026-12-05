@@ -1,4 +1,4 @@
-"""Typed validation obligations for deterministic C/C++ rules.
+"""Typed validation obligations for governed rules and backend signals.
 
 The rule catalog describes discovery governance.  This companion catalog
 describes the evidence contract used after discovery.  Bindings are resolved
@@ -17,7 +17,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 from .catalog import RuleCatalog, RuleDescriptor
 
 
-VALIDATION_OBLIGATION_CATALOG_VERSION = "zscope.validation-obligation-catalog.v2"
+VALIDATION_OBLIGATION_CATALOG_VERSION = "zscope.validation-obligation-catalog.v3"
 
 
 @dataclass(frozen=True)
@@ -101,6 +101,13 @@ PROFILES: Mapping[str, ValidationObligationProfile] = {
         roles=("source", "sink", "path"),
         shape="path_sensitive",
     ),
+    "backend_signal": _profile(
+        "backend_signal",
+        family="local_path",
+        roles=("source", "sink", "path"),
+        allowed=("caller_contract", "source_sink_reachability"),
+        shape="path_sensitive",
+    ),
     "local_source_centric": _profile(
         "local_source_centric",
         family="local_source_centric",
@@ -128,7 +135,7 @@ PROFILES: Mapping[str, ValidationObligationProfile] = {
         "temporal_memory",
         family="temporal_memory",
         roles=("source", "release", "sink", "path"),
-        facts=("object_identity", "source_sink_reachability"),
+        facts=("object_identity", "source_sink_reachability", "cleanup_coverage"),
         shape="path_sensitive",
         positive=("same_object_generation", "release_precedes_access", "feasible_path"),
         counterfacts=("different_object_generation", "access_precedes_release", "path_unreachable"),
@@ -176,6 +183,15 @@ PROFILES: Mapping[str, ValidationObligationProfile] = {
         positive=("controllable_source", "source_reaches_sink", "sanitizer_insufficient"),
         counterfacts=("source_not_controllable", "sanitizer_dominates_sink", "path_unreachable"),
     ),
+    "web_taint_sink": _profile(
+        "web_taint_sink",
+        family="taint_sink",
+        roles=("source", "sink", "path"),
+        allowed=("source_controllability", "source_sink_reachability", "guard_dominance"),
+        shape="path_sensitive",
+        positive=("controllable_source", "source_reaches_sink", "sanitizer_insufficient"),
+        counterfacts=("source_not_controllable", "sanitizer_dominates_sink", "path_unreachable"),
+    ),
     "protocol": _profile(
         "protocol",
         family="protocol",
@@ -216,9 +232,12 @@ PROFILES: Mapping[str, ValidationObligationProfile] = {
         counterfacts=("valid_transition", "state_restored_all_paths", "path_unreachable"),
     ),
     "retained_slot": _profile(
-        "retained_slot", family="state_transition", roles=("source", "sink", "state", "path"),
+        "retained_slot",
+        family="state_transition",
+        roles=("source", "sink", "state", "path"),
         allowed=("caller_contract", "cleanup_coverage", "source_sink_reachability"),
-        shape="sink_sensitive", positive=("current_state", "invalid_transition", "feasible_path"),
+        shape="sink_sensitive",
+        positive=("current_state", "invalid_transition", "feasible_path"),
         counterfacts=("valid_transition", "state_restored_all_paths", "path_unreachable"),
     ),
     "native_object_protocol": _profile(
@@ -312,7 +331,52 @@ _DEFECT_PROFILE: Mapping[str, str] = {
             "signal_deadlock",
         )
     },
-    "command_injection": "taint_sink",
+    **dict.fromkeys(
+        (
+            "command_injection",
+            "sql_injection",
+            "jpa_injection",
+            "nosql_injection",
+            "path_traversal",
+            "ssrf",
+            "file_upload",
+            "unsafe_deserialization",
+            "xxe",
+            "template_injection",
+            "header_injection",
+            "reflection_injection",
+            "dynamic_class_loading",
+            "jndi_injection",
+            "ldap_injection",
+            "code_injection",
+            "open_redirect",
+            "xpath_injection",
+            "log_injection",
+            "xss",
+        ),
+        "taint_sink",
+    ),
+    **dict.fromkeys(
+        (
+            "sensitive_log",
+            "insecure_cookie",
+            "cors_misconfiguration",
+            "weak_crypto",
+            "crypto_misuse",
+            "jwt_misuse",
+            "temp_file_risk",
+            "insecure_file_permission",
+            "sensitive_info_exposure",
+            "weak_random",
+            "insecure_tls",
+            "secret_exposure",
+        ),
+        "local_source_sink",
+    ),
+    "authz_bypass": "protocol",
+    "resource_exhaustion": "availability",
+    "regex_dos": "availability",
+    "concurrency_race": "concurrency",
     "format_string": "taint_sink",
     # Protocol and cross-function state contracts.
     **{
@@ -370,9 +434,20 @@ _DEFECT_PROFILE: Mapping[str, str] = {
 }
 
 _DEFECT_PROFILE_ALIASES: Mapping[str, str] = {
+    "memory_safety": "local_path",
+    "backend_signal": "backend_signal",
+    "joern_signal": "backend_signal",
+    "java_signal": "backend_signal",
+    "joern_rule": "backend_signal",
     "buffer_overflow": "bounds_range",
     "buffer_underread": "bounds_range",
     "buffer_underwrite": "bounds_range",
+    "dfree": "temporal_memory",
+    "uaf": "temporal_memory",
+    "use_after_release": "temporal_memory",
+    "invalid_release": "invalid_release",
+    "bad_free": "invalid_release",
+    "leak": "resource_lifecycle",
     "expired_pointer": "temporal_memory",
     "partial_resource_leak": "resource_lifecycle",
     "thread_cache_leak": "resource_lifecycle",
@@ -435,12 +510,13 @@ def _builtin_catalog() -> RuleCatalog:
 
 def _binding(descriptor: RuleDescriptor) -> Optional[ValidationObligationBinding]:
     overridden = descriptor.id in _RULE_PROFILE_OVERRIDES
-    profile_id = _RULE_PROFILE_OVERRIDES.get(descriptor.id) or _DEFECT_PROFILE.get(
-        descriptor.defect_class
-    )
-    profile = PROFILES.get(str(profile_id or ""))
+    profile = PROFILES.get(
+        _RULE_PROFILE_OVERRIDES.get(descriptor.id, "")
+    ) or profile_for_defect_class(descriptor.defect_class)
     if profile is None:
         return None
+    if descriptor.language == "java" and profile.profile_id == "taint_sink":
+        profile = PROFILES["web_taint_sink"]
     # A precise local detector may close the fact obligation without broad
     # provider requests, but its vulnerability mechanism remains the rule's
     # governed defect family.  Preserve that family for mechanism-level
@@ -449,18 +525,26 @@ def _binding(descriptor: RuleDescriptor) -> Optional[ValidationObligationBinding
         governed = profile_for_defect_class(descriptor.defect_class)
         if governed is not None:
             profile = replace(profile, mechanism_family=governed.mechanism_family)
+    return _make_binding(descriptor.id, descriptor.revision, profile, "deterministic_rule")
+
+
+def _make_binding(
+    rule_id: str, revision: int, profile: ValidationObligationProfile, origin: str
+) -> ValidationObligationBinding:
     payload = {
+        "origin": origin,
         "catalog": VALIDATION_OBLIGATION_CATALOG_VERSION,
-        "rule_id": descriptor.id,
-        "rule_revision": descriptor.revision,
+        "rule_id": rule_id,
+        "rule_revision": revision,
         "profile": profile.to_dict(),
     }
     digest = hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
     return ValidationObligationBinding(
-        rule_id=descriptor.id,
-        rule_revision=descriptor.revision,
+        origin=origin,
+        rule_id=rule_id,
+        rule_revision=revision,
         profile=profile,
         binding_uid="VOB_" + digest[:32],
     )
@@ -488,7 +572,42 @@ def binding_for_issue(issue: Mapping[str, Any]) -> Optional[ValidationObligation
     rule_id = str(
         issue.get("rule_id") or issue.get("rule") or pack.get("rule_id") or pack.get("rule") or ""
     )
+    profile = profile_for_defect_class(
+        str(issue.get("defect_class") or issue.get("category") or "")
+    )
+    descriptor = pack.get("rule_descriptor")
+    descriptor = descriptor if isinstance(descriptor, Mapping) else {}
+    language = (
+        issue.get("language")
+        or descriptor.get("rule_language")
+        or descriptor.get("language")
+        or pack.get("language")
+    )
+    if language == "java" and profile and profile.profile_id == "taint_sink":
+        profile = PROFILES["web_taint_sink"]
+    correction = issue.get("validator_category_recheck")
+    corrected = (
+        isinstance(correction, Mapping)
+        and correction.get("category") == issue.get("category")
+        and correction.get("original_category") != correction.get("category")
+        and profile is not None
+    )
+    if issue.get("candidate_kind") == "backend_signal":
+        return _make_binding(
+            rule_id, 0, profile or PROFILES["backend_signal"],
+            "validator_category_recheck" if corrected else "backend_signal",
+        )
+    if descriptor.get("rule_engine") in {"yaml_pack", "python_provider"}:
+        revision = descriptor.get("rule_revision")
+        if profile and descriptor.get("rule_id") == rule_id and isinstance(revision, int):
+            return _make_binding(
+                rule_id, revision, profile,
+                "validator_category_recheck" if corrected else "extension_rule",
+            )
+        return None
     binding = binding_for_rule(rule_id)
+    if corrected and binding and profile:
+        return _make_binding(rule_id, binding.rule_revision, profile, "validator_category_recheck")
     if binding is None:
         # Never let an unknown/obsolete detector masquerade as LLM discovery.
         # The producer declares a mechanism, not a checker or a relaxed set of
@@ -510,15 +629,6 @@ def binding_for_issue(issue: Mapping[str, Any]) -> Optional[ValidationObligation
             binding_uid=hashlib.sha256(json.dumps(material, sort_keys=True).encode()).hexdigest(),
             origin="llm_contract_hypothesis",
         )
-    declared_revision = issue.get("rule_revision")
-    if declared_revision is None:
-        declared_revision = pack.get("rule_revision")
-    if declared_revision is not None:
-        try:
-            if int(declared_revision) != binding.rule_revision:
-                return None
-        except (TypeError, ValueError):
-            return None
     return binding
 
 
@@ -566,15 +676,17 @@ def attach_obligation_binding(issue: Dict[str, Any]) -> Optional[ValidationOblig
 
 
 def builtin_obligation_coverage() -> Dict[str, Any]:
-    descriptors = [
-        descriptor
-        for descriptor in _builtin_catalog()
-        if descriptor.language == "c_cpp" and descriptor.default_enabled
-    ]
+    descriptors = list(_builtin_catalog())
     missing = [descriptor.id for descriptor in descriptors if _binding(descriptor) is None]
     return {
         "schema_version": VALIDATION_OBLIGATION_CATALOG_VERSION,
-        "default_enabled_cpp_rules": len(descriptors),
+        "default_enabled_cpp_rules": sum(
+            d.language == "c_cpp" and d.default_enabled for d in descriptors
+        ),
+        "rules_by_language": {
+            language: sum(d.language == language for d in descriptors)
+            for language in sorted({d.language for d in descriptors})
+        },
         "bound_rules": len(descriptors) - len(missing),
         "missing_rules": sorted(missing),
         "complete": not missing,

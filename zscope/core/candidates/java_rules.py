@@ -410,7 +410,7 @@ class JavaRuleCandidateGenerator:
             skill="java_authz",
             cwe="CWE-639",
             pattern=re.compile(
-                r"\b(?:find|get|query|select)\w*(?:User|Account|Order|Info|ById|ByName|ByUsername)\s*\("
+                r"\b(?:find|get|query|select)\w*(?:User|Account|Order|Info|ById|AndId|ByName|ByUsername)\s*\("
                 r"|\.select\w*\s*\([^)]*(?:username|userId|uid|id|orderId|accountId)",
                 re.I,
             ),
@@ -811,7 +811,7 @@ class JavaRuleCandidateGenerator:
             skill="java_web_security",
             cwe="CWE-79",
             pattern=re.compile(
-                r"\breturn\s+(?:payload|content|html|input|name|value|param)\s*;|ResponseEntity\.ok\s*\([^)]*(?:payload|content|html|input|param)",
+                r"\breturn\s+([A-Za-z_]\w*)\s*;|ResponseEntity\.ok\s*\(\s*([A-Za-z_]\w*)\s*\)",
                 re.I,
             ),
             sink_label="reflected response body",
@@ -828,7 +828,7 @@ class JavaRuleCandidateGenerator:
             skill="java_web_security",
             cwe="CWE-79",
             pattern=re.compile(
-                r"\b(?:insertOne|save|insert|update|insertSelective|saveAndFlush)\s*\([^;]*(?:payload|content|comment|message|User-Agent|ua|getHeader)[^;]*\)",
+                r"\b(?:insertOne|save|insert|update|insertSelective|saveAndFlush)\s*\([^;]*\)",
                 re.I,
             ),
             sink_label="stored XSS persistence",
@@ -845,7 +845,7 @@ class JavaRuleCandidateGenerator:
             skill="java_web_security",
             cwe="CWE-79",
             pattern=re.compile(
-                r"\bmodel\.addAttribute\s*\(\s*\"(?:html|content|templateContent|message|comment)\"\s*,\s*(?:payload|content|html|input|param|message|comment)\s*\)|th:utext",
+                r"\bmodel\.addAttribute\s*\(\s*\"(?:html|content|templateContent|message|comment)\"\s*,\s*[A-Za-z_]\w*(?:\.[^;]*)?\s*\)|th:utext",
                 re.I,
             ),
             sink_label="template unescaped HTML model attribute",
@@ -1541,28 +1541,59 @@ class JavaRuleCandidateGenerator:
 
     @staticmethod
     def _object_lookup_identifiers(text: str) -> set[str]:
-        calls = re.findall(r"\(([^()]*)\)", str(text or ""))
-        if not calls:
+        lookup = re.search(r"\b(?:find|get|query|select)\w*\s*\((.*)\)", text, re.I)
+        if not lookup:
             return set()
         ignored = {"true", "false", "null", "this", "class"}
         return {
             name
-            for name in re.findall(r"\b[A-Za-z_]\w*\b", calls[-1])
+            for name in re.findall(r"\b[A-Za-z_]\w*\b", lookup.group(1))
             if name not in ignored and not name[0].isupper()
         }
+
+    @staticmethod
+    def _method_start(lines: List[JavaLine], index: int) -> int:
+        """Locate the declaration when the backend supplies several methods in one slice."""
+        declaration = re.compile(
+            r"(?:^|\s)(?:[\w.$<>?,\[\]]+\s+)+[A-Za-z_$][\w$]*\s*\([^;]*\)"
+            r"\s*(?:throws\s+[^;{]+)?\s*\{"
+        )
+        for item in reversed(lines[: index + 1]):
+            if declaration.search(item.text) and not item.text.startswith(("return ", "throw ")):
+                return item.index
+        return 0
+
+    @classmethod
+    def _has_text_input(cls, lines: List[JavaLine], line: JavaLine, argument: str) -> bool:
+        # Literal content and a local initialized from a literal do not carry request data.
+        argument = re.sub(r'"(?:\\.|[^"\\])*"', '""', argument)
+        source = r"\b(?:getHeader|getParameter|getContent|getMessage|getHtml)\s*\("
+        if re.search(source, argument):
+            return True
+        context = " ".join(
+            item.text for item in lines[cls._method_start(lines, line.index) : line.index + 1]
+        )
+        for name in re.findall(r"\b[A-Za-z_]\w*\b", argument):
+            if re.search(r"\b(?:String|CharSequence)\s+" + name + r"\s*[,)]", context):
+                return True
+            if re.search(r"\b" + name + r"\s*=\s*[^;]*" + source, context):
+                return True
+        return False
 
     @classmethod
     def _has_object_authorization_guard(cls, lines: List[JavaLine], line: JavaLine) -> bool:
         identifiers = cls._object_lookup_identifiers(line.text)
         subject = re.compile(
-            r"\b(?:principal|authentication|currentUser|securityContext|tenant|owner)\b",
+            r"\b(?:SecurityContextHolder|getUserPrincipal|getAuthentication|getSession)\s*(?:\.|\()",
             re.IGNORECASE,
         )
+        method_start = cls._method_start(lines, line.index)
         subject_aliases = {
             match.group("alias")
-            for item in lines[: line.index]
+            for item in lines[method_start : line.index + 1]
             for match in re.finditer(
-                r"\b(?:Principal|Authentication|SecurityContext)\s+" r"(?P<alias>[A-Za-z_]\w*)\b",
+                r"\b(?:Principal|Authentication|SecurityContext|HttpSession)\s+"
+                r"(?P<alias>[A-Za-z_]\w*)\b",
                 item.text,
             )
         }
@@ -1575,15 +1606,21 @@ class JavaRuleCandidateGenerator:
 
         # Binding the current subject/tenant in the lookup itself is an
         # object-level authorization constraint rather than mere nearby text.
-        if identifiers and references_subject(line.text) and len(identifiers) >= 2:
+        if identifiers and references_subject(line.text) and "," in line.text:
             return True
 
-        annotation_window = lines[max(0, line.index - 16) : line.index]
-        for item in annotation_window:
-            if "@PreAuthorize" not in item.text:
-                continue
-            if references_subject(item.text) and any(
-                re.search(rf"#\s*{re.escape(identifier)}\b", item.text)
+        annotation_start = method_start
+        while annotation_start and (
+            not lines[annotation_start - 1].text
+            or not re.search(r"[;{}]", lines[annotation_start - 1].text)
+        ):
+            annotation_start -= 1
+        annotations = " ".join(item.text for item in lines[annotation_start : method_start + 1])
+        for expression in re.findall(r'@PreAuthorize\s*\(\s*"([^"]+)"', annotations):
+            if re.search(
+                r"\b(?:authentication|principal|hasPermission)\b", expression, re.I
+            ) and any(
+                re.search(rf"#\s*{re.escape(identifier)}\b", expression)
                 for identifier in identifiers
             ):
                 return True
@@ -1599,7 +1636,9 @@ class JavaRuleCandidateGenerator:
                 )
             )
 
-        return has_terminating_guard(lines, line.index, rejects, lookback=16)
+        return has_terminating_guard(
+            lines, line.index, rejects, lookback=min(16, line.index - method_start)
+        )
 
     @classmethod
     def _rule_applies_to_line(
@@ -1619,7 +1658,7 @@ class JavaRuleCandidateGenerator:
                 "dofilter" in context
                 and "filterchain" in context
                 and any(token in window for token in ("authorization", "bearer", "token", "jw"))
-                and "chain.dofilter" in line.text.lower()
+                and re.search(r"\b\w+\s*\.\s*doFilter\s*\(", line.text) is not None
             )
         if rule.rule_id == "java_jdbc_concatenated_sql":
             lowered = line.text.lower()
@@ -1661,23 +1700,25 @@ class JavaRuleCandidateGenerator:
                 in " ".join(item.text for item in lines[: min(len(lines), 30)]).lower()
                 or "controller" in file_path.lower()
             )
-            return web_response_context and any(
-                token in context for token in ("payload", "content", "requestparam")
+            match = rule.pattern.search(line.text)
+            returned = next((name for name in match.groups() if name), "") if match else ""
+            source = (
+                r"\b(?:String|CharSequence)\s+"
+                + re.escape(returned)
+                + r"\s*(?:[,)]|=\s*\w+\.getParameter\()"
             )
+            return web_response_context and bool(returned and re.search(source, context, re.I))
         if rule.rule_id == "java_stored_xss_persistent_content":
-            context = " ".join(
-                item.text for item in lines[max(0, line.index - 10) : line.index + 1]
-            ).lower()
-            return any(
-                token in context
-                for token in ("payload", "user-agent", "getheader", "@requestparam")
-            )
+            sink = rule.pattern.search(line.text)
+            if not sink:
+                return False
+            argument = sink[0].split("(", 1)[1].rsplit(")", 1)[0]
+            return cls._has_text_input(lines, line, argument)
         if rule.rule_id == "java_template_utext_xss":
-            context = " ".join(
-                item.text
-                for item in lines[max(0, line.index - 10) : min(len(lines), line.index + 8)]
-            ).lower()
-            return "payload" in context and ("html" in context or "utext" in context)
+            if "th:utext" in line.text.lower():
+                return bool(re.search(r"""th:utext\s*=\s*["']\s*[$*]\{\s*[\w#]""", line.text, re.I))
+            value = re.search(r"\bmodel\.addAttribute\s*\([^,]+,\s*(.+)\)", line.text)
+            return bool(value and cls._has_text_input(lines, line, value[1]))
         if rule.rule_id == "java_open_redirect":
             context = " ".join(
                 item.text for item in lines[max(0, line.index - 10) : line.index + 1]
@@ -1722,6 +1763,8 @@ class JavaRuleCandidateGenerator:
                 for token in ("statviewservlet", "/druid", "actuator", "swagger", "springdoc")
             )
         if rule.rule_id == "java_missing_object_authorization":
+            if re.search(r"\)\s*(?:throws\s+[\w., ]+)?\s*\{\s*$", line.text):
+                return False
             context = " ".join(
                 item.text
                 for item in lines[max(0, line.index - 12) : min(len(lines), line.index + 4)]

@@ -4,7 +4,7 @@ from __future__ import annotations
 from typing import Any
 from .contract_conditions import compare, negate
 
-STANDARD_API_VERSION = "zscope.standard-api.v9"
+STANDARD_API_VERSION = "zscope.standard-api.v10"
 POSIX_REFERENCE = "https://pubs.opengroup.org/onlinepubs/9799919799/functions/contents.html"
 
 
@@ -59,6 +59,13 @@ def standard_contracts() -> list[dict[str, Any]]:
                         "method": "standard_specification",
                         "catalog_version": STANDARD_API_VERSION,
                         "behavior": behavior,
+                        **(
+                            {"normal_path_return": 0}
+                            if success
+                            and role in {"io_release", "lock", "unlock", "deallocator"}
+                            and name != "free"
+                            else {}
+                        ),
                     },
                     "evidence": [{"source": POSIX_REFERENCE, "api": name}],
                 }
@@ -112,7 +119,7 @@ def standard_contracts() -> list[dict[str, Any]]:
         "close",
         success=descriptor,
     )
-    add("fopen fdopen freopen", "io_acquire", "file", "fclose", success=pointer)
+    add("fopen fdopen freopen tmpfile", "io_acquire", "file", "fclose", success=pointer)
     add("opendir fdopendir", "io_acquire", "directory", "closedir", success=pointer)
     add("popen", "io_acquire", "file", "pclose", success=pointer)
     add(
@@ -362,7 +369,14 @@ def standard_contracts() -> list[dict[str, Any]]:
         argument=0,
         behavior="process_or_named_object_state_transition; no_local_resource_ownership_transfer",
     )
-    add("memcpy memmove memset strcpy strncpy strcat strncat", "copy", argument=0)
+    add("memcpy memmove memset strcpy strncpy strcat strncat strlcpy", "copy", argument=0)
+    add("gets", "recv_source", argument=0)
+    add("sscanf", "format_sink", argument=1)
+    add(
+        "waitpid access faccessat fstatat chmod fchmod fcntl ioctl poll select ftok",
+        "standard_operation",
+        argument=0,
+    )
     add("read recv recvfrom", "recv_source", argument=1)
     add("readv preadv preadv2 recvmsg mq_receive mq_timedreceive", "recv_source", argument=1)
     add("fread", "recv_source", argument=0)

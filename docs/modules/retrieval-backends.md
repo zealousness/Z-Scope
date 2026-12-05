@@ -249,7 +249,7 @@ native v5 的附加能力 `zscope.resource-protocol-facts.v1` 提供参数所指
 
 字段写入与读事件共用 `valueIdentity` 类型事实，保留整数位宽/符号、volatile/atomic、重叠存储和位域标记。非原子引用计数核验同时检查资源参数限定符与计数字段，缺失类型收据、位域及不支持的整数表示不能回退为普通 int；只用旧写入字段身份的缓存不足以核验新协议。仍在原 TU 提取中完成，不为每个计数调用重新解析源码。
 
-Native batch 对每个不同命令身份执行提取，仅合并完全相同的命令、环境和响应文件身份。`BuildContext` 另外绑定工具、源码/头文件内容及已观察目标 ABI；编译数据库不提供真实链接归属时，`link_target` 明确为空。
+Native batch 对每个不同命令身份执行提取，仅合并完全相同的命令、环境和响应文件身份。部分命令编译失败时，batch 前端发布成功命令的索引和导航，保留失败命令的覆盖缺口。相同源码还有成功构建变体时仍可导航，过期的失败变体事实会从索引移除。`BuildContext` 另外绑定工具、源码/头文件内容及已观察目标 ABI；编译数据库不提供真实链接归属时，`link_target` 明确为空。
 
 KnowledgeDB 的 `compilation_instances`、`compilation_facts` 按构建实例和记录序号持久化完整 native 记录，与旧查询投影在同一代次原子发布。旧 `translation_units/functions` 仍是按文件组织的导航投影，不能代表全部实例。批量统计单列 `variant_sources`、`projection_complete`；导航可查询不等于变体覆盖完成。TU 删除/替换或切换到 LSP 时撤销相应实例事实。
 
@@ -272,9 +272,9 @@ SVF 仍是**每个项目一次**的整程序运行，产物按链接组（一个
 
 ## 已观察链接目标与受限跨 TU
 
-`zscope-link-record` 显式按编译数据库重建指定 C 对象，再实际执行对象文件链接，将源码/头文件内容、编译命令/环境、对象与可执行文件摘要、ELF ABI 和符号表写入项目 `.zscope-link-targets/`。它不从编译数据库或目录猜测链接归属；失败的重新构建撤销该输出的旧记录。此准备命令需由用户显式运行，普通索引/扫描只读记录，不启动编译器或链接器，不新增 public YAML。
+`zscope-link-record` 显式按编译数据库重建指定 C/C++ 对象，再实际执行对象文件链接，将源码/头文件内容、编译命令/环境、对象与可执行文件摘要、ELF ABI 和符号表写入项目 `.zscope-link-targets/`。它不从编译数据库或目录猜测链接归属；失败的重新构建撤销该输出的旧记录。此准备命令需由用户显式运行，普通索引/扫描只读记录，不启动编译器或链接器，不新增 public YAML。
 
-`LinkedTargets` 将记录中的每个对象命令绑定到唯一、当前的 BuildContext；保留各 TU 自身身份，不把 target ID 当作共享 BuildContext。当前仅接受对象直接链接的 Linux ELF executable、与 native SDK 版本一致的 Clang 编译、相同编译目录/有效参数（除源码和输出）、相容 native/ELF ABI。GCC 记录、混合配置、archive/shared library/LTO、链接脚本、弱符号/别名及无记录依赖都不取得本切片跨 TU 权限。未索引成员、过期产物或缺收据明确报 gap；同一入口实例属于多个有效 executable 时不自动选取。显式按目标查询只在该目标成员内按 native USR、强 ELF 函数定义和签名核对调用。
+`LinkedTargets` 将记录中的每个对象命令绑定到唯一、当前的 BuildContext；保留各 TU 自身身份，不把 target ID 当作共享 BuildContext。录制支持 Linux 上的 Clang/GCC、C/C++ 对象、常见优化和链接参数、显式静态库与共享库。多个目标共享对象时，默认查询要求这些目标对被调定义一致。只有在项目没有链接记录时才按当前项目索引里的精确 USR 查找唯一外部定义，结果带 `unique_project_usr_fallback`。过期记录、内部链接和有歧义的实现均记入覆盖缺口。
 
 native v5 的附加 `zscope.c-linkage.v1` 提供函数 canonical signature、外部链接、属性边界及参数/返回值可达 record 的字段、偏移、尺寸和对齐；布局相同才可跨 TU 连接，不能只比较同名类型。布局收集按函数缓存且有深度/数量界限，位域、未完成类型或超限保持未闭合。`zscope.const-call-targets.v1` 只提供具有内部链接、const、完整函数初始化的小型数组/结构体 ops 表（最多八个槽）；槽位指针的函数类型必须与初始化目标精确匹配，不接受隐式不兼容转换。可变表、未知对象、空/不完整初值、volatile 或未支持属性不生成封闭目标集。此能力由实际 AST 提取，不从文本或接口名称推断。新增事实必须真实重编译工具；工具摘要照常使 native 缓存失效。
 

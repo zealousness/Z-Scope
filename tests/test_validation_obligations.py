@@ -10,11 +10,16 @@ from zscope.rules.validation_obligations import (
 )
 
 
-def test_every_default_cpp_rule_has_current_typed_obligation() -> None:
+def test_every_builtin_rule_has_current_typed_obligation() -> None:
     coverage = builtin_obligation_coverage()
 
-    assert coverage["default_enabled_cpp_rules"] == 166
-    assert coverage["bound_rules"] == 166
+    from zscope.rules.catalog import RuleCatalog
+    from collections import Counter
+
+    counts = Counter(rule.language for rule in RuleCatalog.builtin())
+    assert coverage["rules_by_language"] == counts
+    assert set(counts) == {"java", "c_cpp"}
+    assert coverage["bound_rules"] == sum(counts.values())
     assert coverage["missing_rules"] == []
     assert coverage["complete"] is True
 
@@ -92,15 +97,16 @@ def test_binding_is_serialized_for_validator_cache_and_report() -> None:
     assert "dominating_guard" in issue["obligation_counterfact_kinds"]
 
 
-def test_stale_rule_revision_cannot_bind_current_obligation() -> None:
+def test_live_candidate_binds_current_rule_for_fresh_validation() -> None:
     issue = {
         "rule": "clang_cfg_sizeof_index_write",
         "rule_revision": 1,
         "category": "off_by_one",
     }
 
-    assert attach_obligation_binding(issue) is None
-    assert issue["obligation_profile_status"] == "unsupported"
+    binding = attach_obligation_binding(issue)
+    assert binding and binding.rule_revision == binding_for_rule(issue["rule"]).rule_revision
+    assert binding.rule_revision != issue["rule_revision"]
 
 
 @pytest.mark.parametrize(
@@ -151,3 +157,61 @@ def test_rule_families_bind_to_their_actual_mechanism(rule_id: str, expected_pro
 
     assert profile is not None
     assert profile.profile_id == expected_profile
+
+
+@pytest.mark.parametrize("category", ["xpath", "cross-site scripting", "log forging", "SQLi"])
+def test_joern_web_categories_follow_the_signal_language(category):
+    from zscope.core.candidates.backend_signals import joern_rule_match_to_candidate
+
+    match = {
+        "rule_id": "provider.rule",
+        "category": category,
+        "file_path": "App.java",
+        "function": "handle",
+        "line_number": 7,
+    }
+    for data, expected in (
+        (match, "web_taint_sink"),
+        (
+            {
+                **match,
+                "provider": "joern",
+                "source": {"expression": "text"},
+                "sink": {"operation": "write"},
+            },
+            "web_taint_sink",
+        ),
+        ({**match, "file_path": "main.c"}, "taint_sink"),
+    ):
+        issue = joern_rule_match_to_candidate(data)
+        binding = attach_obligation_binding(issue)
+        assert binding and binding.profile.profile_id == expected
+
+
+@pytest.mark.parametrize("case", ["java_extension", "svf_leak", "invalid_release"])
+def test_reclassification_binds_the_same_governed_producer(tmp_path, case):
+    from test_validation_runner import _nonnative_candidate
+    from zscope.rules.validation_obligations import binding_for_issue
+
+    issue, _ = _nonnative_candidate(tmp_path, case)
+    original = binding_for_issue(issue)
+    issue["validator_category_recheck"] = {"original_category": issue["category"], "category": "use_after_free"}
+    issue.update(category="use_after_free", defect_class="use_after_free")
+    corrected = binding_for_issue(issue)
+    assert original and corrected and corrected.origin == "validator_category_recheck"
+    assert corrected.profile.profile_id == "temporal_memory"
+    assert corrected.rule_revision == original.rule_revision
+    assert corrected.binding_uid != original.binding_uid
+
+
+@pytest.mark.parametrize("category, profile", [
+    ("custom observer", "backend_signal"), ("nonheap free", "invalid_release"),
+    ("use after release", "temporal_memory"), ("resource leak", "resource_lifecycle"),
+])
+def test_joern_signal_uses_category_alias_or_backend_default(category, profile):
+    from zscope.core.candidates.backend_signals import joern_rule_match_to_candidate
+    from zscope.rules.validation_obligations import binding_for_issue
+
+    issue = joern_rule_match_to_candidate({"category": category, "function": "f", "file_path": "a.c"})
+    binding = binding_for_issue(issue)
+    assert binding and binding.origin == "backend_signal" and binding.profile.profile_id == profile

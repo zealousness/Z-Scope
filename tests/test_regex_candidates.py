@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from semantic_fixtures import configured_test_semantics
@@ -9,7 +11,7 @@ from zscope.core.candidates.regex import (
 
 
 def test_current_compiler_intrinsic_requires_exact_native_builtin_identity() -> None:
-    facts = {
+    facts: dict[str, Any] = {
         "functions": [
             {
                 "events": [
@@ -766,6 +768,114 @@ int entry(void) {
     )
 
     assert any(issue.get("rule") == "stack_address_to_retaining_api" for issue in issues)
+
+
+def test_stack_address_to_retaining_api_ignores_pthread_sync_and_heap_member() -> None:
+    code = r"""
+int entry(void) {
+    ServiceNode *node = malloc(sizeof(*node));
+    pthread_mutex_init(&node->mutex, NULL);
+    register_async_context(&node->ctx);
+    pthread_mutex_destroy(&node->mutex);
+    return 0;
+}
+"""
+    issues = RegexCandidateGenerator(configured_test_semantics()).generate_issues(
+        "entry",
+        code,
+        "src/demo.c",
+    )
+
+    assert all(issue.get("rule") != "stack_address_to_retaining_api" for issue in issues)
+
+
+def test_inline_allocation_size_overflow_ignores_function_signature_and_pointer_sizeof() -> None:
+    semantics = configured_test_semantics()
+    semantics.add_api("allocator", "_service_alloc_child", "user_config")
+    code = r"""
+static ServiceChild* _service_alloc_child(const char* name, int fd) {
+    void *raw = malloc(sizeof(struct ServiceChild *));
+    return raw;
+}
+"""
+    issues = RegexCandidateGenerator(semantics).generate_issues(
+        "_service_alloc_child",
+        code,
+        "src/lifecycle.c",
+    )
+    assert all(issue.get("rule") != "inline_allocation_size_overflow" for issue in issues)
+
+    positive_code = r"""
+void *entry(size_t count) {
+    return _service_alloc_child(count * sizeof(struct ServiceChild *));
+}
+"""
+    pos_issues = RegexCandidateGenerator(semantics).generate_issues(
+        "entry",
+        positive_code,
+        "src/lifecycle.c",
+    )
+    assert any(issue.get("rule") == "inline_allocation_size_overflow" for issue in pos_issues)
+
+
+@pytest.mark.parametrize(
+    ("callee", "signature", "ret_type"),
+    [
+        ("td_cleanup", "int (void)", "int"),
+        ("_str_copy_wrapper", "int (char *, const char *, unsigned long)", "int"),
+        ("_lifecycle_format_topic", "int (const char *, char *, unsigned long)", "int"),
+        ("_runtime_record_signal_event", "int (int)", "int"),
+        ("_lifecycle_update_counter_slot", "unsigned int (unsigned int)", "unsigned int"),
+    ],
+)
+def test_error_probe_uses_signed_type_instead_of_helper_name(
+    callee: str,
+    signature: str,
+    ret_type: str,
+) -> None:
+    code = f"""
+10 | int demo(int value) {{
+11 |     {callee}(value);
+12 |     return 0;
+13 | }}
+"""
+    event = _native_call_event(11, callee, signature)
+    facts = {
+        "functions": [
+            {
+                "events": [event],
+                "memory_bounds": {
+                    "schema": "zscope.memory-bounds-facts.v1",
+                    "calls": [
+                        {
+                            "callee": callee,
+                            "callee_usr": event["callee"]["usr"],
+                            "location": event["location"],
+                            "block": 1,
+                            "discarded_statement": True,
+                            "result": {"type": ret_type, "bits": 32},
+                            "context": {},
+                        }
+                    ],
+                    "returns": [
+                        {
+                            "block": 1,
+                            "location": {"line": 12, "offset": 119},
+                            "value": {"constant": "0"},
+                        }
+                    ],
+                },
+            }
+        ]
+    }
+    issues = RegexCandidateGenerator(
+        configured_test_semantics(),
+        program_facts_provider=lambda *_args: facts,
+    ).generate_issues("demo", code, "demo.c")
+
+    assert any(item.get("rule") == "error_probe_can_return_success" for item in issues) == (
+        ret_type == "int"
+    )
 
 
 def test_pointer_return_after_unlock_still_reports_borrowed_pointer() -> None:

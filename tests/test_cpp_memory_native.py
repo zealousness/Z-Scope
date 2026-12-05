@@ -38,6 +38,24 @@ void front(char *s, unsigned n) { sinks(s,n); }
 void safe_sinks(void) {
     char buf[12]; strcpy(buf,"ok"); memcpy(buf,"xx",2); printf("%s",buf); system("true");
 }
+int touch_leak(void) { char *p=malloc(8); p[0]=1; return 0; }
+void touch_twice(void) { char *p=malloc(8); p[0]=1; free(p); free(p); }
+void touch_once(void) { char *p=malloc(8); p[0]=1; free(p); }
+void null_copy(char *s) { char *p=malloc(8); strcpy(p,s); free(p); }
+void guarded_copy(char *s) { char *p=malloc(8); if (NULL == p) return; strcpy(p,s); free(p); }
+struct PtrBox { char *buf; };
+void store_guard(struct PtrBox *ctx) { ctx->buf=malloc(8); if (ctx->buf == NULL) return; ctx->buf[0]=1; }
+void assigned_guard(void) { char *p; if (!(p=malloc(8))) return; p[0]=1; free(p); }
+extern void consume(char *);
+extern void consume_addr(char **);
+extern void consume_box(struct PtrBox);
+void offset_escape(void) { char *p=malloc(8); consume(p+1); }
+struct PtrBox returned_box(void) { char *p=malloc(8); struct PtrBox box={p}; return box; }
+void address_escape(void) { char *p=malloc(8); consume_addr(&p); }
+void box_escape(void) { char *p=malloc(8); struct PtrBox box={p}; consume_box(box); }
+void static_store(void) { static char *saved; char *p=malloc(8); saved=p; }
+void guarded_compound(char *s, int err) { char *p=malloc(8); if (!p || err) return; strcpy(p,s); free(p); }
+void unchecked_compound(char *s, int err) { char *p=malloc(8); if (!p && err) return; strcpy(p,s); free(p); }
 void balanced(void) { char *p = malloc(8); free(p); }
 void leak(void) { char *p = malloc(8); }
 void take(char *);
@@ -208,10 +226,8 @@ void *nonnegative(int n) { if(n<0) return 0; return malloc(n); }
                 for item in matches
             ), entry
         for fn in ["checked", "unchecked"]:
-            code = index.get_function_impl(fn, file_path=str(path), include_context=False)["code"]
-            issues = RegexCandidateGenerator(
-                semantics, program_facts_provider=index.get_function_program_facts
-            ).generate_issues(fn, code, str(path))
+            impl = index.get_function_impl(fn, file_path=str(path), include_context=False)
+            issues = analyzer._detect_local_rule_candidates({"entry_func": fn, "impl_result": impl})
             assert any(i["rule"] == "error_probe_can_return_success" for i in issues) == (
                 fn == "unchecked"
             )
@@ -277,8 +293,8 @@ void *nonnegative(int n) { if(n<0) return 0; return malloc(n); }
             prefix + "resource_family_release_mismatch",
             prefix + "typed_resource_leak",
         ]:
-            assert defaults.state_for(rule).reason == "disabled_by_default", rule
-        ast.rule_policy = policy.policy
+            assert defaults.state_for(rule).reason == "enabled_by_default", rule
+        ast.rule_policy = defaults.policy
         for fn, rule, expected in [
             ("sub_size", rules[0], True),
             ("sub_checked", rules[0], False),
@@ -294,6 +310,20 @@ void *nonnegative(int n) { if(n<0) return 0; return malloc(n); }
             ("rev_sub", rules[0], False),
             ("cast_resize", "clang_cfg_realloc_lost_original", True),
             ("cast_store", "clang_cfg_slot_overwrite_without_existing_owner_cleanup", True),
+            ("touch_leak", "clang_cfg_acquire_without_release_on_exit", True),
+            ("touch_twice", "clang_cfg_same_object_released_twice", True),
+            ("touch_once", "clang_cfg_acquire_without_release_on_exit", False),
+            ("null_copy", "clang_cfg_alloc_result_deref_without_null_guard", True),
+            ("guarded_compound", "clang_cfg_alloc_result_deref_without_null_guard", False),
+            ("unchecked_compound", "clang_cfg_alloc_result_deref_without_null_guard", True),
+            ("guarded_copy", "clang_cfg_alloc_result_deref_without_null_guard", False),
+            ("store_guard", "clang_cfg_alloc_result_deref_without_null_guard", False),
+            ("assigned_guard", "clang_cfg_alloc_result_deref_without_null_guard", False),
+            ("offset_escape", "clang_cfg_acquire_without_release_on_exit", False),
+            ("address_escape", "clang_cfg_acquire_without_release_on_exit", False),
+            ("returned_box", "clang_cfg_acquire_without_release_on_exit", False),
+            ("box_escape", "clang_cfg_acquire_without_release_on_exit", False),
+            ("static_store", "clang_cfg_acquire_without_release_on_exit", False),
             ("custom_if_else_safe", "clang_cfg_same_object_released_twice", False),
             ("custom_twice", "clang_cfg_same_object_released_twice", True),
             ("custom_uaf", "clang_cfg_use_after_release", True),
@@ -366,5 +396,39 @@ void *nonnegative(int n) { if(n<0) return 0; return malloc(n); }
         assert next(i for i in bounds if i["function"] == "net_bad")["evidence_pack"]["path"][
             "call_path"
         ] == ["net_bad", "relay", "leaf"]
+    finally:
+        backend.close()
+
+
+def test_cpp_static_pointer_initializer_escapes_the_function(tmp_path):
+    source = tmp_path / "storage.cpp"
+    source.write_text(
+        "#include <stdlib.h>\n"
+        "void retained() { char *p = (char*)malloc(8); static char *saved = p; }\n"
+        "void dropped() { char *p = (char*)malloc(8); }\n"
+    )
+    database = tmp_path / "compile_commands.json"
+    database.write_text(
+        json.dumps(
+            [
+                {
+                    "directory": str(tmp_path),
+                    "file": str(source),
+                    "arguments": [native_compiler(), "-std=c++17", "-c", str(source)],
+                }
+            ]
+        )
+    )
+    backend, index = native_index(tmp_path, source, database)
+    try:
+        detector = ClangAstCfgCandidateGenerator(
+            program_facts_provider=index.get_function_program_facts
+        )
+        for name, leak in (("retained", False), ("dropped", True)):
+            code = index.get_function_impl(name, file_path=str(source), include_context=False)[
+                "code"
+            ]
+            rules = {i["rule"] for i in detector.generate_issues(name, code, str(source))}
+            assert ("clang_cfg_acquire_without_release_on_exit" in rules) == leak
     finally:
         backend.close()

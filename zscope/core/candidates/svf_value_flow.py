@@ -189,6 +189,7 @@ class SvfValueFlowCandidateGenerator:
             "subcategory": defect_class,
             "defect_class": defect_class,
             "finding_kind": "svf_value_flow_candidate",
+            "candidate_kind": "backend_signal",
             "candidate_source": "svf_value_flow",
             "evidence_checker": "svf_value_flow_checker",
             "rule": rule,

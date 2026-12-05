@@ -63,7 +63,6 @@ LOCATION_STRING_FIELDS = (
 NEEDS_REVIEW_SUB_STATES = {
     "model_uncertain",
     "model_rejected_unproven",
-    "policy_pending_promotion",
     "business_conditional",
     "protocol_pending",
 }
@@ -76,10 +75,6 @@ def needs_review_sub_state(issue: Any) -> str:
       rejection never became a deterministic proof (evidence completion did
       not supply the decisive fact), so the shipped disposition stays
       needs_review.
-    - ``policy_pending_promotion``: the obligation is complete and no
-      negative evidence contradicts the finding; it qualifies for a policy
-      promotion channel (e.g. the high-confidence band) that is currently
-      disabled or awaiting rollout.
     - ``model_uncertain``: the model could not decide and evidence remains
       missing.
 
@@ -101,16 +96,8 @@ def needs_review_sub_state(issue: Any) -> str:
     if verdict == "rejected":
         return "model_rejected_unproven"
     if verdict == "uncertain":
-        if not _has_missing_decision_facts(issue_dict) and not _has_negative_evidence(issue_dict):
-            return "policy_pending_promotion"
         return "model_uncertain"
     return ""
-
-
-def _has_negative_evidence(issue: Dict[str, Any]) -> bool:
-    if issue.get("blocking_negative_evidence") is True:
-        return True
-    return bool(issue.get("negative_evidence"))
 
 
 def _has_missing_decision_facts(issue: Dict[str, Any]) -> bool:
@@ -177,7 +164,6 @@ def _uncertain_promotion_gap_texts(
     issue: Dict[str, Any],
     val_data: Dict[str, Any],
     final_score: float,
-    threshold: Optional[float],
 ) -> List[str]:
     """Explain why ``uncertain`` cannot enter the precision view.
 
@@ -185,7 +171,7 @@ def _uncertain_promotion_gap_texts(
     never appear here as missing promotion conditions.
     """
 
-    del val_data, final_score, threshold
+    del val_data, final_score
     gaps: List[str] = ["Validator 未返回 verified，不能形成正向主张重放"]
     missing = issue.get("missing_fact_kinds")
     if isinstance(missing, list) and missing:
@@ -208,7 +194,6 @@ def promotion_review_reason(
     kind: str,
     final_score: float = 0.0,
     val_data: Optional[Dict[str, Any]] = None,
-    uncertain_confirm_threshold: Optional[float] = None,
     score_data: Optional[Dict[str, Any]] = None,
     corrected_category: str = "",
 ) -> str:
@@ -243,9 +228,7 @@ def promotion_review_reason(
             + "。因此保留待人工复核，而不是自动确认为真实缺陷。"
         )
     if kind == "uncertain_unpromoted":
-        gaps = _uncertain_promotion_gap_texts(
-            issue, val_data, final_score, uncertain_confirm_threshold
-        )
+        gaps = _uncertain_promotion_gap_texts(issue, val_data, final_score)
         return (
             "模型判定为 uncertain（无法确认也无充分反驳证据），未满足自动确认条件："
             + "；".join(gaps)
@@ -315,7 +298,6 @@ class ValidationPipeline:
         ] = None,
         *,
         enable_deterministic_proof_routing: bool = True,
-        uncertain_confirm_threshold: Optional[float] = None,
     ):
         self.user_config = user_config
         self.review_memory = (
@@ -332,7 +314,6 @@ class ValidationPipeline:
         # When set, an uncertain verdict at or above the threshold confirms
         # only when the security obligation has no missing facts and no
         # negative evidence is on record.
-        self.uncertain_confirm_threshold = uncertain_confirm_threshold
 
     def suppression_category(self, issue: Dict[str, Any]) -> str:
         return str(
@@ -718,9 +699,6 @@ class ValidationPipeline:
             "rejection_refuted_unconfirmed",
             "positive_case_incomplete",
             "invalid_review_envelope",
-            # M1: a replay escalation that started from ``uncertain`` and ended
-            # ``verified`` is held for review instead of auto-confirming.
-            "uncertain_confirm_hold",
         }
         conditional = issue.get("analysis_scope") == "conditional_source_branch"
         model_proof_conflict = bool(
@@ -873,7 +851,6 @@ class ValidationPipeline:
                 kind="uncertain_unpromoted",
                 final_score=final_score,
                 val_data=val_data,
-                uncertain_confirm_threshold=self.uncertain_confirm_threshold,
             )
             memory_status = "needs_review"
             preserve_issue_location(issue, val_data)
@@ -886,27 +863,7 @@ class ValidationPipeline:
 
         corrected_category = self._corrected_category_from_validator(issue, val_data)
         if corrected_category:
-            original_category = self.suppression_category(issue)
-            issue["original_category"] = original_category
-            issue["corrected_from_category"] = original_category
-            pack = issue.get("evidence_pack")
-            if isinstance(pack, dict):
-                pack["original_category"] = original_category
-                categories = pack.get("alternate_categories")
-                if isinstance(categories, list):
-                    if original_category not in categories:
-                        categories.append(original_category)
-                else:
-                    pack["alternate_categories"] = [original_category]
-            issue["category"] = corrected_category
-            issue["subcategory"] = corrected_category
-            issue["defect_class"] = corrected_category
-            if corrected_category in _CWE_BY_CORRECTED_CATEGORY:
-                issue["cwe"] = _CWE_BY_CORRECTED_CATEGORY[corrected_category]
-            # The corrected CWE becomes the primary, but every previously
-            # assigned CWE stays in the union so multi-CWE matching and the
-            # report still see the original classification.
-            ensure_issue_cwes(issue)
+            self.apply_corrected_category(issue, corrected_category)
             issue["validator_verdict"] = "corrected"
             issue["validation_reasoning"] = (
                 f"模型否决了原类别，但在同一代码证据上识别出具体的 `{corrected_category}` 问题。"
@@ -1003,11 +960,18 @@ class ValidationPipeline:
         issue["candidate_disposition"] = "needs_review"
         issue["finding_kind"] = "needs_review"
         issue["needs_review_sub_state"] = needs_review_sub_state(issue)
-        from .claims import replay_semantic_counter_claim
+        from .claims import replay_local_semantic_counter_claim, replay_semantic_counter_claim
 
-        semantic_replay = replay_semantic_counter_claim(issue, val_data)
+        if (
+            issue.get("validation_mode") == "fast"
+            and str(val_data.get("pass") or "") == "initial"
+        ):
+            semantic_replay = replay_local_semantic_counter_claim(issue, val_data)
+        else:
+            semantic_replay = replay_semantic_counter_claim(issue, val_data)
         issue["validator_semantic_counter_claim_replay"] = semantic_replay.to_dict()
         if semantic_replay.accepted:
+            issue.pop("needs_review_sub_state", None)
             issue.update({
                 "validation_status": "rejected",
                 "candidate_disposition": "rejected_with_evidence",
@@ -1193,9 +1157,10 @@ class ValidationPipeline:
             return False
 
         weak_reachability_reason = re.search(
-            r"(?:current|currently|sample|example|specific caller|current caller|current callback|"
-            r"not attacker[- ]controlled|cannot prove controll|no evidence of external|"
-            r"当前|目前|样例|示例|当前调用|当前回调|不可控|无法证明|未证明|没有外部|缺少外部)",
+            r"(?:current|sample|example|specific)\s+(?:caller|callback|call site)"
+            r".{0,100}(?:constant|literal|internal|trusted|external|control)|"
+            r"(?:external|untrusted|attacker.controlled).{0,80}(?:current|sample) caller|"
+            r"(?:当前|示例|样例)(?:的)?(?:调用方|调用者|回调|调用点).{0,45}(?:外部|常量|可控|固定)",
             reason_text,
             re.IGNORECASE,
         )
@@ -1328,6 +1293,29 @@ class ValidationPipeline:
             and self._has_reachable_path_evidence(issue)
             and has_missing_guard
         )
+
+    def apply_corrected_category(self, issue: Dict[str, Any], corrected_category: str) -> None:
+        original_category = self.suppression_category(issue)
+        issue["original_category"] = original_category
+        issue["corrected_from_category"] = original_category
+        pack = issue.get("evidence_pack")
+        if isinstance(pack, dict):
+            pack["original_category"] = original_category
+            categories = pack.get("alternate_categories")
+            if isinstance(categories, list):
+                if original_category not in categories:
+                    categories.append(original_category)
+            else:
+                pack["alternate_categories"] = [original_category]
+        issue["category"] = corrected_category
+        issue["subcategory"] = corrected_category
+        issue["defect_class"] = corrected_category
+        if corrected_category in _CWE_BY_CORRECTED_CATEGORY:
+            issue["cwe"] = _CWE_BY_CORRECTED_CATEGORY[corrected_category]
+        # The corrected CWE becomes the primary, but every previously
+        # assigned CWE stays in the union so multi-CWE matching and the
+        # report still see the original classification.
+        ensure_issue_cwes(issue)
 
     def _corrected_category_from_validator(
         self,

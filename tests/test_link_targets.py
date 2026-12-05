@@ -112,8 +112,9 @@ def test_changed_receipt_inputs_do_not_reuse_membership(tmp_path, kind):
 
 def test_missing_object_command_and_unrecorded_library_are_rejected(tmp_path):
     database, command, _ = build_project(tmp_path)
-    with pytest.raises(ValueError, match="only explicit object"):
-        record_link(tmp_path, database, command + ["-lm"], directory=tmp_path)
+    assert record_link(
+        tmp_path, database, command + ["-O2", "-lpthread", "-lm"], directory=tmp_path
+    )["target_id"]
     rows = json.loads(database.read_text())
     database.write_text(json.dumps(rows[:1]))
     with pytest.raises(ValueError, match="exactly one"):
@@ -129,7 +130,8 @@ def test_two_real_executables_do_not_merge_targets(tmp_path):
         linked = LinkedTargets(index)
         assert len(linked.targets) == 2, linked.diagnostics
         caller = index.get_function_program_facts("main", str(tmp_path / "a.c"))["build_context_id"]
-        assert linked.resolve(caller, "c:@F@other")["reason"] == "link_target_missing_or_ambiguous"
+        shared = linked.resolve(caller, "c:@F@other")
+        assert set(shared["link_target"]["target_ids"]) == {first["target_id"], second["target_id"]}
         one = linked.resolve(caller, "c:@F@other", first["target_id"])
         assert one["complete"] and one["link_target"]["target_id"] != second["target_id"]
     finally:
@@ -318,5 +320,113 @@ def test_const_table_incompatible_function_conversion_has_no_closed_targets(tmp_
         assert facts["complete"]
         calls = [e for e in facts["functions"][0]["events"] if e["event_kind"] == "call"]
         assert calls and all("closed_targets" not in e["callee"] for e in calls)
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("driver", ["clang++", "g++"])
+def test_unique_usr_before_any_link_recording(tmp_path, driver):
+    import shutil
+
+    compiler = native_compiler(cxx=True) if driver == "clang++" else shutil.which(driver)
+    if compiler is None:
+        pytest.skip(f"{driver} is unavailable")
+    files = {
+        "alloc.cc": "int choose(int n){ return n; }",
+        "use.cpp": "int choose(int); int main(){ return choose(4); }",
+    }
+    rows = []
+    for file, code in files.items():
+        source = tmp_path / file
+        source.write_text(code)
+        rows.append(
+            {
+                "file": str(source),
+                "directory": str(tmp_path),
+                "arguments": [
+                    compiler,
+                    "-O2",
+                    "-fPIC",
+                    "-DUNIT_" + source.stem,
+                    "-c",
+                    str(source),
+                    "-o",
+                    str(source.with_suffix(".o")),
+                ],
+            }
+        )
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps(rows))
+    backend, index = native_index(tmp_path, tmp_path / "use.cpp", db)
+    try:
+        caller = index.get_function_program_facts("main", str(tmp_path / "use.cpp"))[
+            "build_context_id"
+        ]
+        owner = index.get_function_program_facts("choose", str(tmp_path / "alloc.cc"))[
+            "function_identity"
+        ]
+        result = LinkedTargets(index).resolve(caller, owner["usr"])
+        assert result["complete"] and result["link_resolution"] == "unique_project_usr_fallback"
+        assert not LinkedTargets(index).resolve(caller, "c:@F@absent")["complete"]
+        record_link(
+            tmp_path,
+            db,
+            [compiler, "use.o", "alloc.o", "-O2", "-lpthread", "-o", "app"],
+            directory=tmp_path,
+        )
+        # The explicit build added object/executable names to the compiler's lookup namespace.
+        # A scan after that build obtains its current compilation contexts.
+        backend.close()
+        backend, index = native_index(tmp_path, tmp_path / "use.cpp", db)
+        caller = index.get_function_program_facts("main", str(tmp_path / "use.cpp"))[
+            "build_context_id"
+        ]
+        recorded = LinkedTargets(index)
+        linked = recorded.resolve(caller, owner["usr"])
+        assert linked.get("link_target"), (recorded.diagnostics, linked.get("reason"))
+    finally:
+        backend.close()
+
+
+def test_cpp_scoped_overloads_and_multiline_template(tmp_path):
+    from zscope.retrieval.instance_index import InstanceScope, ScopedCodeIndex
+
+    src = tmp_path / "definitions.cc"
+    src.write_text(
+        "int choose(int value) { return 11; }\n"
+        "long choose(long value) { return 22; }\n"
+        "template <typename T>\nT convert(T value) { return value + 3; }\n"
+        "int example() { return convert(1); }\n"
+    )
+    database = tmp_path / "compile_commands.json"
+    database.write_text(
+        json.dumps(
+            [
+                {
+                    "file": str(src),
+                    "directory": str(tmp_path),
+                    "arguments": [native_compiler(cxx=True), "-c", str(src)],
+                }
+            ]
+        )
+    )
+    backend, index = native_index(tmp_path, src, database)
+    try:
+        build = index.get_build_contexts()[0]["build_context_id"]
+        rows = index.get_compilation_facts(build, kinds=("program_function",))
+        checked = set()
+        for row in rows:
+            owner = row["owner"]
+            name = owner["name"]
+            if name not in {"choose", "convert"}:
+                continue
+            scope = InstanceScope(build, owner["usr"], owner["usr"], str(src), (name,))
+            scoped = ScopedCodeIndex(index, scope)
+            impl = scoped.get_function_impl(name, file_path=str(src))
+            assert impl, (owner, scoped.scope_report())
+            expected = {1: "11", 2: "22", 4: "value + 3"}[owner["line"]]
+            assert "return " + expected in impl["code"]
+            checked.add(expected)
+        assert checked == {"11", "22", "value + 3"}
     finally:
         backend.close()

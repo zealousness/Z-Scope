@@ -152,3 +152,30 @@ def test_read_only_service_rejects_writes(api, monkeypatch):
     monkeypatch.setattr(api["service"], "_service", lambda: service)
     status, _ = api["call"]("POST", "/api/acceptance/dispositions", command(api, current))
     assert status == 503 and not api["store"].history(api["rid"], api["iid"])
+
+
+def test_acceptance_and_issue_report_reuse_cached_report_until_changed(api, monkeypatch):
+    from zscope.reporting import json_io
+
+    reads = 0
+    original_read = json_io.read_report
+
+    def counted_read(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(json_io, "read_report", counted_read)
+    api["service"].feedback.invalidate_report_cache()
+
+    assert api["call"]("GET", api["query"])[0] == 200
+    assert api["call"]("GET", "/api/issue_report?" + urlencode({"issue_id": api["iid"]}))[0] == 200
+    assert api["call"]("GET", api["query"])[0] == 200
+    assert reads == 1
+
+    api["report"]["issues"][0]["resource"] = "object-b"
+    api["report"]["report_views"]["with_needs_review"]["issues"][0]["resource"] = "object-b"
+    api["path"].write_text(json.dumps(api["report"]), encoding="utf-8")
+
+    assert api["call"]("GET", api["query"])[0] == 200
+    assert reads == 2

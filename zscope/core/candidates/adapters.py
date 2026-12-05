@@ -8,6 +8,7 @@ import uuid
 from typing import Any, Dict, List, Mapping, Optional, Set, cast
 
 from ...common.issue_identity import (
+    issue_build_context_id,
     issue_call_path_signature,
     issue_resource_signature,
     issue_sink_signature,
@@ -135,7 +136,7 @@ def clang_native_matcher_candidates_from_program_facts(
             c
             for c in semantics.contracts.find_for_call(name, usr=usr)
             if c.effects_trusted
-            and not (callee.get("has_definition") and c.source == "builtin_defaults")
+            and (c.source != "builtin_defaults" or callee.get("is_system_header"))
             and c.applicability(args, str(event.get("return_value") or ""), event)
             != "does_not_apply"
         ]
@@ -166,10 +167,12 @@ def clang_native_matcher_candidates_from_program_facts(
             acquires[key] = base
         if not typed:
             continue
-        system = callee.get("is_system_header") and not callee.get("has_definition")
-        system = system and (not restrict_to_semantics or "standard_operation" in roles)
+        system = callee.get("is_system_header") and (not restrict_to_semantics or bool(roles))
+        copy_sink = system and (
+            not restrict_to_semantics or bool(roles & {"copy", "format_sink", "recv_source"})
+        )
         sizes = memory.get("array_decls", {})
-        if system and name in {"strcpy", "strcat", "sprintf", "gets"}:
+        if copy_sink and name in {"strcpy", "strcat", "sprintf", "gets"}:
             if name == "strcpy" and len(operands) == 2:
                 capacity = sizes.get(operands[0].get("usr"), {}).get("byte_size")
                 literal_size = operands[1].get("literal_bytes")
@@ -178,7 +181,7 @@ def clang_native_matcher_candidates_from_program_facts(
             matcher_facts.append(
                 {**base, "rule_id": "clang_ast_unbounded_copy_sink", "category": "bounds"}
             )
-        if (system or "copy" in roles) and name in {"memcpy", "memmove", "strncpy", "snprintf"}:
+        if (copy_sink or "copy" in roles) and name in {"memcpy", "memmove", "strncpy", "snprintf"}:
             slot = 1 if name == "snprintf" else 2
             buffers = operands[:1] if name == "snprintf" else operands[:2]
             capacities = [
@@ -193,8 +196,24 @@ def clang_native_matcher_candidates_from_program_facts(
                 capacities = capacities[:1]  # a terminated source is padded, not overread
             known = [n for n in capacities if n is not None]
             if model and model.copy_length_risk(typed, slot, min(known, default=None)):
+
+                def operand_text(index: int) -> str:
+                    if index < len(args) and isinstance(args[index], str) and args[index].strip():
+                        return str(args[index]).strip()
+                    operand = operands[index] if index < len(operands) else {}
+                    return str(
+                        operand.get("expr") or operand.get("text") or operand.get("name") or ""
+                    )
+
                 matcher_facts.append(
-                    {**base, "rule_id": "clang_ast_copy_size_relation", "category": "bounds"}
+                    {
+                        **base,
+                        "rule_id": "clang_ast_copy_size_relation",
+                        "category": "bounds",
+                        "copy_destination": operand_text(0),
+                        "copy_length": operand_text(slot),
+                        "copy_length_slot": slot,
+                    }
                 )
         for role, descriptor in (
             (
@@ -389,6 +408,18 @@ def clang_matcher_fact_to_candidate(
     callee = str(fact.get("callee") or fact.get("resource_symbol") or rule)
     candidate_id = f"CLANG_AST_MATCHER_{defect_class.upper()}_{func_name}_{line}_{uuid.uuid5(uuid.NAMESPACE_URL, rule + callee).hex[:8]}"
     location = f"{file_path}:{line}" if file_path else f"{func_name}:{line}"
+    source = sink = callee
+    if rule == "clang_ast_copy_size_relation":
+        length = fact.get("copy_length")
+        destination = fact.get("copy_destination")
+        source = length or callee
+        if length and destination:
+            arguments = (
+                f"{destination}, {length}, ..."
+                if fact.get("copy_length_slot") == 1
+                else f"{destination}, ..., {length}"
+            )
+            sink = f"{callee}({arguments})"
     positive = [
         f"Clang AST matcher fact `{rule}` matched `{callee}` in `{func_name}` at {location}",
     ]
@@ -408,8 +439,8 @@ def clang_matcher_fact_to_candidate(
         "checker": "clang_ast_matcher_checker",
         "defect_class": defect_class,
         "rule": rule,
-        "source": {"expression": callee, "file": file_path, "line": line},
-        "sink": {"operation": callee, "file": file_path, "line": line},
+        "source": {"expression": source, "file": file_path, "line": line},
+        "sink": {"operation": sink, "file": file_path, "line": line},
         "path": {
             "function": func_name,
             "backend": "Clang AST matcher facts",
@@ -448,8 +479,8 @@ def clang_matcher_fact_to_candidate(
             else "medium"
         ),
         "reasoning": "Clang AST 匹配器事实已归一化为仅含证据的候选对象，供 Validator 复核。",
-        "source": callee,
-        "sink": callee,
+        "source": source,
+        "sink": sink,
         "dedup_key": "|".join(
             [defect_class, file_path.replace("\\", "/").lower(), str(line), rule, callee]
         ),
@@ -628,15 +659,22 @@ def unified_candidates_may_refer_same_issue(
         return False
     if not (
         {left_source, right_source}
-        & {"clang_ast_cfg", "clang_ast_matcher", "clang_knowledgedb_call_edges"}
+        & {
+            "clang_ast_cfg",
+            "clang_ast_matcher",
+            "clang_native_fact",
+            "clang_knowledgedb_call_edges",
+        }
     ):
         return False
     if not defect_classes_compatible(left, right):
         return False
     left_uid = str(left.get("candidate_uid") or "")
     right_uid = str(right.get("candidate_uid") or "")
-    if left_uid and right_uid:
-        return left_uid == right_uid
+    if issue_build_context_id(left) != issue_build_context_id(right):
+        return False
+    if left_uid and left_uid == right_uid:
+        return True
 
     left_file, left_line = candidate_file_line(left)
     right_file, right_line = candidate_file_line(right)
@@ -647,6 +685,8 @@ def unified_candidates_may_refer_same_issue(
     right_resource = issue_resource_signature(right)
     left_sink = issue_sink_signature(left)
     right_sink = issue_sink_signature(right)
+    if left_file and left_file == right_file and left_line and left_line == right_line:
+        return not (left_resource and right_resource and left_resource != right_resource)
     if not (
         left_resource
         and right_resource

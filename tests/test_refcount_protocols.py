@@ -332,7 +332,8 @@ def test_refcount_observations_follow_the_actual_object_and_generation(ref_proje
 def test_integer_and_generation_wrap_remain_unclosed(ref_project, name):
     result = analyze(ref_project, name)
     assert not result["complete"] and result["gaps"] == ["integer_range_unclosed"]
-    assert not result["observations"]
+    expected = {"release_with_live_references"} if name == "generation_overflow" else set()
+    assert {row["kind"] for row in result["observations"]} == expected
 
 
 def test_current_validator_replay_keeps_serial_context_as_separate_assumption(ref_project):
@@ -352,3 +353,41 @@ def test_current_validator_replay_keeps_serial_context_as_separate_assumption(re
             "event:nonconcurrent_reference_count",
         }
         assert not assessment["proof_authority"] and not assessment["technical_gaps"]
+
+
+def test_refcount_guard_accepts_compiled_macro_and_rejects_another_bound(tmp_path):
+    source, db = tmp_path / "refs.c", tmp_path / "compile_commands.json"
+    source.write_text(
+        "#include <limits.h>\n"
+        + HEADER
+        + """
+int ref_retain(Node *item) {
+    if (!item) return 0;
+    if (item->refs <= 0 || item->refs == INT_MAX) return 0;
+    ++item->refs;
+    return 1;
+}
+""",
+        encoding="utf-8",
+    )
+    db.write_text(
+        json.dumps(
+            [
+                {
+                    "directory": str(tmp_path),
+                    "file": str(source),
+                    "arguments": ["clang", "-std=c11", "-c", str(source)],
+                }
+            ]
+        )
+    )
+    backend, index = native_index(tmp_path, source, db)
+    try:
+        ctx = native_context(index, source, "ref_retain")
+        raw = proposal("retain")
+        assert verify_refcount_contract(raw, ctx)
+        counter = deepcopy(ctx)
+        counter["code"] = counter["code"].replace("INT_MAX", "17")
+        assert verify_refcount_contract(raw, counter) is None
+    finally:
+        backend.close()

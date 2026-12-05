@@ -183,8 +183,6 @@ def _open_state(issue: Mapping[str, Any], status: str, disposition: str) -> Tupl
     sub_state = str(issue.get("needs_review_sub_state") or "").strip().lower()
     if sub_state == "model_rejected_unproven":
         return STATE_PENDING, "model_rejection_without_proof"
-    if sub_state == "policy_pending_promotion":
-        return STATE_PENDING, "pending_policy_promotion"
     if sub_state == "model_uncertain" or status == "uncertain":
         return STATE_PENDING, "model_uncertain"
     if sub_state in {"business_conditional", "protocol_pending"}:

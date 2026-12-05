@@ -30,11 +30,18 @@ def schema_errors(
     errors = []
     for union in ("anyOf", "oneOf"):
         if union in schema:
-            matches = sum(
-                not schema_errors(value, child, root=root, path=path) for child in schema[union]
-            )
-            if not matches or union == "oneOf" and matches != 1:
-                return [f"{path}: does not match {union}"]
+            branches = [
+                schema_errors(value, child, root=root, path=path) for child in schema[union]
+            ]
+            matches = sum(not branch for branch in branches)
+            if not matches:
+                return [
+                    f"{path}: {union} branch {i + 1}: {branch[0]}"
+                    for i, branch in enumerate(branches)
+                    if branch
+                ]
+            if union == "oneOf" and matches != 1:
+                return [f"{path}: matched {matches} oneOf branches"]
     types = schema.get("type")
     types = [types] if isinstance(types, str) else types
     if types:
@@ -91,3 +98,27 @@ def schema_errors(
         ):
             errors.append(f"{path}: invalid string")
     return errors
+
+
+def normalize_interface_contract(contract: Any) -> Any:
+    """Canonicalize parameter indices according to their position in a contract."""
+    if not isinstance(contract, dict):
+        return contract
+
+    def normalize(value: Any, key: str) -> Any:
+        if isinstance(value, list):
+            return [normalize(item, key) for item in value]
+        if not isinstance(value, dict):
+            return value
+        row = {k: normalize(v, k) for k, v in value.items()}
+        if row.get("kind") in ("argument", "parameter", "output_argument"):
+            canonical = "argument_index" if key in {"carrier", "resource_domain"} else "index"
+            alias = "index" if canonical == "argument_index" else "argument_index"
+            if alias in row and (canonical not in row or row[canonical] == row[alias]):
+                row[canonical] = row.pop(alias)
+        return row
+
+    row = normalize(contract, "")
+    if row.get("conditions") == []:
+        del row["conditions"]
+    return row

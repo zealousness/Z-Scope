@@ -3360,10 +3360,28 @@ def _discover_locked(
         root=root,
     )
     target_id = str(getattr(project, "target_id", "") or "")
+    from ..config.project_semantics import definition_source_stamp
+
+    native_definitions = {
+        (build, scope.usr): (name, impl["code"])
+        for build, functions in work.items()
+        for scope, impl, facts, name, _signature in functions
+        if any(
+            body.get("definition_start") and body.get("definition_end")
+            for body in facts.get("functions", [])
+        )
+    }
     for row in interfaces:
         for variant in row.get("variants", []) or []:
-            if isinstance(variant, dict) and not variant.get("target_id"):
+            if not isinstance(variant, dict):
+                continue
+            if not variant.get("target_id"):
                 variant["target_id"] = target_id
+            definition = native_definitions.get(
+                (str(variant.get("build_context_id") or ""), str(variant.get("usr") or ""))
+            )
+            if definition:
+                variant.update(definition_source_stamp(*definition))
     for row in (*dispatchers, *pointer_bindings):
         row.setdefault("target_id", target_id)
     emit("model_review", candidates=len(interfaces))

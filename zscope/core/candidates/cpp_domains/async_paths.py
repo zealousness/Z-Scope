@@ -128,6 +128,16 @@ class AsyncLifecyclePaths(LifecyclePaths):
         self.wake_policy = _wake_policy
         self.unnotified_wakes = 0
 
+    def _callback_body(self, callback: dict[str, Any]) -> dict[str, Any]:
+        usr = callback.get("usr")
+        if not usr or not callable(self.provider):
+            raise Unclosed("async_callback_identity_unresolved")
+        try:
+            facts = self.provider(usr, self.file, build_context_id=self.build)
+        except (TypeError, KeyError, ValueError) as exc:
+            raise Unclosed("async_callback_facts_unavailable") from exc
+        return self._body(facts or {}, usr)
+
     def _body(self, facts: dict[str, Any], usr: str = "") -> dict[str, Any]:
         context = facts.get("build_context") or {}
         if not context or context.get("build_context_id") != self.build:
@@ -443,12 +453,20 @@ class AsyncLifecyclePaths(LifecyclePaths):
 
     def _standard(self, event: dict[str, Any], frame: Frame, name: str) -> None:
         callee = event.get("callee") or {}
+        from ....semantics.contract_compiler import closing, split_tokens
+        from ....semantics.contracts import code_tokens
+
+        signature = code_tokens(str(callee.get("canonical_signature") or ""))
+        opening = signature.index("(") if "(" in signature else -1
+        parameters = signature[opening + 1 : closing(signature, opening)] if opening >= 0 else []
+        arity = 0 if parameters in ([], ["void"]) else len(split_tokens(parameters))
         if (
-            callee.get("usr") != "c:@F@" + name
-            or callee.get("has_definition")
+            opening < 0
+            or arity != len(event.get("arguments") or [])
+            or not callee.get("usr")
+            or callee.get("name") != name
             or not callee.get("is_system_header")
             or not callee.get("external_linkage")
-            or compact(callee.get("canonical_signature")) != SIGNATURES[name]
         ):
             raise Unclosed("async_standard_root_unverified")
         scoped = self.registry.for_context({"build_context_id": frame.body["_build_context_id"]})
@@ -587,10 +605,7 @@ class AsyncLifecyclePaths(LifecyclePaths):
                 or callback.get("declaration", {}).get("file") != self.file
             ):
                 raise Unclosed("async_callback_identity_unresolved")
-            body = self._body(
-                self.provider(callback["usr"], self.file, build_context_id=self.build),
-                callback["usr"],
-            )
+            body = self._callback_body(callback)
             worker_id = digest([site, callback["usr"], self.object_ids[context]])
             handle = Pointer(("pthread:" + worker_id,))
             self.memory[output.region] = handle
@@ -1163,10 +1178,7 @@ class AsyncLifecyclePaths(LifecyclePaths):
             value = self._value(marker["argument"], frame)
             if not isinstance(value, Pointer) or value not in self.object_ids:
                 raise Unclosed("async_cleanup_argument_unresolved")
-            body = self._body(
-                self.provider(callback["usr"], self.file, build_context_id=self.build),
-                callback["usr"],
-            )
+            body = self._callback_body(callback)
             self.cleanups.append(
                 {
                     "pair": pair,

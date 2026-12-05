@@ -36,7 +36,7 @@ window.ZScopeProjects = {
       const params = new URLSearchParams(window.location.search);
       const selected = params.get('project');
       if (!selected && params.get('choose') !== '1' && data.initial_project_id) {
-        window.location.replace('/?project=' + encodeURIComponent(data.initial_project_id)); return false;
+        window.location.replace('/?project=' + encodeURIComponent(data.initial_project_id) + window.location.hash); return false;
       }
       if (selected) {
         this.currentProject = this.recentProjects.find(p => p.project_id === selected);

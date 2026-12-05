@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-import re
 from typing import Any, Iterator, Mapping
 
 _ACTIVE_SCOPE: ContextVar[str] = ContextVar("contract_build_scope", default="")
@@ -117,7 +116,21 @@ def bind_candidate_build_scope(issues: list[dict[str, Any]], context: Mapping[st
     """Carry a usable native compilation receipt into candidate consumers."""
     facts = context.get("program_facts") or {}
     scope = str(facts.get("build_context_id") or "")
-    if not scope or not facts.get("complete") or source_scope_problem(context):
+    if not scope or context.get("build_context_id") not in (None, "", scope):
+        return
+    identity = facts.get("function_identity") or {}
+    if facts.get("reason") in {
+        "stale_build_dependencies",
+        "ambiguous_build_context",
+        "build_context_mismatch",
+    }:
+        return
+    if not facts.get("complete") and not (
+        context.get("build_context_id") == scope
+        or (identity.get("build_context_id") == scope and identity.get("usr"))
+    ):
+        return
+    if identity.get("build_context_id") not in (None, "", scope):
         return
     for issue in issues:
         issue["build_context_id"] = scope
@@ -148,7 +161,4 @@ def source_scope_problem(context: Mapping[str, Any]) -> str:
         return "build_context_mismatch"
     if observed and not facts.get("complete"):
         return "incomplete_compilation_instance"
-    code = re.sub(r"(?m)^\s*\d+\s*\| ?", "", str(context.get("code") or ""))
-    if re.search(r"(?m)^\s*#\s*(?:if|ifdef|ifndef|elif|else|endif)\b", code):
-        return "unexpanded_conditional_source"
     return ""

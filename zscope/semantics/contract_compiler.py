@@ -219,14 +219,27 @@ class FunctionFacts:
     local_variables: set[str] = field(default_factory=set)
 
 
-def read_source_facts(context: Mapping[str, Any], registry: ContractRegistry) -> FunctionFacts:
+def read_source_facts(
+    context: Mapping[str, Any], registry: ContractRegistry, *, observe_statement: Any = None
+) -> FunctionFacts:
     """Read block/if/return structure, preserving the guards on each operation."""
     tokens = code_tokens(str(context.get("code") or ""))
     facts = FunctionFacts(parameter_names(context))
     from .call_context import callee_usr_map
     from .build_scope import source_scope_problem
 
-    if source_scope_problem(context):
+    program = context.get("program_facts") or {}
+    raw_conditional = re.search(
+        r"(?m)^\s*(?:\d+\s*\|\s*)?#\s*(?:if|ifdef|ifndef|elif|else|endif)\b",
+        str(context.get("code") or ""),
+    )
+    # Source-only composition describes an unconditional interface effect. Only
+    # the selected compiler CFG can establish which preprocessor branch ran.
+    if (
+        source_scope_problem(context)
+        or raw_conditional
+        or (program.get("build_context_id") and not program.get("functions"))
+    ):
         facts.complete = False
         return facts
     registry = registry.for_context(context)
@@ -272,6 +285,8 @@ def read_source_facts(context: Mapping[str, Any], registry: ContractRegistry) ->
         words = tokens[begin:end]
         if not words:
             return
+        if observe_statement is not None:
+            observe_statement(words, guard)
         incoming_aliases = deepcopy(facts.aliases)
         assignment = split_tokens(words, "=")
         declaration = unparen(assignment[0])
@@ -922,14 +937,10 @@ def _combine_wrapper_contracts(
     from .build_scope import context_symbol_usr
 
     source = _derive_source_contracts(context, registry)
-    if not native["attempted"]:
-        return source
-    # A failed native check must not re-authorize its resource through tokens.
-    rows = [
-        row
-        for row in source
-        if row["role"] not in {"allocator", "calloc", "reallocator", "deallocator"}
-    ]
+    native_roles = {row["role"] for row in native["contracts"]}
+    if native.get("conflicting_resource_effect"):
+        native_roles.update({"allocator", "calloc", "reallocator", "deallocator"})
+    rows = [row for row in source if row["role"] not in native_roles]
     # Native wrapper rows publish under the checked body's owner receipt, the
     # same authority every other publication path uses; direct row consumers
     # get the exact native USR instead of a name-level record.
@@ -1374,10 +1385,19 @@ def validate_contract(raw: Mapping[str, Any], context: Mapping[str, Any]) -> lis
         and binding.argument_index is not None
         and binding.argument_index < len(parameters)
     ):
-        expression = parameters[binding.argument_index] + binding.member_path
-        if expression not in "".join(code_tokens(str(context.get("code") or ""))).replace(
-            "(", ""
-        ).replace(")", ""):
+        expected = {
+            "kind": "argument",
+            "index": binding.argument_index,
+            "member_path": binding.member_path,
+        }
+        code = "".join(code_tokens(str(context.get("code") or "")))
+        direct = parameters[binding.argument_index] + binding.member_path
+        facts = read_source_facts(context, ContractRegistry())
+        if direct not in code and not any(
+            reference(code_tokens(arg), facts.parameters, call.aliases_at_call) == expected
+            for call in (*facts.calls, *facts.opaque_calls)
+            for arg in call.arguments
+        ):
             errors.append("member_path_not_in_source")
     if binding.kind == "global" and _global_binding(binding.global_name, context) is None:
         errors.append("global_carrier_not_in_source_facts")
@@ -1429,21 +1449,23 @@ def validate_contract(raw: Mapping[str, Any], context: Mapping[str, Any]) -> lis
                 )
             ):
                 errors.append("conflicting_effect_cases")
+    first_line = int(context.get("start_line") or 1)
+    last_line = int(context.get("end_line") or first_line + len(str(context.get("code") or "").splitlines()) - 1)
+
+    def has_source_lines(evidence: Any) -> bool:
+        if not isinstance(evidence, dict):
+            return False
+        lines = evidence.get("lines")
+        if isinstance(lines, list):
+            return bool(lines) and all(type(n) is int and first_line <= n <= last_line for n in lines)
+        match = re.match(
+            r"^\s*(?:lines?\s+|L)?(\d+)(?:\s*[-–:]\s*L?(\d+))?\b", str(lines or ""), re.I
+        )
+        return bool(match and first_line <= int(match[1]) <= int(match[2] or match[1]) <= last_line)
+
     if not raw.get("evidence"):
         errors.append("missing_contract_evidence")
-    elif not any(
-        isinstance(e, dict)
-        and re.search(r"\d+", str(e.get("lines") or ""))
-        and all(
-            int(n) >= int(context.get("start_line") or 1)
-            and int(n)
-            <= int(
-                context.get("end_line") or max(1, str(context.get("code") or "").count("\n") + 1)
-            )
-            for n in re.findall(r"\d+", str(e.get("lines") or ""))
-        )
-        for e in raw["evidence"]
-    ):
+    elif not any(has_source_lines(e) for e in raw["evidence"]):
         errors.append("contract_evidence_not_in_source")
     if binding.kind == "return" and not context.get("is_macro"):
         signature = str(context.get("signature") or "")
@@ -1676,7 +1698,7 @@ def complete_transparent_pairs(snapshots: list[dict[str, Any]], registry: Contra
     for _snapshot, raw, acquire in rows:
         if acquire is None or acquire.role not in ACQUIRE_ROLES:
             continue
-        for _other, _release_raw, release in rows:
+        for _other, release_raw, release in rows:
             if release is None or release.role not in RELEASE_ROLES:
                 continue
             if acquire.symbol.build_context_id != release.symbol.build_context_id:
@@ -1687,6 +1709,11 @@ def complete_transparent_pairs(snapshots: list[dict[str, Any]], registry: Contra
             if not pool_pair and not transparent_pair_compatible(acquire, release, registry):
                 continue
             target = asdict(release.symbol)
+            # Both verified variants must retain the edge when reloaded from the workbook.
+            acquiring_symbol = asdict(acquire.symbol)
+            release_peers = release_raw.setdefault("pairs", [])
+            if acquiring_symbol not in release_peers:
+                release_peers.append(acquiring_symbol)
             pairs = raw.setdefault("pairs", [])
             if target not in pairs:
                 pairs.append(target)

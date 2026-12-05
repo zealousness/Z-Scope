@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, Mapping
+from typing import AbstractSet, Any, Dict, Iterable, Iterator, Literal, Mapping, Sequence
 
 FUNCTION_FACT_SUMMARY_VERSION = "zscope.function-fact-summary.v1"
 
@@ -31,9 +32,23 @@ def function_source_fragment(
         return "", start_line, start_line
     path = Path(raw_file)
     try:
-        text = source_cache.setdefault(path, path.read_text(encoding="utf-8", errors="replace"))
+        if path not in source_cache:
+            source_cache[path] = path.read_bytes().decode("utf-8", errors="replace")
+        text = source_cache[path]
     except OSError:
         return "", start_line, start_line
+    begin = body.get("definition_start") or {}
+    end_location = body.get("definition_end") or {}
+    if begin.get("file") == end_location.get("file") == raw_file:
+        first, last = begin.get("offset"), end_location.get("offset")
+        if isinstance(first, int) and isinstance(last, int) and 0 <= first <= last:
+            encoded = text.encode("utf-8")
+            if encoded[last : last + 1] == b"}":
+                return (
+                    encoded[first : last + 1].decode("utf-8"),
+                    begin["line"],
+                    end_location["line"],
+                )
     callable_row = body.get("callable")
     callable_row = callable_row if isinstance(callable_row, Mapping) else {}
     location = callable_row.get("location")
@@ -50,8 +65,40 @@ def function_source_fragment(
             if cursor <= 0:
                 break
         line_offset = max(0, cursor)
-    search_from = max(line_offset, name_offset)
-    opening = text.find("{", search_from)
+    encoded = text.encode("utf-8")
+    search_from = max(line_offset, len(encoded[:name_offset].decode("utf-8", errors="ignore")))
+    # Older indexes have only the declaration location. Skip signature
+    # parentheses (including default arguments) and braced member initializers.
+    from zscope.semantics.contracts import _CODE_TOKEN_PATTERN
+    import re
+
+    parens = braces = 0
+    initializer = False
+    previous = ""
+    opening = -1
+    for token_match in re.finditer(_CODE_TOKEN_PATTERN, text[search_from:]):
+        token = token_match.group()
+        if token.isspace() or token.startswith(("//", "/*")):
+            continue
+        if token == "(":
+            parens += 1
+        elif token == ")":
+            parens -= 1
+        elif not parens:
+            if token == ":" and not braces:
+                initializer = True
+            elif token == "{":
+                if not braces and not (
+                    initializer and (previous.isidentifier() or previous == ">")
+                ):
+                    opening = search_from + token_match.start()
+                    break
+                braces += 1
+            elif token == "}":
+                braces -= 1
+            elif token == ";" and not braces:
+                break
+        previous = token
     if opening < 0:
         end = text.find("\n", search_from)
         end = len(text) if end < 0 else end
@@ -181,3 +228,144 @@ class FunctionFactSummary:
             "source_digest": self.source_digest,
             "fact_digest": self.fact_digest,
         }
+
+
+@dataclass(frozen=True)
+class ResolvedStatusCallee:
+    summary: FunctionFactSummary
+    scope: Literal["same_tu", "observed_link_group"]
+    caller_build_context_id: str
+    callee_build_context_id: str
+    target_ids: tuple[str, ...] = ()
+    symbol: str = ""
+
+
+class StatusCalleeFacts:
+    """Exact function snapshots used to decide whether a discarded status can fail."""
+
+    def __init__(
+        self,
+        summaries: Iterable[FunctionFactSummary],
+        *,
+        link_targets: Sequence[Mapping[str, Any]] = (),
+        link_diagnostics: Sequence[Mapping[str, Any]] = (),
+        healthy_builds: Iterable[str] | None = None,
+        gap_usrs_by_build: Mapping[str, AbstractSet[str]] | None = None,
+    ) -> None:
+        self._unique: dict[tuple[str, str], FunctionFactSummary | None] = {}
+        for summary in summaries:
+            key = (summary.build_context_id, summary.usr)
+            self._unique[key] = None if key in self._unique else summary
+        self._gaps = {build: frozenset(usrs) for build, usrs in (gap_usrs_by_build or {}).items()}
+        self._healthy = set(healthy_builds) if healthy_builds is not None else None
+        self._choices: dict[str, list[Mapping[str, Any]]] = {}
+        if all(d.get("status") == "current" for d in link_diagnostics):
+            for target in link_targets:
+                members = target.get("members")
+                if not isinstance(members, Mapping) or not members:
+                    self._choices.clear()
+                    break
+                for member in members:
+                    self._choices.setdefault(member, []).append(target)
+        self._resolved: dict[tuple[str, str], ResolvedStatusCallee | None] = {}
+
+    def resolve(self, build: str, usr: str) -> ResolvedStatusCallee | None:
+        key = (build, usr)
+        if key not in self._resolved:
+            if key in self._unique:
+                summary = self._unique[key]
+                self._resolved[key] = (
+                    ResolvedStatusCallee(summary, "same_tu", build, build) if summary else None
+                )
+            else:
+                self._resolved[key] = self._linked_definition(build, usr)
+        return self._resolved[key]
+
+    def _linked_definition(self, build: str, usr: str) -> ResolvedStatusCallee | None:
+        match = re.fullmatch(r"c:@F@(\w+)", usr)
+        choices = self._choices.get(build)
+        if not match or not choices:
+            return None
+        members = {member for target in choices for member in target["members"]}
+        if self._healthy is not None and not members.issubset(self._healthy):
+            return None
+        owners = [
+            m for m in members if (m, usr) in self._unique or usr in self._gaps.get(m, ())
+        ]
+        if len(owners) != 1:
+            return None
+        callee = owners[0]
+        summary = self._unique.get((callee, usr))
+        if not summary or callee == build or usr in self._gaps.get(callee, ()):
+            return None
+        symbol = match[1]
+        target_ids = set()
+        for target in choices:
+            receipt = target.get("receipt")
+            if not isinstance(receipt, Mapping) or callee not in target["members"]:
+                return None
+            target_id = receipt.get("target_id")
+            arguments = receipt.get("arguments")
+            symbols = receipt.get("symbols")
+            if (
+                not isinstance(target_id, str)
+                or not target_id
+                or not isinstance(arguments, (list, tuple))
+                or "-shared" in arguments
+                or not isinstance(symbols, Mapping)
+                or symbols.get(symbol) != "T"
+            ):
+                return None
+            for member, obj in target["members"].items():
+                table = obj.get("symbols") if isinstance(obj, Mapping) else None
+                if not isinstance(table, Mapping) or table.get(symbol) != (
+                    "T" if member == callee else None
+                ):
+                    return None
+            target_ids.add(target_id)
+        return ResolvedStatusCallee(
+            summary, "observed_link_group", build, callee, tuple(sorted(target_ids)), symbol
+        )
+
+    def __call__(self, build: str, usr: str) -> Mapping[str, Any]:
+        resolved = self.resolve(build, usr)
+        if resolved is None:
+            return {}
+        facts = resolved.summary.program_facts
+        if resolved.scope == "same_tu":
+            return facts
+        return {
+            **facts,
+            "status_callee_link": {
+                "kind": resolved.scope,
+                "caller_build_context_id": build,
+                "callee_build_context_id": resolved.callee_build_context_id,
+                "target_ids": list(resolved.target_ids),
+                "symbol": resolved.symbol,
+            },
+        }
+
+    def _discarded_callees(self, caller: FunctionFactSummary) -> Iterator[ResolvedStatusCallee]:
+        for body in caller.program_facts.get("functions", ()):
+            for call in (body.get("memory_bounds") or {}).get("calls", ()):
+                if call.get("discarded_statement"):
+                    usr = str(call.get("callee_usr") or "")
+                    target = self.resolve(caller.build_context_id, usr)
+                    if target:
+                        yield target
+
+    def dependencies(self, caller: FunctionFactSummary) -> dict[str, Any]:
+        deps = {}
+        for target in self._discarded_callees(caller):
+            row: dict[str, Any] = {
+                "scope": target.scope,
+                "build_context_id": target.callee_build_context_id,
+                "fact_digest": target.summary.fact_digest,
+            }
+            if target.target_ids:
+                row.update(target_ids=list(target.target_ids), symbol=target.symbol)
+            deps[target.summary.usr] = row
+        return deps
+
+    def used_target_ids(self, caller: FunctionFactSummary) -> set[str]:
+        return {tid for target in self._discarded_callees(caller) for tid in target.target_ids}

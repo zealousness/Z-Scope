@@ -9,7 +9,10 @@ pure config semantics: no hardcoded ``max_tokens``, so the configured
 ``llm.max_tokens`` request ceiling applies like on every other stage.
 """
 
+from contextlib import contextmanager
 from typing import Any, Dict, List
+
+import pytest
 
 from zscope.agents.base import JsonOutputSpec, JsonToolAgent
 from zscope.agents.validator_agent.agent import ValidatorAgent
@@ -110,3 +113,74 @@ def test_json_repair_uses_gateway_safe_tool_choice() -> None:
         force_final_tool=True,
     )
     assert client.calls[0]["tool_choice"] == "required"
+
+
+@contextmanager
+def loopback_gateway(reply):
+    import json
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+    from zscope.framework.llm_client import LLMClient
+
+    class Gateway(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            status, body = reply(payload)
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Gateway) as gateway:
+        worker = Thread(target=gateway.serve_forever, daemon=True)
+        worker.start()
+        client = LLMClient(
+            api_key="test",
+            base_url=f"http://127.0.0.1:{gateway.server_port}/v1",
+            models=["fixture"],
+            supports_structured_output=True,
+            max_retries=0,
+        )
+        try:
+            yield client
+        finally:
+            client.close()
+            gateway.shutdown()
+            worker.join()
+
+
+@pytest.mark.parametrize("status", [400, 422])
+def test_direct_v3_retries_only_an_incompatible_structured_schema(status):
+    calls = []
+
+    def reply(payload):
+        calls.append(payload)
+        if len(calls) == 1:
+            return status, {"error": {"message": "unsupported strict response_format schema"}}
+        return 200, {
+            "choices": [
+                {"finish_reason": "stop", "message": {"role": "assistant", "content": "{}"}}
+            ]
+        }
+
+    with loopback_gateway(reply) as client:
+        response, _ = ValidatorAgent(client, [])._direct_v3_completion(
+            [{"role": "user", "content": "review"}], trace_label="compatibility"
+        )
+    assert response and len(calls) == 2
+    assert calls[0]["response_format"]["json_schema"]["strict"]
+    assert calls[1]["tools"] and "response_format" not in calls[1]
+
+def test_direct_v3_preserves_an_unrelated_gateway_error():
+    calls = []
+
+    def reply(payload):
+        calls.append(payload)
+        return 400, {"error": {"message": "invalid model name"}}
+
+    with loopback_gateway(reply) as client:
+        result = ValidatorAgent(client, [])._direct_v3_completion(
+            [{"role": "user", "content": "review"}], trace_label="invalid-request"
+        )
+    assert result == (None, None)
+    assert len(calls) == 1 and "response_format" in calls[0]

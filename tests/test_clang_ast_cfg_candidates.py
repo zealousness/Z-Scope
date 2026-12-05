@@ -1630,9 +1630,7 @@ def test_clang_ast_cfg_detects_unlock_without_matching_lock() -> None:
 """
 
     issues = _rules(code)
-    # A parameter may already be held by the caller; a hidden status cannot
-    # independently establish a successful unmatched unlock.
-    assert not any(issue["rule"] == "clang_cfg_unlock_without_matching_lock" for issue in issues)
+    assert any(issue["rule"] == "clang_cfg_unlock_without_matching_lock" for issue in issues)
     generator = ClangAstCfgCandidateGenerator(semantics=configured_test_semantics())
     generator.generate_issues("demo", code, "demo.c")
     assert any(
@@ -2586,3 +2584,69 @@ def test_analyzer_balanced_callee_queue_preserves_original_prefix_before_danger_
 
     assert [item[0] for item in selected[:2]] == ["first_plain", "second_plain"]
     assert {item[0] for item in selected[2:]} == {"late_alloc_helper", "late_release_helper"}
+
+
+def test_discarded_resource_status_records_the_operation_on_the_normal_path():
+    def rules(*statements):
+        code = "\n".join(
+            [
+                "int demo(int fd, char *buf, pthread_mutex_t *mu, int err) {",
+                *statements,
+                "return 0;",
+                "}",
+            ]
+        )
+        return {i["rule"] for i in _rules(code)}
+
+    assert "clang_cfg_same_object_released_twice" in rules("close(fd);", "close(fd);")
+    assert "clang_cfg_use_after_release" in rules("close(fd);", "read(fd, buf, 1);")
+    assert "clang_cfg_unlock_without_matching_lock" in rules("pthread_mutex_unlock(mu);")
+    assert "clang_cfg_return_with_lock_held" in rules(
+        "pthread_mutex_lock(mu);", "if (err) return -1;", "pthread_mutex_unlock(mu);"
+    )
+    assert "clang_cfg_return_with_lock_held" not in rules(
+        "if (pthread_mutex_lock(mu) != 0) return -1;", "pthread_mutex_unlock(mu);"
+    )
+    for guarded in (
+        ("int rc;", "if ((rc = pthread_mutex_lock(&mu)) != 0) return -1;"),
+        ("int rc = pthread_mutex_lock(&mu);", "if (rc == 0) { }", "else if (rc != 0) return -1;"),
+        ("int rc = pthread_mutex_lock(&mu);", "if (rc == EBUSY) return -1;"),
+    ):
+        assert "clang_cfg_return_with_lock_held" not in rules(*guarded, "pthread_mutex_unlock(&mu);")
+    assert "clang_cfg_return_with_lock_held" in rules(
+        "int rc = pthread_mutex_lock(&mu);", "if (rc == 0) return -1;", "pthread_mutex_unlock(&mu);"
+    )
+    assert "clang_cfg_same_object_released_twice" not in rules(
+        "close(fd);", "fd = dup(0);", "close(fd);"
+    )
+    for cleanup in ("(void)close(fd);", "if (fd >= 0) close(fd);", "int rc = close(fd);"):
+        assert "clang_cfg_same_object_released_twice" in rules(cleanup, "close(fd);"), cleanup
+    assert "clang_cfg_same_object_released_twice" not in rules(
+        "if (err) { close(fd); return -1; }", "close(fd);"
+    )
+    assert "clang_cfg_same_object_released_twice" in rules("mq_close(fd);", "mq_close(fd);")
+    assert "clang_cfg_return_with_lock_held" in rules(
+        "pthread_rwlock_rdlock(mu);", "if (err) return -1;", "pthread_rwlock_unlock(mu);"
+    )
+    assert "clang_cfg_return_with_lock_held" not in rules(
+        "int rc = pthread_mutex_lock(mu);", "if (rc != 0) return -1;", "pthread_mutex_unlock(mu);"
+    )
+
+
+
+def test_realloc_member_source_fallback_survives_partial_program_facts():
+    generator = ClangAstCfgCandidateGenerator(
+        configured_test_semantics(),
+        program_facts_provider=lambda *_args: {"complete": False, "functions": []},
+    )
+
+    def hits(statement):
+        code = "int demo(struct Ctx *ctx, int n) {\n" + statement + "\nreturn 0;\n}"
+        return [
+            row
+            for row in generator.generate_issues("demo", code, "demo.c")
+            if row["rule"] == "clang_cfg_realloc_lost_original"
+        ]
+
+    assert len(hits("ctx->buf = (char *)realloc(ctx->buf, n);")) == 1
+    assert not hits("char *tmp = (char *)realloc(ctx->buf, n);")

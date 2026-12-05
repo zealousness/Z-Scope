@@ -820,6 +820,12 @@ def score_artifact(report_path: Path, truth_path: Path, output_path: Path) -> Di
             "recall": confirmed_recall,
             "precision": confirmed_precision,
             "root_cause_precision": float(default.get("root_cause_precision") or 0.0),
+            "truth_covered_additional_count": int(
+                default.get("truth_covered_additional_count") or 0
+            ),
+            "truth_covered_distinct_anchor_count": int(
+                default.get("truth_covered_distinct_anchor_count") or 0
+            ),
         },
         "with_review": {
             "true_positives": int(review.get("true_positives") or 0),
@@ -827,6 +833,12 @@ def score_artifact(report_path: Path, truth_path: Path, output_path: Path) -> Di
             "recall": with_review_recall,
             "precision": with_review_precision,
             "root_cause_precision": float(review.get("root_cause_precision") or 0.0),
+            "truth_covered_additional_count": int(
+                review.get("truth_covered_additional_count") or 0
+            ),
+            "truth_covered_distinct_anchor_count": int(
+                review.get("truth_covered_distinct_anchor_count") or 0
+            ),
         },
     }
     queue = _as_dict(summary.get("global_validation_queue"))
@@ -836,8 +848,10 @@ def score_artifact(report_path: Path, truth_path: Path, output_path: Path) -> Di
     fast_funnel = _as_dict(fast_static.get("candidate_funnel"))
     backend_health = _as_dict(fast_static.get("backend_health"))
     fast_validator = _as_dict(fast_static.get("validator"))
-    confirmed_count = int(default.get("true_positives") or 0) + int(
-        default.get("false_positives_raw") or 0
+    confirmed_count = (
+        int(default["report_issue_count"])
+        if default.get("report_issue_count") is not None
+        else int(default.get("true_positives") or 0) + int(default.get("false_positives_raw") or 0)
     )
     funnel = candidate_funnel(report)
     payload: Dict[str, Any] = {
@@ -1274,7 +1288,20 @@ def _validate_usage_event_v1(raw: Mapping[str, Any], *, line_number: int) -> int
             "LLM usage events must not retain prompts, responses, or reasoning: "
             + ", ".join(sorted(forbidden))
         )
-    _require_exact_usage_fields(raw, expected=_USAGE_EVENT_FIELDS, context=context)
+    # Old v1 archives predate per-attempt telemetry. Validate fields emitted by
+    # current writers while retaining the shape of older records during replay.
+    optional = {"attempt", "error_category", "http_status", "unit_id"} & raw.keys()
+    _require_exact_usage_fields(raw, expected=_USAGE_EVENT_FIELDS | optional, context=context)
+    if "attempt" in raw and (type(raw["attempt"]) is not int or raw["attempt"] < 1):
+        raise BenchmarkError(f"{context} attempt must be a positive integer")
+    if "error_category" in raw and not isinstance(raw["error_category"], str):
+        raise BenchmarkError(f"{context} error_category must be a string")
+    if "unit_id" in raw and raw["unit_id"] != raw.get("audit_unit_uid"):
+        raise BenchmarkError(f"{context} unit_id disagrees with audit_unit_uid")
+    if raw.get("http_status") is not None and (
+        type(raw["http_status"]) is not int or not 100 <= raw["http_status"] <= 599
+    ):
+        raise BenchmarkError(f"{context} invalid HTTP status")
     if raw["schema_version"] != USAGE_EVENT_SCHEMA_VERSION:
         raise BenchmarkError(f"{context} has unsupported schema_version {raw['schema_version']!r}")
 

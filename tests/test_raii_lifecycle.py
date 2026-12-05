@@ -259,7 +259,7 @@ def test_default_native_leak_candidate_consumes_raii(cpp_project):
     for candidate in candidates:
         candidate = policy.enrich_issue(candidate)
         assert candidate["build_context_id"]
-        assert candidate["rule_revision"] == 16
+        assert candidate["rule_revision"] == descriptor.revision
         checker.prepare(candidate)
         result = checker.check(candidate)
         assert result["status"] == "supported", (result, candidate.get("lifecycle_analysis"))

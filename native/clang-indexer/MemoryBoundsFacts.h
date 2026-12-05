@@ -30,11 +30,43 @@ class MemoryBoundsFacts {
     if (auto *member = dyn_cast<MemberExpr>(expr)) return member->getMemberDecl();
     return nullptr;
   }
+  void pointerInputs(const Expr *expr, Array &inputs) const {
+    expr = pointerIdentity(expr);
+    if (auto *init = dyn_cast<InitListExpr>(expr)) {
+      for (auto *item : init->inits()) pointerInputs(item, inputs);
+    } else if (auto *binary = dyn_cast<BinaryOperator>(expr)) {
+      if (binary->getType()->isPointerType() && binary->isAdditiveOp()) {
+        pointerInputs(binary->getLHS(), inputs);
+        pointerInputs(binary->getRHS(), inputs);
+      }
+    } else if (auto *unary = dyn_cast<UnaryOperator>(expr)) {
+      if (unary->getOpcode() == UO_AddrOf) {
+        if (auto *decl = declOf(unary->getSubExpr())) inputs.push_back(state.usr(decl));
+      }
+    } else if (expr->getType()->isPointerType()) {
+      if (auto *decl = declOf(expr)) inputs.push_back(state.usr(decl));
+    }
+  }
   Object operand(const Expr *expr) const {
     Object out = typeFacts(expr->getType());
     auto *inner = pointerIdentity(expr);
+    if (inner->getType()->isIntegerType()) out["operand_type"] = typeFacts(inner->getType());
     out["kind"] = inner->getStmtClassName();
+    if (isa<InitListExpr>(inner) || isa<BinaryOperator>(inner) || isa<UnaryOperator>(inner)) {
+      Array inputs;
+      pointerInputs(inner, inputs);
+      if (!inputs.empty()) out["pointer_inputs"] = std::move(inputs);
+    }
     const auto loc = inner->getBeginLoc();
+    if (loc.isMacroID()) {
+      if (inner->isNullPointerConstant(*state.context, Expr::NPC_ValueDependentIsNotNull)
+          != Expr::NPCK_NotNull)
+        out["null_pointer_constant"] = true;
+      Token written;
+      if (!Lexer::getRawToken(state.sm->getExpansionLoc(loc), written, *state.sm,
+                              state.context->getLangOpts(), true) && written.is(tok::raw_identifier))
+        out["macro_name"] = written.getRawIdentifier().str();
+    }
     if (loc.isMacroID() && state.sm->isInSystemHeader(state.sm->getSpellingLoc(loc))) {
       auto name = Lexer::getImmediateMacroName(loc, *state.sm, state.context->getLangOpts());
       if (name == "SIG_IGN" || name == "SIG_DFL") out["signal_handler_macro"] = name.str();
@@ -129,6 +161,8 @@ class MemoryBoundsFacts {
         if (var->hasInit()) {
           auto row = site;
           row["target_usr"] = state.usr(var);
+          row["left"] = Object{{"usr", state.usr(var)}, {"name", var->getNameAsString()},
+            {"storage", var->hasGlobalStorage() ? "persistent" : "local"}};
           row["value"] = operand(var->getInit());
           assignments.push_back(std::move(row));
           walk(var->getInit(), block, "read", Object{{"kind", "assignment"}, {"target_usr", state.usr(var)}});
@@ -230,7 +264,8 @@ class MemoryBoundsFacts {
         site["value"] = operand(op->getRHS());
         assignments.push_back(std::move(site));
         walk(op->getLHS(), block, op->isCompoundAssignmentOp() ? "read_write" : "write");
-        walk(op->getRHS(), block, "read", Object{{"kind", "assignment"}, {"target_usr", state.usr(declOf(op->getLHS()))}});
+        walk(op->getRHS(), block, "read", Object{{"kind", "assignment"}, {"target_usr", state.usr(declOf(op->getLHS()))},
+          {"target", operand(op->getLHS())}, {"target_text", state.text(op->getLHS()->getSourceRange())}});
         return;
       }
     }

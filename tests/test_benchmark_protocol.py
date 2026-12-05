@@ -2581,3 +2581,225 @@ def test_run_prepared_candidate_layer_writes_protocol_summary(tmp_path: Path) ->
     assert summary["condition"] == CONDITION_CANDIDATES
     assert (run_dir / "summary.json").exists()
     assert (run_dir / "evaluation_views.json").exists()
+
+
+def test_score_report_multi_tp_keeps_actionable_precision_in_issue_units() -> None:
+    truth = {
+        "benchmark": "unit_suite",
+        "suite": "unit",
+        "vulnerabilities": [
+            {
+                "id": "BUG-1",
+                "category": "bounds",
+                "cwe": "CWE-787",
+                "function": "expand_table",
+                "file": "src/demo.c",
+                "line": 20,
+            },
+            {
+                "id": "BUG-2",
+                "category": "integer_overflow",
+                "cwe": "CWE-190",
+                "function": "expand_table",
+                "file": "src/demo.c",
+                "line": 20,
+            },
+        ],
+    }
+    report = {
+        "issues": [
+            {
+                "category": "bounds",
+                "categories": ["bounds", "integer_overflow"],
+                "cwes": ["CWE-787", "CWE-190"],
+                "function": "expand_table",
+                "location": "src/demo.c:20",
+            },
+            {
+                "category": "command_injection",
+                "cwe": "CWE-78",
+                "function": "unrelated_fn",
+                "location": "src/demo.c:90",
+            },
+        ]
+    }
+
+    scored = score_report(report, truth, line_tolerance=2)
+
+    assert scored["true_positives"] == 2
+    assert scored["matched_issue_count"] == 1
+    assert scored["actionable_matched_issue_count"] == 1
+    assert scored["report_issue_count"] == 2
+    assert scored["false_positives_raw"] == 1
+    assert scored["actionable_precision"] == 0.5
+    assert scored["actionable_false_discovery_rate"] == 0.5
+    assert scored["recall"] == 1.0
+
+
+def test_score_report_exempts_single_distinct_secondary_function_anchor_not_same_anchor_duplicates() -> (
+    None
+):
+    truth = {
+        "benchmark": "unit_suite",
+        "suite": "unit",
+        "vulnerabilities": [
+            {
+                "id": "REF-1",
+                "category": "refcount_race",
+                "cwe": "CWE-362",
+                "function": "ref_get",
+                "file": "src/ref.c",
+                "line": 10,
+                "end_line": 15,
+                "secondary_function": "ref_put",
+                "secondary_file": "src/ref.c",
+                "secondary_line": 30,
+                "secondary_end_line": 36,
+            }
+        ],
+    }
+    report = {
+        "issues": [
+            {
+                "category": "refcount_race",
+                "cwe": "CWE-362",
+                "function": "ref_get",
+                "location": "src/ref.c:12",
+                "rule": "refcount_update_after_unlock",
+            },
+            {
+                "category": "refcount_race",
+                "cwe": "CWE-362",
+                "function": "ref_put",
+                "location": "src/ref.c:32",
+                "rule": "refcount_update_after_unlock",
+            },
+            {
+                "category": "refcount_race",
+                "cwe": "CWE-362",
+                "function": "ref_put",
+                "location": "src/ref.c:33",
+                "rule": "clang_cfg_refcount_update_after_unlock",
+            },
+        ]
+    }
+
+    scored = score_report(report, truth, line_tolerance=2)
+
+    assert scored["true_positives"] == 1
+    assert scored["matched_issue_count"] == 1
+    assert scored["actionable_matched_issue_count"] == 2
+    assert scored["truth_covered_distinct_anchor_count"] == 1
+    assert scored["truth_covered_additional_count"] == 1
+    assert scored["false_positives_raw"] == 1
+    assert scored["false_positives_effective"] == 0
+    assert scored["actionable_precision"] == 0.6667
+    assert scored["actionable_false_discovery_rate"] == 0.3333
+    assert scored["root_cause_precision"] == 1.0
+
+
+def test_score_report_structured_families_align_signed_unsigned_and_unsynchronized_state() -> None:
+    truth = {
+        "benchmark": "unit_suite",
+        "suite": "unit",
+        "vulnerabilities": [
+            {
+                "id": "SIGNED-1",
+                "category": "signed_unsigned",
+                "cwe": "CWE-195",
+                "function": "recv_packet",
+                "file": "src/net.c",
+                "line": 40,
+            },
+            {
+                "id": "RACE-1",
+                "category": "check_then_act_race",
+                "cwe": "CWE-362",
+                "function": "enqueue_batch",
+                "file": "src/rcu.c",
+                "line": 70,
+            },
+        ],
+    }
+    report = {
+        "issues": [
+            {
+                "category": "bounds",
+                "cwe": "CWE-125",
+                "function": "recv_packet",
+                "location": "src/net.c:42",
+            },
+            {
+                "category": "unsynchronized_shared_state",
+                "cwe": "CWE-567",
+                "function": "enqueue_batch",
+                "location": "src/rcu.c:71",
+            },
+        ]
+    }
+
+    scored = score_report(report, truth, line_tolerance=4)
+
+    assert scored["matched"] == ["RACE-1", "SIGNED-1"]
+    pair_reasons = {pair["truth_id"]: pair["match"]["category"] for pair in scored["matched_pairs"]}
+    assert pair_reasons["SIGNED-1"] == "category_family:bounds"
+    assert pair_reasons["RACE-1"] == "category_family:race"
+
+
+def test_legacy_weak_overlap_ignores_embedded_semantic_contracts_catalog() -> None:
+    truth = {
+        "benchmark": "unit_suite",
+        "suite": "unit",
+        "vulnerabilities": [
+            {
+                "id": "PARSE-1",
+                "category": "bounds",
+                "cwe": "CWE-125",
+                "function": "parse_packet",
+                "file": "src/parser.c",
+                "line": 53,
+                "end_line": 60,
+                "keywords": ["payload", "length", "bounds"],
+            }
+        ],
+    }
+    report = {
+        "issues": [
+            {
+                "candidate_id": "CAND_leak_1",
+                "rule": "acquire_without_release",
+                "category": "memory_leak",
+                "cwe": "CWE-401",
+                "function": "open_segment",
+                "file_path": "src/lifecycle.c",
+                "line": 2555,
+                "location": "src/lifecycle.c:2555",
+                "description": "Buffer leaked on error return.",
+                "semantic_contracts": {
+                    "api_contracts": [
+                        {
+                            "symbol": {
+                                "name": "parse_packet",
+                                "file_path": "src/parser.c",
+                                "line": 53,
+                            },
+                            "notes": "payload length bounds contract",
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+
+    scored = score_report(report, truth, line_tolerance=8)
+
+    assert scored["true_positives"] == 0
+    assert scored["weak_legacy_overlap_count"] == 0
+    assert scored["unclassified_false_positive_count"] == 1
+    record = scored["false_positive_issue_records"][0]
+    assert record["category"] == "memory_leak"
+    assert record["rule"] == "acquire_without_release"
+    assert record["file"] == "src/lifecycle.c"
+    assert record["function"] == "open_segment"
+    assert record["line"] == 2555
+    assert record["location"] == "src/lifecycle.c:2555"

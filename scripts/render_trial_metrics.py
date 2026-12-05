@@ -562,6 +562,8 @@ def _quality_rows(score: Mapping[str, Any]) -> List[List[str]]:
                 _integer(view.get("false_positives_raw")),
                 _integer(view.get("false_positives_effective")),
                 _integer(view.get("duplicate_of_matched_count")),
+                _integer(view.get("truth_covered_additional_count")),
+                _integer(view.get("truth_covered_distinct_anchor_count")),
                 _integer(view.get("false_negatives")),
                 _percent(view.get("recall")),
                 _percent(view.get("actionable_precision")),
@@ -613,6 +615,7 @@ def _false_positive_rows(records: Sequence[Any], top: int) -> List[List[str]]:
         rows.append(
             [
                 _record_value(record, "candidate_id", "id", "stable_fingerprint"),
+                _record_value(record, "rule", "rule_id"),
                 _record_value(record, "category", "defect_class", "type"),
                 _record_value(record, "file", "file_path"),
                 _record_value(record, "function", "entry_function"),
@@ -679,7 +682,9 @@ def _render_report(
                     "TP",
                     "原始 FP",
                     "有效 FP",
-                    "已匹配重复项",
+                    "同根重复",
+                    "同真值重复",
+                    "跨函数锚点",
                     "FN",
                     "召回率",
                     "可处置精确率",
@@ -688,7 +693,7 @@ def _render_report(
                     "根因精确率",
                 ],
                 _quality_rows(score),
-                right=range(1, 13),
+                right=range(1, 15),
             ),
             "",
         ]
@@ -1081,17 +1086,23 @@ def _render_report(
         ]
     )
     fp_audit = _as_dict(score.get("false_positive_audit"))
-    for title, key in (
-        ("有效误报", "effective_records"),
-        ("已匹配问题的重复报告", "duplicate_of_matched_records"),
+    effective_fp_rows = _as_list(score.get("false_positive_issue_records"))
+    if not effective_fp_rows:
+        effective_fp_rows = _as_list(fp_audit.get("effective_records")) + _as_list(
+            fp_audit.get("overlap_records")
+        )
+    for title, records in (
+        ("有效误报", effective_fp_rows),
+        ("同真值附加重复", _as_list(fp_audit.get("truth_covered_additional_records"))),
+        ("已匹配问题的重复报告", _as_list(fp_audit.get("duplicate_of_matched_records"))),
     ):
         lines.extend(
             [
                 f"### {title}（前 {top} 项）",
                 "",
                 _table(
-                    ["候选", "类别", "文件", "函数", "位置"],
-                    _false_positive_rows(_as_list(fp_audit.get(key)), top),
+                    ["候选", "规则", "类别", "文件", "函数", "位置"],
+                    _false_positive_rows(records, top),
                 ),
                 "",
             ]

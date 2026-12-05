@@ -284,7 +284,7 @@ window.ZScopeWorkbench = {
     const state = issue?.acceptance?.state;
     return ['confirmed', 'business_conditional', 'pending', 'ruled_out'].includes(state) ? state : 'pending';
   },
-  acceptanceLabel(state) { return ({confirmed: '已确认', business_conditional: '条件性', pending: '待验证', ruled_out: '已排除', gaps: '覆盖缺口'})[state] || '待验证'; },
+  acceptanceLabel(state) { return ({confirmed: '已确认', business_conditional: '业务前提待确认', pending: '待确认', ruled_out: '已排除', gaps: '覆盖缺口'})[state] || '待确认'; },
   acceptanceCount(state) {
     if (!this.acceptanceLoaded) return '—';
     if (state === 'gaps') return Array.isArray(this.acceptanceCoverage?.gaps) ? this.acceptanceCoverage.gaps.length : '未测';
@@ -330,10 +330,10 @@ window.ZScopeWorkbench = {
     if (item.candidate_count === 0) return '本实例未产生候选；不代表安全';
     return `${count} 个候选；确认程度以问题验收为准`;
   },
-  instanceCandidateLabels(item) {
-    if (!Array.isArray(item?.candidates)) return '';
-    return [...new Set(item.candidates.map(candidate => ({double_free: '重复释放（double_free）'})[candidate?.defect_class]
-      || candidate?.defect_class || candidate?.category || '类别未记录'))].join('、');
+  instanceCandidateKinds(item) {
+    if (!Array.isArray(item?.candidates)) return [];
+    return [...new Set(item.candidates.map(candidate =>
+      candidate?.defect_class || candidate?.category || '类别未记录'))];
   },
   gapText(gap) {
     if (typeof gap === 'string') return gap;

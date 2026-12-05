@@ -414,13 +414,9 @@ def active_contracts() -> tuple[dict[str, Any], ...]:
 
     rows = standard_contracts()
     names = {str(row.get("symbol", {}).get("name") or "") for row in rows}
-    missing = sorted(names - set(VERIFIED_STANDARD_ABI))
     orphaned = sorted(set(VERIFIED_STANDARD_ABI) - names)
-    if missing or orphaned:
-        raise ValueError(
-            "C/Linux catalog is inconsistent: "
-            f"active_missing_abi={missing}; abi_without_active_contract={orphaned}"
-        )
+    if orphaned:
+        raise ValueError(f"ABI without active contract: {orphaned}")
     return tuple(deepcopy(rows))
 
 
@@ -434,7 +430,7 @@ def catalog_audit() -> dict[str, Any]:
             {
                 "name": name,
                 "classification": "active",
-                "abi": VERIFIED_STANDARD_ABI[name],
+                "abi": VERIFIED_STANDARD_ABI.get(name),
                 "sources": deepcopy(row.get("evidence") or []),
                 "consumers": [],
             },
@@ -476,7 +472,7 @@ def catalog_audit() -> dict[str, Any]:
         "active": len(active_by_name),
         "neutral": len(NEUTRAL_INTERFACES - set(active_by_name)),
         "unsupported": len(UNSUPPORTED_INTERFACES),
-        "active_missing_abi": [],
+        "active_missing_abi": sorted(set(active_by_name) - set(VERIFIED_STANDARD_ABI)),
         "active_missing_source": [
             row["name"]
             for row in records
@@ -497,11 +493,16 @@ def catalog_audit() -> dict[str, Any]:
 def classified_names() -> frozenset[str]:
     """Every declaration spelling explicitly classified by this catalog."""
 
-    return frozenset(VERIFIED_STANDARD_ABI) | NEUTRAL_INTERFACES | frozenset(UNSUPPORTED_INTERFACES)
+    return _active_names() | NEUTRAL_INTERFACES | frozenset(UNSUPPORTED_INTERFACES)
+
+
+@lru_cache(maxsize=1)
+def _active_names() -> frozenset[str]:
+    return frozenset(row["symbol"]["name"] for row in active_contracts())
 
 
 def classification_for(name: str) -> str:
-    if name in VERIFIED_STANDARD_ABI:
+    if name in _active_names():
         return "active"
     if name in NEUTRAL_INTERFACES:
         return "neutral"

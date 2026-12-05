@@ -26,7 +26,6 @@ class NativeMemoryFacts:
             for e in body["events"]
             if e.get("event_kind") == "call"
             and (e.get("callee") or {}).get("is_system_header")
-            and not e["callee"].get("has_definition")
         }
 
     def reachable(
@@ -314,7 +313,9 @@ class NativeMemoryFacts:
             for contract in registry.find_for_call(api, usr=usr):
                 if (
                     not contract.effects_trusted
-                    or (contract.source == "builtin_defaults" and callee.get("has_definition"))
+                    or (
+                        contract.source == "builtin_defaults" and not callee.get("is_system_header")
+                    )
                     or contract.applicability(
                         event.get("arguments") or [], event.get("return_value") or "", event
                     )
@@ -335,7 +336,9 @@ class NativeMemoryFacts:
                     ),
                     "",
                 )
-                yield LifetimeOperation("nullable_acquire", (target,), name, api, call)
+                destination = call["context"].get("target") or {}
+                subject = self._object(destination) or (target,)
+                yield LifetimeOperation("nullable_acquire", subject, call["context"].get("target_text") or name, api, call)
             # Conflicting carrier declarations cannot authorize replacement of a fallback.
             if len(slots) == 1:
                 (slot,) = slots
@@ -348,7 +351,7 @@ class NativeMemoryFacts:
                         )
 
     def lifetime_uses(self, registry: Any) -> Iterator[tuple[str, tuple, dict, dict]]:
-        import re
+        from .source_events import null_condition_value
 
         stream: dict[int, list[tuple[int, int, str, dict]]] = defaultdict(list)
         for name in ("assignments", "calls", "derefs"):
@@ -364,7 +367,7 @@ class NativeMemoryFacts:
             row = operation.site
             key = (row["location"]["offset"], row["callee_usr"])
             if operation.kind == "nullable_acquire":
-                allocations[key] = operation.subject
+                allocations[key] = (operation.subject, operation.name)
             elif operation.kind == "release":
                 releases[key].add(operation.subject)
                 if row.get("event_kind") == "release":
@@ -378,7 +381,7 @@ class NativeMemoryFacts:
                 key = (origin["location"]["offset"], origin["callee_usr"])
                 failed_alloc = key in allocations
                 if failed_alloc:
-                    obj = allocations[key]
+                    obj, target_text = allocations[key]
                 elif len(releases.get(key, ())) == 1:
                     obj = next(iter(releases[key]))
                 else:
@@ -407,18 +410,30 @@ class NativeMemoryFacts:
                         if not failed_alloc:
                             yield ("repeated_free" if double else "released_use"), obj, origin, row
                             break
-                        if row["callee_usr"] in self.system and row["callee"] in {
-                            "memcpy",
-                            "memmove",
-                            "memset",
-                        }:
-                            if self._object(actual[0]) == obj or (
-                                row["callee"] != "memset" and self._object(actual[1]) == obj
+                        if row["callee_usr"] in self.system:
+                            api = row["callee"]
+                            pointer_slots = {
+                                "memcpy": (0, 1),
+                                "memmove": (0, 1),
+                                "memset": (0,),
+                                "strcpy": (0, 1),
+                                "strcat": (0, 1),
+                                "sprintf": (0, 1),
+                                "read": (1,),
+                                "write": (1,),
+                            }.get(api, ())
+                            if (
+                                api in {"memcpy", "memmove", "memset", "read", "write"}
+                                and len(actual) > 2
+                                and actual[2].get("constant") == "0"
                             ):
-                                length = actual[2].get("constant")
-                                if length != "0":
-                                    yield "null_deref", obj, origin, row
-                                    break
+                                continue
+                            if any(
+                                i < len(actual) and self._object(actual[i]) == obj
+                                for i in pointer_slots
+                            ):
+                                yield "null_deref", obj, origin, row
+                                break
                     else:
                         for edge in self.edges.get(b, ()):
                             if failed_alloc:
@@ -426,23 +441,14 @@ class NativeMemoryFacts:
                                     r for r in edge.get("condition_uses", ()) if r.get("usr") in obj
                                 ]
                                 if refs:
-                                    expr = re.sub(r"[\s()]", "", edge.get("condition") or "")
-                                    var = refs[0].get("name") or ""
-                                    true_when_null = expr in {
-                                        "!" + var,
-                                        var + "==NULL",
-                                        var + "==0",
-                                        var + "==nullptr",
-                                    }
-                                    false_when_null = expr in {
-                                        var,
-                                        var + "!=NULL",
-                                        var + "!=0",
-                                        var + "!=nullptr",
-                                    }
-                                    if not true_when_null and not false_when_null:
-                                        continue
-                                    if (edge["branch"] == "true") != true_when_null:
+                                    truth = null_condition_value(
+                                        edge.get("condition") or "",
+                                        target_text or refs[0].get("name") or "",
+                                        assigned_call=origin.get("callee", ""),
+                                    )
+                                    if truth != "unknown" and (
+                                        (edge["branch"] == "true") != (truth == "applies")
+                                    ):
                                         continue
                             work.append((edge["to"], 0))
 
@@ -509,7 +515,10 @@ class NativeMemoryFacts:
                         and a["location"]["offset"] < use["location"]["offset"]
                         for a in accesses
                     ):
-                        yield ("wait" if call["callee"] == "waitpid" else "out_param"), var, use
+                        yield ("wait" if call["callee"] == "waitpid" else "out_param"), var, {
+                            **use,
+                            "origin_offset": call["location"]["offset"],
+                        }
                     break
 
     def allocation_sizes(self) -> Iterator[tuple[str, dict, dict]]:
@@ -768,7 +777,7 @@ class NativeMemoryFacts:
                         "checked_null_exit": bool(guard),
                     }, site
 
-    def closed_memory_witnesses(self) -> Iterator[tuple[str, dict, dict]]:
+    def closed_memory_witnesses(self, *, escaped_sites: set[tuple] | None = None) -> Iterator[tuple[str, dict, dict]]:
         """Witnesses in one unconditional block with no unmodelled calls or ownership side effects."""
         if any(e.get("condition") or e["to"] == e["from"] for e in self.body["cfg_edges"]):
             yield from self._immediate_exit_leaks()
@@ -804,12 +813,11 @@ class NativeMemoryFacts:
             "closedir": "dir",
             "munmap": "mapping",
         }
-        known = set(openers) | set(closers) | {"memcpy", "memmove"}
-        if any(
-            c["callee_usr"] not in self.system or c["callee"] not in known
-            for c in self.memory["calls"]
-        ):
-            return
+        known = (
+            set(openers)
+            | set(closers)
+            | {"memcpy", "memmove", "memset", "strcpy", "strcat", "sprintf", "read", "write"}
+        )
         if any(
             r.get("event_kind") == "implicit_release"
             or r.get("ast_kind")
@@ -835,6 +843,7 @@ class NativeMemoryFacts:
             args = copy["arguments"]
             if (
                 copy["block"] in blocks
+                and copy["callee_usr"] in self.system
                 and copy["callee"] in {"memcpy", "memmove"}
                 and len(args) == 3
                 and args[2].get("constant")
@@ -849,9 +858,14 @@ class NativeMemoryFacts:
                         yield "constant_bounds", array, copy
 
         owners: dict[str, tuple[str, dict]] = {}
-        released: set[str] = set()
+        released: dict[str, dict] = {}
         escaped: set[str] = set()
+        contained: dict[str, set[str]] = {}
         seen_calls: set[tuple] = set()
+        assignments = {s["location"]["offset"]: s for s in self.memory["assignments"]}
+        returns = {s["location"]["offset"]: s["value"] for s in self.memory.get("returns", ())}
+        aliases: dict[str, str] = {}
+        native_calls = {(c["location"]["offset"], c["callee"]): c for c in self.memory["calls"]}
         for event in rows:
             kind = event.get("event_kind")
             callee = str((event.get("callee") or {}).get("name") or "")
@@ -864,15 +878,17 @@ class NativeMemoryFacts:
                 if key in seen_calls:
                     continue
                 seen_calls.add(key)
-            family = openers.get(callee) if kind == "call" else None
+            system_call = kind == "call" and event["callee"].get("usr") in self.system
+            family = openers.get(callee) if system_call else None
             if kind == "acquire" and event.get("resource_family") in {"new_array", "new_scalar"}:
                 family = event["resource_family"]
             if family and target and obj.get("value_kind") == "local":
+                aliases.pop(target, None)
                 owners[target] = (family, {**event, "subject_usr": target, "name": obj["name"]})
-                released.discard(target)
+                released.pop(target, None)
                 escaped.discard(target)
                 continue
-            closing = closers.get(callee) if kind == "call" else None
+            closing = closers.get(callee) if system_call else None
             if closing and operands:
                 arg = operands[0]
                 target = arg.get("usr", "")
@@ -881,18 +897,68 @@ class NativeMemoryFacts:
             elif kind == "release":
                 closing = event.get("resource_family")
             if closing and target:
+                target = aliases.get(target, target)
                 if target in arrays and closing == "heap" and arrays[target]["count"] > 0:
                     yield "nonheap_release", arrays[target], event
                 if target in owners and target not in escaped:
                     allocated, origin = owners[target]
                     if allocated != closing:
                         yield "family_mismatch", origin, event
+                        owners.pop(target)  # No defined ownership state after an incompatible release.
                     elif target in released:
-                        yield "double_release", origin, event
-                    released.add(target)
+                        yield "double_release", released[target], event
+                    else:
+                        released[target] = {
+                            **event,
+                            "subject_usr": target,
+                            "name": origin["name"],
+                            "allocation_origin": origin,
+                        }
                 continue
-            for use in event.get("uses", ()):
-                escaped.add(use.get("usr", ""))
+            offset = event["location"]["offset"]
+            if kind == "return":
+                value = returns.get(offset, {})
+                if value.get("usr") and value.get("kind") == "DeclRefExpr":
+                    escaped.add(aliases.get(value["usr"], value["usr"]))
+                    escaped.update(contained.get(value["usr"], ()))
+                elif value.get("is_pointer"):
+                    escaped.update(
+                        aliases.get(u["usr"], u["usr"])
+                        for u in event.get("uses", ())
+                        if u.get("usr")
+                    )
+            elif kind in {"assignment", "declaration_initializer"}:
+                store = assignments.get(offset, {})
+                value = store.get("value", {})
+                uid = value.get("usr")
+                dest = store.get("left", {})
+                dest_uid = store.get("target_usr")
+                if dest_uid:
+                    aliases.pop(dest_uid, None)
+                pointers = {aliases.get(u, u) for u in value.get("pointer_inputs", ())}
+                if uid:
+                    pointers.update(contained.get(uid, ()))
+                if dest_uid and dest.get("storage") == "local":
+                    contained[dest_uid] = pointers
+                else:
+                    escaped.update(pointers)
+                if uid and value.get("is_pointer"):
+                    owner = aliases.get(uid, uid)
+                    if store.get("target_usr") and (not dest or dest.get("storage") == "local"):
+                        aliases[store["target_usr"]] = owner
+                    else:
+                        escaped.add(owner)
+            elif kind == "call" and not (system_call and callee in known):
+                call = native_calls.get((offset, callee), {})
+                for arg in call.get("arguments", operands):
+                    for uid in (
+                        arg.get("usr"),
+                        arg.get("operand_usr"),
+                        *arg.get("pointer_inputs", ()),
+                    ):
+                        if uid:
+                            escaped.add(aliases.get(uid, uid))
+                            escaped.update(contained.get(uid, ()))
             for definition in event.get("defs", ()):
                 uid = definition.get("usr", "")
                 # A C++ new expression is followed by its own declaration initializer.
@@ -907,7 +973,11 @@ class NativeMemoryFacts:
                     )
                 ):
                     continue
-                owners.pop(uid, None)
+                if definition.get("expression", definition.get("name")) == definition.get("name"):
+                    owners.pop(uid, None)
         for uid, (family, origin) in owners.items():
+            if uid in escaped and escaped_sites is not None:
+                loc = origin["location"]
+                escaped_sites.add((loc["line"], origin["name"], loc["offset"]))
             if uid not in released and uid not in escaped:
                 yield "exit_leak", {**origin, "family": family}, rows[-1]

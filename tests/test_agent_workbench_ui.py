@@ -292,16 +292,19 @@ def test_workbench_browser_v3_and_real_owner(tmp_path, monkeypatch, scenario):
     """Real HTTP/SQLite/detached owner; only the scanner output is synthetic."""
     if not os.environ.get("ZSCOPE_UI_PLAYWRIGHT_MODULE"):
         pytest.skip("Set ZSCOPE_UI_PLAYWRIGHT_MODULE and ZSCOPE_UI_CHROMIUM for visual QA")
+    from semantics_fixtures import reviewed_control_plane_project
     from test_config_v3_preparation import _document, _materialize_project, _write
     from zscope.orchestration.jobs.service import ScanJobService
 
     root = Path(__file__).resolve().parents[1]
     project = _materialize_project(tmp_path / "real owner UI with spaces")
     document = _document()
-    document["project"]["targets"].append({"id": "second", "compile_commands": "missing.json"})
-    if scenario == "projection":
-        document["project"]["targets"] = document["project"]["targets"][:1]
     config = _write(project, document)
+    reviewed_control_plane_project(config)
+    if scenario == "lifecycle":
+        # The UI returns to the reviewed single target before starting the owner.
+        document["project"]["targets"].append({"id": "second", "compile_commands": "missing.json"})
+        config.write_text(json.dumps(document), encoding="utf-8")
     scanner = tmp_path / "controlled-scanner.py"
     scanner.write_text(
         "import os, sys, time\nfrom pathlib import Path\n"

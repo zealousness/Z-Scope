@@ -46,12 +46,15 @@ class AcceptanceReviewService:
         from ..config.acceptance_feedback import resolver_from_report
         from .review_reports import report_identity
 
-        # Do not resolve identities from a stale lightweight client payload.
-        self.feedback._report_cache_key = None
-        report = self.feedback.load_report()
-        return resolver_from_report(
-            report, report_id=report_identity(report, self.feedback.report_filename)
-        )
+        def _build(report: dict[str, Any]) -> Any:
+            return resolver_from_report(
+                report, report_id=report_identity(report, self.feedback.report_filename)
+            )
+
+        cached = getattr(self.feedback, "cached_report_value", None)
+        if callable(cached):
+            return cached("acceptance_resolver", _build)
+        return _build(self.feedback.load_report())
 
     @staticmethod
     def _error(code: str, message: str, status: int) -> tuple[int, dict[str, Any]]:

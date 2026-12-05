@@ -675,11 +675,8 @@ def test_ambiguous_entry_metadata_is_refused_not_returned(tmp_path: Path) -> Non
 
     scoped = ScopedCodeIndex(_TwoInfos([context], rows), _scope("ctx-a", "c:@F@f#I#", str(source)))
 
-    assert scoped.find_function_metadata("f") == []
-    assert any(
-        gap["reason"] == "ambiguous_function_identity"
-        for gap in scoped.scope_report()["identity_gaps"]
-    )
+    metadata = scoped.find_function_metadata("f")
+    assert len(metadata) == 1 and metadata[0]["start_line"] == 1
 
 
 def test_scoped_metadata_omits_empty_optional_member_facts(tmp_path: Path) -> None:
@@ -2020,3 +2017,133 @@ def test_link_group_runs_homonyms_once_with_their_member_semantics(tmp_path, mon
     finally:
         parallel.close()
         backend.close()
+
+
+def test_fast_static_keeps_backend_and_local_findings(native_variants, monkeypatch):
+    from zscope.orchestration.entry_instances import plan_entry_instances
+    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
+
+    backend, root, cdb = native_variants
+    index = _native_index(backend, root, cdb)
+    plan = plan_entry_instances(index, [FunctionEntry("f", file_path="unit.c")])
+    build = plan.instances[0].build_context_id
+
+    def backend_rows(self, *, build_context_id, func_names):
+        rows = [
+            {
+                "bug_type": "null_dereference",
+                "file_path": str(root / "unit.c"),
+                "line": 10,
+                "func_name": "f",
+                "source_func": "malloc",
+                "sink_func": "f",
+            }
+        ]
+        return {"status": "complete", "rows": rows if build_context_id == build else []}
+
+    monkeypatch.setattr(ScopedCodeIndex, "get_instance_backend_signals", backend_rows)
+    parallel = ParallelAnalyzer(
+        _native_config(root, cdb), code_index=index, semantic_result=_semantic_stub()
+    )
+    try:
+        report = parallel.analyze_entry_instances(plan)
+        assert report.status == "analyzed"
+        units = parallel._fast_static_scan_state["analysis_units"]
+        assert {
+            u["build_context_id"]
+            for u in units
+            if u["function"] == "__backend_signals__" and u["candidate_count"]
+        } == {build}
+        assert any(
+            u["candidate_count"] for u in units if u["build_context_id"] == build and u["usr"]
+        )
+    finally:
+        parallel.close()
+
+
+def test_fast_partial_cfg_still_runs_source_rules(native_variants, monkeypatch):
+    from zscope.orchestration.entry_instances import plan_entry_instances
+    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
+
+    backend, root, cdb = native_variants
+    index = _native_index(backend, root, cdb)
+    plan = plan_entry_instances(index, [FunctionEntry("f", file_path="unit.c")])
+    original = ScopedCodeIndex.get_function_program_facts
+
+    def partial(self, name, file_path="", *, build_context_id=""):
+        facts = original(self, name, file_path, build_context_id=build_context_id)
+        if name.endswith("@F@wrapper_bug") and facts.get("functions"):
+            return {**facts, "complete": False, "reason": "partial_test_cfg"}
+        return facts
+
+    monkeypatch.setattr(ScopedCodeIndex, "get_function_program_facts", partial)
+    parallel = ParallelAnalyzer(
+        _native_config(root, cdb), code_index=index, semantic_result=_semantic_stub()
+    )
+    try:
+        report = parallel.analyze_entry_instances(plan)
+        state = parallel._fast_static_scan_state
+        assert report.status == "analyzed"
+        assert any(gap["reason"] == "partial_test_cfg" for gap in state["planning_gaps"])
+        partial_units = [u for u in state["analysis_units"] if u["function"] == "wrapper_bug"]
+        assert partial_units and all(u["execution_status"] == "executed" for u in partial_units)
+    finally:
+        parallel.close()
+
+
+def test_deep_keeps_healthy_translation_units_after_source_failure(native_variants, monkeypatch):
+    from zscope.orchestration.entry_instances import plan_entry_instances
+    from zscope.orchestration.hierarchical_discovery import HierarchicalDiscovery
+    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
+
+    backend, root, cdb = native_variants
+    index = _native_index(backend, root, cdb)
+    plan = plan_entry_instances(
+        index,
+        [
+            FunctionEntry("f", file_path="unit.c"),
+            FunctionEntry("outside_entry_graph", file_path="other.c"),
+        ],
+    )
+    healthy = {row.build_context_id for row in plan.instances if Path(row.source).name == "unit.c"}
+    broken = {row.build_context_id for row in plan.instances if Path(row.source).name == "other.c"}
+    assert healthy and broken
+    (root / "other.c").write_text("int broken( ;\n")
+    config = _native_config(root, cdb)
+    config.scan.depth = "deep"
+    parallel = ParallelAnalyzer(config, code_index=index, semantic_result=_semantic_stub())
+    run_discovery = parallel._run_hierarchical_discovery
+
+    def run_offline():
+        with monkeypatch.context() as patch:
+            patch.setattr(parallel, "_scan_role_llm_client", lambda role: object())
+            run_discovery()
+
+    def offline_result(self, hierarchy, lifecycle):
+        return {
+            "schema_version": "test",
+            "input_digest": "fixture",
+            "summaries": {},
+            "candidates": [],
+            "reference_bindings": {},
+            "elapsed_seconds": 0,
+            "gaps": hierarchy["gaps"],
+        }
+
+    monkeypatch.setattr(parallel, "_run_hierarchical_discovery", run_offline)
+    monkeypatch.setattr(HierarchicalDiscovery, "run", offline_result)
+    try:
+        report = parallel.analyze_entry_instances(plan)
+        state = parallel._fast_static_scan_state
+        assert report.status == "analyzed" and state["activated"]
+        assert set(state["completed_build_contexts"]) == healthy
+        assert any(
+            u["candidate_count"]
+            for u in state["analysis_units"]
+            if u["build_context_id"] in healthy
+        )
+        contracts = json.loads(Path(parallel._active_discovery_state["contracts_path"]).read_text())
+        assert {row["build_context_id"] for row in contracts["functions"]} == healthy
+        assert any(build in str(contracts["gaps"] + report.plan_gaps) for build in broken)
+    finally:
+        parallel.close()

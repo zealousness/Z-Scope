@@ -684,11 +684,6 @@ def annotate_needs_review_sub_state(issue: Dict[str, Any]) -> Dict[str, Any]:
             "模型否决了该问题，但否决没有确定性证明支撑；补齐缺失证据并重新验证后，"
             "才能最终定论（确认或拒绝）。"
         )
-    elif sub_state == "policy_pending_promotion":
-        action = (
-            "安全义务完整且没有负面证据反驳；该问题正在等待策略提升通道"
-            "（如高置信度自动确认）自动晋级为 validated。"
-        )
     else:
         action = "补齐缺失的决策事实后重新验证。"
     presentation: Dict[str, Any] = {

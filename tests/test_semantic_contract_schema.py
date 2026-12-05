@@ -85,7 +85,10 @@ def test_single_slot_pool_schema_carries_fields_and_address_guard():
 @pytest.mark.parametrize("envelope", [None, "payload", "function_snapshot"])
 def test_nullable_optionals_finalize_once_then_compile_from_source(monkeypatch, protocol, envelope):
     payload = _snapshot_payload()
-    payload["interface_contracts"] = [contract(protocol)]
+    payload["interface_contracts"] = [
+        contract(protocol),
+        {**contract(protocol), "role": "unknown-role"},
+    ]
     payload["return_values"]["return_type"] = "void *"
     calls = []
     client = LLMClient(api_key="test", base_url="http://example.invalid", models=["unit-model"])
@@ -125,6 +128,7 @@ def test_nullable_optionals_finalize_once_then_compile_from_source(monkeypatch, 
     )
     result = SemanticModeler(client, []).run(context)
     assert result.success, result.error
+    assert result.metadata["interface_contract_diagnostics"][0]["index"] == 1
     assert len(calls) == 1
     assert len(result.metadata["terminal_submissions"]) == 1
     assert result.metadata["terminal_submissions"][-1]["validation_errors"] == []

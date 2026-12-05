@@ -104,6 +104,11 @@ class ReportAssembler:
                 item
                 for item in canonical_outcomes
                 if str(item.get("candidate_disposition") or "").lower() == "needs_review"
+                or (
+                    item.get("candidate_disposition") == "shadow_observation"
+                    and (item.get("validator_contract") or {}).get("producer")
+                    == "conditional_snapshot_observation"
+                )
             ]
             state["_canonical_report_issues"] = list(all_issues)
             state["_canonical_review_observations"] = list(observations)

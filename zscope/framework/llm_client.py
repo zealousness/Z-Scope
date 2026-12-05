@@ -120,8 +120,12 @@ _GLOBAL_CAPACITY_STATE = _GlobalCapacityState()
 class ProviderParameterError(RuntimeError):
     """A redacted client error; only an explicitly smaller output limit may be retried."""
 
-    def __init__(self, summary: str, body: str):
+    def __init__(self, summary: str, body: str, status_code: int = 400):
         super().__init__(summary)
+        self.status_code = status_code
+        self.schema_rejected = any(
+            word in body.lower() for word in ("schema", "strict", "response_format")
+        )
         self.category = (
             "400_max_tokens_exceeded"
             if "max_tokens" in summary
@@ -1438,6 +1442,7 @@ class LLMClient:
         if token is not None:
             token.raise_if_cancelled()
         last_error = None
+        last_parameter_error: Optional[ProviderParameterError] = None
         last_context_error: Optional[ContextWindowExceeded] = None
         original_messages = messages
         recorder = get_conversation_recorder()
@@ -1813,8 +1818,8 @@ class LLMClient:
                             {"model": model, "base_url": endpoint.url},
                         )
                         continue
-                    if response.status_code == 400:
-                        raise ProviderParameterError(error_msg, response.text)
+                    if response.status_code in (400, 422):
+                        raise ProviderParameterError(error_msg, response.text, response.status_code)
                     logger.warning(
                         "Model %s via %s failed (attempt %d/%s): %s",
                         model,
@@ -1978,6 +1983,7 @@ class LLMClient:
                             if isinstance(e, ProviderParameterError)
                             else ProviderParameterError(exception_text, "")
                         )
+                        last_parameter_error = error
                         last_error = str(error)
                         self._record_attempt_failure(
                             trace_session,
@@ -2121,6 +2127,8 @@ class LLMClient:
 
         if last_context_error is not None and last_error == str(last_context_error):
             raise last_context_error
+        if response_format and last_parameter_error and last_parameter_error.schema_rejected and last_error == str(last_parameter_error):
+            raise last_parameter_error
         raise RuntimeError(f"All models failed. Last error: {last_error}")
 
     def _curl_chat_completion(
@@ -2219,8 +2227,8 @@ class LLMClient:
                     response_body=body,
                     payload=curl_payload,
                 )
-            if status == 400:
-                raise ProviderParameterError(summary, body)
+            if status in (400, 422):
+                raise ProviderParameterError(summary, body, status)
             raise RuntimeError(summary)
         try:
             data = json.loads(body)
@@ -2678,6 +2686,9 @@ class LLMClient:
                 terminal_tool_valid=terminal_valid,
             )
 
+        # A final bookkeeping call may bind evidence already read by a validator.
+        # It earns one submission-only reply, never another code or network query.
+        submission_only = False
         while iterations < max_iterations:
             token = current_cancellation_token()
             if token is not None:
@@ -2701,7 +2712,10 @@ class LLMClient:
                     )
                     executor_requested_final = True
             force_no_tool_final = executor_requested_final
-            final_iteration = max_iteration_final or force_no_tool_final
+            final_iteration = max_iteration_final or force_no_tool_final or submission_only
+            final_fact_tool = (
+                "" if submission_only else getattr(tool_executor, "final_fact_tool", "")
+            )
             if max_iteration_final:
                 final_instruction = (
                     f"This is the final allowed iteration ({iterations}/{max_iterations}). "
@@ -2714,6 +2728,10 @@ class LLMClient:
                         f"This is the final allowed iteration ({iterations}/{max_iterations}). "
                         "Regular tool use is now disabled. Submit the required final result by "
                         f"calling {terminal_tool_name}; do not ask for more tools or more turns."
+                    )
+                if final_fact_tool:
+                    final_instruction += (
+                        f" You may first bind existing evidence using {final_fact_tool}."
                     )
                 conversation.append(
                     {
@@ -2792,7 +2810,7 @@ class LLMClient:
                     for schema in tools_schema
                     if isinstance(schema, dict)
                     and isinstance(schema.get("function"), dict)
-                    and schema["function"].get("name") == terminal_tool_name
+                    and schema["function"].get("name") in {terminal_tool_name, final_fact_tool}
                 ]
                 request_tools = terminal_schemas or None
             completion_kwargs: Dict[str, Any] = {
@@ -2841,7 +2859,19 @@ class LLMClient:
             # Some compatible providers return finish_reason=stop even when
             # the message carries tool_calls or XML-style invoke tags.
             if finish_reason == "stop" and not message.get("tool_calls"):
-                if terminal_tool_required and iterations < max_iterations:
+                # A complete public JSON decision goes through the same validator as a tool call.
+                public_text = message.get("content")
+                if terminal_tool_json_decoder and terminal_tool_handler and isinstance(public_text, str):
+                    try:
+                        public_result = terminal_tool_json_decoder(public_text)
+                    except (ValueError, RecursionError):
+                        public_result = None
+                    if isinstance(public_result, dict):
+                        checked = terminal_tool_handler(public_result)
+                        if checked.get("valid"):
+                            terminal_payload = public_result
+                            terminal_tool_valid = True
+                if terminal_tool_required and not terminal_tool_valid and iterations < max_iterations:
                     conversation.append(
                         {
                             "role": "user",
@@ -2941,7 +2971,20 @@ class LLMClient:
                     for call in tool_calls
                 )
             )
-            if final_iteration and tool_calls and not final_iteration_has_only_terminal:
+            if (
+                final_iteration
+                and final_fact_tool
+                and tool_calls
+                and all(
+                    isinstance(call, dict)
+                    and (call.get("function") or {}).get("name") == final_fact_tool
+                    for call in tool_calls
+                )
+            ):
+                submission_only = True
+                if max_iteration_final:
+                    max_iterations += 1
+            elif final_iteration and tool_calls and not final_iteration_has_only_terminal:
                 logger.warning(
                     "Model returned %d tool calls after tool use was disabled.",
                     len(tool_calls),

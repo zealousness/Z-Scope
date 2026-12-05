@@ -24,6 +24,8 @@ from ...common.cancellation import (
     bind_cancellation_token,
     current_cancellation_token,
 )
+from ...common.defect_cwe_map import merge_cwes
+from ...reporting.issue_aggregation import same_repair_site
 from ...common.issue_identity import canonical_issue_key, deduplicate_issues, issue_build_context_id
 from .execution_context import (
     EMPTY_EXECUTION_CONTEXT,
@@ -113,6 +115,144 @@ class _ValidationWorkerResult:
     error: Any = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     evidence_pack: Dict[str, Any] = field(default_factory=dict)
+
+
+# Explicit local rule equivalences. Proximity or an engine priority cannot create a pair.
+_FAST_MIRRORS = {
+    "clang_cfg_return_with_lock_held": "return_while_lock_held",
+    "clang_cfg_callback_while_lock_held": "callback_while_lock_held",
+    "clang_cfg_stack_address_passed_to_thread": "stack_address_to_thread",
+    "clang_cfg_negative_length_cast_to_size_t": "negative_length_cast_to_size_t",
+    "clang_cfg_partial_aggregate_sent_with_sizeof": "partial_struct_sent",
+    "clang_cfg_unchecked_strchr_result": "unchecked_strchr_result",
+    "clang_cfg_global_state_not_restored_on_error": "global_state_not_restored_on_error",
+    "clang_cfg_recv_retry_loop_without_timeout_or_budget": "recv_retry_without_backoff",
+    "clang_cfg_unaligned_integer_pointer_cast": "unaligned_integer_pointer_cast",
+    "clang_cfg_same_object_released_twice": "clang_ast_same_argument_released_twice",
+    "clang_cfg_nonliteral_format_string": "clang_ast_format_string_control",
+    "clang_cfg_protocol_units_length_reaches_copy_without_packet_bound": "derived_protocol_length_reaches_copy_without_input_bound",
+    "clang_cfg_header_length_reaches_copy_without_wire_bound": "header_length_subtraction_reaches_copy",
+}
+_FAST_MIRROR_PRIMARY = {alias: rule for rule, alias in _FAST_MIRRORS.items()}
+
+
+def _fast_mirror_partners(prepared: List[_PreparedValidation]) -> Dict[int, _PreparedValidation]:
+    buckets: Dict[tuple[str, str, str], List[_PreparedValidation]] = {}
+    for item in prepared:
+        issue = item.raw_issue
+        rule = str(issue.get("rule") or issue.get("rule_id") or "")
+        primary_rule = _FAST_MIRROR_PRIMARY.get(rule, rule)
+        build = issue_build_context_id(issue)
+        if (
+            primary_rule not in _FAST_MIRRORS
+            or not build
+            or issue.get("decision_proof")
+            or issue.get("analysis_scope") == "conditional_source_branch"
+            or issue.get("rollout_visibility") == "shadow"
+        ):
+            continue
+        expected = (
+            {"clang_ast_cfg"}
+            if rule == primary_rule
+            else (
+                {"clang_native_fact", "clang_ast_matcher"}
+                if rule.startswith("clang_ast_")
+                else {"regex", "regex_local_rule"}
+            )
+        )
+        sources = {
+            s
+            for s in (
+                issue.get("candidate_source"),
+                _as_dict(issue.get("evidence_pack")).get("candidate_source"),
+            )
+            if s
+        }
+        if sources and sources <= expected:
+            key = (primary_rule, build, item.issue_func)
+            buckets.setdefault(key, []).append(item)
+    partners: Dict[int, _PreparedValidation] = {}
+    for (rule, _, _func), items in buckets.items():
+
+        def is_primary(entry: _PreparedValidation) -> bool:
+            return str(entry.raw_issue.get("rule") or entry.raw_issue.get("rule_id") or "") == rule
+
+        aliases = [i for i in items if not is_primary(i)]
+        matches = [
+            (p, a)
+            for p in items
+            if is_primary(p)
+            for a in aliases
+            if same_repair_site(p.raw_issue, a.raw_issue, mirror=True)
+        ]
+        frequency: Dict[int, int] = {}
+        for pair in matches:
+            for member in pair:
+                frequency[member.index] = frequency.get(member.index, 0) + 1
+        for primary, alias in matches:
+            if frequency[primary.index] == frequency[alias.index] == 1:
+                partners[primary.index] = alias
+    return partners
+
+
+def _attach_mirror_evidence(primary: _PreparedValidation, alias: _PreparedValidation) -> None:
+    issue, other = primary.raw_issue, alias.raw_issue
+    source = {
+        k: other[k]
+        for k in (
+            "candidate_uid",
+            "occurrence_uid",
+            "candidate_id",
+            "validation_cluster_uid",
+            "evidence_hash",
+            "candidate_source",
+            "rule",
+            "rule_id",
+            "location",
+            "call_path",
+            "source",
+            "sink",
+        )
+        if k in other
+    }
+    issue["validation_mirror_source"] = source
+    pack = issue.setdefault("evidence_pack", {})
+    for field in (
+        "positive_evidence",
+        "negative_evidence",
+        "evidence_refs",
+        "duplicate_sources",
+        "merged_rules",
+    ):
+        union: List[Any] = []
+        for record in (
+            issue,
+            pack,
+            primary.evidence_pack,
+            other,
+            other.get("evidence_pack") or {},
+            alias.evidence_pack,
+        ):
+            for value in record.get(field) or []:
+                if value not in union:
+                    union.append(value)
+        extra: List[Any] = (
+            [source]
+            if field == "duplicate_sources"
+            else ([issue.get("rule"), other.get("rule")] if field == "merged_rules" else [])
+        )
+        union.extend(value for value in extra if value and value not in union)
+        issue[field] = pack[field] = primary.evidence_pack[field] = union
+    cwes = merge_cwes(
+        issue.get("cwe"),
+        issue.get("cwes"),
+        pack.get("cwes"),
+        other.get("cwe"),
+        other.get("cwes"),
+        alias.evidence_pack.get("cwes"),
+        _as_dict(other.get("evidence_pack")).get("cwes"),
+    )
+    issue["cwes"] = pack["cwes"] = primary.evidence_pack["cwes"] = cwes
 
 
 class ValidationResultCache:
@@ -375,7 +515,11 @@ class ValidationRunner:
             state["validation_queue_drained"] = True
             return
 
-        deduped_issues = self._coalesce_validation_groups(new_issues)
+        fast = (
+            self._is_fast_precision_lane()
+            and getattr(self.config.project, "language", "") != "java"
+        )
+        deduped_issues = new_issues if fast else self._coalesce_validation_groups(new_issues)
         state["validation_group_count"] = int(state.get("validation_group_count", 0) or 0) + len(
             deduped_issues
         )
@@ -397,9 +541,52 @@ class ValidationRunner:
             return
 
         prepared = self._prepare_batch(state, new_issues)
+        partners = _fast_mirror_partners(prepared) if fast else {}
+        deferred = {alias.index for alias in partners.values()}
+        for item in prepared:
+            if item.index in partners:
+                _attach_mirror_evidence(item, partners[item.index])
+        prepared = [i for i in prepared if i.index not in deferred]
 
         prepared = self._assign_v3_investigation_budget(prepared)
 
+        self._validate_prepared_batch(state, prepared)
+        retries: List[_PreparedValidation] = []
+        for primary in prepared:
+            alias = partners.get(primary.index)
+            if alias is None:
+                continue
+            if primary.raw_issue.get("candidate_disposition") == "confirmed":
+                alias.raw_issue.update(
+                    candidate_disposition="deduplicated_alias",
+                    status="deduplicated_alias",
+                    validation_status="deduplicated_alias",
+                    validation_mirror_primary_uid=primary.raw_issue.get("candidate_uid"),
+                )
+                self._update_candidate_ledger(state, alias.raw_issue)
+                release_issue_dynamic_reproduction_authority(alias.raw_issue)
+                state["validation_mirror_shared_count"] = (
+                    state.get("validation_mirror_shared_count", 0) + 1
+                )
+            else:
+                # A rejection, uncertainty or failed request for one representation must
+                # not take away the mirror's independent chance to confirm.
+                retries.append(alias)
+        if retries:
+            self._validate_prepared_batch(state, retries)
+
+        self._supplement_decision_explanations(state)
+        if self._review_facts_enabled() and not state.get("_validating_review_appendix"):
+            self._validate_related_candidates(state, new_issues)
+        if self._review_enabled():
+            for issue in new_issues:
+                self._review_checkpoint(issue, "final_disposition")
+        state["pending_new_issues"] = []
+        state["validation_queue_drained"] = True
+
+    def _validate_prepared_batch(
+        self, state: Dict[str, Any], prepared: List[_PreparedValidation]
+    ) -> None:
         validation_workers = self._validation_worker_count(len(prepared))
         parent_token = current_cancellation_token()
         if parent_token is not None:
@@ -505,15 +692,6 @@ class ValidationRunner:
             for item in prepared:
                 self._apply_validation_worker_result(state, results[item.index])
 
-        self._supplement_decision_explanations(state)
-        if self._review_facts_enabled() and not state.get("_validating_review_appendix"):
-            self._validate_related_candidates(state, new_issues)
-        if self._review_enabled():
-            for issue in new_issues:
-                self._review_checkpoint(issue, "final_disposition")
-        state["pending_new_issues"] = []
-        state["validation_queue_drained"] = True
-
     def replay_review_candidate(
         self,
         candidate: Dict[str, Any],
@@ -569,17 +747,9 @@ class ValidationRunner:
         issue["demote_source_lifecycle_confirm"] = self._depth_scoped_flag(
             "validation_demote_source_lifecycle_confirm"
         )
-        issue["obligation_infunction_release_guard"] = self._depth_scoped_flag(
-            "validation_obligation_infunction_release_guard"
-        )
-        uncertain_replay_review = self._depth_scoped_flag("validation_uncertain_replay_review")
-        issue["validation_uncertain_replay_review"] = uncertain_replay_review
         # Canonical per-feature measurement flags (validation_*).
         issue["validation_demote_source_lifecycle_confirm"] = issue[
             "demote_source_lifecycle_confirm"
-        ]
-        issue["validation_obligation_infunction_release_guard"] = issue[
-            "obligation_infunction_release_guard"
         ]
         issue["validation_checked_proofs"] = issue["review_checked_proofs_enabled"]
         ledger = CandidateLedger(
@@ -614,15 +784,6 @@ class ValidationRunner:
                 data = self._run_v2b_adjudication(
                     item, self._build_validator_agent(), data, metadata
                 )
-            # M1 guard: a positive-case escalation that starts from
-            # ``uncertain`` and ends ``verified`` loses its auto-confirm
-            # authority; the pipeline forces needs_review via this marker.
-            if (
-                uncertain_replay_review
-                and investigate_uncertain
-                and validation_verdict(data) == "verified"
-            ):
-                issue["review_disposition_reason"] = "uncertain_confirm_hold"
             self._apply_validation_worker_result(
                 state,
                 _ValidationWorkerResult(
@@ -935,6 +1096,8 @@ class ValidationRunner:
         prepared: List[_PreparedValidation],
     ) -> List[_PreparedValidation]:
         depth = self._scan_depth()
+        for item in prepared:
+            item.raw_issue["validation_mode"] = depth
         if depth not in {"balanced", "deep"} or not prepared:
             return prepared
         # Plan Phase 4 escalation rung R2: the V3 reattempt participates only
@@ -1178,6 +1341,8 @@ class ValidationRunner:
         logger.info("Validating issue: %s in %s", raw_issue.get("id", "unknown"), issue_func)
 
         scoped_build = self._scoped_build_id
+        if scoped_build:
+            raw_issue["scoped_build_context_id"] = scoped_build
         # Check every identity the candidate actually carries: the issue field
         # and the evidence pack must not hide a conflicting receipt behind a
         # single preferred field.
@@ -1272,21 +1437,12 @@ class ValidationRunner:
         raw_issue["demote_source_lifecycle_confirm"] = self._depth_scoped_flag(
             "validation_demote_source_lifecycle_confirm"
         )
-        raw_issue["obligation_infunction_release_guard"] = self._depth_scoped_flag(
-            "validation_obligation_infunction_release_guard"
-        )
         # Canonical per-feature measurement flags (validation_*): mirror the
         # resolved tri-state values so downstream TP/FP attribution can slice
         # per feature without reaching into scan config.
         raw_issue["validation_demote_source_lifecycle_confirm"] = raw_issue[
             "demote_source_lifecycle_confirm"
         ]
-        raw_issue["validation_obligation_infunction_release_guard"] = raw_issue[
-            "obligation_infunction_release_guard"
-        ]
-        raw_issue["validation_uncertain_replay_review"] = self._depth_scoped_flag(
-            "validation_uncertain_replay_review"
-        )
         raw_issue["validation_checked_proofs"] = self._checked_proofs_enabled()
         if self._review_enabled():
             if raw_issue.pop("_review_restore_evidence", False) and raw_issue.get(
@@ -1680,10 +1836,26 @@ class ValidationRunner:
                 )
             eligibility = item.raw_issue.get("validator_v3_eligibility") or {}
             request = val_data.get("missing_fact_request")
-            if (eligibility.get("reason") == "awaiting_v1_missing_fact_request"
-                    and validation_verdict(val_data) == "uncertain"
-                    and isinstance(request, Mapping) and request.get("fact_kind") in VALIDATOR_MISSING_FACT_KINDS):
-                eligibility.update(eligible=True, reason="v1_missing_fact_request")
+            exhausted_providers = _as_dict(
+                item.raw_issue.get("validator_pre_llm_fact_resolution")
+            ).get("statuses")
+            if (
+                eligibility.get("reason") == "awaiting_v1_missing_fact_request"
+                and validation_verdict(val_data) == "uncertain"
+                and (
+                    exhausted_providers
+                    or isinstance(request, Mapping)
+                    and request.get("fact_kind") in VALIDATOR_MISSING_FACT_KINDS
+                )
+            ):
+                eligibility.update(
+                    eligible=True,
+                    reason=(
+                        "v1_missing_fact_request"
+                        if isinstance(request, Mapping)
+                        else "providers_exhausted"
+                    ),
+                )
                 item = replace(item, allow_v3=True, v3_max_iterations=min(50, max(1, int(
                     getattr(getattr(self.config, "analysis", None), "max_tool_iterations", 50)
                 ))))
@@ -1726,8 +1898,14 @@ class ValidationRunner:
                 val_data,
                 token_metadata,
             )
+            if validation_verdict(val_data) == "rejected" and item.allow_v3:
+                val_data = self._recheck_corrected_category(
+                    item, validator_agent, val_data, token_metadata
+                )
             val_data = self._context_checked_result(item.raw_issue, val_data)
-            if self._validator_cache_put(cache_key, val_data, issue=item.raw_issue):
+            if not item.raw_issue.get("validator_category_recheck") and self._validator_cache_put(
+                cache_key, val_data, issue=item.raw_issue
+            ):
                 cache_owner = False
             return _ValidationWorkerResult(
                 index=item.index,
@@ -1736,12 +1914,55 @@ class ValidationRunner:
                 success=True,
                 val_data=val_data,
                 metadata=token_metadata,
-                evidence_pack=item.evidence_pack,
+                evidence_pack=item.raw_issue.get("evidence_pack", item.evidence_pack),
             )
         finally:
             if cache_owner and cache_key:
                 self._validator_result_cache.abandon(cache_key)
             self._close_thread_llm_sessions()
+
+    def _recheck_corrected_category(
+        self,
+        item: _PreparedValidation,
+        agent: Any,
+        rejected: Dict[str, Any],
+        tokens: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        from ..candidates.decision_facts import attach_decision_facts
+        from .claims import replay_positive_claim
+
+        corrected = self.validation_pipeline._corrected_category_from_validator(
+            item.raw_issue, rejected
+        )
+        original = str(item.raw_issue.get("category") or "")
+        if not corrected or corrected == original:
+            return rejected
+        revised = deepcopy(item.raw_issue)
+        revised["evidence_pack"] = deepcopy(item.evidence_pack)
+        self.validation_pipeline.apply_corrected_category(revised, corrected)
+        revised["validator_category_recheck"] = {
+            "original_category": original,
+            "category": corrected,
+        }
+        binding = attach_obligation_binding(revised)
+        if not binding or binding.origin != "validator_category_recheck":
+            return rejected
+        # A provider request for the original category does not resolve the new obligation.
+        revised.pop("evidence_completion_request_hashes", None)
+        attach_decision_facts(revised)
+        self._evidence_completion_queue.resolve_required_facts(
+            revised,
+            validator_data={"verdict": "uncertain"},
+            validation_evidence=revised["evidence_pack"],
+        )
+        revised_item = replace(item, raw_issue=revised, evidence_pack=revised["evidence_pack"])
+        verdict = self._run_v3_targeted_investigation(
+            revised_item, agent, {**rejected, "verdict": "uncertain"}, tokens
+        )
+        if replay_positive_claim(revised, verdict).accepted:
+            item.raw_issue.update(revised)
+            return verdict
+        return rejected
 
     @timed("validation_v1_s")
     def _run_initial_validator(
@@ -2088,6 +2309,9 @@ class ValidationRunner:
             # candidate-bound. Fast v3 uses the audit-preserving envelope.
             return ""
         issue = item.raw_issue
+        if issue.get("validation_mirror_source"):
+            # A single-candidate cache receipt does not cover the combined evidence.
+            return ""
         prepared_pack = getattr(item, "evidence_pack", None)
         pack = (
             prepared_pack
@@ -2736,7 +2960,14 @@ class ValidationRunner:
         if (
             item.raw_issue.get("validator_pre_llm_fact_resolution_done") is True
             and isinstance(pre_llm_resolution, Mapping)
-            and not isinstance(val_data.get("missing_fact_request"), Mapping)
+            and (
+                not isinstance(val_data.get("missing_fact_request"), Mapping)
+                or any(
+                    row.get("fact_kind") == val_data["missing_fact_request"].get("fact_kind")
+                    for row in pre_llm_resolution.get("statuses", ())
+                    if isinstance(row, Mapping)
+                )
+            )
         ):
             # V3 resolves every candidate-scoped deterministic provider before
             # the model is invoked and includes any resulting delta in that
@@ -2763,6 +2994,20 @@ class ValidationRunner:
                 "proof_added": bool(pre_llm_resolution.get("proof_added")),
                 "phase": "pre_llm",
             }
+            if isinstance(val_data.get("missing_fact_request"), Mapping):
+                request_kind = val_data["missing_fact_request"].get("fact_kind")
+                prior_status = next(
+                    (
+                        r["status"]
+                        for r in pre_llm_resolution.get("statuses", ())
+                        if isinstance(r, Mapping) and r.get("fact_kind") == request_kind
+                    ),
+                    "",
+                )
+                if prior_status in {"failed", "unsupported", "proven_absent"}:
+                    stop = "fact_timeout" if prior_status == "failed" else "unsupported_fact"
+                    item.raw_issue["validator_v2_stop_reason"] = stop
+                    return {**val_data, "stop_reason": stop, "missing_fact_request": None}
             return val_data
         try:
             batch = self._evidence_completion_queue.resolve_required_facts(
@@ -3238,6 +3483,7 @@ class ValidationRunner:
                 },
             },
         )
+        adjudication_input["autonomous_validation"] = True
         if self._review_enabled():
             adjudication_input["review_rejection_expected"] = True
             item.raw_issue.setdefault("review_prior_results", []).append(deepcopy(val_data))
@@ -3326,6 +3572,8 @@ class ValidationRunner:
     ) -> None:
         """Bind cited, tool-backed V3 claims into the promotion evidence slice."""
 
+        from ...tools.read_code import current_tool_build
+
         raw_facts = metadata.get("validator_investigation_facts")
         facts = [dict(value) for value in raw_facts or [] if isinstance(value, dict)]
         raw_tool_catalog = metadata.get("validator_tool_fact_catalog")
@@ -3384,21 +3632,22 @@ class ValidationRunner:
                     reasons.append("missing_backing_dependency:" + ref)
             build = issue_build_context_id(issue)
             if (fact.get("build_context_id") and fact["build_context_id"] != build) or any(
-                value != build for ref in backing_refs
-                for value in tool_catalog.get(ref, {}).get("build_context_ids", ())
+                not current_tool_build(tool_catalog[ref], build)
+                for ref in backing_refs
+                if ref in tool_catalog
             ):
                 reasons.append("build_context_mismatch")
             if reasons:
                 rejection_reasons.append({"fact_uid": fact_uid, "reasons": reasons})
                 continue
-            if fact.get("fact_kind") == "source_controllability":
-                fact["external_source_observed"] = any(
-                    tool_catalog.get(ref, initial_refs.get(ref, {})).get("external_source_observed") is True
-                    for ref in backing_refs
-                )
             fact["satisfies_fact_kinds"] = (
-                [fact["fact_kind"]] if fact.get("fact_kind") and
-                fact.get("condition_outcome") != "refuted" else []
+                [fact["fact_kind"]]
+                if fact.get("fact_kind")
+                and (
+                    fact.get("condition_outcome") != "refuted"
+                    or val_data.get("verdict") == "rejected"
+                )
+                else []
             )
             admitted.append(fact)
             if fact_uid in cited:
@@ -3416,7 +3665,42 @@ class ValidationRunner:
         issue["v3_investigation_fact_count"] = len(facts)
         issue["v3_investigation_cited_fact_count"] = len(accepted)
         issue["v3_tool_fact_catalog"] = tool_catalog
-        if not accepted:
+        build = issue_build_context_id(issue)
+        current_tools = {
+            ref: record
+            for ref, record in tool_catalog.items()
+            if ref.startswith("TOOLFACT_")
+            and record.get("dependency_code_hash")
+            and record.get("location")
+            and current_tool_build(record, build)
+        }
+        direct = {ref: current_tools[ref] for ref in cited & current_tools.keys()}
+
+        def covers_input(record: dict, initial: dict) -> bool:
+            if record.get("tool_name") != "read_code":
+                return False
+            if record["dependency_code_hash"] == initial.get("dependency_code_hash"):
+                return True
+            location = record["location"]
+            source = initial.get("location") or {}
+            start = location.get("start_line")
+            end = location.get("end_line") or start
+            line = source.get("start_line")
+            return (
+                bool(location.get("file"))
+                and location["file"] == source.get("file")
+                and isinstance(start, int)
+                and isinstance(end, int)
+                and isinstance(line, int)
+                and 0 < start <= line <= end
+            )
+
+        checked_input = any(
+            covers_input(record, initial_refs[ref])
+            for ref in cited & initial_refs.keys()
+            for record in current_tools.values()
+        )
+        if not (accepted or direct or checked_input):
             issue["v3_evidence_closure"] = {
                 "complete": False,
                 "reason": (
@@ -3442,6 +3726,12 @@ class ValidationRunner:
         # claim checker can replay the citations it just validated above.
         replay_catalog = _as_dict(issue.get("validator_evidence_ref_catalog"))
         replay_catalog = deepcopy(replay_catalog)
+        for ref, record in direct.items():
+            replay_catalog[ref] = {
+                "kind": "evidence_delta_fact",
+                "summary": str(record.get("summary") or record["tool_name"]),
+                "dependency_code_hash": record["dependency_code_hash"],
+            }
         for fact in accepted:
             uid = str(fact.get("fact_uid") or "")
             if not uid:
@@ -3487,10 +3777,24 @@ class ValidationRunner:
             if uid and uid not in known_payloads:
                 fact_payloads.append(dict(fact))
                 known_payloads.add(uid)
+        for ref, record in direct.items():
+            if ref not in known_payloads:
+                fact_payloads.append(
+                    {
+                        "fact_uid": ref,
+                        "fact_kind": "tool_observation",
+                        "location": record["location"],
+                        "dependency_code_hash": record["dependency_code_hash"],
+                        "producer_engine": "validator_readonly_tool_session",
+                        "build_context_ids": record.get("build_context_ids", []),
+                    }
+                )
+        fact_uids.update(direct)
         fact_uids.update(str(fact.get("fact_uid")) for fact in accepted if fact.get("fact_uid"))
         code_hashes = {
             str(value) for value in fact_slice.get("dependency_code_hashes") or [] if str(value)
         }
+        code_hashes.update(record["dependency_code_hash"] for record in direct.values())
         code_hashes.update(
             str(fact.get("dependency_code_hash"))
             for fact in accepted
@@ -3508,7 +3812,14 @@ class ValidationRunner:
         issue["decision_fact_slice"] = fact_slice
         issue["missing_fact_kinds"] = remaining
         issue["decision_fact_coverage"] = fact_slice["coverage"]
-        complete = bool(not remaining and code_hashes and accepted and not conflicts)
+        complete = bool(
+            not remaining
+            and code_hashes
+            and (accepted or direct or checked_input)
+            and not conflicts
+        )
+        if complete:
+            issue.pop("validator_decision_critical_omissions", None)
         issue["v3_evidence_closure"] = {
             "complete": complete,
             "reason": (
@@ -3519,7 +3830,9 @@ class ValidationRunner:
             "resolved_fact_kinds": sorted(resolved),
             "remaining_fact_kinds": remaining,
             "fact_uids": sorted(
-                str(fact.get("fact_uid")) for fact in accepted if fact.get("fact_uid")
+                {str(fact["fact_uid"]) for fact in accepted}
+                | set(direct)
+                | (cited & initial_refs.keys() if checked_input else set())
             ),
         }
         if complete:
@@ -4196,6 +4509,16 @@ class ValidationRunner:
                         "status": "failed",
                         "error": f"{type(exc).__name__}: {exc}"[:500],
                     }
+            prior_providers = _as_dict(raw_issue.get("validator_pre_llm_fact_resolution"))
+            if validation_pass == "initial":
+                attempted = {
+                    r["fact_kind"]
+                    for r in prior_providers.get("statuses", ())
+                    if isinstance(r, dict) and r.get("fact_kind")
+                }
+                allowed_missing_fact_kinds = tuple(
+                    kind for kind in allowed_missing_fact_kinds if kind not in attempted
+                )
             if validation_pass == "initial" and self._is_fast_precision_lane():
                 # Initial V1 is invoked only after the deterministic provider
                 # pass in ``_prepare_issue_for_validation`` closed the typed
@@ -4211,6 +4534,9 @@ class ValidationRunner:
                 evidence_delta=evidence_delta,
                 allowed_missing_fact_kinds=allowed_missing_fact_kinds,
             )
+            if validation_pass == "initial" and prior_providers.get("statuses"):
+                evidence_slice["completed_local_provider_requests"] = prior_providers["statuses"]
+
             # build_validator_evidence_slice_v3 projects the optional Wiki
             # context and registers its refs without making it deterministic
             # proof.  Keep this fallback for custom evidence builders.
@@ -4377,17 +4703,8 @@ class ValidationRunner:
         return getattr(getattr(self.config, "analysis", None), name, False) is True
 
     def _depth_scoped_flag(self, name: str) -> bool:
-        """Resolve a tri-state validation flag with scan-depth defaults.
-
-        ``None`` means automatic: enabled for ``balanced`` scans (the depth
-        where the FP-suppression guards were verified), disabled elsewhere.
-        An explicit True/False in the runtime spec always wins.
-        """
-        raw = getattr(getattr(self.config, "analysis", None), name, None)
-        if raw is None:
-            depth = str(getattr(getattr(self.config, "scan", None), "depth", "") or "").lower()
-            return depth == "balanced"
-        return raw is True
+        """Apply an explicitly configured validation policy at any scan depth."""
+        return getattr(getattr(self.config, "analysis", None), name, None) is True
 
     def _is_fast_precision_lane(self) -> bool:
         return str(getattr(getattr(self.config, "scan", None), "depth", "") or "").lower() == (

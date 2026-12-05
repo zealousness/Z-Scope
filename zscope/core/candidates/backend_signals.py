@@ -100,6 +100,7 @@ def clang_pair_row_to_candidate(
         "subcategory": "memory_leak",
         "defect_class": "memory_leak",
         "finding_kind": "clang_callgraph_candidate",
+        "candidate_kind": "backend_signal",
         "candidate_source": "clang_knowledgedb_call_edges",
         "rule": "configured_acquire_without_release",
         "description": f"核验 `{func}` 中 `{acquire}` 获取对象的释放或所有权转移义务。",
@@ -139,6 +140,7 @@ def joern_rule_match_to_candidate(match: Any, entry_func: str = "") -> Dict[str,
     evidence = {
         "candidate_id": candidate_id,
         "candidate_source": "joern_cpg",
+        "language": data.get("language") or ("java" if file_path.endswith(".java") else "c_cpp"),
         "defect_class": defect_class,
         "rule": rule_id,
         "source": {"expression": source, "file": file_path, "line": line},
@@ -163,7 +165,9 @@ def joern_rule_match_to_candidate(match: Any, entry_func: str = "") -> Dict[str,
         "subcategory": defect_class,
         "defect_class": defect_class,
         "finding_kind": "joern_cpg_candidate",
+        "candidate_kind": "backend_signal",
         "candidate_source": "joern_cpg",
+        "language": data.get("language") or ("java" if file_path.endswith(".java") else "c_cpp"),
         "rule": rule_id,
         "description": f"Joern CPG 规则 `{rule_id}` 在 `{func}` 中报告了 `{source}`。",
         "root_cause": "Joern CPG 查询发现了一个需要验证的配置资源/协议模式。",
@@ -260,6 +264,7 @@ def java_provider_signal_to_candidate(
         "subcategory": defect_class,
         "defect_class": defect_class,
         "finding_kind": "java_provider_signal_candidate",
+        "candidate_kind": "backend_signal",
         "candidate_source": f"java_{provider}_signal",
         "rule": rule_id,
         "description": f"Java 提供方 `{provider}` 报告了针对 `{func}` 的 `{defect_class}` 证据。",
@@ -287,6 +292,8 @@ def java_provider_signal_to_candidate(
 
 def class_from_backend_bug(bug_type: str) -> str:
     text = bug_type.replace("_", " ").replace("-", " ").lower()
+    if any(word in text for word in ("invalid free", "invalid release", "bad free", "free not malloc")):
+        return "invalid_free"
     if any(word in text for word in ("double", "dfree")):
         return "double_free"
     if any(word in text for word in ("uaf", "use after", "dangling")):
@@ -302,6 +309,8 @@ def class_from_backend_bug(bug_type: str) -> str:
 
 def class_from_joern_category(category: str) -> str:
     text = category.replace("_", " ").replace("-", " ").lower()
+    if any(word in text for word in ("invalid free", "invalid release", "bad free", "nonheap free", "free not malloc")):
+        return "invalid_free"
     if any(word in text for word in ("double", "dfree")):
         return "double_free"
     if any(word in text for word in ("uaf", "use after", "dangling")):
@@ -311,9 +320,13 @@ def class_from_joern_category(category: str) -> str:
     if any(word in text for word in ("path traversal", "directory traversal")):
         return "path_traversal"
     java_categories = (
+        (("xss", "cross site scripting"), "xss"),
+        (("xpath",), "xpath_injection"),
+        (("log injection", "log forging"), "log_injection"),
+        (("command injection", "os command"), "command_injection"),
         (("nosql", "mongo", "elasticsearch"), "nosql_injection"),
         (("jpa", "jpql", "native query"), "jpa_injection"),
-        (("sql injection",), "sql_injection"),
+        (("sql injection", "sqli"), "sql_injection"),
         (("ldap",), "ldap_injection"),
         (("jndi",), "jndi_injection"),
         (("file upload", "multipart"), "file_upload"),

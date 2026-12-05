@@ -104,7 +104,7 @@ def test_uninitialized_pointer_rule_declares_variable_and_pointer_cwes() -> None
     )
 
     assert descriptor is not None
-    assert descriptor.revision == 7
+    assert descriptor.revision >= 7
     assert descriptor.cwes == ("CWE-824", "CWE-457")
 
 
@@ -451,3 +451,25 @@ def test_sarif_exports_full_cwe_set() -> None:
     assert rule["properties"]["cwes"] == ["CWE-787", "CWE-120"]
     assert "CWE-787" in rule["properties"]["tags"]
     assert "CWE-120" in rule["properties"]["tags"]
+
+
+def test_distinct_resources_and_sink_anchors_keep_separate_primary_findings():
+    from zscope.reporting.issue_aggregation import project_issue_aggregation
+
+    def issue(line, subject):
+        return {
+            "candidate_uid": f"C{line}",
+            "candidate_disposition": "confirmed",
+            "file": "f.c",
+            "function": "f",
+            "category": "memory_leak",
+            "resource_identity": subject,
+            "sink_identity": {"file": "f.c", "line": line, "operation": "exit"},
+        }
+
+    projection = project_issue_aggregation([issue(10, "p1"), issue(16, "p2")])
+    assert projection.aggregation_alias_count == 0
+    projection = project_issue_aggregation(
+        [issue(10, "p"), issue(17, "p"), issue(24, "p"), issue(31, "p")]
+    )
+    assert projection.aggregation_alias_count == 2

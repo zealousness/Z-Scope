@@ -33,6 +33,8 @@ void copy_bytes(void *out, const void *in, size_t n) { memcpy(out,in,n); }
 int lock_now(pthread_mutex_t *m) { return pthread_mutex_lock(m); }
 void lock_hidden(pthread_mutex_t *m) { pthread_mutex_lock(m); }
 int close_now(int fd) { return close(fd); }
+int close_status(int fd) { int rc = close(fd); return rc; }
+int lock_status(pthread_mutex_t *m) { int rc = pthread_mutex_lock(m); return rc; }
 int close_hidden(int fd) { close(fd); return 0; }
 ssize_t get_bytes(int fd, void *out, size_t n) { if(!out) return -1; return read(fd,out,n); }
 int emit(const char *fmt) { return printf(fmt); }
@@ -124,6 +126,8 @@ def test_native_closure_works_without_confirming_each_wrapper(automatic_project)
         ("get_bytes", "recv_source"),
         ("emit", "format_sink"),
         ("close_now", "io_release"),
+        ("close_status", "io_release"),
+        ("lock_status", "lock"),
     ],
 )
 def test_native_forwarder_maps_real_effects(automatic_project, name, role):
@@ -254,25 +258,39 @@ def test_empty_yaml_publishes_native_closure_and_revokes_after_edit(automatic_pr
     assert not frozen.is_current(snapshot)
 
 
-@pytest.mark.parametrize("link_mode", ["current", "missing", "ambiguous"])
+@pytest.mark.parametrize("link_mode", ["current", "missing", "shared_object"])
 def test_automatic_exports_follow_actual_link_and_revoke_definition_edits(tmp_path, link_mode):
     from test_link_targets import build_project
     from zscope.retrieval.link_targets import record_link
 
-    database, command, _ = build_project(
-        tmp_path,
-        {
-            "a.c": "#include <stdlib.h>\nvoid *make(size_t); void drop(void*); int main(void) {void *p=make(8); drop(p); return 0;}\n",
-            "b.c": "#include <stdlib.h>\nvoid *make(size_t n) {return malloc(n);} void drop(void *p) {free(p);}\n",
-        },
-    )
-    if link_mode == "ambiguous":
-        record_link(
-            tmp_path, database, [*command[:-1], str(tmp_path / "other-app")], directory=tmp_path
-        )
+    from cpp_memory_tools import compiler
+    import subprocess
+
+    sources = {
+        "a.c": "#include <stdlib.h>\nvoid *make(size_t); void drop(void*);\n"
+        "int main(void) {\n void *p = make(8);\n drop(p);\n return 0;\n}\n"
+        "int leaked(void) {\n void *p = make(8);\n if (!p) return -1;\n return 0;\n}\n",
+        "b.c": "#include <stdlib.h>\nvoid *make(size_t n) {return malloc(n);} void drop(void *p) {free(p);}\n",
+    }
     if link_mode == "missing":
-        for path in (tmp_path / ".zscope-link-targets").glob("*.json"):
-            path.unlink()
+        rows = []
+        for name, code in sources.items():
+            source = tmp_path / name
+            source.write_text(code)
+            command = [compiler(), "-O2", "-c", str(source), "-o", str(source.with_suffix(".o"))]
+            subprocess.run(command, check=True)
+            rows.append({"directory": str(tmp_path), "file": str(source), "arguments": command})
+        subprocess.run(
+            [compiler(), "a.o", "b.o", "-O2", "-lpthread", "-o", "app"], cwd=tmp_path, check=True
+        )
+        database = tmp_path / "compile_commands.json"
+        database.write_text(json.dumps(rows))
+    else:
+        database, command, _ = build_project(tmp_path, sources)
+        if link_mode == "shared_object":
+            record_link(
+                tmp_path, database, [*command[:-1], str(tmp_path / "other-app")], directory=tmp_path
+            )
     config = _native_config(tmp_path, database)
     backend, index = native_index(tmp_path, tmp_path / "a.c", database)
     try:
@@ -290,9 +308,13 @@ def test_automatic_exports_follow_actual_link_and_revoke_definition_edits(tmp_pa
         snapshot = next(s for s in frozen.snapshots.values() if s.scope.usr == "c:@F@main")
         semantics, overlay = materialize_effect_semantics(snapshot)
         matches = semantics.contracts.find_for_call("make", "allocator", usr="c:@F@make")
-        if link_mode != "current":
-            assert not matches
-            return
+        if link_mode == "missing":
+            assert (
+                matches
+                and matches[0].verification["link_resolution"] == "unique_project_usr_fallback"
+            )
+        if link_mode == "shared_object":
+            assert matches and len(matches[0].verification["link_target_ids"]) == 2
         assert matches and overlay["automatic_derivation"]["linked_imports"] == 2, overlay[
             "automatic_derivation"
         ]
@@ -300,6 +322,23 @@ def test_automatic_exports_follow_actual_link_and_revoke_definition_edits(tmp_pa
             matches[0].verification["definition_build_context_id"]
             != snapshot.scope.build_context_id
         )
+        if link_mode == "missing":
+            from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
+
+            for name in ("main", "leaked"):
+                ctx = native_context(index, tmp_path / "a.c", name)
+                generator = ClangAstCfgCandidateGenerator(
+                    semantics,
+                    restrict_to_semantics=True,
+                    program_facts_provider=lambda *args, facts=ctx["program_facts"]: facts,
+                )
+                findings = generator.generate_issues(name, ctx["code"], str(tmp_path / "a.c"))
+                leaks = [
+                    row
+                    for row in findings
+                    if row.get("rule_id") == "clang_cfg_acquire_without_release_on_exit"
+                ]
+                assert bool(leaks) == (name == "leaked"), findings
         assert frozen.is_current(snapshot)
         source = tmp_path / "b.c"
         source.write_text(source.read_text().replace("malloc(n)", "0"))

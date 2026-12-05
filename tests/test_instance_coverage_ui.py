@@ -34,6 +34,7 @@ def test_instance_coverage_native_owner_http(tmp_path, monkeypatch):
         "Z_SCOPE_TEST_CLANG_INDEXER"
     ):
         pytest.skip("Native tool and Linux Playwright required")
+    from semantics_fixtures import reviewed_control_plane_project
     from test_scan_session_instances import _write_project
     from test_config_v3_preparation import _document, _write
     from zscope.orchestration.jobs.service import ScanJobService
@@ -51,6 +52,7 @@ def test_instance_coverage_native_owner_http(tmp_path, monkeypatch):
         {"id": "variants", "compile_commands": "compile_commands.json"}
     ]
     config = _write(project, document)
+    reviewed_control_plane_project(config)
     output = ROOT / os.environ.get("ZSCOPE_INSTANCE_EVIDENCE", "artifacts/instance-ui-r18/native")
     output.mkdir(parents=True, exist_ok=True)
     engine = ScanJobService(
@@ -96,15 +98,26 @@ def test_instance_coverage_native_owner_http(tmp_path, monkeypatch):
         for name in ("report.json", "unit.c", "compile_commands.json"):
             shutil.copyfile(project / name, output / name)
         analysis = report["metadata"]["entry_instances"]["instance_analysis"]
-        assert sorted(item["candidate_count"] for item in analysis["instances"]) == [0, 1]
+        instances = analysis["instances"]
+        assert len({item["build_context_id"] for item in instances}) == 2
+        assert all(item["candidate_count"] == len(item["candidates"]) for item in instances)
+        assert sorted(
+            any(candidate["defect_class"] == "double_free" for candidate in item["candidates"])
+            for item in instances
+        ) == [False, True]
         assert analysis["instance_scope_complete"] is True
         assert analysis["scan_coverage_complete"] is True
         assert analysis["consumer_scope_complete"] is True
-        assert report["metadata"]["build_coverage"]["scan_complete"] is False
+        assert report["metadata"]["build_coverage"]["scan_complete"] is True
+        assert "link_targets_unverified" in report["metadata"]["build_coverage"]["reasons"]
         # Use the same actual scheduler receipt as the owner. The current
         # queue is a per-attempt nonce file; neither globbing a legacy filename
         # nor trusting a report-supplied queue path proves this run's work.
         envelope = json.loads((output / "http-result.json").read_text(encoding="utf-8"))
+        served = envelope["findings"]["report"]["metadata"]["entry_instances"]["instance_analysis"]
+        assert {
+            item["build_context_id"]: item["candidate_count"] for item in served["instances"]
+        } == {item["build_context_id"]: item["candidate_count"] for item in instances}
         binding = envelope["binding"]
         job = engine.detail(binding["job_id"]).payload["job"]
         assert job["run_id"] == binding["run_id"]
@@ -158,7 +171,6 @@ if __name__ == "__main__" and "--native-scanner" in sys.argv:
     from test_scan_session_instances import _config
     from zscope.orchestration.scan_session import ScanSessionRunner
 
-    # Existing native fixture configuration limits this to the real deterministic
-    # double-free rule. No generated/synthetic report is substituted.
+    # The UI reads the native report from both compiled variants of the same source.
     result = ScanSessionRunner(_config(Path(sys.argv[-1])), task_id="ui-native").run()
     sys.exit(result.exit_code)

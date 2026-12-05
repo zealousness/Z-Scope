@@ -342,7 +342,7 @@ class JsonToolAgent(ToolCallingAgent):
                     metadata=metadata,
                 )
 
-            if result.get("terminal_loop_guard_triggered"):
+            if result.get("terminal_loop_guard_triggered") and not require_structured_finalization:
                 metadata = self._json_result_metadata(result, json_output_spec)
                 metadata["reason"] = "terminal_tool_loop_guard"
                 metadata["terminal_loop_guard_triggered"] = True
@@ -401,7 +401,7 @@ class JsonToolAgent(ToolCallingAgent):
                     metadata=metadata,
                 )
 
-            if single_pass_final_tool and json_output_spec:
+            if single_pass_final_tool and json_output_spec and not require_structured_finalization:
                 metadata = self._json_result_metadata(result, json_output_spec)
                 metadata["single_pass"] = True
                 metadata["finalization_mode"] = "single_pass_tool"

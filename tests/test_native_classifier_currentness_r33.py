@@ -12,22 +12,12 @@ from test_instance_currentness_revocation_r33 import (
 from zscope.orchestration.parallel_analyzer import _InstanceEntryLookupIndex
 from zscope.semantics import instance_semantics
 
-CHANGES = (
-    [
-        ("binary", "changed"),
-        ("library", "changed"),
-    ]
-    + [
-        (header, change)
-        for header in ("/usr/include/stdlib.h", "/usr/include/features.h")
-        for change in ("uid", "group_write", "other_write", "symlink", "missing")
-    ]
-    + [
-        (parent, change)
-        for parent in ("/usr/include", "/usr", "/")
-        for change in ("uid", "group_write", "symlink", "missing")
-    ]
-)
+CHANGES = [
+    ("binary", "changed"),
+    ("library", "changed"),
+    ("/usr/include/stdlib.h", "changed"),
+    ("/usr/include/stdlib.h", "missing"),
+]
 
 
 def lookup(native):
@@ -47,7 +37,7 @@ def revoke(native, monkeypatch, kind, change):
         )
         digest_view(monkeypatch, path, "0" * 64)
     else:
-        trust_view(monkeypatch, Path(kind), change)
+        digest_view(monkeypatch, Path(kind), "missing" if change == "missing" else "0" * 64)
 
 
 def test_current_composite_retains_real_factory_standard_authority(native_context):
@@ -86,3 +76,9 @@ def test_actual_classifier_rechecks_composite_authority(
         classified.call_model_status("free", caller)
     assert reached == ([] if when == "before" else [True])
     assert not native.context.is_current(native.snapshot)
+
+@pytest.mark.parametrize("path", ["/usr/include/stdlib.h", "/usr/include"])
+def test_intact_compiler_declaration_survives_ownership_change(native_context, monkeypatch, path):
+    classified, caller = lookup(native_context)
+    trust_view(monkeypatch, Path(path), "uid")
+    assert classified.call_model_status("free", caller) == "standard_model"

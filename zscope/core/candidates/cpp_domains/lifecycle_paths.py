@@ -124,6 +124,7 @@ class LifecyclePaths:
         self.contract_inputs: dict[str, dict[str, Any]] = {}
         self.function_bindings: dict[str, dict[str, str]] = {}
         self.link_target: dict[str, Any] = {}
+        self.project_calls: set[tuple[str, str]] = set()
         self.link_resolver: Any = None
         self.handles = HandleTracker(self)
         self.active_frames: set[str] = set()
@@ -180,7 +181,11 @@ class LifecyclePaths:
             "scope": (
                 "concrete_linked_c_entry_path"
                 if self.link_target
-                else "concrete_same_tu_entry_path"
+                else (
+                    "concrete_unique_project_usr_path"
+                    if self.project_calls
+                    else "concrete_same_tu_entry_path"
+                )
             ),
             "link_target": self.link_target,
             "function_bindings": self.function_bindings,
@@ -191,7 +196,7 @@ class LifecyclePaths:
             "resources": list(self.resources.values()),
             "handle_objects": handle_objects,
             # A prefix cannot certify the eventual absence of cleanup.
-            "observations": self.observations if not gaps else [],
+            "observations": self.observations,
             "steps": self.steps,
         }
 
@@ -242,7 +247,7 @@ class LifecyclePaths:
     def _body(self, facts: dict[str, Any], usr: str = "") -> dict[str, Any]:
         bodies = facts.get("functions") or []
         build = str(facts.get("build_context_id") or "")
-        linked = build in self.link_target.get("members", [])
+        linked = build in self.link_target.get("members", []) or (build, usr) in self.project_calls
         if (
             not self.build
             or source_scope_problem({"program_facts": facts})
@@ -306,7 +311,7 @@ class LifecyclePaths:
                     facts = self.provider(usr, source, build_context_id=build)
                 else:
                     factory = getattr(
-                        getattr(self.provider, "__self__", None), "linked_targets", None
+                        getattr(self.provider, "__self__", self.provider), "linked_targets", None
                     )
                     if not callable(factory):
                         raise Unclosed("external_or_indirect_call")
@@ -317,12 +322,17 @@ class LifecyclePaths:
                     )
                     if not facts.get("complete"):
                         raise Unclosed(str(facts.get("reason") or "linked_callee_unavailable"))
-                    self.link_target = facts["link_target"]
-                    self.inputs["link:" + self.link_target["target_id"]] = digest(self.link_target)
+                    if facts.get("link_target"):
+                        self.link_target = facts["link_target"]
+                        self.inputs["link:" + self.link_target["target_id"]] = digest(
+                            self.link_target
+                        )
+                    elif facts.get("link_resolution") == "unique_project_usr_fallback":
+                        self.project_calls.add((facts["build_context_id"], usr))
             except (TypeError, KeyError, ValueError):
                 raise Unclosed("exact_callee_facts_unavailable") from None
             body = self._body(facts, usr)
-            if facts.get("link_target"):
+            if facts.get("link_target") or facts.get("link_resolution"):
                 definition = body.get("callable") or {}
                 if (
                     body.get("linkage_facts_version") != "zscope.c-linkage.v1"

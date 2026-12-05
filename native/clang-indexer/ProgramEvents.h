@@ -219,11 +219,19 @@ public:
           if (const auto *returned = dyn_cast<ReturnStmt>(stmt)) constant = returned->getRetValue();
           bool nullConstant = constant && constant->isNullPointerConstant(
             *state.context, Expr::NPC_ValueDependentIsNotNull) != Expr::NPCK_NotNull;
+          auto sourceExpression = state.text(stmt->getSourceRange());
+          if (sourceExpression.empty() && stmt->getBeginLoc().isMacroID()) {
+            Token written;
+            if (!Lexer::getRawToken(state.sm->getExpansionLoc(stmt->getBeginLoc()), written,
+                                    *state.sm, state.context->getLangOpts(), true)
+                && written.is(tok::raw_identifier))
+              sourceExpression = written.getRawIdentifier().str();
+          }
           const bool waitConstantMacro = containsMacro(stmt) && waitConstantOnlyMacros(stmt);
           events.push_back(Object{{"event_id", eventId}, {"event_kind", kind}, {"resource_family", family},
             {"block", block->getBlockID()}, {"ordinal", ordinal++},
             {"location", begin.json()}, {"end", state.location(stmt->getEndLoc()).json()},
-            {"ast_kind", stmt->getStmtClassName()}, {"expression", state.text(stmt->getSourceRange())},
+            {"ast_kind", stmt->getStmtClassName()}, {"expression", std::move(sourceExpression)},
             {"operation", operation}, {"object", std::move(object)},
             {"callee", std::move(calleeIdentity)}, {"arguments", std::move(argumentExpressions)},
             {"return_value", returnValue}, {"assignment_target", assignmentTarget},
@@ -259,6 +267,8 @@ public:
     }
     state.emit(Object{{"kind", "program_function"}, {"owner", state.owner(loc)},
       {"callable", state.target(decl)}, {"linkage_facts_version", "zscope.c-linkage.v1"},
+      {"definition_start", state.location(decl->getBeginLoc()).json()},
+      {"definition_end", state.location(decl->getBody()->getEndLoc()).json()},
       {"location", loc.json()}, {"complete", bool(cfg)}, {"events", std::move(events)},
       {"memory_bounds", MemoryBoundsFacts(state, decl).collect(cfg.get())},
       {"cfg_edges", std::move(edges)}, {"parameters", std::move(parameters)},

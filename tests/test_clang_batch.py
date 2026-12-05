@@ -387,14 +387,17 @@ def test_deleted_tu_is_removed_and_compile_context_change_invalidates_package(pr
     assert stats["compiled_tus"] == 1
 
 
-def test_strict_failure_keeps_published_facts(project, caplog):
+def test_partial_batch_removes_stale_facts_and_keeps_healthy_tu(project, caplog):
     assert build(project)
     backend, root, _ = project
     before = list(backend.db._conn.execute("SELECT name,file_path,start_line FROM functions"))
     (root / "a.c").write_text("this is not C;\n")
-    assert not build(project)
+    assert build(project)
     after = list(backend.db._conn.execute("SELECT name,file_path,start_line FROM functions"))
-    assert [tuple(r) for r in before] == [tuple(r) for r in after]
+    healthy = [tuple(r) for r in before if Path(r["file_path"]).name == "b.c"]
+    assert healthy and set(healthy) <= {tuple(r) for r in after}
+    assert any(Path(row["file_path"]).name == "a.c" for row in before)
+    assert all(Path(row["file_path"]).name != "a.c" for row in after)
     assert "reason=process_exit" in caplog.text and "error:" in caplog.text
 
 

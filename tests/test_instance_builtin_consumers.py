@@ -1438,21 +1438,6 @@ int entry(void) {
 """,
     ),
     Case(
-        "graph",
-        "caller_limit_indexes_fixed_member_array",
-        ("ARRAY_SIZE",),
-        """
-int entry(void) {
- if (limit <= ARRAY_SIZE(obj->values)) {
-  for (int i=0; i<limit; i++) {
-   obj->values[i] = 1;
-  }
- }
-}
-""",
-        False,
-    ),
-    Case(
         "clang",
         "clang_cfg_borrowed_pointer_returned_after_unlock",
         ("spin_unlock",),
@@ -1719,3 +1704,21 @@ def test_legacy_clang_owned_member_case_insensitive_acquirer_is_preserved():
         ClangAstCfgCandidateGenerator(restrict_to_semantics=False),
     ):
         assert rule in {issue["rule"] for issue in g.generate_issues("entry", code, "src/demo.c")}
+
+
+
+@pytest.mark.parametrize("shadow", [False, True])
+def test_array_size_guard_uses_local_member_extent(shadow):
+    local = without(controlled_local(), ("ARRAY_SIZE",), shadow=shadow)
+    guarded = """
+int entry(void) {
+ if (limit <= ARRAY_SIZE(obj->values)) {
+  for (int i=0; i<limit; i++) {
+   obj->values[i] = 1;
+  }
+ }
+}
+"""
+    rule = "caller_limit_indexes_fixed_member_array"
+    assert rule not in emitted("graph", local, guarded)
+    assert rule in emitted("graph", local, guarded.replace("limit <= ARRAY_SIZE(obj->values)", "limit > 0"))

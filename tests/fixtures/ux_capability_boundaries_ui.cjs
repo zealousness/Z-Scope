@@ -62,8 +62,8 @@ async function requestContracts() {
     await page.locator('#wb-v3-editor').waitFor();
     await page.locator('details.ui-planned-settings > summary').click();
     const editor=await page.locator('#wb-v3-editor').innerText();
-    assert.match(editor,/配置窗口已用于扫描停止令牌与持久作业/);
-    assert.match(editor,/max_workers 仍仅声明/);
+    assert.match(editor,/配置默认窗口用于 CLI 和直接作业/);
+    assert.match(editor,/没有单独设置并行数量的任务使用默认并行任务数/);
     assert.match(editor,/平台仅声明/);
     assert.doesNotMatch(editor,/时区、配置停止时间和最大工作数目前仅解析声明/);
     await page.screenshot({path:`${output}/config-desktop.png`,fullPage:true});

@@ -6,8 +6,9 @@ import json
 import hashlib
 import os
 import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qs
 
 from ..common.issue_identity import issue_build_context_id
@@ -88,6 +89,8 @@ DASHBOARD_ISSUE_FIELDS = (
     "reasoning_process",
     "code_snippet",
     "validation_status",
+    "validation_source",
+    "attribution",
     "validation_reasoning",
     "llm_explanation",
     "promotion_review_reason",
@@ -736,40 +739,93 @@ class ReportFeedbackService:
             except Exception:
                 self.review_memory_store = None
         self.report_filename = report_filename
-        self._report_cache_key: Optional[tuple[str, int, int]] = None
+        self._report_cache_lock = threading.RLock()
+        self._report_cache_key: Optional[tuple[Any, ...]] = None
         self._report_cache: Optional[Dict[str, Any]] = None
+        self._derived_cache_key: Optional[tuple[Any, ...]] = None
+        self._derived_caches: Dict[str, Any] = {}
+
+    @staticmethod
+    def _report_file_stamp(report_path: Path) -> tuple[Any, ...]:
+        stat = report_path.stat()
+        digest = ""
+        # Hash small or freshly written files so same-tick, same-size overwrites
+        # never reuse stale cached reports, while resting multi-MB reports avoid I/O.
+        if (
+            stat.st_size <= 1024 * 1024
+            or abs(time.time_ns() - stat.st_mtime_ns) < 1_000_000_000
+        ):
+            hasher = hashlib.blake2b(digest_size=16)
+            with report_path.open("rb") as handle:
+                while chunk := handle.read(1024 * 1024):
+                    hasher.update(chunk)
+            digest = hasher.hexdigest()
+        return (
+            str(report_path.resolve()),
+            stat.st_ino,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+            stat.st_size,
+            digest,
+        )
+
+    def invalidate_report_cache(self) -> None:
+        with self._report_cache_lock:
+            self._report_cache_key = None
+            self._report_cache = None
+            self._derived_cache_key = None
+            self._derived_caches.clear()
 
     def load_report(self) -> Dict[str, Any]:
-        report_path = Path(self.report_filename)
-        if not report_path.exists():
-            return empty_report()
-        stat = report_path.stat()
-        cache_key = (str(report_path.resolve()), stat.st_mtime_ns, stat.st_size)
-        if self._report_cache_key == cache_key and self._report_cache is not None:
-            return self._report_cache
-        try:
-            from ..reporting.json_io import read_report
-
-            raw_report = read_report(report_path)
-        except json.JSONDecodeError as exc:
-            try:
-                raw_report = json.loads(
-                    strip_json_code_fence(report_path.read_text(encoding="utf-8"))
-                )
-            except json.JSONDecodeError:
-                print(f"Warning: failed to parse report JSON: {exc}")
+        with self._report_cache_lock:
+            report_path = Path(self.report_filename)
+            if not report_path.exists():
+                self.invalidate_report_cache()
                 return empty_report()
-        report = raw_report if isinstance(raw_report, dict) else empty_report()
-        self._report_cache_key = cache_key
-        self._report_cache = report
-        return report
+            cache_key = self._report_file_stamp(report_path)
+            if self._report_cache_key == cache_key and self._report_cache is not None:
+                return self._report_cache
+            try:
+                from ..reporting.json_io import read_report
+
+                raw_report = read_report(report_path)
+            except json.JSONDecodeError as exc:
+                try:
+                    raw_report = json.loads(
+                        strip_json_code_fence(report_path.read_text(encoding="utf-8"))
+                    )
+                except json.JSONDecodeError:
+                    print(f"Warning: failed to parse report JSON: {exc}")
+                    self.invalidate_report_cache()
+                    return empty_report()
+            report = raw_report if isinstance(raw_report, dict) else empty_report()
+            self._report_cache_key = cache_key
+            self._report_cache = report
+            self._derived_cache_key = None
+            self._derived_caches.clear()
+            return report
+
+    def cached_report_value(
+        self, namespace: str, builder: Callable[[Dict[str, Any]], Any]
+    ) -> Any:
+        with self._report_cache_lock:
+            report = self.load_report()
+            key = self._report_cache_key
+            if key is None:
+                return builder(report)
+            if self._derived_cache_key != key:
+                self._derived_cache_key = key
+                self._derived_caches.clear()
+            if namespace not in self._derived_caches:
+                self._derived_caches[namespace] = builder(report)
+            return self._derived_caches[namespace]
 
     def save_report(self, report: Dict[str, Any]) -> None:
         from ..reporting.json_io import write_report_atomic
 
-        write_report_atomic(Path(self.report_filename), report)
-        self._report_cache_key = None
-        self._report_cache = None
+        with self._report_cache_lock:
+            write_report_atomic(Path(self.report_filename), report)
+            self.invalidate_report_cache()
 
     @staticmethod
     def _lightweight_report(report: Dict[str, Any]) -> Dict[str, Any]:
@@ -1077,6 +1133,8 @@ class ReportFeedbackService:
                 if not strict_identity:
                     issue["validation_reasoning"] = reasoning
                 issue["user_rebuttal"] = rebuttal
+                # Display provenance only: the status now reflects a human decision.
+                issue["validation_source"] = "human"
 
         for issue in report.get("issues", []):
             update_issue(issue)
@@ -1165,6 +1223,7 @@ class ReportFeedbackService:
             if not strict_identity:
                 target["validation_reasoning"] = reasoning
             target["user_rebuttal"] = rebuttal
+            target["validation_source"] = "human"
             if status == "rejected":
                 target["rejection_source"] = "user"
             return True
@@ -1233,48 +1292,52 @@ class ReportFeedbackService:
         persist_snapshots: bool = True,
         save_scope: str = "full",
     ) -> Dict[str, Any]:
-        report = self.load_report()
-        # New dashboard clients send a server-issued identity. Never persist compacted
-        # display fields (especially Validator text) back over the complete finding.
-        identified = any(isinstance(item, dict) and item.get("issue_id") for item in updates)
-        strict_identity = identified or save_scope == "offline_import"
-        if identified:
-            authoritative = {
-                issue_identity(item): item
-                for view in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW)
-                for item in findings_for_view(report, view)
-            }
-            resolved = []
-            for item in updates:
-                if not isinstance(item, dict) or not item.get("issue_id"):
-                    resolved.append(item)
-                    continue
-                current = authoritative.get(item["issue_id"])
-                if current is None:
-                    raise ValueError("issue 不存在，请刷新报告")
-                merged = dict(current)
-                for field in ("validation_status", "user_rebuttal"):
-                    if field in item:
-                        merged[field] = item[field]
-                resolved.append(merged)
-            updates = resolved
-        self.apply_validation_updates(report, updates, strict_identity=strict_identity)
-        if persist_snapshots:
-            snapshot_result = self.apply_validation_to_snapshots(
-                updates, strict_identity=strict_identity
-            )
-        else:
-            snapshot_result = {
-                "snapshot_available": bool(self.snapshot_store),
-                "snapshot_dir": str(getattr(self.snapshot_store, "snapshot_dir", "")),
-                "final_reports_scanned": 0,
-                "final_reports_updated": 0,
-                "issues_updated": 0,
-                "skipped": True,
-                "skip_reason": "persist_snapshots=false",
-            }
-        feedback_result = self.persist_validation_feedback(updates)
-        self.save_report(report)
+        with self._report_cache_lock:
+            # Load an isolated mutable report copy so concurrent readers never observe
+            # in-place mutations before the atomic write completes.
+            self.invalidate_report_cache()
+            report = self.load_report()
+            # New dashboard clients send a server-issued identity. Never persist compacted
+            # display fields (especially Validator text) back over the complete finding.
+            identified = any(isinstance(item, dict) and item.get("issue_id") for item in updates)
+            strict_identity = identified or save_scope == "offline_import"
+            if identified:
+                authoritative = {
+                    issue_identity(item): item
+                    for view in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW)
+                    for item in findings_for_view(report, view)
+                }
+                resolved = []
+                for item in updates:
+                    if not isinstance(item, dict) or not item.get("issue_id"):
+                        resolved.append(item)
+                        continue
+                    current = authoritative.get(item["issue_id"])
+                    if current is None:
+                        raise ValueError("issue 不存在，请刷新报告")
+                    merged = dict(current)
+                    for field in ("validation_status", "user_rebuttal"):
+                        if field in item:
+                            merged[field] = item[field]
+                    resolved.append(merged)
+                updates = resolved
+            self.apply_validation_updates(report, updates, strict_identity=strict_identity)
+            if persist_snapshots:
+                snapshot_result = self.apply_validation_to_snapshots(
+                    updates, strict_identity=strict_identity
+                )
+            else:
+                snapshot_result = {
+                    "snapshot_available": bool(self.snapshot_store),
+                    "snapshot_dir": str(getattr(self.snapshot_store, "snapshot_dir", "")),
+                    "final_reports_scanned": 0,
+                    "final_reports_updated": 0,
+                    "issues_updated": 0,
+                    "skipped": True,
+                    "skip_reason": "persist_snapshots=false",
+                }
+            feedback_result = self.persist_validation_feedback(updates)
+            self.save_report(report)
         review_items = feedback_result.get("review_memory_items", [])
         review_memory_result = {
             "recorded": bool(feedback_result.get("review_memory_records")),

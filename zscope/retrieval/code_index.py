@@ -2342,6 +2342,7 @@ class CodeIndex:
                 "file_path": self._normalize_index_file_value(
                     str(info.get("file") or info.get("filename") or "")
                 ),
+                "usr": str(info.get("usr") or ""),
                 "index_name": str(info.get("index_name") or index_key),
                 "start_line": self._safe_int(info.get("start_line") or info.get("lineNumber")),
                 "end_line": self._safe_int(info.get("end_line") or info.get("lineNumberEnd")),
@@ -5073,8 +5074,8 @@ class _JobRuntimeOutputs:
             raise ValueError("job_runtime_output_factory_required")
         if not isinstance(context, SessionJobContext) or not isinstance(plan, EntryInstancePlan):
             raise ValueError("job_runtime_output_binding_required")
-        if not plan.instances or not plan.boundary_coverage_complete:
-            raise ValueError("job_runtime_output_complete_plan_required")
+        if not plan.instances:
+            raise ValueError("job_runtime_output_native_instances_required")
         self._index = index
         self._job_id = context.job_id
         self._run_id = context.run_id
@@ -5159,11 +5160,21 @@ class _JobRuntimeOutputs:
         # A runtime write may not overwrite bytes the index already read, even
         # when that translation unit is not part of this entry plan. Protection
         # is a conservative collision veto only: an unselected context's inputs
-        # join ``protected`` without gaining a scope, a view, a native row or any
+        # join ``protected`` without gaining an entry scope, a native row or any
         # semantic authority. Stored receipts are used as written (no currency
         # re-validation) so this stays a cheap superset; paths that no longer
         # exist cannot be clobbered and are skipped.
         unselected_inputs: set[Path] = set()
+        self._navigation_contexts = {
+            row["build_context_id"]: row
+            for row in all_contexts
+            if row.get("build_context_id") not in self._contexts
+            and row.get("status") == "indexed"
+            and row.get("dependencies_complete")
+            and row.get("include_lookups")
+        }
+        for row in self._navigation_contexts.values():
+            candidates.update(_runtime_lookup_candidates(row))
         for row in all_contexts:
             dependencies = row.get("dependencies")
             if not isinstance(dependencies, dict):
@@ -5182,18 +5193,26 @@ class _JobRuntimeOutputs:
         self._protected = frozenset(protected)
         self._candidates = frozenset(candidates)
         identical_views: Dict[str, Any] = {}
-        for key, row in self._contexts.items():
+        self._navigation_views: dict[str, Any] = {}
+        for key, row in {**self._contexts, **self._navigation_contexts}.items():
             view_key = digest_json([row["search_directories"], row["search_excludes"]])
             if view_key not in identical_views:
-                identical_views[view_key] = _RuntimeNamespaceView(
-                    row["search_directories"],
-                    (Path(name) for name in row["search_excludes"]),
-                    protected,
-                    candidates,
-                    provenance=provenance,
-                    footprint_roots=(self._run_dir,),
-                )
-            self._views[key] = identical_views[view_key]
+                try:
+                    identical_views[view_key] = _RuntimeNamespaceView(
+                        row["search_directories"],
+                        (Path(name) for name in row["search_excludes"]),
+                        protected,
+                        candidates,
+                        provenance=provenance,
+                        footprint_roots=(self._run_dir,),
+                    )
+                except ValueError:
+                    if key in self._contexts:
+                        raise
+                    continue
+            views = self._views if key in self._contexts else self._navigation_views
+            views[key] = identical_views[view_key]
+        self._all_namespace_views = tuple(identical_views.values())
         paths = [self._store_path, queue_path]
         for database in (self._store_path, queue_path):
             paths.extend(Path(str(database) + suffix) for suffix in ("-wal", "-shm", "-journal"))
@@ -5257,7 +5276,7 @@ class _JobRuntimeOutputs:
             if parent.exists():
                 break
             missing.append(parent)
-        for view in self._views.values():
+        for view in self._all_namespace_views:
             for parent in reversed(missing):
                 view.declare(parent, directory=True)
             view.declare(path, directory=directory)
@@ -5332,7 +5351,7 @@ class _JobRuntimeOutputs:
             self._check_bound(store, job, self._input_revision)
             yield
 
-    def native_current(self) -> bool:
+    def native_current(self, builds: set[str] | None = None) -> bool:
         from .indexing_identity import digest_json
 
         self._issued()
@@ -5343,6 +5362,7 @@ class _JobRuntimeOutputs:
             current.get(key) == row
             and digest_json(self._index.get_compilation_facts(key)) == self._native_rows[key]
             for key, row in self._contexts.items()
+            if builds is None or key in builds
         )
 
     def _namespace_current(self) -> bool:
@@ -5359,14 +5379,17 @@ class _JobRuntimeOutputs:
             self._active
             or not isinstance(semantics, InstanceSemanticsContext)
             or semantics.code_index is not self._index
-            or set(semantics.scopes.values()) != set(self._scopes)
-            or set(semantics.snapshots) != {scope.identity for scope in self._scopes}
+            or not set(self._scopes).issubset(semantics.scopes.values())
+            or not semantics.snapshots
+            or set(semantics.snapshots) | set(semantics.unavailable) != set(semantics.scopes)
         ):
             raise ValueError("job_runtime_output_complete_factory_semantics_required")
         # Native membership is verified before taking the write fence; the
         # fence still re-checks the owner binding, so a handoff in between is
         # refused instead of activating stale outputs.
-        if not self.native_current():
+        if not self.native_current(
+            {value.scope.build_context_id for value in semantics.snapshots.values()}
+        ):
             raise ValueError("job_runtime_output_native_membership_changed")
         with self.binding():
             with self._lock:
@@ -5380,6 +5403,12 @@ class _JobRuntimeOutputs:
 
         self._issued()
         key = context.get("build_context_id") if isinstance(context, dict) else None
+        if self._active and isinstance(key, str) and self._navigation_contexts.get(key) == context:
+            if key in self._navigation_views:
+                return _RuntimeInputValidator(self._navigation_views[key], self)
+            from .indexing_identity import InputValidator
+
+            return InputValidator(Path(path) for path in context.get("search_excludes", ()))
         if not self._active or not isinstance(key, str) or self._contexts.get(key) != context:
             raise ValueError("job_runtime_output_context_not_issued")
         return _RuntimeInputValidator(self._views[key], self)
@@ -5387,7 +5416,7 @@ class _JobRuntimeOutputs:
     def require_current(self) -> None:
         if not self._active or not self.native_current():
             raise ValueError("job_runtime_output_native_membership_not_current")
-        self._semantics.require_all()
+        self._semantics.require_all(set(self._contexts))
 
     @contextmanager
     def writer(self) -> Iterator[None]:
@@ -5411,7 +5440,7 @@ class _JobRuntimeOutputs:
                 self._writer_frames[thread] = object()
                 try:
                     yield
-                    for view in self._views.values():
+                    for view in self._all_namespace_views:
                         view.seal_created_directories()
                     if not self._namespace_current():
                         raise ValueError("job_runtime_output_publisher_changed_unowned_namespace")
@@ -5441,7 +5470,7 @@ class _JobRuntimeOutputs:
         # Refusal deliberately propagates before the best-effort copy handler.
         self._declare(path)
         parents: Dict[str, Tuple[int, int, int, int]] = {}
-        for view in self._views.values():
+        for view in self._all_namespace_views:
             # The backup directory was declared at issuance, before any output
             # write. Reuse that original chain instead of capturing a new one
             # after a possible parent rename.

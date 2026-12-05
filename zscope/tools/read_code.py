@@ -34,19 +34,44 @@ _RECEIPTS: OrderedDict[str, tuple] = OrderedDict()
 _RECEIPT_LOCK = Lock()
 
 
-def current_read_line(token: str, build: str, revision: str, line_hash: str) -> bool:
+def current_read_line(
+    token: str, build: str, revision: str, line_hash: str, quote: str = ""
+) -> bool:
     from ..retrieval.build_context import context_input_status
 
     with _RECEIPT_LOCK:
         receipt = _RECEIPTS.get(token)
     if receipt is None:
         return False
-    context, digest, lines = receipt
-    return (
-        context["build_context_id"] == build
-        and revision == digest
-        and line_hash in lines
-        and context_input_status(context) == "current"
+    context, digest, code, originating_build = receipt
+    if build not in (originating_build, context["build_context_id"]) or revision != digest:
+        return False
+    if context_input_status(context) != "current":
+        return False
+    if not line_hash:
+        return True
+    if quote:
+        normalized = " ".join(quote.split())
+        return bool(
+            normalized
+            and normalized in " ".join(code.split())
+            and hashlib.sha256(quote.strip().encode()).hexdigest() == line_hash
+        )
+    return any(
+        hashlib.sha256(line.strip().encode()).hexdigest() == line_hash for line in code.splitlines()
+    )
+
+
+def current_tool_build(record: dict, build: str) -> bool:
+    contexts = record.get("build_context_ids") or []
+    if all(context == build for context in contexts):
+        return True
+    return bool(
+        len(contexts) == 1
+        and record.get("tool_name") == "read_code"
+        and current_read_line(
+            record.get("read_receipt") or "", build, record.get("source_revision") or "", ""
+        )
     )
 
 
@@ -84,7 +109,6 @@ READ_CONTRACT = ToolContract(
                                 "code": {"type": "string"},
                                 "revision": {"type": "string"},
                                 "build_context_id": {"type": "string"},
-                                "external_input_call": {"type": "boolean"},
                                 "read_receipt": {"type": "string"},
                                 "absolute_path_hash": {"type": "string"},
                                 "definition_end_line": {
@@ -223,17 +247,31 @@ class ReadCodeTool(ContractTool):
             if (
                 context
                 and context.get("build_context_id") == requested
+                and context_input_status(context) == "current"
+                and absolute not in context.get("dependencies", {})
+            ):
+                base = getattr(self.code_index, "coverage_index", lambda: self.code_index)()
+                enumerate_contexts = getattr(base, "get_build_contexts", None)
+                alternatives = [
+                    row
+                    for row in (
+                        enumerate_contexts(absolute) if callable(enumerate_contexts) else []
+                    )
+                    if (row.get("command") or {}).get("source", row.get("source")) == absolute
+                    and row.get("dependencies", {}).get(absolute) == source["revision"]
+                    and context_input_status(row) == "current"
+                ]
+                context = alternatives[0] if len(alternatives) == 1 else None
+            if (
+                context
                 and context.get("dependencies", {}).get(absolute) == source["revision"]
                 and context_input_status(context) == "current"
             ):
-                source["build_context_id"] = requested
+                source["build_context_id"] = context["build_context_id"]
                 token = secrets.token_hex(24)
-                lines = frozenset(
-                    hashlib.sha256(re.sub(r"^\s*\d+\s*\| ?", "", line).strip().encode()).hexdigest()
-                    for line in source["code"].splitlines()
-                )
+                code = re.sub(r"(?m)^[ \t]*\d+[ \t]*\| ?", "", source["code"])
                 with _RECEIPT_LOCK:
-                    _RECEIPTS[token] = (context, source["revision"], lines)
+                    _RECEIPTS[token] = (context, source["revision"], code, requested)
                     if len(_RECEIPTS) > 4096:
                         _RECEIPTS.popitem(last=False)
                 source["read_receipt"] = token
@@ -429,8 +467,6 @@ class ReadCodeTool(ContractTool):
             "truncated": truncated,
             "next_start_line": int(snippet.get("end_line") or 0) + 1 if truncated else None,
         }
-        if "external_input_call" in snippet:
-            source["external_input_call"] = snippet["external_input_call"]
         if "revision" in snippet:
             source["revision"] = snippet["revision"]
         data: Dict[str, Any] = {

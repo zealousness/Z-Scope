@@ -305,7 +305,7 @@ class RegexResourceLifecycleRules:
                 ),
                 line.text,
             )
-            if unmap and self._semantic_call_allowed("munmap", "io_release"):
+            if unmap and self._semantic_call_allowed("munmap", "deallocator", "io_release"):
                 later = "\n".join(item.text for item in lines[line.index + 1 : line.index + 8])
                 owner = unmap.group("owner")
                 persistent_owner = owner.startswith("g_") or "->" in owner or owner.endswith("_")
@@ -2073,9 +2073,16 @@ class ClangResourceLifecycleRules:
             api = call["callee"]
             args = list(event.get("arguments") or [])
             callee = event.get("callee") or {}
-            if not any(c.role == "reallocator" and c.effects_trusted
-                       and not (callee.get("has_definition") and c.source == "builtin_defaults")
-                       for c in self.semantics.contracts.find_for_call(api, usr=call["callee_usr"])):
+            if not any(
+                c.role == "reallocator"
+                and c.effects_trusted
+                and not (
+                    callee.get("has_definition")
+                    and not callee.get("is_system_header")
+                    and c.source == "builtin_defaults"
+                )
+                for c in self.semantics.contracts.find_for_call(api, usr=call["callee_usr"])
+            ):
                 continue
             old = self.semantics.contracts.reallocation_input(api, args)
             if not old or self.semantics.contracts.reallocation_failure_preservation(api, args) == "does_not_apply":
@@ -2138,6 +2145,7 @@ class ClangResourceLifecycleRules:
                                positive=[f"同一声明在 {site['line']} 行作为原指针输入和返回值目标。"],
                                negative=[], ast_cfg=self._ast_cfg_pack(lines, [event], [site["line"]]),
                                validation_required=True)
+                    emitted_realloc.add((old, site["line"]))
 
         for line in lines:
             flow.observe(line.text)
@@ -2151,7 +2159,7 @@ class ClangResourceLifecycleRules:
             if reassigned:
                 var, api, args = reassigned
                 null_values.discard(var)
-                if not self.program_facts_provider and api in self._reallocator_names:
+                if api in self._reallocator_names:
                     arguments = self._split_args(args)
                     old_object = self.semantics.contracts.reallocation_input(api, arguments)
                     preserves = self.semantics.contracts.reallocation_failure_preservation(
@@ -2326,8 +2334,13 @@ class ClangResourceLifecycleRules:
                         object_resolver=flow.resolve,
                     )
                 else:
+                    role = (
+                        "io_release"
+                        if self.semantics.contracts.find(api, "io_release")
+                        else "deallocator"
+                    )
                     status = self.semantics.contracts.effect_status(
-                        api, "deallocator", line.text, object_name=arg, acquired=True
+                        api, role, line.text, object_name=arg, acquired=True
                     )
                 if status != "applies":
                     if status == "unknown":
@@ -2500,7 +2513,11 @@ class ClangResourceLifecycleRules:
                     continue
                 if self._is_null_guard(line.text, var):
                     continue
-                if self._is_direct_deref(line.text, var) and not state.null_guarded:
+                from .source_events import null_condition_value
+                if self._is_direct_deref(line.text, var) and not state.null_guarded and not has_terminating_guard(
+                    lines[state.line.index : line.index + 1], line.index - state.line.index,
+                    lambda condition: null_condition_value(condition, var, assigned_call=state.api) == "applies",
+                ):
                     self._emit(
                         issues,
                         func_name,

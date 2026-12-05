@@ -50,6 +50,7 @@ class AlertVerifier:
             code_index=code_index,
             snapshot_store=self.snapshot_store,
             user_config=user_config,
+            access_profile="read_only",
             tool_policy=ToolPolicy.allow_all(
                 pre_hooks=[deny_sensitive_paths_hook],
                 audit_log_path=self._tool_audit_log_path(),
@@ -270,14 +271,50 @@ class AlertVerifier:
             code,
             validation_pass="initial",
         )
-        response = ValidatorAgent(self.llm_client, []).run(
-            {
-                "finding_uid": candidate_uid,
-                "validation_cluster_uid": cluster_uid,
-                "validation_pass": "initial",
-                "evidence_slice": evidence_slice,
+        evidence_slice["code_flows"] = alert.code_flows
+        source_refs = set()
+        decision_level = "V1"
+        if code.strip():
+            ref = "SOURCE_" + hashlib.sha256(code.encode()).hexdigest()[:24]
+            evidence_slice.setdefault("evidence_ref_catalog", {})[ref] = {
+                "kind": "source_location",
+                "summary": code[:1600],
+                "location": issue["location"],
             }
+            source_refs.add(ref)
+        agent = ValidatorAgent(
+            self.llm_client,
+            self.tools_runtime.permitted_tools(),
+            tool_policy=self.tools_runtime.tool_policy,
         )
+        request = {
+            "finding_uid": candidate_uid,
+            "validation_cluster_uid": cluster_uid,
+            "validation_pass": "initial",
+            "evidence_slice": evidence_slice,
+        }
+        response = agent.run(request)
+        if response.success and (alert.code_flows or response.data.get("verdict") == "uncertain"):
+            request["validation_pass"] = "investigation_synthesis"
+            investigation_slice = {**evidence_slice, "validation_pass": "investigation_synthesis"}
+            revised = agent.investigate(
+                {**request, "evidence_slice": investigation_slice},
+                max_iterations=min(8, max(1, self.config.analysis.max_tool_iterations)),
+            )
+            if revised.success:
+                response = revised
+                decision_level = "V3"
+                metadata = response.metadata or {}
+                tools = metadata.get("validator_tool_fact_catalog") or {}
+                source_refs.update(
+                    ref for ref, row in tools.items() if row.get("dependency_code_hash")
+                )
+                source_refs.update(
+                    row["fact_uid"]
+                    for row in metadata.get("validator_investigation_facts", ())
+                    if row.get("fact_uid")
+                    and any(ref in source_refs for ref in row.get("evidence_refs", ()))
+                )
         if not response.success:
             return self._make_error_result(
                 alert,
@@ -290,6 +327,8 @@ class AlertVerifier:
             alert_id=alert_id,
             candidate_uid=candidate_uid,
             cluster_uid=cluster_uid,
+            source_refs=source_refs,
+            decision_level=decision_level,
         )
 
     def _validator_v3_result(
@@ -300,10 +339,19 @@ class AlertVerifier:
         alert_id: str,
         candidate_uid: str,
         cluster_uid: str,
+        source_refs: Optional[set[str]] = None,
+        decision_level: str = "V1",
     ) -> Dict[str, Any]:
         model_verdict = str(data.get("verdict") or "uncertain")
         confirmed = model_verdict == "verified"
-        policy_disposition = "confirmed" if confirmed else "needs_review"
+        rejected = bool(
+            model_verdict == "rejected"
+            and data.get("negative_evidence")
+            and (source_refs or set()).intersection(data.get("evidence_refs") or ())
+        )
+        policy_disposition = (
+            "confirmed" if confirmed else "rejected" if rejected else "needs_review"
+        )
         return {
             "alert_id": alert_id,
             "candidate_uid": candidate_uid,
@@ -314,10 +362,11 @@ class AlertVerifier:
             "line": alert.line,
             "original_message": alert.message,
             "original_severity": alert.severity.value,
-            "verdict": "confirmed" if confirmed else "uncertain",
+            "verdict": "confirmed" if confirmed else "rejected" if rejected else "uncertain",
             "model_verdict": model_verdict,
             "policy_disposition": policy_disposition,
-            "validation_status": "validated" if confirmed else "needs_review",
+            "validation_status": "validated" if confirmed else policy_disposition,
+            "rejection_source": "rejected_with_evidence" if rejected else "",
             "candidate_disposition": policy_disposition,
             "engine_status": "complete",
             "reasoning": str(data.get("reasoning") or ""),
@@ -336,8 +385,8 @@ class AlertVerifier:
             "attribution": FindingAttribution(
                 discovered_by=("backend_signal",),
                 discovery_details=({"tool": alert.tool, "native_rule_id": alert.rule_id},),
-                decided_by="validator_llm" if confirmed else "unresolved",
-                decision_level="V1",
+                decided_by="validator_llm" if confirmed or rejected else "unresolved",
+                decision_level=decision_level,
                 decision_details={"model_verdict": model_verdict},
             ).to_dict(),
         }
@@ -363,7 +412,7 @@ class AlertVerifier:
 
         # 如果知道函数名，获取完整实现和调用关系
         if alert.function:
-            impl = self.code_index.get_function_impl(alert.function)
+            impl = self.code_index.get_function_impl(alert.function, file_path=alert.file_path)
             if impl:
                 context["function_code"] = impl.get("code", "")
                 context["callees"] = impl.get("callees", [])

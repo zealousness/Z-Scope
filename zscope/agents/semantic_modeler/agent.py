@@ -9,7 +9,7 @@ from ...common.utils import is_valid_snapshot
 from ...framework.base import AgentResponse
 from ...framework.llm_client import LLMClient
 from ...semantics.contracts import semantic_model_unit_uid
-from .validation import schema_errors
+from .validation import normalize_interface_contract, schema_errors
 from .schema import (
     DEFAULT_FUNCTION_SNAPSHOT_SCHEMA,
     LLM_EXCLUDED_SNAPSHOT_FIELDS,
@@ -222,6 +222,7 @@ class SemanticModeler(JsonToolAgent):
             _effective_schema(input_data.get("schema"), language)
         )
         validation_errors: List[str] = []
+        rejected_contracts: list[dict[str, Any]] = []
         last_terminal_payload: Dict[str, Any] = {}
         terminal_submissions: List[Dict[str, Any]] = []
 
@@ -229,6 +230,26 @@ class SemanticModeler(JsonToolAgent):
             if isinstance(payload, dict):
                 last_terminal_payload.clear()
                 last_terminal_payload.update(payload)
+                contracts = payload.get("interface_contracts")
+                shape = (
+                    effective_schema.get("properties", {})
+                    .get("interface_contracts", {})
+                    .get("items")
+                )
+                if isinstance(contracts, list) and shape:
+                    kept = []
+                    for i, contract in enumerate(contracts):
+                        row = normalize_interface_contract(contract)
+                        errors = schema_errors(
+                            row, shape, root=effective_schema, path=f"interface_contracts[{i}]"
+                        )
+                        if errors:
+                            diagnostic = {"index": i, "errors": errors}
+                            if diagnostic not in rejected_contracts:
+                                rejected_contracts.append(diagnostic)
+                        else:
+                            kept.append(row)
+                    payload["interface_contracts"] = kept
             validation_errors.clear()
             validation_errors.extend(schema_errors(payload, effective_schema))
             return not validation_errors and (language != "java" or is_valid_snapshot(payload))
@@ -294,8 +315,11 @@ class SemanticModeler(JsonToolAgent):
                 program_fields,
             ),
             single_pass_final_tool=True,
+            require_structured_finalization=True,
         )
         response.metadata = dict(response.metadata or {}, terminal_submissions=terminal_submissions)
+        if rejected_contracts:
+            response.metadata["interface_contract_diagnostics"] = rejected_contracts
         if not response.success:
             response.metadata = dict(
                 response.metadata or {},

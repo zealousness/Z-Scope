@@ -288,3 +288,28 @@ int union_receiver(union Other *q, Node *p) {
             )
     finally:
         backend.close()
+
+
+def test_compiled_null_guard_and_status_macros_preserve_the_queue_result(protocol_project):
+    from test_single_slot_pool import native_index, native_context
+    from zscope.semantics.retention_protocols import verify_retention_contract
+
+    root, source, _, database = protocol_project
+    code = (
+        source.read_text()
+        .replace(
+            "    if (reject || queue->pending) return -1;",
+            "    if ((NULL == queue) || !node) return QUEUE_FULL;\n"
+            "    if (reject || queue->pending) return QUEUE_FULL;",
+        )
+        .replace(
+            "queue->pending = node;\n    return 0;", "queue->pending = node;\n    return QUEUED;"
+        )
+    )
+    source.write_text("#define QUEUE_FULL (-1)\n#define QUEUED 0\n" + code)
+    backend, index = native_index(root, source, database)
+    try:
+        row = verify_retention_contract(proposal(), native_context(index, source, "queue_send"))
+        assert row and row["role"] == "reference_retention"
+    finally:
+        backend.close()

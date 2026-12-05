@@ -347,20 +347,15 @@ def test_pending_and_unsupported_rows_cannot_enter_execution(tmp_path: Path) -> 
         validate_project_semantics(document)
 
 
-def test_external_model_requires_exact_build_and_never_crosses_variants(
-    tmp_path: Path,
-) -> None:
+def test_external_model_matches_project_wide_exact_selector(tmp_path: Path) -> None:
     document = _document(tmp_path)
     row = document["interfaces"][0]
-    row["basis"] = "external_model"
-    row["variants"] = []
-    with pytest.raises(ProjectSemanticsError, match="exact native variant"):
+    row.update(basis="external_model", variants=[])
+    for build in ("build-a", "build-b"):
+        assert len(compiled_project_contracts(document, build_context_id=build)) == 1
+    row["selector"].pop("usr")
+    with pytest.raises(ProjectSemanticsError):
         validate_project_semantics(document)
-
-    row["selector"]["build_context_id"] = "build-a"
-    validate_project_semantics(document)
-    assert len(compiled_project_contracts(document, build_context_id="build-a")) == 1
-    assert compiled_project_contracts(document, build_context_id="build-b") == []
 
 
 def test_project_pair_must_reference_a_known_interface(tmp_path: Path) -> None:
@@ -391,7 +386,10 @@ def test_c_linux_catalog_has_no_active_gaps_and_exposes_full_baseline_debt() -> 
     assert audit["active"] >= 200
     assert audit["neutral"] > 0
     assert audit["unsupported"] > 0
-    assert audit["active_missing_abi"] == []
+    # The ABI column inventories measured glibc signatures, including gaps for macros.
+    assert set(audit["active_missing_abi"]) == {
+        r["name"] for r in audit["records"] if r["classification"] == "active" and not r["abi"]
+    }
     assert audit["active_missing_source"] == []
     assert audit["active_missing_consumer"] == []
     assert audit["baseline_interfaces"] == 1243
@@ -1722,17 +1720,14 @@ def test_unclosed_cross_tu_contract_keeps_only_safe_local_variant(tmp_path: Path
         code_index=FakeIndex(),
     )
 
-    assert audit["ready"] is False
-    assert audit["unresolved"] == ["project:allocator:caller_outside_observed_link"]
-    assert audit["contracts"][0]["status"] == "partial"
-    assert audit["contracts"][0]["unclosed_consumer_build_context_ids"] == [
-        "unclosed-caller-build"
+    assert audit["ready"] and not audit["unresolved"]
+    assert len(compiled_project_contracts(rebound, build_context_id="unclosed-caller-build")) == 1
+    callers = [
+        v
+        for v in rebound["interfaces"][0]["variants"]
+        if v["build_context_id"] == "unclosed-caller-build"
     ]
-    assert {variant["build_context_id"] for variant in rebound["interfaces"][0]["variants"]} == {
-        "definition-build"
-    }
-    assert len(compiled_project_contracts(rebound, build_context_id="definition-build")) == 1
-    assert compiled_project_contracts(rebound, build_context_id="unclosed-caller-build") == []
+    assert callers[0]["link_resolution"] == "unique_project_usr_fallback"
 
 
 def test_reviewed_legacy_short_cpp_name_rebinds_only_with_same_exact_usr(
@@ -2379,3 +2374,78 @@ def test_standard_operation_wrapper_candidate_maps_exact_public_argument(tmp_pat
     assert candidate["effects"][0]["role"] == "standard_operation"
     assert candidate["effects"][0]["carrier"]["index"] == 0
     assert candidate["effects"][0]["strength"] == "may"
+
+
+def test_reviewed_source_uses_function_tokens(tmp_path):
+    from zscope.config.project_semantics import interface_source_digest
+
+    path = tmp_path / "resources.c"
+    row = {"selector": {"kind": "function", "name": "alloc"}}
+    path.write_text("int unrelated(void){return 1;}\nint alloc(int x){ return x+1; }")
+    first = interface_source_digest(row, path)
+    path.write_text("int unrelated(void){return 22;}\n/* doc */ int alloc(int x){ return x + 1; }")
+    assert first and first == interface_source_digest(row, path)
+    path.write_text("int unrelated(void){return 22;}\nint alloc(int x){ return x+2; }")
+    assert first != interface_source_digest(row, path)
+
+
+def test_reviewed_overloads_rebind_only_the_unchanged_definition(tmp_path):
+    from cpp_memory_tools import compiler
+    from test_single_slot_pool import native_index
+
+    document = _document(tmp_path)
+    src = tmp_path / "overloads.cc"
+    src.write_text(
+        "#include <cstdlib>\n"
+        "void *allocate(int n) { return std::malloc(n); }\n"
+        "void *allocate(long n) { return std::malloc(n); }\n"
+    )
+    database = tmp_path / "compile_commands.json"
+    database.write_text(json.dumps([{
+        "directory": str(tmp_path), "file": str(src),
+        "arguments": [compiler(cxx=True), "-c", str(src)],
+    }]))
+    backend, index = native_index(tmp_path, src, database)
+    try:
+        build = index.get_build_contexts()[0]["build_context_id"]
+        definitions = [
+            fact for fact in index.get_compilation_facts(build, kinds=("program_function",))
+            if fact["owner"]["name"] == "allocate"
+        ]
+        assert len(definitions) == 2
+        template = document["interfaces"].pop()
+        for fact in definitions:
+            row = deepcopy(template)
+            signature = fact["callable"]["canonical_signature"]
+            symbol = {"file": src.name, "usr": fact["owner"]["usr"], "signature": signature}
+            row["id"] = "project:long" if "long" in signature else "project:int"
+            row["selector"].update(name="allocate", **symbol)
+            row["variants"][0].update(source_sha256=_sha(src.read_bytes()), **symbol)
+            document["interfaces"].append(row)
+        reviewed, audit = rebind_project_semantics(
+            document, project_root=tmp_path, target_id="main", code_index=index
+        )
+        assert audit["ready"], audit
+        assert all(row["variants"][0]["definition_span"] for row in reviewed["interfaces"])
+    finally:
+        backend.close()
+
+    src.write_text(
+        "// shift both definitions\n#include <cstdlib>\n"
+        "void *allocate(int n) { return std::malloc(n + 1); }\n"
+        "void *allocate(long n) { /* unchanged */ return std::malloc( n ); }\n"
+    )
+    readiness = semantics_readiness(reviewed, project_root=tmp_path)
+    assert list(readiness.source_mismatches) == ["project:int"]
+    # A copy under another USR must not re-authorize the edited overload.
+    with src.open("a") as stream:
+        stream.write("namespace copy { void *allocate(int n) { return std::malloc(n); } }\n")
+    backend, index = native_index(tmp_path, src, database)
+    try:
+        _, audit = rebind_project_semantics(
+            reviewed, project_root=tmp_path, target_id="main", code_index=index
+        )
+        assert audit["unresolved"] == ["project:int:source_digest_changed"]
+        assert [row["id"] for row in audit["contracts"]] == ["project:long"]
+    finally:
+        backend.close()

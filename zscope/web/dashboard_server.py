@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import http.server
 import socket
 import socketserver
 from pathlib import Path
 from typing import List, Optional, Type
 
 ALL_INTERFACE_HOSTS = {"", "0.0.0.0", "::"}
+
+
+class _ThreadingDashboardTCPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
 
 
 class DashboardHttpServer:
@@ -60,7 +67,7 @@ class DashboardHttpServer:
 
     def serve_forever(self) -> None:
         self.web_dir.mkdir(parents=True, exist_ok=True)
-        with socketserver.TCPServer((self.host, self.port), self.handler_class) as httpd:
+        with _ThreadingDashboardTCPServer((self.host, self.port), self.handler_class) as httpd:
             print(f"Z-SCOPE Dashboard available at {self.display_url()}")
             try:
                 httpd.serve_forever()

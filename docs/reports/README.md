@@ -2,6 +2,7 @@
 
 本目录保存有明确日期或运行身份的评测、成本分析和源码审查资料。结果只对应当次输入、配置与方法，不代表当前版本的默认成绩。
 
+- [fast 精确率优化 v2 开发自测（2026-12-05）](fast_precision_optimization_selftest.md)
 - [增量扫描误报治理第 3 轮最终执行回执（2026-12-02）](2026-12-02-incremental-scan-fp-execution-round3.md) · [第 2 轮验收意见](2026-12-02-incremental-scan-fp-acceptance-round2.md)
 - [增量扫描误报治理第 2 轮执行回执（2026-12-02）](2026-12-02-incremental-scan-fp-execution-round2.md)
 - [增量扫描误报治理第 1 轮验收意见](2026-12-02-incremental-scan-fp-acceptance-round1.md) · [首次执行回执](2026-12-02-incremental-scan-fp-execution-receipt.md)

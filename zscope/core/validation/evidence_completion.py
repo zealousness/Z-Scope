@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ...common.issue_identity import issue_build_context_id
+
 import hashlib
 import json
 import re
@@ -680,6 +682,8 @@ class EvidenceCompletionQueue:
                     ),
                     "evidence_ref": uid,
                     "origin": "deterministic_provider",
+                    "build_context_id": fact.get("build_context_id")
+                    or issue_build_context_id(issue),
                 }
             )
             normalized.append(fact)
@@ -3911,66 +3915,6 @@ class EvidenceCompletionQueue:
             return ""
         return re.sub(r"\s+", "", max(candidates, key=len))
 
-    _FREE_CALL_RE = re.compile(r"\b(?:free)\s*\(\s*([^)]*)\)")
-    _SINK_IS_FREE_RE = re.compile(r"^\s*(?:free)\s*\(")
-    _IDENT_RE = re.compile(r"\b[A-Za-z_]\w*\b")
-    _SINK_RESERVED = {
-        "if",
-        "for",
-        "while",
-        "switch",
-        "return",
-        "sizeof",
-        "else",
-        "do",
-        "case",
-        "break",
-        "continue",
-        "NULL",
-        "free",
-        "const",
-        "unsigned",
-        "signed",
-        "struct",
-        "size_t",
-    }
-
-    @staticmethod
-    def _infunction_release_contradiction(sink_expression: str, function_code: str) -> bool:
-        """Return True when the function body frees an object named in the sink.
-
-        Deterministic and purely textual: the obligation sink names an object
-        (call arguments, or the assigned value of a store); if the same
-        function body contains a ``free``/``free`` of that identifier,
-        the acquire/release obligation is self-contradicted.  Same-name means
-        same variable intraprocedurally, so this cannot cross functions.
-        """
-        sink = str(sink_expression or "").strip()
-        if not sink or not str(function_code or "").strip():
-            return False
-        # For call-shaped sinks only the arguments name the obligation object;
-        # the callee identifier itself is never the freed object.
-        inner = sink
-        call = re.match(r"^[A-Za-z_]\w*\s*\((.*)\)\s*;?\s*$", sink, re.S)
-        if call:
-            inner = call.group(1)
-        tokens = {
-            token
-            for token in EvidenceCompletionQueue._IDENT_RE.findall(inner)
-            if token not in EvidenceCompletionQueue._SINK_RESERVED
-        }
-        if not tokens:
-            return False
-        for match in EvidenceCompletionQueue._FREE_CALL_RE.finditer(str(function_code)):
-            freed = {
-                token
-                for token in EvidenceCompletionQueue._IDENT_RE.findall(match.group(1) or "")
-                if token not in EvidenceCompletionQueue._SINK_RESERVED
-            }
-            if freed & tokens:
-                return True
-        return False
-
     @staticmethod
     def _cfg_obligation_confirmation_proof(
         issue: Mapping[str, Any],
@@ -4092,23 +4036,6 @@ class EvidenceCompletionQueue:
         if not matched or not matched.issubset(event_kinds):
             return None
         code = EvidenceCompletionQueue._function_code(validation_evidence, issue)
-        # M3' guard: scoped to the acquire-without-release family
-        # (memory_leak).  A sink that is itself a free call (invalid_free /
-        # refcount obligations) is excluded: the release there is the claim
-        # under test, not a contradiction.  When the confirmed function body
-        # releases the obligation object on its own, an acquire/release
-        # confirmation is self-contradictory and the proof is dropped so the
-        # item routes through the normal ladder.
-        sink_expression = str(issue.get("sink") or "")
-        if (
-            issue.get("obligation_infunction_release_guard") is True
-            and str(issue.get("category") or "") == "memory_leak"
-            and not EvidenceCompletionQueue._SINK_IS_FREE_RE.match(sink_expression)
-            and EvidenceCompletionQueue._infunction_release_contradiction(
-                sink_expression, str(code or "")
-            )
-        ):
-            return None
         fact_ids = [
             f"cfg:{item.get('line')}:{item.get('kind')}"
             for item in events

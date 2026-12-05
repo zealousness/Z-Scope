@@ -17,7 +17,7 @@ v1.3.2 在 v1.3.1 稳定线之上引入 LLM Wiki 项目知识层、自适应语�
 - **稳定缺陷身份与 Canonical 报告**：`canonical_issue_key`、`stable_issue_fingerprint` 等统一身份服务去重、baseline、SARIF partial fingerprints 与 benchmark 匹配。`ReportAssembler` 只从冻结的 canonical outcome 集合生成默认视图和含复核视图；`FindingRoot v1` 仅合并 defect family、结构化 subject、decision region、代码与 proof 上下文完全等价的义务。CLI 支持 `--export-sarif` 输出 SARIF v2.1.0，Web 端可导出包含离线阅读器与逐 issue Markdown 的 ZIP 报告包。
 - **运行模式与增量分析**：支持全新扫描（默认）、断点续扫（`--resume`）、增量维护（`--maintain`）与告警验证（`--mode alert-verify`）；diff impact 扫描（`--diff-base/--diff-head`）按变更意图选择最小必要扫描 root，并区分增量/存量发现。`--discover-entries` 自动识别头文件暴露的公共 API、网络收发、线程入口与用户输入点作为批量入口。
 - **项目原语与反馈记忆**：C/C++ 以唯一的 `zscope.semantics.yaml` 维护用户声明的原语、经 native 事实推导的 wrapper、宏、函数指针槽与 dispatcher。`--discover-primitives` 只写入待人工确认的候选，正常扫描严格只读且只消费 `confirmed` 的精确 BuildContext/USR 契约；`pending`、`stale`、身份冲突或 YAML 中未闭合的间接绑定会阻止扫描。没有闭合目标集的 native 间接调用只进入机器 coverage gap，不生成无法确认的人工配置行；它不冒充已覆盖能力，并继续阻止 formal qualification。Web 复核状态仍独立持久化为误报抑制与 finding baseline，经 `ReviewMemory` 在后续扫描复用；机器证据位于 `.zscope_snapshots/semantics/`，不构成第二份人工配置。
-- **多入口与多模型接入**：提供 CLI、Alpine.js + DaisyUI Web 仪表盘（审计发现、规则目录、项目配置、用户配置与看板）与 MCP Server（本地 stdio；实验性 Streamable HTTP 远程绑定需显式 bearer token 与客户端 allowlist）。LLM 支持多 profile 并按 modeling/analysis/validation 角色映射，同一 profile 可配置多个 `base_urls` 与 endpoint 限流分摊批量请求。
+- **多入口与多模型接入**：提供 CLI、Alpine.js 本地 Web 仪表盘（审计发现、规则目录、项目配置、用户配置与看板）与 MCP Server（本地 stdio；实验性 Streamable HTTP 远程绑定需显式 bearer token 与客户端 allowlist）。LLM 支持多 profile 并按 modeling/analysis/validation 角色映射，同一 profile 可配置多个 `base_urls` 与 endpoint 限流分摊批量请求。
 
 ## 系统架构
 

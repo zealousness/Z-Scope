@@ -22,6 +22,8 @@ typedef struct Box { void *slot; } Box;
 void opaque(void *);
 void note(int);
 void *saved;
+typedef struct Obj {int x;} Obj;
+Obj *obj_new(int x) {Obj *o=malloc(sizeof *o); if(o) o->x=x; return o;}
 void *direct(void) { return malloc(8); }
 void *sized(size_t n) { return malloc(n); }
 void *logged_failure(size_t n) { void *p=malloc(n); if(!p && n>0) {note(1); return NULL;} return p; }
@@ -199,7 +201,6 @@ def test_native_allocator_wrapper_preserves_exact_call_identity_through_pointer_
         "released",
         "escaped",
         "opaque_call",
-        "two",
         "indirect",
         "overwritten",
         "status_conflict",
@@ -366,3 +367,19 @@ def test_native_project_definition_cannot_inherit_standard_malloc(tmp_path):
         assert not derive_contracts(ctx, default_local_pattern_semantics().contracts)
     finally:
         backend.close()
+
+
+def test_source_contract_retains_owned_return_after_temporary_is_freed(wrapper_project):
+    ctx, result = checked(wrapper_project, "two")
+    assert result["reasons"] == ["multiple_internal_resources"]
+    rows = derive_contracts(ctx, default_local_pattern_semantics().contracts)
+    assert any(row["role"] == "allocator" and row["carrier"]["kind"] == "return" for row in rows)
+
+
+def test_initializing_a_new_object_preserves_allocator_contract(wrapper_project):
+    ctx, native = checked(wrapper_project, "obj_new")
+    rows = derive_contracts(ctx, default_local_pattern_semantics().contracts)
+    assert any(
+        ApiContract.from_row({"contract": r}).effects_trusted and r["role"] == "allocator"
+        for r in rows
+    ), native

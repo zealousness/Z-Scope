@@ -12,11 +12,58 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
 
-from .contracts import ApiContract, ApiPair, ContractRegistry, SymbolIdentity, code_tokens, digest
-from .native_wrappers import NativeWrapper, Unsupported, infer_native_wrapper
+from .contracts import ApiContract, ApiPair, ContractRegistry, SymbolIdentity, digest
+from .native_wrappers import Unsupported, infer_native_forwarder, infer_native_wrapper
 
 AUTOMATIC_VERSION = "zscope.automatic-native-semantics.v1"
 AUTOMATIC_SOURCE = "inferred:automatic_native"
+
+
+def pair_native_wrappers(
+    contracts: list[ApiContract], overridden: set[SymbolIdentity]
+) -> list[ApiContract]:
+    """Publish native-proven wrapper pairs at both ends of each directed edge."""
+    from dataclasses import replace
+
+    def transparent_targets(contract: ApiContract) -> set[SymbolIdentity]:
+        return {contract.symbol} | {
+            SymbolIdentity.from_value(d["symbol"])
+            for d in contract.delegates
+            if d.get("transparent") and d.get("symbol")
+        }
+
+    release_targets: dict[SymbolIdentity, set[int]] = defaultdict(set)
+    release_peers: dict[SymbolIdentity, set[int]] = defaultdict(set)
+    for index, release in enumerate(contracts):
+        if release.role == "deallocator" and release.symbol not in overridden:
+            for target in transparent_targets(release):
+                release_targets[target].add(index)
+            for peer in release.pairs:
+                release_peers[peer].add(index)
+    peers: dict[int, set[SymbolIdentity]] = defaultdict(set)
+    for index, acquire in enumerate(contracts):
+        if (
+            acquire.role not in {"allocator", "calloc", "reallocator"}
+            or acquire.symbol in overridden
+        ):
+            continue
+        matches = {i for peer in acquire.pairs for i in release_targets.get(peer, ())}
+        matches.update(
+            i for target in transparent_targets(acquire) for i in release_peers.get(target, ())
+        )
+        for i in matches:
+            release = contracts[i]
+            if acquire.resource_family and acquire.resource_family == release.resource_family:
+                peers[index].add(release.symbol)
+                peers[i].add(acquire.symbol)
+    return [
+        (
+            replace(c, pairs=tuple(sorted(set(c.pairs) | peers[i], key=lambda p: p.key)))
+            if i in peers
+            else c
+        )
+        for i, c in enumerate(contracts)
+    ]
 
 
 def align_project_identities(
@@ -113,158 +160,6 @@ def configuration_requirements(
     }
 
 
-def _forwarder(context: Mapping[str, Any], registry: ContractRegistry) -> list[dict[str, Any]]:
-    """One native direct call with immutable parameter operands and early returns.
-
-    No arbitrary source-only composition is admitted here. Macro expansion,
-    local stores, pointer arithmetic, loops, result transformations and opaque
-    calls need a richer proof and remain gaps.
-    """
-    from .contract_compiler import _derive_source_contracts, read_source_facts, split_tokens
-
-    wrapper = NativeWrapper(context, registry)
-    wrapper.prepare()
-    body = wrapper.body
-    events = body["events"]
-    calls = {
-        (e.get("location", {}).get("offset"), e.get("expression")): e
-        for e in events
-        if e.get("event_kind") == "call"
-    }
-    if len(calls) != 1:
-        return []
-    event = next(iter(calls.values()))
-    callee = event.get("callee") or {}
-    if not callee.get("usr") or any(
-        e.get("contains_macro") and not e.get("null_pointer_constant") for e in events
-    ):
-        raise Unsupported("forwarder_macro_or_indirect_call")
-    if any(e.get("event_kind") not in {"call", "return", "statement"} for e in events):
-        raise Unsupported("forwarder_mutation_or_local_state")
-    source = str(context.get("code") or "")
-    tokens = code_tokens(source[source.find("{") :])
-    if set(tokens) & {
-        "for",
-        "while",
-        "do",
-        "switch",
-        "goto",
-        "?",
-        "=",
-        "++",
-        "--",
-        "[",
-        "->",
-        ".",
-        "asm",
-    }:
-        raise Unsupported("forwarder_control_or_object_mapping")
-    arguments = ["".join(code_tokens(str(a))) for a in event.get("arguments", [])]
-    if any(a not in wrapper.parameters and a not in {"0", "NULL", "nullptr"} for a in arguments):
-        raise Unsupported("forwarder_argument_not_parameter")
-    # Some static consumers still use complete standard operand positions,
-    # not just the contract's primary object. Until all of those positions
-    # are explicitly represented, reordered/dropped/defaulted operands are a
-    # consumer capability gap, even if the primary carrier can be mapped.
-    if arguments != wrapper.parameters:
-        raise Unsupported("forwarder_operand_layout_unclosed")
-
-    def signature(value: str) -> tuple[str, list[str]]:
-        tokens = code_tokens(value)
-        if "(" not in tokens or tokens[-1:] != [")"]:
-            raise Unsupported("forwarder_native_signature_missing")
-        at = tokens.index("(")
-        return "".join(tokens[:at]), ["".join(t) for t in split_tokens(tokens[at + 1 : -1])]
-
-    own_return, own_params = signature(
-        str((body.get("callable") or {}).get("canonical_signature") or "")
-    )
-    target_return, target_params = signature(str(callee.get("canonical_signature") or ""))
-    for position, argument in enumerate(arguments):
-        if argument not in wrapper.parameters:
-            continue
-        if position >= len(target_params) or target_params[position] == "...":
-            continue
-        own_position = wrapper.parameters.index(argument)
-        if own_position >= len(own_params):
-            raise Unsupported("forwarder_native_signature_incomplete")
-        own = own_params[own_position]
-        target = target_params[position]
-        if own != target and not ("*" in own and "*" in target):
-            raise Unsupported("forwarder_argument_conversion_unclosed")
-    bases = wrapper.registry.find_for_call(str(callee.get("name") or ""), usr=str(callee["usr"]))
-    if not bases or any(not c.effects_trusted for c in bases):
-        raise Unsupported("forwarder_callee_unresolved")
-    if (
-        any(c.source == "builtin_defaults" for c in bases)
-        and callee.get("has_definition")
-        and not callee.get("is_system_header")
-    ):
-        raise Unsupported("project_shadows_standard")
-    facts = read_source_facts(context, registry.for_context(context))
-    if not facts.complete or len(facts.calls) != 1 or facts.unknown_calls or facts.assignments:
-        raise Unsupported("forwarder_source_mapping_unclosed")
-    call = facts.calls[0]
-    if (
-        call.result == "$return"
-        and own_return != target_return
-        and not ("*" in own_return and "*" in target_return)
-    ):
-        raise Unsupported("forwarder_return_conversion_unclosed")
-    if call.name != callee.get("name") or call.arguments != list(event.get("arguments", [])):
-        # Formatting differences are harmless; actual operands must be equal.
-        if (
-            call.name != callee.get("name")
-            or ["".join(code_tokens(a)) for a in call.arguments] != arguments
-        ):
-            raise Unsupported("forwarder_source_native_call_conflict")
-    # Returning an expression that contains a call is not returning its value.
-    from .contract_compiler import unparen
-
-    for returned in events:
-        if returned.get("event_kind") != "return":
-            continue
-        expression = code_tokens(str(returned.get("expression") or ""))
-        if callee.get("name") in expression and unparen(expression[1:]) != code_tokens(
-            str(event.get("expression"))
-        ):
-            raise Unsupported("forwarder_result_transformed")
-
-    def unobservable(value: Any) -> bool:
-        if isinstance(value, dict):
-            return (
-                value.get("op") == "unknown"
-                or value.get("kind") in {"unknown", "call_result"}
-                or any(unobservable(v) for v in value.values())
-            )
-        return isinstance(value, list) and any(unobservable(v) for v in value)
-
-    result = []
-    for raw in _derive_source_contracts(context, registry):
-        if raw.get("role") in {"allocator", "calloc", "reallocator", "deallocator"}:
-            # Resource failures never fall back to source-token authority.
-            continue
-        parsed = ApiContract.from_row({"contract": raw})
-        if not parsed or not parsed.effects_trusted:
-            continue
-        # A hidden status cannot authorize lock/unlock/close success. Unknown
-        # predicates stay investigation gaps rather than automatic effects.
-        if unobservable(raw.get("effect_cases")):
-            continue
-        raw["verification"].update(
-            checker="native_transparent_forwarder.v1", native_input_hash=digest(body)
-        )
-        raw["evidence"].append(
-            {
-                "function_usr": body["owner"]["usr"],
-                "build_context_id": wrapper.build,
-                "native_input_hash": digest(body),
-            }
-        )
-        result.append(raw)
-    return result
-
-
 def derive_automatic_contracts(
     contexts: Mapping[str, Mapping[str, Any]], registry: ContractRegistry
 ) -> dict[str, Any]:
@@ -296,11 +191,12 @@ def derive_automatic_contracts(
         rows = [
             r
             for r in native["contracts"]
-            if r["verification"]["checker"] == "native_wrapper_value_flow.v2"
+            if r["verification"]["checker"] in {"native_wrapper_value_flow.v2", "native_transparent_forwarder.v1"}
         ]
         reasons = list(native["reasons"])
         try:
-            rows.extend(_forwarder(context, registry))
+            if not any(row["verification"]["checker"] == "native_transparent_forwarder.v1" for row in rows):
+                rows.extend(infer_native_forwarder(context, registry))
         except Unsupported as exc:
             reasons.append(str(exc))
         added = False

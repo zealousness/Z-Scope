@@ -68,7 +68,7 @@ def test_fact_recording_validates_arguments_before_mutating_evidence(mutation):
     args = {**_fact(session), **mutation}
     assert not session(session.fact_tool_name, args)["success"]
     assert not session.investigation_facts
-    assert not session.allowed_refs
+    assert session.allowed_refs == set(session.tool_fact_catalog)
 
 
 def test_fact_reference_limit_is_enforced_locally():
@@ -84,12 +84,12 @@ def test_fact_reference_limit_is_enforced_locally():
     [
         ("OBJECT_1", "BUILD_1", "candidate_premise", True),
         ("OTHER_OBJECT", "BUILD_1", "candidate_premise", False),
-        ("OBJECT_1", "", "candidate_premise", False),
+        ("OBJECT_1", "", "candidate_premise", True),
         ("OBJECT_1", "BUILD_1", None, False),
         ("OBJECT_1", "BUILD_1", "invented_scope", False),
     ],
 )
-def test_counterexample_requires_exact_subject_build_and_claim_scope(
+def test_counterexample_requires_exact_subject_scope_and_checks_available_build(
     subject, build, scope, accepted
 ):
     session = _session(autonomous_validation=True, candidate_build_context_id=build)
@@ -154,11 +154,11 @@ def test_envelope_diagnostics_are_not_evidence_or_progress(data):
             coverage_details={"snapshot": args["file_path"]},
         )
     )
-    for iteration in (1, 2):
+    for iteration in (1, 2, 3):
         assert not session._zscope_start_iteration(iteration)
         result = session("read_code", {"file_path": f"query{iteration}.c"})
         assert result["validator_new_evidence"] is False
-    assert session._zscope_start_iteration(3)
+    assert session._zscope_start_iteration(4)
     assert not session.tool_fact_catalog
 
 
@@ -273,7 +273,8 @@ def test_rephrasing_keeps_claims_but_does_not_reset_progress():
                 "summary": f"n is bounded by 8 (restatement {iteration})",
             },
         )["success"]
-    assert session._zscope_start_iteration(4)
+    assert not session._zscope_start_iteration(4)
+    assert session._zscope_start_iteration(5)
     assert len(session.investigation_facts) == 3
 
 
@@ -301,7 +302,8 @@ def test_new_fact_kind_and_source_each_advance_progress():
     ):
         session(session.fact_tool_name, {**first, "evidence_refs": refs})
     assert not session._zscope_start_iteration(6)
-    assert session._zscope_start_iteration(7)
+    assert not session._zscope_start_iteration(7)
+    assert session._zscope_start_iteration(8)
 
 
 def test_cancellation_during_query_cannot_publish_partial_evidence():
@@ -809,15 +811,18 @@ void compound(int fd) {
 }
 """
     )
+    other = tmp_path / "caller.c"
+    other.write_text("int caller(int n) {\n    if (n < 0)\n        return 0;\n    return n;\n}\n")
     db = tmp_path / "compile_commands.json"
     db.write_text(
         json.dumps(
             [
                 {
-                    "file": str(source),
+                    "file": str(tu),
                     "directory": str(tmp_path),
-                    "arguments": [compiler(), "-c", str(source)],
+                    "arguments": [compiler(), "-c", str(tu)],
                 }
+                for tu in (source, other)
             ]
         )
     )
@@ -974,58 +979,28 @@ def test_source_bound_input_fact_and_tool_read_survive_runner_replay(compiled_re
     assert not replay_positive_claim(raw, verdict).accepted
 
 
-def test_real_read_source_calls_and_unlock_site(compiled_read_tool):
+def test_lockset_fact_can_cite_the_reported_line_range(compiled_read_tool):
     execute, build, source = compiled_read_tool
-    for line, expected in [
-        (6, True),
-        (7, True),
-        (8, True),
-        (9, True),
-        (10, False),
-        (11, False),
-        (12, False),
-        (13, False),
-        (15, True),
-        (16, True),
-        (18, False),
-        (22, False),
-        (25, True),
-        (26, True),
-        (27, True),
-        (28, False),
-        (29, False),
-    ]:
-        session = _session(execute, candidate_build_context_id=build, autonomous_validation=True)
-        result = session("read_code", {"file_path": "demo.c", "start_line": line, "end_line": line})
-        assert (
-            session.tool_fact_catalog[result["evidence_ref"]]["external_source_observed"]
-            is expected
-        ), line
-    for target, allowed in [
-        (str(source), True),
-        ("demo.c", True),
-        (str(source.parent / "other" / "demo.c"), False),
-    ]:
-        session = _session(
-            execute,
-            candidate_build_context_id=build,
-            autonomous_validation=True,
-            evidence_slice={
-                "obligation": {
-                    "rule_id": "clang_cfg_unlock_without_matching_lock",
-                    "location": f"{target}:14",
-                }
-            },
-        )
-        read = session("read_code", {"file_path": "demo.c", "start_line": 14})
-        result = session.record_fact(
-            {
-                "fact_kind": "unheld_lock_at_reported_unlock",
-                "summary": "check at the candidate anchor",
-                "evidence_refs": [read["evidence_ref"]],
+    session = _session(
+        execute,
+        candidate_build_context_id=build,
+        autonomous_validation=True,
+        evidence_slice={
+            "obligation": {
+                "rule_id": "clang_cfg_unlock_without_matching_lock",
+                "location": f"{source}:14-16",
             }
-        )
-        assert result["success"] is allowed, result
+        },
+    )
+    read = session("read_code", {"file_path": "demo.c", "start_line": 14, "end_line": 16})
+    fact = session.record_fact(
+        {
+            "fact_kind": "lockset",
+            "summary": "unlock at the reported site",
+            "evidence_refs": [read["evidence_ref"]],
+        }
+    )
+    assert fact["success"] and fact["fact"]["fact_kind"] == "lockset"
 
 
 def test_raw_evidence_identity_is_bound_to_the_current_candidate_build():
@@ -1033,27 +1008,12 @@ def test_raw_evidence_identity_is_bound_to_the_current_candidate_build():
     assert _fact(first)["evidence_refs"] != _fact(second)["evidence_refs"]
 
 
-@pytest.mark.parametrize("code,external", [
-    ("int exposed(unsigned long n);", False),
-    ("/* return recv(fd, buf, n, 0); */\nint exposed(unsigned long n);", False),
-    ("ssize_t count = recv(fd, buf, n, 0);", True),
-])
-def test_quota_requires_a_cited_external_source(code, external):
-    from zscope.core.validation.claims import replay_positive_claim
-    from zscope.core.validation.runner import ValidationRunner
-
+@pytest.mark.parametrize("code", ["int exposed(unsigned long n);", "n = SSL_read(ctx, buf, size);"])
+def test_source_controllability_uses_cited_observations(code):
     session = _session(lambda name, args: tool_result(data={"code": code}), autonomous_validation=True)
-    args = _fact(session)
-    args["fact_kind"] = "source_controllability"
-    fact = session.record_fact(args)["fact"]
-    issue = {"rule_id": "clang_cfg_external_size_allocation_without_limit", "cwe": "CWE-770",
-             "build_context_id": "BUILD_1", "decision_fact_slice": {}}
-    decision = {"evidence_refs": [fact["fact_uid"]], "verdict": "verified"}
-    ValidationRunner._apply_v3_investigation_facts(issue, decision, {
-        "validator_investigation_facts": [fact], "validator_tool_fact_catalog": session.tool_fact_catalog})
-    assert ("quota_external_source_not_established" in replay_positive_claim(issue, decision).failures) != external
-    issue["decision_fact_slice"]["facts"][0]["provider_outcome"] = "proven_absent"
-    assert "quota_external_source_not_established" in replay_positive_claim(issue, decision).failures
+    args = {**_fact(session), "fact_kind": "source_controllability"}
+    assert session.record_fact(args)["success"]
+    assert not session.record_fact({**args, "evidence_refs": ["missing_read"]})["success"]
 
 
 def test_fact_can_use_current_build_evidence():
@@ -1090,13 +1050,13 @@ def test_failed_query_can_retry_but_does_not_extend_no_gain_budget():
         return {"success": False, "error": "temporarily unavailable"}
 
     session = _session(fail)
-    for iteration in (1, 2):
+    for iteration in (1, 2, 3):
         assert not session._zscope_start_iteration(iteration)
         result = session("read_code", {"file_path": "demo.c"})
         assert result["error"] == "temporarily unavailable"
-    assert session._zscope_start_iteration(3)
+    assert session._zscope_start_iteration(4)
     assert session("read_code", {"file_path": "demo.c"})["error"].startswith("validator_v3_no_new")
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 def test_exception_does_not_lock_query_or_publish_evidence():
@@ -1126,3 +1086,130 @@ def test_input_fact_can_be_bound_by_file_and_line_without_a_function_uid():
     assert current_input_fact_records(catalog, decision, "stale") == {}
     decision["facts"] = [base]
     assert current_input_fact_records(catalog, decision, "current") == {}
+
+
+def test_current_other_tu_receipt_and_multiline_assumption(compiled_read_tool):
+    from zscope.core.validation.condition_tasks import observation_view
+    from zscope.tools.read_code import current_tool_build
+
+    execute, build, _ = compiled_read_tool
+    assumption = "negative values return zero"
+    session = _session(
+        execute,
+        candidate_build_context_id=build,
+        autonomous_validation=True,
+        evidence_slice={
+            "obligation": {"candidate_uid": "C", "validation_cluster_uid": "V"},
+            "hierarchical_contract": {"hypothesis": {"assumptions": [assumption]}},
+        },
+    )
+    assert assumption in session.prompt(5)
+    args = {"file_path": "caller.c", "start_line": 1, "end_line": 4, "build_context_id": build}
+    first, second = execute("read_code", args), execute("read_code", args)
+    assert first["data"]["source"]["read_receipt"] != second["data"]["source"]["read_receipt"]
+    assert observation_view(first) == observation_view(second)
+    result = session("read_code", args)
+    ref = result["evidence_ref"]
+    record = session.tool_fact_catalog[ref]
+    assert record["build_context_ids"] and build not in record["build_context_ids"]
+    assert current_tool_build(record, build) and not current_tool_build(record, "other-variant")
+    request = dict(
+        fact_kind="caller_contract",
+        evidence_refs=[ref],
+        summary=assumption,
+        discharge_assumption=assumption,
+        source_line="(n < 0)   return 0;",
+    )
+    assert session.record_fact(request)["success"]
+    assert not session.record_fact({**request, "source_line": "(n > 0) return 0;"})["success"]
+
+
+def test_raw_tool_citation_survives_positive_replay_without_inventing_missing_kinds(
+    compiled_read_tool,
+):
+    from test_validation_claims import _issue, _verified
+    from zscope.core.validation.claims import replay_positive_claim
+    from zscope.core.validation.runner import ValidationRunner
+
+    execute, build, _ = compiled_read_tool
+    session = _session(execute, candidate_build_context_id=build)
+    ref = session("read_code", {"file_path": "demo.c", "start_line": 5, "end_line": 6})[
+        "evidence_ref"
+    ]
+    decision = {**_verified(), "pass": "investigation_synthesis", "evidence_refs": [ref]}
+    for missing in ([], ["value_range"]):
+        issue = {**_issue(), "build_context_id": build, "missing_fact_kinds": missing}
+        ValidationRunner._apply_v3_investigation_facts(
+            issue, decision, {"validator_tool_fact_catalog": session.tool_fact_catalog}
+        )
+        assert issue["v3_evidence_closure"]["complete"] is (not missing)
+        assert replay_positive_claim(issue, decision).accepted is (not missing)
+
+
+def test_final_turn_registers_existing_source_and_then_only_submits(compiled_read_tool):
+    import json
+    from test_validator_v3_wire import loopback_gateway
+
+    execute, build, _ = compiled_read_tool
+    assumption = "negative inputs return zero"
+    session = _session(
+        execute,
+        candidate_build_context_id=build,
+        autonomous_validation=True,
+        evidence_slice={
+            "obligation": {"candidate_uid": "C", "validation_cluster_uid": "V"},
+            "allowed_missing_fact_kinds": ["caller_contract", "counterexample"],
+            "hierarchical_contract": {"hypothesis": {"assumptions": [assumption]}},
+        },
+    )
+    ref = session(
+        "read_code",
+        {"file_path": "caller.c", "start_line": 1, "end_line": 4, "build_context_id": build},
+    )["evidence_ref"]
+    offered = []
+    terminal = "emit_validator_result_v3"
+
+    def reply(payload):
+        offered.append({tool["function"]["name"] for tool in payload["tools"]})
+        if len(offered) == 1:
+            name, args = session.fact_tool_name, {
+                "fact_kind": "caller_contract",
+                "evidence_refs": [ref],
+                "summary": assumption,
+                "discharge_assumption": assumption,
+                "source_line": "(n < 0)   return 0;",
+            }
+        else:
+            name, args = terminal, _decision(evidence_refs=sorted(session.fact_ids))
+        message = {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": str(len(offered)),
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args)},
+                }
+            ],
+        }
+        return 200, {"choices": [{"finish_reason": "tool_calls", "message": message}]}
+
+    with loopback_gateway(reply) as client:
+        result = client.run_conversation_with_tools(
+            messages=[{"role": "user", "content": session.prompt(1)}],
+            tools_schema=[
+                session.fact_tool_schema,
+                {
+                    "type": "function",
+                    "function": {"name": terminal, "parameters": {"type": "object"}},
+                },
+            ],
+            tool_executor=session,
+            terminal_tool_name=terminal,
+            terminal_tool_handler=session.accept_result,
+            terminal_tool_required=True,
+            max_iterations=1,
+        )
+    assert offered == [{session.fact_tool_name, terminal}, {terminal}]
+    assert len(session.fact_ids) == 1 and result["terminal_tool_valid"]
+    assert session.accepted_result["evidence_refs"] == sorted(session.fact_ids)

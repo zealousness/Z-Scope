@@ -324,7 +324,7 @@ def test_unknown_handle_provenance_or_mutation_never_certifies_prefix(handle_pro
 
 
 @pytest.mark.parametrize(
-    "shape", ["volatile", "atomic", "unsigned", "wide", "bitfield", "union", "attribute", "macro"]
+    "shape", ["volatile", "atomic", "unsigned", "wide", "bitfield", "union", "attribute", "macro", "wrong_macro"]
 )
 def test_real_native_unsupported_storage_and_attributes(tmp_path, shape):
     header = HEADER
@@ -343,8 +343,8 @@ def test_real_native_unsupported_storage_and_attributes(tmp_path, shape):
         header = header.replace("struct Table", "union Table")
     if shape == "attribute":
         api = "__attribute__((noinline)) " + api
-    if shape == "macro":
-        header += "#define FIRST_HANDLE 0\n"
+    if shape in {"macro", "wrong_macro"}:
+        header += f"#define FIRST_HANDLE {0 if shape == 'macro' else 7}\n"
         api = api.replace("return 0;", "return FIRST_HANDLE;")
     source = tmp_path / "negative.c"
     source.write_text(header + api)
@@ -362,10 +362,8 @@ def test_real_native_unsupported_storage_and_attributes(tmp_path, shape):
     )
     backend, index = native_index(tmp_path, source, database)
     try:
-        assert (
-            verify_handle_contract(proposal("open"), native_context(index, source, "h_open"))
-            is None
-        )
+        verified = verify_handle_contract(proposal("open"), native_context(index, source, "h_open"))
+        assert (verified is not None) == (shape == "macro")
     finally:
         backend.close()
 

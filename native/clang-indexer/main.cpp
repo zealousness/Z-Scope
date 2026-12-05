@@ -840,6 +840,9 @@ public:
   bool runInvocation(std::shared_ptr<CompilerInvocation> invocation, FileManager *files,
                      std::shared_ptr<PCHContainerOperations> pchOperations,
                      DiagnosticConsumer *diagnosticConsumer) override {
+    // The analysis publishes its own include dependencies. Do not write a
+    // build-system depfile when -MD/-MMD arrives through -Wp as cc1 options.
+    invocation->getDependencyOutputOpts().OutputFile.clear();
     if (invocation->getHeaderSearchOpts().VFSOverlayFiles.empty())
       return FrontendActionFactory::runInvocation(std::move(invocation), files,
                                                  std::move(pchOperations), diagnosticConsumer);

@@ -423,6 +423,11 @@ class GraphCandidateGenerator(
     ) -> List[Dict[str, Any]]:
         counts = Counter(view.name for view in views)
         by_name = {view.name: view for view in views if counts[view.name] == 1}
+        local_names: dict[str, dict[str, FunctionView]] = {}
+        file_counts = Counter((view.file_path, view.name) for view in views)
+        for view in views:
+            if file_counts[(view.file_path, view.name)] == 1:
+                local_names.setdefault(view.file_path, {})[view.name] = view
         selected = set(view_rule_names) if view_rule_names is not None else None
         self.last_semantic_events = []
         issues: List[Dict[str, Any]] = []
@@ -452,7 +457,10 @@ class GraphCandidateGenerator(
                             "graph",
                             "view",
                             GraphViewRuleContext(
-                                generator=self, view=view, by_name=by_name, issues=issues
+                                generator=self,
+                                view=view,
+                                by_name={**by_name, **local_names.get(view.file_path, {})},
+                                issues=issues,
                             ),
                         )
             self._current_program_facts = {}
@@ -462,7 +470,7 @@ class GraphCandidateGenerator(
                     "graph",
                     "batch",
                     GraphBatchRuleContext(
-                        generator=self, views=list(by_name.values()), instance_views=views, issues=issues
+                        generator=self, views=views, instance_views=views, issues=issues
                     ),
                 )
         finally:
@@ -552,9 +560,9 @@ class GraphCandidateGenerator(
         return views
 
     def _callee_view(self, name: str, by_name: Mapping[str, FunctionView]) -> Optional[FunctionView]:
-        if self._active_views is None and name in by_name:
-            return by_name[name]
-        return self._view_for(name)
+        if name in self._callee_usrs:
+            return self._view_for(name)
+        return by_name.get(name) or self._view_for(name)
 
     def _view_for(
         self,

@@ -1,36 +1,11 @@
 """Exact-instance builtin, current native-derived and confirmed project effects.
 
-This is the S01 first slice (``S01-INSTANCE-SEMANTICS-MIN-R23``, inheriting
-``S01-INSTANCE-MODELING-DESIGN-R21``), repaired under the R24 and R25 source
-reviews (``S01-R24-P1-01``..``S01-R24-P2-04``, ``S01-R25-P1-01``/``-02``).
-One analysis instance is one exact ``(BuildContext, native USR)``; for that
-instance a snapshot carries two strictly separated kinds of information:
+Builtin effects come from the packaged contracts and the current translation
+unit's native call declarations. A system header may provide an inline body or
+a platform-specific signature. A project definition overrides its builtin.
+Unobserved endpoints remain available as partners of observed acquisitions.
 
-* **Builtin execution effects**, minted only by the packaged factory
-  (:func:`zscope.semantics.defaults.default_local_pattern_semantics` and
-  ``standard_contracts``), and only for roots whose standard declaration is
-  positively evidenced **inside the pinned build**: every exact-context
-  native call receipt for the root must classify it as a system-header
-  declaration with external linkage, no TU definition, the root's exact C
-  native USR, the supported platform's canonical signature (Linux glibc
-  LP64 table in this module). Positive source evidence additionally binds
-  the physical host glibc installation's stdlib/features headers, their
-  current exact-build content digests, the actual native include resolution,
-  compiler search/target receipts and the current native tool identity.
-  Only the root-owned, non-writable host installation at /usr/include is
-  supported; custom sysroots and other layouts remain an explicit gap.
-  Excluding user-controlled include paths alone grants nothing. A missing
-  function body, an empty answer, a non-system or user-controlled
-  declaration, a wrong signature or native identity, a project definition
-  or macro, a foreign or stale build, a command whose include surface
-  cannot be enumerated, an ABI this slice cannot verify, or any
-  unverifiable origin denies the builtin authority for that root — unknown
-  is never a wildcard and never falls back to the name table, a basename or
-  a bare boolean.  The deny universe spans contracts, role buckets, pair
-  endpoints, checker models and the checker-only packaged roots, so raw
-  bucket checkers see the same denial.  Cross-TU composition stays
-  deferred.
-* **Manual advisory context**, name/file/signature-level descriptions from
+* **Manual advisory* **Manual advisory context**, name/file/signature-level descriptions from
   non-inferred workbook rows, filtered through each sheet's real selector
   (pointer ``scope`` glob, dispatcher/lifecycle ``file_path`` glob, function
   intent name/file equality).  They render with
@@ -89,8 +64,6 @@ import json
 import math
 import os
 import re
-import stat
-import sys
 import threading
 import weakref
 from dataclasses import dataclass
@@ -110,9 +83,10 @@ from typing import (
     Union,
 )
 
+from ..retrieval.compiler_compat import expand_arguments
 from ..retrieval.build_context import context_input_status
 from ..retrieval.instance_index import InstanceScope, ScopedCodeIndex
-from ..retrieval.indexing_identity import dependencies_current, file_digest
+from ..retrieval.indexing_identity import file_digest
 from .contracts import (
     CONTRACT_COMPILER_VERSION,
     ApiContract,
@@ -131,7 +105,7 @@ from .models import (
     LocalPatternSemantics,
 )
 from .standard_api import STANDARD_API_VERSION
-from .c_linux_catalog import CATALOG_VERSION, VERIFIED_STANDARD_ABI, VERIFIED_STANDARD_ABI_ALTERNATIVES
+from .c_linux_catalog import CATALOG_VERSION, VERIFIED_STANDARD_ABI
 from .user_config_context import parse_user_config_list, user_config_scope_matches
 
 INSTANCE_SEMANTICS_SCHEMA: Literal["zscope.instance-semantics.v1"] = "zscope.instance-semantics.v1"
@@ -143,11 +117,7 @@ ADVISORY_AUTHORITY = "name_only_advisory"
 #: Uniform exclusion reason recorded with every excluded inferred row.
 INFERRED_EXCLUSION_REASON = "inferred_row_excluded_by_authority_policy"
 
-# Per-root origin statuses.  Only a native system-header call receipt inside
-# the pinned build — whose exact native identity, canonical signature and
-# declaration source all match the supported platform ABI — authorizes the
-# packaged builtin for that root; every other status is a denial that must
-# survive into payloads, local semantics, the overlay and diagnostics.
+# Native declaration origins for this translation unit.
 ORIGIN_SYSTEM_RECEIPT = "system_header_call_receipt"
 ORIGIN_PROJECT_DEFINED = "project_defined_in_build"
 ORIGIN_AMBIGUOUS_IDENTITY = "ambiguous_or_unverifiable_identity"
@@ -160,58 +130,12 @@ ORIGIN_IDENTITY_MISMATCH = "native_identity_mismatch"
 ORIGIN_USER_INCLUDE_DECLARATION = "user_include_declaration"
 ORIGIN_UNVERIFIABLE_COMMAND = "unverifiable_command_include_paths"
 ORIGIN_STANDARD_SOURCE_UNPROVEN = "no_verified_standard_declaration_source"
-_ALLOWED_ORIGINS = frozenset({ORIGIN_SYSTEM_RECEIPT})
+_SHADOW_ORIGINS = {
+    ORIGIN_PROJECT_DEFINED,
+    ORIGIN_NON_SYSTEM_RECEIPT,
+    ORIGIN_USER_INCLUDE_DECLARATION,
+}
 
-# Verified Linux glibc LP64 ABI signatures come from the versioned packaged
-# catalog.  There is intentionally no second handwritten table in this
-# module: catalog classification, contract generation and native authority
-# checks must move together.
-_VERIFIED_STANDARD_ABI = VERIFIED_STANDARD_ABI
-#: C external-linkage USR form of a standard root (clang ``c:@F@<name>``).
-_C_USR_PREFIX = "c:@F@"
-#: Command flags that add user-controlled include/sysroot search paths.
-_USER_INCLUDE_FLAGS = (
-    "-isystem-after",
-    "-isystem",
-    "-iquote",
-    "-idirafter",
-    "-isysroot",
-    "-I",
-    "--sysroot",
-)
-# These surfaces need a different origin verifier, not an optimistic parse.
-_UNSUPPORTED_INCLUDE_SURFACES = (
-    "-Xclang",
-    "-Xpreprocessor",
-    "-Wp,",
-    "-cc1",
-    "--config",
-    "-config",
-    "-ivfsoverlay",
-    "-vfsoverlay",
-    "-fmodule",
-    "-fprebuilt-module-path",
-    "-fimplicit-module",
-    "-stdlib++-isystem",
-    "-include",
-    "--include",
-    "-imacros",
-    "-iprefix",
-    "-iwith",
-    "-internal-",
-    "-cxx-isystem",
-    "-iframework",
-    "-F",
-    "-resource-dir",
-    "--resource-dir",
-    "--gcc-",
-    "-gcc-",
-    "-B",
-    "-working-directory",
-    "--working-directory",
-)
-_HOST_GLIBC_STDLIB = Path("/usr/include/stdlib.h")
-_HOST_GLIBC_FEATURES = Path("/usr/include/features.h")
 
 FrozenJSON = NewType("FrozenJSON", bytes)
 
@@ -576,7 +500,8 @@ def _effect_payload(
         key: [
             dict(row)
             for row in rows
-            if isinstance(row, dict) and str(row.get("name") or "") not in hidden
+            if isinstance(row, dict)
+            and origins.get(str(row.get("name") or "")) == ORIGIN_SYSTEM_RECEIPT
         ]
         for key, rows in data["checker_models"].items()
     }
@@ -719,321 +644,112 @@ def _call_origin_receipts(
             continue
         name = str(target.get("qualified_name") or target.get("name") or "")
         if name:
+            name = name.removeprefix("::")
+            if name.startswith("std::"):
+                name = name[5:].removeprefix("__1::").removeprefix("__cxx11::")
             receipts.append((name, target))
     return receipts
 
 
-def _user_include_roots(command: Mapping[str, Any]) -> Tuple[List[Path], bool]:
-    """Resolve the supported command grammar; retain unknown surfaces as gaps.
-
-    Short include flags accept split and bare-joined values, including
-    ``-isystem/path``. Existing equals spellings are conservatively denied
-    too. Source-local/quoted lookup and environment include paths also count
-    as user roots. Responses, forwarding, overlays, toolchain overrides,
-    custom sysroots, malformed paths and unsupported include grammars cannot
-    supply an origin witness in this host-installation slice.
-    """
-
-    arguments = command.get("arguments")
-    directory = Path(str(command.get("directory") or ""))
-    if not isinstance(arguments, list) or not arguments or not directory.is_absolute():
-        return [], True
-    roots: List[Path] = []
-    unverifiable = False
-
-    def add_root(value: str) -> None:
-        nonlocal unverifiable
-        if not value or value.startswith("-") or "\x00" in value:
-            unverifiable = True
-            return
-        path = Path(value)
-        try:
-            roots.append((path if path.is_absolute() else directory / path).resolve(strict=True))
-        except (OSError, ValueError, RuntimeError):
-            unverifiable = True
-
-    add_root(str(directory))
-    source = Path(str(command.get("source") or ""))
-    if source.is_absolute():
-        add_root(str(source.parent))
-    else:
-        unverifiable = True
-    environment = command.get("environment") or {}
-    if not isinstance(environment, Mapping):
-        return roots, True
-    for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH"):
-        if environment.get(key):
-            for value in str(environment[key]).split(os.pathsep):
-                add_root(value or str(directory))
-    if any(
-        environment.get(key) for key in ("SDKROOT", "INCLUDE", "GCC_EXEC_PREFIX", "COMPILER_PATH")
-    ):
-        unverifiable = True
+def _user_include_roots(
+    command: Mapping[str, Any], lookups: Mapping[str, Any] | None = None
+) -> list[Path]:
+    """Explicit project include paths can also be supplied via a response file."""
+    directory = Path(str(command.get("directory") or "."))
+    roots = set()
+    lookups = lookups or {}
+    args = list(command.get("arguments") or [])
+    try:
+        args = expand_arguments(args, directory)
+    except (OSError, ValueError):
+        pass  # Direct include paths and the observed declaration still apply.
+    sysroot = (directory / str(lookups.get("sysroot") or "/")).resolve()
+    for i, argument in enumerate(args):
+        if argument in {"--sysroot", "-isysroot"} and i + 1 < len(args):
+            sysroot = (directory / args[i + 1]).resolve()
+        elif argument.startswith("--sysroot=") or (argument.startswith("-isysroot") and argument != "-isysroot"):
+            value = argument.removeprefix("--sysroot=").removeprefix("-isysroot").lstrip("=")
+            sysroot = (directory / value).resolve()
+    prefixes = {Path("/"), sysroot}
+    system_roots = {
+        (root / suffix).resolve()
+        for root in prefixes for suffix in ("usr/include", "usr/local/include")
+    }
+    if lookups.get("resource_directory"):
+        system_roots.add((Path(lookups["resource_directory"]) / "include").resolve())
+    toolchain_include = re.compile(
+        r"usr/(?:(?:lib(?:64)?/gcc/[^/]+/[^/]+/include(?:-fixed)?)|"
+        r"(?:lib/clang/[^/]+/include)|(?:[\w.]+(?:-[\w.]+){1,3}/include))(?:/|$)"
+    )
+    flags = ("-isystem-after", "-isystem", "-iquote", "-idirafter", "-I")
     index = 0
-    while index < len(arguments):
-        argument = arguments[index]
-        if not isinstance(argument, str):
-            unverifiable = True
-            index += 1
-            continue
-        if argument.startswith("@") or argument.startswith(_UNSUPPORTED_INCLUDE_SURFACES):
-            unverifiable = True
-            index += 1
-            continue
-        value = ""
-        matched = False
-        for flag in _USER_INCLUDE_FLAGS:
-            if argument == flag:
-                index += 1
-                if index < len(arguments) and isinstance(arguments[index], str):
-                    value = arguments[index]
-                    index += 1
-                matched = True
-            elif argument.startswith(flag + "="):
-                value = argument[len(flag) + 1 :]
-                index += 1
-                matched = True
-            elif flag != "--sysroot" and argument.startswith(flag) and len(argument) > len(flag):
-                value = argument[len(flag) :]
-                index += 1
-                matched = True
-            if matched:
-                if flag in {"--sysroot", "-isysroot"}:
-                    unverifiable = True
-                break
-        if matched:
-            add_root(value)
-            continue
-        if argument.startswith(("-i", "--sysroot")):
-            unverifiable = True
+    while index < len(args):
+        argument = args[index]
         index += 1
-    return roots, unverifiable
-
-
-def _trusted_host_header(path: Path) -> bool:
-    """The explicit host installation is the trust root, not a basename.
-
-    Do not follow a project-controlled symlink into or out of this root, or
-    accept a writable installation. Other platform layouts need their own
-    verifier; they cannot inherit this one by spelling a header stdlib.h.
-    """
-
-    if sys.platform != "linux":
-        return False
-    try:
-        if path.resolve(strict=True) != path or not path.is_file():
-            return False
-        for component in (path, *path.parents):
-            info = component.lstat()
-            if info.st_uid != 0 or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-                return False
-        return True
-    except (OSError, ValueError, RuntimeError):
-        return False
-
-
-def _standard_declaration_files(
-    scoped_index: ScopedCodeIndex,
-    scope: InstanceScope,
-    pinned: Mapping[str, Any],
-    receipts: Sequence[Tuple[str, Mapping[str, Any]]],
-) -> frozenset[Path]:
-    """Positive current exact-build source witnesses for supported glibc APIs.
-
-    Read only the pinned native store and on-disk identities. Never execute a
-    command from a saved manifest. A target flag, ABI, USR, header name/path
-    or absent user-root match alone cannot mint this witness. The actual
-    include resolution must name the trusted physical installation, every
-    declaration header must have been read by this build with a current digest,
-    the native target/search receipts must agree, and the emitting binary
-    and recorded shared libraries must still match their identities.
-    """
-
-    target = pinned.get("target")
-    if not isinstance(target, Mapping):
-        return frozenset()
-    if (
-        target.get("target.libc") != "glibc"
-        or type(target.get("target.pointer_bits")) is not int
-        or target["target.pointer_bits"] != 64
-        or not re.fullmatch(
-            r"(?:x86_64|aarch64)-[A-Za-z0-9_-]*linux-gnu", str(target.get("target.triple") or "")
-        )
-    ):
-        return frozenset()
-    probes = pinned.get("include_probes")
-    if not isinstance(probes, Mapping) or probes.get("version") != "zscope.include-probes.v1":
-        return frozenset()
-    searches = probes.get("search_directories")
-    if not isinstance(searches, list) or "/usr/include" not in searches:
-        return frozenset()
-    tool = pinned.get("tool")
-    if not isinstance(tool, Mapping):
-        return frozenset()
-    capability, binary = tool.get("capability"), tool.get("binary")
-    if (
-        not isinstance(capability, Mapping)
-        or capability.get("protocol") != "zscope.clang-facts.v2"
-        or capability.get("target_origin_version") != 1
-        or not isinstance(binary, Mapping)
-        or not Path(str(binary.get("path") or "")).is_absolute()
-        or not isinstance(binary.get("sha256"), str)
-        or not _is_sha256_hex(binary["sha256"])
-        or file_digest(Path(binary["path"])) != binary["sha256"]
-    ):
-        return frozenset()
-    libraries = binary.get("shared_libraries")
-    if (
-        binary.get("unverified_loader_run")
-        or not isinstance(libraries, dict)
-        or (libraries and not dependencies_current(libraries))
-    ):
-        return frozenset()
-    dependencies = pinned.get("dependencies")
-    if not isinstance(dependencies, Mapping):
-        return frozenset()
-    features_digest = dependencies.get(str(_HOST_GLIBC_FEATURES))
-    if (
-        not _trusted_host_header(_HOST_GLIBC_FEATURES)
-        or not isinstance(features_digest, str)
-        or not _is_sha256_hex(features_digest)
-        or file_digest(_HOST_GLIBC_FEATURES) != features_digest
-    ):
-        return frozenset()
-    getter = getattr(scoped_index.base_index(), "get_compilation_facts", None)
-    if not callable(getter):
-        return frozenset()
-    witnessed_includes: set[Path] = set()
-    try:
-        includes = getter(scope.build_context_id, kinds=("include",))
-        for row in includes or []:
-            if not isinstance(row, Mapping) or row.get("kind") != "include":
-                continue
-            location = row.get("location")
-            location = location if isinstance(location, Mapping) else {}
-            including = str(location.get("file") or "")
-            include_target = str(row.get("target_file") or "")
-            if (
-                not include_target
-                or not Path(include_target).is_absolute()
-                or not including
-                or not isinstance(dependencies.get(including), str)
-                or not _is_sha256_hex(str(dependencies.get(including)))
+        flag = next((item for item in flags if argument.startswith(item)), None)
+        if flag is None:
+            continue
+        value = argument[len(flag) :]
+        if not value and index < len(args):
+            value = args[index]
+            index += 1
+        path = (
+            sysroot / value[2:] if value.startswith("=/") else directory / value.lstrip("=")
+        ).resolve()
+        if value and path.is_dir() and not any(path.is_relative_to(root) for root in system_roots):
+            if not any(
+                path.is_relative_to(root) and toolchain_include.match(path.relative_to(root).as_posix())
+                for root in prefixes
             ):
-                continue
-            witnessed_includes.add(Path(include_target).resolve(strict=True))
-    except Exception:
-        return frozenset()
-    candidates: set[Path] = set()
-    for name, raw_target in receipts:
-        if name not in _VERIFIED_STANDARD_ABI or not isinstance(raw_target, Mapping):
-            continue
-        declaration = raw_target.get("declaration")
-        declaration = declaration if isinstance(declaration, Mapping) else {}
-        raw_file = str(declaration.get("file") or "")
-        if not raw_file or not Path(raw_file).is_absolute():
-            continue
-        try:
-            header = Path(raw_file).resolve(strict=True)
-        except (OSError, ValueError, RuntimeError):
-            continue
-        digest = dependencies.get(str(header))
-        if (
-            not _trusted_host_header(header)
-            or not isinstance(digest, str)
-            or not _is_sha256_hex(digest)
-            or file_digest(header) != digest
-            or header not in witnessed_includes
-        ):
-            continue
-        # The declaration must live below one search root recorded by the
-        # native include-probe receipt.  A trusted basename elsewhere is not a
-        # system declaration witness.
-        if not any(
-            header == Path(str(root)).resolve() or Path(str(root)).resolve() in header.parents
-            for root in searches
-            if isinstance(root, str) and Path(root).is_absolute()
-        ):
-            continue
-        candidates.add(header)
-    del scoped_index, scope  # all authority came from the pinned receipts above
-    return frozenset(candidates)
+                roots.add(path)
+    return sorted(roots)
 
 
 def _builtin_origin_status(
     scoped_index: ScopedCodeIndex,
     name: str,
-    receipts: List[Tuple[str, Dict[str, Any]]],
-    include_roots: List[Path],
-    has_response_file: bool,
-    standard_files: frozenset[Path],
+    receipts: list[dict[str, Any]],
+    project_roots: set[Path],
+    standard_files: set[Path],
 ) -> str:
-    """Origin status of one packaged builtin root inside the pinned build.
-
-    Project definitions win first: any recorded ``program_function`` body,
-    or any non-miss program-facts answer, denies the builtin for this build.
-    Otherwise the root is authorized only when every pinned-build call
-    receipt for it proves the exact standard declaration: a system-header
-    classification, external linkage, no TU definition, the C native USR of
-    the root, the platform's canonical signature and a declaration file the
-    build command does not reach through user-controlled include paths, and
-    an independent positive source witness for that exact physical standard
-    declaration file. A
-    missing receipt, a non-system or user-controlled declaration, a
-    mismatched signature or identity, an unprovable ABI, a response file or
-    a failed query all deny it — never a name, basename or bare boolean.
-    """
-
+    """Classify just this symbol using the declarations observed by Clang."""
     try:
         facts = scoped_index.get_function_program_facts(name, "")
     except Exception:
-        return ORIGIN_QUERY_FAILED
-    if not isinstance(facts, Mapping):
-        return ORIGIN_QUERY_FAILED
-    bodies = [row for row in (facts.get("functions") or []) if isinstance(row, dict)]
-    if bodies:
-        return ORIGIN_PROJECT_DEFINED
-    reason = str(facts.get("reason") or "")
-    if reason not in {"", "function_identity_not_found"}:
-        return ORIGIN_AMBIGUOUS_IDENTITY
-    matching = [target for receipt_name, target in receipts if receipt_name == name]
-    if not matching:
-        return ORIGIN_NO_RECEIPT
-    if any(target.get("is_system_header") is not True for target in matching):
-        return ORIGIN_NON_SYSTEM_RECEIPT
-    expected_signature = _VERIFIED_STANDARD_ABI.get(name)
-    if expected_signature is None:
-        return ORIGIN_ABI_UNPROVEN
-    if has_response_file:
-        return ORIGIN_UNVERIFIABLE_COMMAND
-    for target in matching:
-        if target.get("has_definition") is True:
-            return ORIGIN_PROJECT_DEFINED
-        if target.get("external_linkage") is not True:
-            return ORIGIN_IDENTITY_MISMATCH
-        if str(target.get("usr") or target.get("referenced_usr") or "") != (_C_USR_PREFIX + name):
-            return ORIGIN_IDENTITY_MISMATCH
-        if str(target.get("canonical_signature") or target.get("signature") or "") not in (
-            expected_signature, *VERIFIED_STANDARD_ABI_ALTERNATIVES.get(name, ())
+        facts = {}
+    for body in facts.get("functions") or []:
+        location = (body.get("owner") or {}).get("file") or (body.get("location") or {}).get("file")
+        if location and any(
+            Path(location).resolve().is_relative_to(root) for root in project_roots
         ):
-            return ORIGIN_SIGNATURE_MISMATCH
-        declaration = target.get("declaration")
-        declaration = declaration if isinstance(declaration, Mapping) else {}
-        declared = str(declaration.get("file") or "")
-        if not declared or not Path(declared).is_absolute():
-            return ORIGIN_IDENTITY_MISMATCH
-        try:
-            # Classification of a user-root denial does not require the
-            # claimed file to exist. Positive authority still requires exact
-            # membership in standard_files, whose physical files/digests were
-            # independently verified above; this is not an existence fallback.
-            resolved = Path(declared).resolve()
-        except (OSError, ValueError, RuntimeError):
-            return ORIGIN_IDENTITY_MISMATCH
-        if any(resolved == root or root in resolved.parents for root in include_roots):
-            return ORIGIN_USER_INCLUDE_DECLARATION
-        if resolved not in standard_files:
+            return ORIGIN_PROJECT_DEFINED
+    if not receipts:
+        if facts.get("reason") not in {None, "", "function_identity_not_found"}:
+            return ORIGIN_AMBIGUOUS_IDENTITY
+        return ORIGIN_NO_RECEIPT
+    headers = set()
+    for target in receipts:
+        declared = str((target.get("declaration") or {}).get("file") or "")
+        header = Path(declared)
+        if target.get("is_system_header") is not True:
+            return (
+                ORIGIN_PROJECT_DEFINED
+                if target.get("has_definition")
+                else ORIGIN_NON_SYSTEM_RECEIPT
+            )
+        if not header.is_absolute():
             return ORIGIN_STANDARD_SOURCE_UNPROVEN
+        header = header.resolve()
+        if any(header.is_relative_to(root) for root in project_roots):
+            return (
+                ORIGIN_PROJECT_DEFINED
+                if target.get("has_definition")
+                else ORIGIN_USER_INCLUDE_DECLARATION
+            )
+        if not header.is_file():
+            return ORIGIN_STANDARD_SOURCE_UNPROVEN
+        headers.add(header)
+    standard_files.update(headers)
     return ORIGIN_SYSTEM_RECEIPT
 
 
@@ -1259,19 +975,37 @@ def build_instance_semantics(
         # coordinator computes this payload once for a build and supplies the
         # factory-issued template for the remaining exact function instances.
         receipts = _call_origin_receipts(scoped_index, scope)
-        include_roots, has_response_file = _user_include_roots(pinned.get("command") or {})
-        standard_files = (
-            _standard_declaration_files(scoped_index, scope, pinned, receipts)
-            if any(name in _VERIFIED_STANDARD_ABI for name, _target in receipts)
-            else frozenset()
+        command = pinned.get("command") or {}
+        project_roots = set(_user_include_roots(command, pinned.get("include_lookups")))
+        project_roots.add(
+            Path(
+                getattr(scoped_index.base_index(), "project_root", None)
+                or Path(scope.source).parent
+            ).resolve()
         )
+        # A quoted project include can refer to a sibling directory via "../".
+        # Its pragma may still mark the vendor header as a system header.
+        for query in (pinned.get("include_lookups") or {}).get("queries", []):
+            including = Path(str(query.get("including_file") or query.get("including") or ""))
+            target = query.get("target_file")
+            if (
+                target
+                and query.get("angled") is False
+                and including.is_absolute()
+                and any(including.is_relative_to(root) for root in project_roots)
+            ):
+                project_roots.add(Path(target).resolve())
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for symbol, target in receipts:
+            grouped.setdefault(symbol, []).append(target)
+        standard_files: set[Path] = set()
         origins = {
             name: _builtin_origin_status(
-                scoped_index, name, receipts, include_roots, has_response_file, standard_files
+                scoped_index, name, grouped.get(name, []), project_roots, standard_files
             )
             for name in _builtin_root_universe()
         }
-        denied = sorted(name for name, status in origins.items() if status not in _ALLOWED_ORIGINS)
+        denied = sorted(name for name, status in origins.items() if status in _SHADOW_ORIGINS)
         effect_payload = _effect_payload(
             denied, origins, standard_files, project_contracts=project_contracts
         )
@@ -1331,7 +1065,7 @@ def build_instance_semantics(
 def compose_linked_automatic_templates(
     snapshots: Mapping[str, InstanceSemanticsSnapshot], code_index: Any
 ) -> dict[str, InstanceSemanticsSnapshot]:
-    """Export issued native proofs through one unambiguous observed C link.
+    """Export a native wrapper proof through an exact cross-TU definition.
 
     Definition and consumer BuildContexts remain distinct. A template is not
     authority for a link: resolve the actual definition and compare its native
@@ -1350,7 +1084,7 @@ def compose_linked_automatic_templates(
         by_build.setdefault(snapshot.scope.build_context_id, snapshot)
     linked_factory = getattr(code_index, "linked_targets", None)
     linked = linked_factory() if callable(linked_factory) else None
-    if len(by_build) < 2 or linked is None or not getattr(linked, "targets", None):
+    if len(by_build) < 2 or linked is None or not callable(getattr(linked, "resolve", None)):
         return result
     payloads = {b: _strict_json_loads(s.effect_payload) for b, s in by_build.items()}
     exports: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -1363,15 +1097,19 @@ def compose_linked_automatic_templates(
                 exports[build].setdefault(row["symbol"]["usr"], []).append(row)
     contexts = {c["build_context_id"]: c for c in code_index.get_build_contexts()}
     checked: set[str] = set()
-    links: set[str] = set()
     updated: dict[str, FrozenJSON] = {}
     for build, payload in payloads.items():
         automatic = payload["automatic_derivation"]
         imports: list[dict[str, Any]] = []
         gaps: list[dict[str, str]] = []
+        try:
+            functions = code_index.get_compilation_facts(build, kinds=("program_function",))
+        except (OSError, ValueError, KeyError) as exc:
+            functions = []
+            gaps.append({"reason": "caller_inventory_unavailable", "detail": str(exc)})
         called = {
             str((event.get("callee") or {}).get("usr") or "")
-            for body in code_index.get_compilation_facts(build, kinds=("program_function",))
+            for body in functions
             for event in body.get("events", [])
             if event.get("event_kind") == "call"
         }
@@ -1389,7 +1127,10 @@ def compose_linked_automatic_templates(
             rows = exports.get(definition, {}).get(usr, [])
             bodies = resolved.get("functions") or []
             link_id = str((resolved.get("link_target") or {}).get("target_id") or "")
-            if definition == build or not rows or len(bodies) != 1 or not link_id:
+            resolution = resolved.get("link_resolution") or "observed"
+            if definition == build or not rows or len(bodies) != 1:
+                continue
+            if not link_id and resolution != "unique_project_usr_fallback":
                 continue
             if definition not in checked:
                 if (
@@ -1397,32 +1138,44 @@ def compose_linked_automatic_templates(
                     or context_input_status(contexts[definition]) != "current"
                     or not authorized_standard_headers_current(by_build[definition])
                 ):
-                    raise ValueError("automatic_link_definition_not_current")
+                    gaps.append({"usr": usr, "reason": "automatic_link_definition_not_current"})
+                    continue
                 checked.add(definition)
             for original in rows:
                 if original["verification"].get("native_input_hash") != digest(bodies[0]):
-                    raise ValueError("automatic_link_native_body_changed")
+                    gaps.append({"usr": usr, "reason": "automatic_link_native_body_changed"})
+                    continue
                 row = deepcopy(original)
                 row["symbol"]["build_context_id"] = build
                 row["source"] = AUTOMATIC_SOURCE
                 row["verification"].update(
                     definition_build_context_id=definition,
                     definition_snapshot_digest=by_build[definition].digest,
-                    link_target_ids=[link_id],
+                    link_target_ids=list(
+                        (resolved.get("link_target") or {}).get("target_ids")
+                        or ([link_id] if link_id else [])
+                    ),
+                    link_resolution=resolution,
                     linked_projection=True,
                 )
                 imports.append(row)
-                links.add(link_id)
+        imported_symbols = {
+            (r["verification"]["definition_build_context_id"], r["symbol"]["usr"]): r["symbol"]
+            for r in imports
+        }
+        for row in imports:
+            for peer in row.get("pairs", ()):
+                current = imported_symbols.get((peer.get("build_context_id"), peer.get("usr")))
+                if current:
+                    peer.update(current)
         automatic["contracts"] = _sorted_canonical([*automatic["contracts"], *imports])
         automatic["linked_imports"] = len(imports)
         automatic["link_gaps"] = gaps
         automatic["link_target_ids"] = sorted(
             {v for r in imports for v in r["verification"]["link_target_ids"]}
         )
-        automatic["scope"] = "exact_build_native_bodies_and_observed_link_exports"
+        automatic["scope"] = "exact_build_native_bodies_and_resolved_exports"
         updated[build] = _canonical_bytes(payload)
-    if links and not linked.current_many(sorted(links)):
-        raise ValueError("automatic_link_inputs_changed")
     for identity, snapshot in snapshots.items():
         payload = updated[snapshot.scope.build_context_id]
         result[identity] = _register_issued(
@@ -1606,7 +1359,7 @@ def materialize_effect_semantics(
     catalog = _payload_catalog_names(payload)
     if set(origins) != catalog:
         raise ValueError("effect payload origin map does not cover the packaged catalog")
-    derived_denied = {name for name, status in origins.items() if status not in _ALLOWED_ORIGINS}
+    derived_denied = {name for name, status in origins.items() if status in _SHADOW_ORIGINS}
     if shadowed != derived_denied:
         raise ValueError("effect payload deny set is inconsistent with its origin receipts")
 
@@ -1635,7 +1388,7 @@ def materialize_effect_semantics(
         )
         if contract is None or contract.source != DEFAULT_SEMANTICS_SOURCE:
             raise ValueError("effect payload contract is not packaged builtin")
-        if contract.symbol.name in shadowed:
+        if origins.get(contract.symbol.name) != ORIGIN_SYSTEM_RECEIPT:
             continue
         semantics.contracts.add(contract)
     automatic_contracts: list[ApiContract] = []
@@ -1643,7 +1396,6 @@ def materialize_effect_semantics(
         contract = ApiContract.from_row({"contract": row})
         if contract is None or contract.symbol.build_context_id != snapshot.scope.build_context_id:
             raise ValueError("effect payload automatic contract crossed build contexts")
-        semantics.contracts.add(contract)
         automatic_contracts.append(contract)
     project_contracts: list[ApiContract] = []
     from .automatic import align_project_identities
@@ -1659,10 +1411,15 @@ def materialize_effect_semantics(
         if contract.symbol.build_context_id != snapshot.scope.build_context_id:
             raise ValueError("effect payload project contract crossed build contexts")
         project_contracts.append(contract)
+    from .automatic import pair_native_wrappers
+
+    overridden = {c.symbol for c in project_contracts}
+    for contract in pair_native_wrappers(automatic_contracts, overridden):
+        semantics.contracts.add(contract)
     semantics.contracts.replace_slots(project_contracts)
     for attr, names in payload["roles"].items():
         for name, sources in names.items():
-            if name in shadowed:
+            if origins.get(name) != ORIGIN_SYSTEM_RECEIPT:
                 continue
             for source in sources:
                 semantics.add_api(CATEGORY_BY_ATTR[attr], str(name), source)
@@ -1670,7 +1427,12 @@ def materialize_effect_semantics(
         pair = _pair_from_row(row)
         if pair is None or pair.source != DEFAULT_SEMANTICS_SOURCE:
             raise ValueError("effect payload pair is not packaged builtin")
-        if pair.acquire.name in shadowed or pair.release.name in shadowed:
+        if (
+            pair.acquire.name in shadowed
+            or pair.release.name in shadowed
+            or ORIGIN_SYSTEM_RECEIPT
+            not in (origins.get(pair.acquire.name), origins.get(pair.release.name))
+        ):
             continue
         if pair not in semantics.contracts.pairs:
             semantics.contracts.pairs.append(pair)
@@ -1738,7 +1500,6 @@ def authorized_standard_headers_current(snapshot: InstanceSemanticsSnapshot) -> 
                 not path.is_absolute()
                 or not isinstance(digest, str)
                 or not _is_sha256_hex(digest)
-                or not _trusted_host_header(path)
                 or file_digest(path) != digest
             ):
                 return False

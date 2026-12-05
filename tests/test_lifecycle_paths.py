@@ -117,7 +117,7 @@ def test_real_cleanup_counterexamples(paths_project, name):
 @pytest.mark.parametrize(
     "name,gap",
     [
-        ("opaque", "link_target_missing_or_ambiguous"),
+        ("opaque", "linked_definition_missing_or_ambiguous"),
         ("loop", "loop_path_unclosed"),
         ("submit_a", "entry_inputs_unresolved"),
     ],
@@ -434,9 +434,7 @@ def test_s04_generic_completion_and_model_cannot_invent_responsibility(paths_pro
     assert set(issue["missing_fact_kinds"]) == missing
     assert business_missing <= set(issue["missing_fact_kinds"])
     assert issue["decision_fact_coverage"] == "partial"
-    outcome = ValidationPipeline(
-        FakeUserConfig(), uncertain_confirm_threshold=0.8
-    ).apply_validator_result(
+    outcome = ValidationPipeline(FakeUserConfig()).apply_validator_result(
         issue, {"confidence_score": 1.0}, verdict=verdict, score_data=_score(1.0)
     )
     assert issue["candidate_disposition"] == "needs_review"

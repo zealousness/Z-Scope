@@ -9,7 +9,13 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import asdict
-from pathlib import PurePath
+from .resource_protocols import (
+    observed_macro_constants,
+    protocol_event_tokens,
+    supported_protocol_event,
+    protocol_log,
+    protocol_matches,
+)
 import re
 from typing import Any, Mapping
 
@@ -26,7 +32,7 @@ def verify_handle_contract(
     proposal = raw.get("protocol")
     if not isinstance(proposal, dict) or proposal.get("kind") != "bounded_handle_table":
         return None
-    if source_scope_problem(context) or PurePath(str(context.get("file_path"))).suffix != ".c":
+    if source_scope_problem(context):
         return None
     facts = context.get("program_facts") or {}
     bodies = facts.get("functions") or []
@@ -110,10 +116,11 @@ def verify_handle_contract(
         operation != "close" and failure
     ):
         return None
-    events = body.get("events") or []
+    events = [e for e in body.get("events", ()) if not protocol_log(e)]
+    constants = observed_macro_constants(body)
     if not events or any(
         not e.get("event_id")
-        or e.get("contains_macro") is not False
+        or not supported_protocol_event(e, constants)
         or e.get("event_kind") not in {"assignment", "increment_decrement", "return", "statement"}
         for e in events
     ):
@@ -143,11 +150,6 @@ def verify_handle_contract(
             return None
         field_usrs[path] = fields[0]["usr"]
     tokens = code_tokens(str(context.get("code") or ""))
-    try:
-        end = closing(tokens, tokens.index(name) + 1)
-        implementation = "".join(tokens[end + 1 :]).replace("{return-1;}", "return-1;")
-    except (ValueError, IndexError):
-        return None
     assignments, increments = [], []
 
     def store(target: str, value: str) -> str:
@@ -163,7 +165,7 @@ def verify_handle_contract(
             increments.append(increment)
             expected += "if(!" + table + slot["live_path"] + "){" + increment + ";"
             expected += store(slot["object_path"], table + sequence)
-            expected += store(slot["live_path"], "1") + "return" + str(slot["value"]) + ";}"
+            expected += store(slot["live_path"], "1") + "return " + str(slot["value"]) + ";}"
     elif operation == "close":
         handle, failed = parameters[1:]
         if failure == "preserves":
@@ -175,7 +177,7 @@ def verify_handle_contract(
             expected += store(slot["live_path"], "0") + store(slot["object_path"], "0")
             if failure == "consumes":
                 expected += "if(" + failed + ")return-1;"
-            expected += "return0;}"
+            expected += "return 0;}"
     else:
         handle = parameters[1]
         for source in slots:
@@ -194,15 +196,17 @@ def verify_handle_contract(
                     continue
                 expected += "if(!" + table + target["live_path"] + "){"
                 expected += store(target["object_path"], table + source["object_path"])
-                expected += store(target["live_path"], "1") + "return" + str(target["value"]) + ";}"
+                expected += (
+                    store(target["live_path"], "1") + "return " + str(target["value"]) + ";}"
+                )
             expected += "return-1;}"
     expected += "return-1;}"
-    if implementation != expected:
+    if not protocol_matches(context, expected, failure_returns=("-1",)):
         return None
 
     def expressions(kind: str) -> Counter[str]:
         return Counter(
-            "".join(code_tokens(str(e.get("expression"))))
+            "".join(protocol_event_tokens(e, constants))
             for e in events
             if e.get("event_kind") == kind
         )

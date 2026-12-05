@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -23,14 +24,18 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from ..common.defect_cwe_map import merge_cwes
 from ..common.issue_identity import (
-    issue_build_context_id, merge_duplicate_issue, semantic_category_family,
+    issue_build_context_id,
+    issue_resource_signature,
+    merge_duplicate_issue,
+    semantic_category_family,
+    parse_issue_location_preserving_path_case,
     _issue_endpoint_location,
 )
 from .finding_roots import _occurrence_uids, _structured_sink_anchor, _unique_strings
 
-ISSUE_AGGREGATION_VERSION = "zscope.issue-aggregation.v1"
+ISSUE_AGGREGATION_VERSION = "zscope.issue-aggregation.v3"
 _AGGREGATION_DISPOSITIONS = frozenset({"confirmed", "needs_review"})
-# Consecutive sink-line gap that still counts as the same site; mirrors the
+# Maximum distance from the first sink site in a cluster; mirrors the
 # ±8 same-defect-site tolerance used by issue identity deduplication.
 SINK_LINE_TOLERANCE = 8
 _SEVERITY_RANK = {"critical": "0", "high": "1", "medium": "2", "low": "3", "info": "4"}
@@ -55,7 +60,7 @@ def project_issue_aggregation(
     copied = [item for item in copied if item.get("analysis_scope") != "conditional_source_branch"]
 
     wrapper_aliases = _fold_wrapper_evidence(copied)
-    buckets: Dict[Tuple[str, str, str, str, str, str], List[Dict[str, Any]]] = {}
+    buckets: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
     passthrough: List[Dict[str, Any]] = []
     for item in copied:
         if str(item.get("candidate_disposition") or "").lower() not in _AGGREGATION_DISPOSITIONS:
@@ -83,8 +88,11 @@ def project_issue_aggregation(
                     "file": key[1],
                     "function": key[2],
                     "sink_file": key[3],
-                    "operation": key[4],
-                    "build_context_id": key[5],
+                    "build_context_id": key[4],
+                    "members": sorted(
+                        str(i.get("candidate_uid") or i.get("occurrence_uid") or _site_evidence(i))
+                        for i in group
+                    ),
                     "sink_line": _sink_anchor(ordered[0])["line"],
                 },
                 ensure_ascii=False,
@@ -223,11 +231,16 @@ def _sink_anchor(item: Mapping[str, Any]) -> Dict[str, Any]:
         or item.get("sink_identity")
         or (pack.get("sink") if isinstance(pack.get("sink"), Mapping) else None)
     )
-    return _structured_sink_anchor(sink)
+    anchor = _structured_sink_anchor(sink)
+    if anchor:
+        return anchor
+    file = item.get("file_path") or item.get("file")
+    line = _positive_line(item.get("line"))
+    return {"file": _posix_path(str(file)), "line": line, "operation": ""} if file and line else {}
 
 
-def _site_bucket_key(item: Mapping[str, Any]) -> Tuple[str, str, str, str, str, str] | None:
-    """Bucket by family, file, function, sink file, and sink operation.
+def _site_bucket_key(item: Mapping[str, Any]) -> Tuple[str, ...] | None:
+    """Find comparison candidates within one build, family, function and sink file.
 
     The sink line joins later through tolerance clustering, so drift of a few
     lines between detectors does not split one site into two groups.
@@ -241,48 +254,235 @@ def _site_bucket_key(item: Mapping[str, Any]) -> Tuple[str, str, str, str, str, 
         or ""
     )
     family = semantic_category_family(str(family_source))
-    file_path = _posix_path(str(item.get("file_path") or item.get("file") or ""))
+    file_path = str(item.get("file_path") or item.get("file") or "")
+    if not file_path:
+        file_path, _ = parse_issue_location_preserving_path_case(str(item.get("location") or ""))
     function = str(item.get("function") or item.get("function_name") or "")
     sink_anchor = _sink_anchor(item)
     if not family or not file_path or not function or not sink_anchor:
         return None
     return (
         family,
-        file_path,
+        _posix_path(file_path),
         function,
         sink_anchor["file"],
-        sink_anchor["operation"],
         issue_build_context_id(item),
     )
 
 
-def _cluster_by_sink_line(
-    items: List[Dict[str, Any]],
-) -> List[List[Dict[str, Any]]]:
-    """Chain-cluster bucket members by consecutive sink-line gaps."""
+def _identity(value: Any) -> Mapping[str, Any]:
+    if isinstance(value, str) and value.startswith("{"):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return {}
+    return value if isinstance(value, Mapping) else {}
 
-    ordered = sorted(
-        items, key=lambda item: (_sink_anchor(item)["line"], _aggregation_sort_key(item))
+
+def _positive_line(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (ValueError, TypeError):
+        return 0
+
+
+_MEMBER = r"[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*"
+_LINE_SUFFIX = re.compile(r"(?:\bat\s+line\s+|第\s*)(\d+)(?:\s*行)?\s*$", re.I)
+_GENERIC = {
+    "lock",
+    "free",
+    "safe_free",
+    "printf",
+    "memcpy",
+    "malloc",
+    "calloc",
+    "open",
+    "continue",
+    "return",
+    "result",
+    "unknown",
+    "null",
+    "exit",
+}
+
+
+def _subject_token(expr: Any) -> str:
+    text = _LINE_SUFFIX.sub("", str(expr or "")).strip().rstrip(";{ ").strip()
+    if not text:
+        return ""
+    wrapper = re.fullmatch(
+        r"(?:if|lock|free|safe_free|pthread_mutex_lock)\s*\(\s*[!&*]?\s*(" + _MEMBER + r")\s*\)",
+        text,
+        re.I,
     )
+    if wrapper:
+        text = wrapper[1]
+    lhs = re.split(r"(?<![=!<>])=(?!=)", text, maxsplit=1)[0].strip()
+    # Only accept a declaration, a bare lvalue or an address of that lvalue.
+    declaration = (
+        r"(?:(?:(?:const|volatile|struct|class|unsigned|signed|long|short)\s+)*[A-Za-z_]\w*[\s*]+)?"
+    )
+    match = re.fullmatch(declaration + r"[&*]?\s*(" + _MEMBER + r")", lhs)
+    if not match or lhs.lower() in {
+        "nested child/list field",
+        "error/probe branch",
+        "strchr result",
+        "error return before restore",
+    }:
+        return ""
+    token = re.sub(r"\s+", "", match[1]).replace("->", ".")
+    return "" if token.lower() in _GENERIC else token
+
+
+@dataclass(frozen=True)
+class _RepairSite:
+    subject: str
+    resource: str
+    source_file: str
+    source_line: int
+    sink_line: int
+    operation: str
+
+    def shares_source(self, other: _RepairSite) -> bool:
+        return bool(
+            self.source_file
+            and self.source_line
+            and self.source_file == other.source_file
+            and self.source_line == other.source_line
+        )
+
+
+def _site_evidence(item: Mapping[str, Any]) -> _RepairSite:
+    pack = _identity(item.get("evidence_pack"))
+    obligation = _identity(item.get("security_obligation") or pack.get("security_obligation"))
+    subject = item.get("subject_identity") or obligation.get("subject_uid")
+    source_id = _identity(obligation.get("source_uid") or item.get("source_identity"))
+    source = source_id or _identity(pack.get("source"))
+    expr = _identity(subject).get("expression") or subject
+    # Obligation IDs serialize case/whitespace-normalized expressions. Prefer their original
+    # spelling for declarations, member names and "at line N" suffixes when available.
+    raw = item.get("source") or source.get("expression")
+    if isinstance(raw, str) and (
+        not expr or re.sub(r"\s+", "", raw).replace("->", ".").lower() == str(expr).lower()
+    ):
+        expr = raw
+    resource = item.get("resource_identity")
+    resource_expr = _identity(resource).get("expression") or resource
+    subject_token = _subject_token(expr)
+    resource_token = _subject_token(resource_expr)
+    if not resource_token and resource:
+        resource_token = _subject_token(issue_resource_signature({"resource_identity": resource}))
+    token = subject_token or resource_token
+    suffix = _LINE_SUFFIX.search(str(expr or ""))
+    line = (
+        int(suffix[1])
+        if suffix
+        else _positive_line(source.get("line") or _identity(subject).get("line"))
+    )
+    anchor = _sink_anchor(item)
+    # Emitters often put the diagnostic line on both endpoints. An anonymous
+    # copy of that coordinate cannot establish a common acquisition site.
+    if not suffix and line == anchor.get("line") and not token:
+        line = 0
+    op = anchor.get("operation", "")
+    if re.match(r"return\*", op):
+        op = "unaligned_deref"
+    elif op.startswith(("return", "errorreturnbeforerestore")):
+        op = "return"
+    elif op.startswith(("while(", "continueon")):
+        op = "retry_loop"
+    elif op.startswith(("memcpy(", "copyusing")) or op == "memcpy":
+        op = "copy"
+    else:
+        call = re.fullmatch(r"(\w+)(?:\(.*\))?;?", op)
+        if call:
+            name = call[1]
+            op = "call:" + ("free" if name == "safe_free" else name)
+    return _RepairSite(
+        token,
+        resource_token or token,
+        str(source.get("file") or _identity(subject).get("file") or anchor.get("file", "")),
+        line,
+        anchor.get("line", 0),
+        op,
+    )
+
+
+def _aligned(left: _RepairSite, right: _RepairSite, *, family: str) -> bool:
+    if left.resource and right.resource and left.resource != right.resource:
+        return False
+    if left.subject and right.subject and left.subject != right.subject:
+        return False
+    if (
+        family in {"memory_leak", "memory_release", "lock"}
+        and left.source_line
+        and right.source_line
+        and left.source_line != left.sink_line
+        and right.source_line != right.sink_line
+        and not left.shares_source(right)
+    ):
+        return False
+    return bool(
+        (left.subject and left.subject == right.subject)
+        or left.shares_source(right)
+        or (
+            left.sink_line
+            and left.sink_line == right.sink_line
+            and left.operation
+            and left.operation == right.operation
+        )
+    )
+
+
+def same_repair_site(
+    left: Mapping[str, Any], right: Mapping[str, Any], *, mirror: bool = False
+) -> bool:
+    key = _site_bucket_key(left)
+    if not key or key != _site_bucket_key(right):
+        return False
+    a, b = _site_evidence(left), _site_evidence(right)
+    distance = abs(a.sink_line - b.sink_line)
+    if mirror and not a.shares_source(b):
+        def primary_line(item: Mapping[str, Any]) -> int:
+            explicit = _positive_line(item.get("line"))
+            if explicit:
+                return explicit
+            _, line = parse_issue_location_preserving_path_case(str(item.get("location") or ""))
+            return line or 0
+
+        first, second = primary_line(left), primary_line(right)
+        if not first or not second or abs(first - second) > 1:
+            return False
+    return distance <= SINK_LINE_TOLERANCE and _aligned(a, b, family=key[0])
+
+
+def _cluster_by_sink_line(items: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+    evidence = {id(item): _site_evidence(item) for item in items}
     clusters: List[List[Dict[str, Any]]] = []
+    family = (_site_bucket_key(items[0]) or ("",))[0]
+    ordered = sorted(items, key=lambda i: (evidence[id(i)].sink_line, _aggregation_sort_key(i)))
     for item in ordered:
-        if clusters:
-            previous_line = _sink_anchor(clusters[-1][-1])["line"]
-            if _sink_anchor(item)["line"] - previous_line <= SINK_LINE_TOLERANCE:
-                clusters[-1].append(item)
-                continue
-        clusters.append([item])
+        site = evidence[id(item)]
+        match = None
+        for cluster in reversed(clusters):
+            if site.sink_line - evidence[id(cluster[0])].sink_line > SINK_LINE_TOLERANCE:
+                break
+            if all(_aligned(site, evidence[id(member)], family=family) for member in cluster):
+                match = cluster
+                break
+        if match is None:
+            clusters.append([item])
+        else:
+            match.append(item)
     return clusters
 
 
-def _aggregation_sort_key(item: Mapping[str, Any]) -> Tuple[str, str, str, str, str]:
+def _aggregation_sort_key(item: Mapping[str, Any]) -> Tuple[str, ...]:
     # A review observation may share the exact sink site with a confirmed
     # finding.  It can contribute labels and evidence, but must never become
     # the display primary and demote the confirmed result into an alias.
     disposition = (
-        "0"
-        if str(item.get("candidate_disposition") or "").lower() == "confirmed"
-        else "1"
+        "0" if str(item.get("candidate_disposition") or "").lower() == "confirmed" else "1"
     )
     proof = item.get("decision_proof")
     proof_complete = (
@@ -294,6 +494,9 @@ def _aggregation_sort_key(item: Mapping[str, Any]) -> Tuple[str, str, str, str, 
     return (
         disposition,
         proof_complete,
+        {"clang_ast_cfg": "0", "clang_native_fact": "1"}.get(
+            str(item.get("candidate_source")), "2"
+        ),
         _SEVERITY_RANK.get(severity, "9"),
         str(item.get("validation_cluster_uid") or ""),
         str(item.get("candidate_uid") or ""),
@@ -352,7 +555,7 @@ def _apply_primary_labels(
     # member's defect class so downstream matching sees the full set.
     categories: List[str] = list(primary.get("categories") or [])
     for item in members:
-        for token in _category_tokens(item):
+        for token in [*_category_tokens(item), *(item.get("categories") or [])]:
             if token not in categories:
                 categories.append(token)
     if categories:
@@ -365,6 +568,14 @@ def _apply_primary_labels(
     primary["duplicate_sources"] = _unique_records(
         list(primary.get("duplicate_sources") or [])
         + [record for item in aliases for record in (item.get("duplicate_sources") or [])]
+        + [
+            {
+                k: item[k]
+                for k in ("candidate_uid", "candidate_source", "rule", "location")
+                if item.get(k)
+            }
+            for item in aliases
+        ]
     )
 
     pack = primary.get("evidence_pack")

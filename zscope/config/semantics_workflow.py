@@ -241,7 +241,7 @@ def evidence_payload(root: Path, reference: str) -> dict[str, Any]:
 
 
 def discovery_current(
-    document: Mapping[str, Any], root: Path, config_path: Path | None = None
+    document: Mapping[str, Any], root: Path, config_path: Path | None = None, *, scan: bool = False
 ) -> tuple[bool, str]:
     receipt = document.get("discovery_receipt") or {}
     try:
@@ -257,10 +257,13 @@ def discovery_current(
             evidence.get("receipt", {}).get("blocking_coverage_gaps") or []
         ):
             return False, "阻塞性缺口与发现证据不一致，请重新发现。"
-        if snapshot.get("inputs") != project_inputs(root, config_path):
+        if not scan and snapshot.get("inputs") != project_inputs(root, config_path):
             return False, "源码、构建配置或契约版本已变化，请重新发现。"
         if snapshot.get("roots_digest") != roots_digest(document):
             return False, "项目原语规格已变化，请重新发现。"
+        if scan:
+            # Each selected native instance validates its own current compiler inputs.
+            return True, ""
         contexts = snapshot.get("contexts", [])
         if not contexts or any(
             not _discovery_context_current(context, snapshot.get("lookup_inputs") or {})
@@ -276,13 +279,13 @@ def discovery_current(
 
 
 def workflow_status(
-    document: Mapping[str, Any], root: Path, config_path: Path | None = None
+    document: Mapping[str, Any], root: Path, config_path: Path | None = None, *, scan: bool = False
 ) -> dict[str, Any]:
     receipt = document.get("discovery_receipt") or {}
     declared = bool(receipt.get("declaration")) or any(
         row.get("primitive") for row in document.get("interfaces", [])
     )
-    current, reason = discovery_current(document, root, config_path)
+    current, reason = discovery_current(document, root, config_path, scan=scan)
     try:
         checks = semantics_readiness(document, project_root=root)
         row_ready, reasons = checks.ready, list(checks.reasons)
@@ -333,9 +336,11 @@ def require_workflow(config: Any) -> None:
     document = ProjectSemanticsStore(path).read(allow_unbound_primitive_proposals=True)
     config_path = getattr(config, "config_path", None)
     status = workflow_status(
-        document, config.project.project_root, Path(config_path) if config_path else None
+        document, config.project.project_root, Path(config_path) if config_path else None, scan=True
     )
-    if not status["ready"]:
+    if not status["ready"] and not (
+        status["stage"] == "needs_review" and status["review_complete"]
+    ):
         raise ProjectSemanticsError(
             "项目原语尚未就绪（"
             + status["stage"]
@@ -371,6 +376,9 @@ def complete_review(
         status = workflow_status(document, root, config_path)
         if not status["can_complete"]:
             raise ProjectSemanticsError("尚不能完成审阅：" + "; ".join(status["reasons"]))
+        from .project_semantics import stamp_reviewed_sources
+
+        stamp_reviewed_sources(document, root)
         document["discovery_receipt"]["human_review"] = {
             "schema": WORKFLOW_SCHEMA,
             "completed_at_epoch": int(time.time()),

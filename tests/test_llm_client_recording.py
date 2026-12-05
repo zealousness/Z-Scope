@@ -235,7 +235,7 @@ def test_model_fallback_records_http_and_fallback_attempts(recorder, monkeypatch
 
     events = _events_by_type(recorder)
     attempts = [event for event in events if event["event"] == "attempt"]
-    assert [attempt["outcome"] for attempt in attempts] == ["http_400", "model_fallback"]
+    assert [attempt["outcome"] for attempt in attempts] == ["400_request_invalid", "model_fallback"]
     assert attempts[0]["model"] == "model-a"
     assert attempts[1]["model"] == "model-a"
     assert attempts[1]["error"] == "HTTP 400: request rejected"

@@ -642,8 +642,9 @@ class BatchIndexer:
         failed_sources = {job["source"] for job in jobs if job["key"] in failed}
         fallback = (set(hashes) - covered) | failed_sources
         self.stats["fallback_files"] = sorted(fallback)
+        batch_only = self.backend._frontend == "batch"
         if failed:
-            # Make diagnostics available before potentially long LSP fallback.
+            # Persist the failing commands even when other builds remain usable.
             atomic_json(self.cache / "latest_run.json", self.stats)
             logger.warning(
                 "[clang-batch] failed=%d/%d reasons=%s suppressed=%d next=%s fallback_files=%d report=%s",
@@ -651,11 +652,12 @@ class BatchIndexer:
                 len(jobs),
                 self.stats["failure_reasons"],
                 self.stats["failure_logs_suppressed"],
-                "strict_batch_abort" if self.backend._frontend == "batch" else "lsp_fallback",
+                ("publish_healthy_builds" if packages else "strict_batch_abort")
+                if batch_only else "lsp_fallback",
                 len(fallback),
                 self.cache / "latest_run.json",
             )
-        if fallback and self.backend._frontend == "batch":
+        if fallback and batch_only and not packages:
             raise RuntimeError(
                 f"strict batch extraction incomplete: {len(fallback)} files require LSP"
             )
@@ -744,8 +746,15 @@ class BatchIndexer:
                     "INSERT INTO native_projection VALUES (?,?)", projection.items()
                 )
                 stage._conn.commit()
-                self._publish_base(stage, hashes, fallback)
-                self._publish_references(stage, fallback)
+                if batch_only:
+                    # Clear old navigation for uncovered files. A successful variant
+                    # still owns the projection even if another command for it failed.
+                    visible = {p: h for p, h in hashes.items() if p in covered}
+                    self._publish_base(stage, visible, set())
+                    self._publish_references(stage, set())
+                else:
+                    self._publish_base(stage, hashes, fallback)
+                    self._publish_references(stage, fallback)
                 self._publish_program_facts(stage)
                 self._publish_compilation_instances(stage, jobs, packages)
                 from .clang_type_state import initialize_states, counts

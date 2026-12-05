@@ -477,9 +477,9 @@ def test_builtin_effects_materialize_for_exact_scope(
         for root in ("malloc", "free", "calloc", "realloc"):
             assert root not in payload["shadowed_symbols"]
             assert payload["symbol_origins"][root] == ORIGIN_SYSTEM_RECEIPT
-        # Roots without any in-build origin receipt stay denied.
+        # An unused API does not shadow a packaged pair endpoint.
         assert payload["symbol_origins"]["fopen"] == ORIGIN_NO_RECEIPT
-        assert "fopen" in overlay["shadowed_symbols"]
+        assert "fopen" not in overlay["shadowed_symbols"]
         assert all(row["source"] == "builtin_defaults" for row in payload["contracts"])
     finally:
         backend.close()
@@ -843,7 +843,7 @@ def test_unverifiable_builtin_origin_denies_authority(tmp_path: Path) -> None:
 
     payload = json.loads(snapshot.effect_payload)
     assert payload["symbol_origins"]["malloc"] == ORIGIN_AMBIGUOUS_IDENTITY
-    assert "malloc" in payload["shadowed_symbols"]
+    assert "malloc" not in payload["shadowed_symbols"]
     semantics, _ = materialize_effect_semantics(snapshot)
     assert semantics.contracts.find("malloc") == []
 
@@ -893,7 +893,7 @@ def test_missing_body_empty_answer_and_no_reason_do_not_authorize_builtin(
 
         payload = json.loads(snapshot.effect_payload)
         assert payload["symbol_origins"]["malloc"] == ORIGIN_NO_RECEIPT
-        assert "malloc" in payload["shadowed_symbols"]
+        assert "malloc" not in payload["shadowed_symbols"]
         semantics, overlay = materialize_effect_semantics(snapshot)
         assert "malloc" not in semantics.allocators
         assert semantics.contracts.find("malloc") == []
@@ -930,7 +930,7 @@ def test_project_macro_with_builtin_name_leaves_no_receipt_and_denies(tmp_path: 
 
     payload = json.loads(snapshot.effect_payload)
     assert payload["symbol_origins"]["malloc"] == ORIGIN_NO_RECEIPT
-    assert "malloc" in payload["shadowed_symbols"]
+    assert "malloc" not in payload["shadowed_symbols"]
     semantics, _ = materialize_effect_semantics(snapshot)
     assert semantics.contracts.find("malloc") == []
 
@@ -956,7 +956,7 @@ def test_foreign_build_receipts_do_not_authorize(tmp_path: Path) -> None:
 
     payload = json.loads(snapshot.effect_payload)
     assert payload["symbol_origins"]["malloc"] == ORIGIN_NO_RECEIPT
-    assert "malloc" in payload["shadowed_symbols"]
+    assert "malloc" not in payload["shadowed_symbols"]
     semantics, _ = materialize_effect_semantics(snapshot)
     assert semantics.contracts.find("malloc") == []
 
@@ -997,21 +997,13 @@ def test_real_native_non_system_declaration_denies_builtin(
 # ── R25 S01-R25-P1-02: standard-root ABI and identity verification ──
 
 
-def test_wrong_signature_system_marked_declaration_denies_builtin(tmp_path: Path) -> None:
+def test_platform_size_type_does_not_change_malloc_ownership(tmp_path: Path) -> None:
     scoped, scope = _setup(
-        tmp_path,
-        call_rows={"ctx-a": [_call_receipt("malloc", signature="int (int)")]},
+        tmp_path, call_rows={"ctx-a": [_call_receipt("malloc", signature="void *(unsigned int)")]}
     )
-
-    snapshot = _snapshot(_build(scoped, scope))
-
-    payload = json.loads(snapshot.effect_payload)
-    assert payload["symbol_origins"]["malloc"] == ORIGIN_SIGNATURE_MISMATCH
-    assert "malloc" in payload["shadowed_symbols"]
-    semantics, overlay = materialize_effect_semantics(snapshot)
-    assert "malloc" not in semantics.allocators
-    assert semantics.contracts.find("malloc") == []
-    assert "malloc" in overlay["shadowed_symbols"]
+    semantics, overlay = materialize_effect_semantics(_snapshot(_build(scoped, scope)))
+    assert overlay["symbol_origins"]["malloc"] == ORIGIN_SYSTEM_RECEIPT
+    assert semantics.contracts.allows("malloc", "free")
 
 
 def test_user_include_path_system_marked_declaration_denies_builtin(tmp_path: Path) -> None:
@@ -1061,40 +1053,7 @@ def test_user_include_path_system_marked_declaration_denies_builtin(tmp_path: Pa
     assert payload_joined["symbol_origins"]["malloc"] == ORIGIN_USER_INCLUDE_DECLARATION
 
 
-def test_native_identity_mismatch_and_unproven_abi_denied(tmp_path: Path) -> None:
-    scoped, scope = _setup(
-        tmp_path,
-        call_rows={"ctx-a": [_call_receipt("malloc", usr="c:@F@malloc#vendor")]},
-    )
-    snapshot = _snapshot(_build(scoped, scope))
-    payload = json.loads(snapshot.effect_payload)
-    assert payload["symbol_origins"]["malloc"] == ORIGIN_IDENTITY_MISMATCH
-    assert "malloc" in payload["shadowed_symbols"]
-
-    scoped_static, scope_static = _setup(
-        tmp_path,
-        call_rows={"ctx-a": [_call_receipt("malloc", external_linkage=False)]},
-    )
-    snapshot_static = _snapshot(_build(scoped_static, scope_static))
-    payload_static = json.loads(snapshot_static.effect_payload)
-    assert payload_static["symbol_origins"]["malloc"] == ORIGIN_IDENTITY_MISMATCH
-
-    # Supported roots still require the exact platform signature.  A generic
-    # pointer signature cannot authorize the pthread ABI.
-    scoped_lock, scope_lock = _setup(
-        tmp_path,
-        call_rows={"ctx-a": [_call_receipt("pthread_mutex_lock", signature="int (void *)")]},
-    )
-    snapshot_lock = _snapshot(_build(scoped_lock, scope_lock))
-    payload_lock = json.loads(snapshot_lock.effect_payload)
-    assert payload_lock["symbol_origins"]["pthread_mutex_lock"] == ORIGIN_SIGNATURE_MISMATCH
-    assert "pthread_mutex_lock" in payload_lock["shadowed_symbols"]
-    semantics_lock, overlay_lock = materialize_effect_semantics(snapshot_lock)
-    assert "pthread_mutex_lock" not in semantics_lock.lock_apis
-    assert "pthread_mutex_lock" in overlay_lock["shadowed_symbols"]
-
-
-def test_response_file_command_leaves_abi_unverifiable(tmp_path: Path) -> None:
+def test_response_file_expands_without_revoking_system_declarations(tmp_path: Path) -> None:
     response = _write(tmp_path, "flags.rsp", "-DUSE_POOL=1\n")
     source = _write(tmp_path, "unit.c", "int f(void){return 0;}\n")
     cdb = _write(tmp_path, "compile_commands.json", "[]\n")
@@ -1115,13 +1074,13 @@ def test_response_file_command_leaves_abi_unverifiable(tmp_path: Path) -> None:
     snapshot = _snapshot(_build(scoped, scope))
 
     payload = json.loads(snapshot.effect_payload)
-    assert payload["symbol_origins"]["malloc"] == ORIGIN_UNVERIFIABLE_COMMAND
-    assert "malloc" in payload["shadowed_symbols"]
+    assert payload["symbol_origins"]["malloc"] == ORIGIN_SYSTEM_RECEIPT
+    assert "malloc" not in payload["shadowed_symbols"]
     semantics, _ = materialize_effect_semantics(snapshot)
-    assert "malloc" not in semantics.allocators
+    assert "malloc" in semantics.allocators
 
 
-def test_checker_only_roots_are_in_the_deny_universe(tmp_path: Path) -> None:
+def test_unobserved_checker_roots_do_not_shadow_symbols(tmp_path: Path) -> None:
     scoped, scope = _setup(tmp_path)
 
     snapshot = _snapshot(_build(scoped, scope))
@@ -1135,20 +1094,9 @@ def test_checker_only_roots_are_in_the_deny_universe(tmp_path: Path) -> None:
     assert "delete" in payload["symbol_origins"]
     assert payload["symbol_origins"]["delete"] == ORIGIN_NO_RECEIPT
     assert payload["symbol_origins"]["bcopy"] == ORIGIN_NO_RECEIPT
-    assert "delete" in payload["shadowed_symbols"]
-    assert "bcopy" in payload["shadowed_symbols"]
-    semantics, overlay = materialize_effect_semantics(snapshot)
-    assert "delete" in semantics.contracts.shadowed_symbols
-    assert "bcopy" in semantics.contracts.shadowed_symbols
+    assert not {"delete", "bcopy"} & set(payload["shadowed_symbols"])
+    semantics, _ = materialize_effect_semantics(snapshot)
     assert semantics.contracts.find("delete") == []
-    rebuilt = LocalPatternSemantics()
-    rebuilt.merge_overlay(overlay)
-    assert "delete" in rebuilt.contracts.shadowed_symbols
-    assert "bcopy" in rebuilt.contracts.shadowed_symbols
-    default = default_local_pattern_semantics()
-    default.merge_overlay(overlay)
-    assert "delete" not in default.deallocators
-    assert "bcopy" not in default.copy_sinks
 
 
 def test_real_native_wrong_signature_system_header_denies_builtin(
@@ -1257,7 +1205,7 @@ def test_overlay_preserves_deny_set_and_excludes_denied_content(tmp_path: Path) 
     assert local.contracts.find("malloc") == []
     assert not local.contracts.allows("malloc", "free")
     assert local.contracts.releases("malloc") == set()
-    assert local.contracts.acquires("free") == set()
+    assert "malloc" not in local.contracts.acquires("free")
     # The overlay carries the deny set and omits denied executable content.
     assert "malloc" in overlay["shadowed_symbols"]
     assert overlay["symbol_origins"]["malloc"] == ORIGIN_PROJECT_DEFINED
@@ -1967,85 +1915,12 @@ def test_build_uses_only_pinned_scoped_queries(tmp_path: Path) -> None:
     assert all(
         call == "get_build_contexts"
         or call.startswith("facts:ctx-a:")
+        or call == "receipts:ctx-a:include"
         or call == "receipts:ctx-a:call"
         or call == "receipts:ctx-a:macro_reference,symbol_reference"
-            or call == "receipts:ctx-a:program_function"
+        or call == "receipts:ctx-a:program_function"
         for call in index.calls
     )
-
-
-# R31 additions. The complete pre-R31 file above is retained byte for byte.
-# Older synthetic positives supplied only a system-marked call and a source
-# digest. They now need the same additional input shapes as the production
-# verifier. This file-local fixture strengthens those synthetic prerequisites;
-# it neither changes an old assertion nor patches the production verifier or
-# native CodeIndex. Independent immutable probes and real native tests obtain
-# their own actual receipts. Synthetic receipts still prove isolation only.
-_R31_ORIGINAL_FULL_CONTEXT = _full_context
-_R31_ORIGINAL_GET_FACTS = _InstanceIndex.get_compilation_facts
-
-
-@pytest.fixture(autouse=True)
-def _r31_synthetic_origin_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import sys
-
-    tool = _write(tmp_path, "synthetic-native-tool-input", "synthetic identity fixture only\n")
-    tool_digest = file_digest(tool)
-
-    def context_with_standard_inputs(*args: Any, **kwargs: Any) -> Dict[str, Any]:
-        context = _R31_ORIGINAL_FULL_CONTEXT(*args, **kwargs)
-        context["target"] = {
-            "target.triple": "x86_64-pc-linux-gnu",
-            "target.libc": "glibc",
-            "target.pointer_bits": 64,
-        }
-        context["tool"] = {
-            "binary": {"path": str(tool), "sha256": tool_digest, "shared_libraries": {}},
-            "capability": {"protocol": "zscope.clang-facts.v2", "target_origin_version": 1},
-        }
-        for path in ("/usr/include/stdlib.h", "/usr/include/features.h"):
-            context["dependencies"][path] = file_digest(Path(path))
-        context["include_probes"] = {
-            "version": "zscope.include-probes.v1",
-            "search_directories": ["/usr/include"],
-            "queries": [],
-        }
-        context["r31_synthetic_origin_fixture"] = True
-        return context
-
-    def facts_with_standard_include(
-        self: _InstanceIndex,
-        context_id: str,
-        *,
-        kinds: Tuple[str, ...] = (),
-        symbol: str = "",
-        file_path: str = "",
-    ) -> List[Dict[str, Any]]:
-        rows = _R31_ORIGINAL_GET_FACTS(
-            self, context_id, kinds=kinds, symbol=symbol, file_path=file_path
-        )
-        context = next((row for row in self.contexts if row["build_context_id"] == context_id), {})
-        calls = self.call_rows.get(context_id, [])
-        if (
-            "include" in kinds
-            and context.get("r31_synthetic_origin_fixture")
-            and any(
-                (row.get("target", {}).get("declaration") or {}).get("file")
-                == "/usr/include/stdlib.h"
-                for row in calls
-            )
-        ):
-            rows.append(
-                {
-                    "kind": "include",
-                    "target_file": "/usr/include/stdlib.h",
-                    "location": {"file": context["command"]["source"], "line": 1},
-                }
-            )
-        return rows
-
-    monkeypatch.setattr(sys.modules[__name__], "_full_context", context_with_standard_inputs)
-    monkeypatch.setattr(_InstanceIndex, "get_compilation_facts", facts_with_standard_include)
 
 
 @pytest.mark.parametrize(
@@ -2065,15 +1940,14 @@ def test_r31_include_grammar_retains_every_supported_root(
         if spelling == "split"
         else [flag + ("=" if spelling == "equals" else "") + "vendor"]
     )
-    roots, unknown = _user_include_roots(
+    roots = _user_include_roots(
         {
             "directory": str(tmp_path),
             "source": str(tmp_path / "unit.c"),
             "arguments": ["clang", *flags],
         }
     )
-    assert vendor.resolve() in roots
-    assert unknown is (flag == "-isysroot")
+    assert (vendor.resolve() in roots) == (flag != "-isysroot")
 
 
 @pytest.mark.parametrize(
@@ -2093,7 +1967,7 @@ def test_r31_include_grammar_retains_every_supported_root(
         ["--sysroot=/"],
     ],
 )
-def test_r31_unknown_include_surfaces_cannot_authorize_host_builtin(
+def test_include_options_do_not_override_the_observed_declaration(
     tmp_path: Path, flags: List[str]
 ) -> None:
     source = _write(tmp_path, "unit.c", "int f(void){return 0;}\n")
@@ -2107,80 +1981,26 @@ def test_r31_unknown_include_surfaces_cannot_authorize_host_builtin(
     scope = _scope("ctx-a", "c:@F@f", source)
     snapshot = _snapshot(_build(ScopedCodeIndex(index, scope), scope))
     local, overlay = materialize_effect_semantics(snapshot)
-    assert overlay["symbol_origins"]["malloc"] == ORIGIN_UNVERIFIABLE_COMMAND
-    assert "malloc" in overlay["shadowed_symbols"]
-    assert "malloc" not in local.allocators
-    assert local.contracts.find("malloc") == []
+    assert overlay["symbol_origins"]["malloc"] == ORIGIN_SYSTEM_RECEIPT
+    assert "malloc" not in overlay["shadowed_symbols"]
+    assert "malloc" in local.allocators
+    assert local.contracts.find("malloc")
 
 
-@pytest.mark.parametrize(
-    "missing",
-    [
-        "target",
-        "libc",
-        "pointer_bits",
-        "triple",
-        "tool",
-        "tool_digest",
-        "libraries",
-        "stdlib",
-        "features",
-        "native_search",
-        "native_include",
-    ],
-)
-def test_r31_standard_source_needs_each_positive_witness(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
-) -> None:
-    from zscope.semantics.instance_semantics import ORIGIN_STANDARD_SOURCE_UNPROVEN
-
+def test_clang_origin_is_independent_of_glibc_installation_metadata(tmp_path: Path) -> None:
     scoped, scope = _setup(tmp_path, call_rows={"ctx-a": [_call_receipt("malloc")]})
-    index = scoped.base_index()
-    context = index.contexts[0]
-    if missing == "target":
-        del context["target"]
-    elif missing in {"libc", "pointer_bits", "triple"}:
-        del context["target"][f"target.{missing}"]
-    elif missing == "tool":
-        del context["tool"]
-    elif missing == "tool_digest":
-        context["tool"]["binary"]["sha256"] = "0" * 64
-    elif missing == "libraries":
-        del context["tool"]["binary"]["shared_libraries"]
-    elif missing in {"stdlib", "features"}:
-        del context["dependencies"][f"/usr/include/{missing}.h"]
-    elif missing == "native_search":
-        del context["include_probes"]
-    else:
-        monkeypatch.setattr(_InstanceIndex, "get_compilation_facts", _R31_ORIGINAL_GET_FACTS)
-    snapshot = _snapshot(_build(scoped, scope))
-    local, overlay = materialize_effect_semantics(snapshot)
-    assert overlay["symbol_origins"]["malloc"] == ORIGIN_STANDARD_SOURCE_UNPROVEN
-    assert "malloc" in overlay["shadowed_symbols"]
-    assert "malloc" not in local.allocators
-    assert local.contracts.find("malloc") == []
-
-
-def test_r31_unknown_context_cannot_use_call_identity_as_source_witness(tmp_path: Path) -> None:
-    from zscope.semantics.instance_semantics import ORIGIN_STANDARD_SOURCE_UNPROVEN
-
-    source = _write(tmp_path, "unit.c", "int f(void){return 0;}\n")
-    cdb = _write(tmp_path, "compile_commands.json", "[]\n")
-    context = _R31_ORIGINAL_FULL_CONTEXT("ctx-a", source, cdb)
-    index = _InstanceIndex(
-        [context],
-        {"ctx-a": [_facts("c:@F@f", "f", str(source))]},
-        {"ctx-a": [_call_receipt("malloc")]},
-    )
-    scope = _scope("ctx-a", "c:@F@f", source)
-    snapshot = _snapshot(_build(ScopedCodeIndex(index, scope), scope))
-    local, overlay = materialize_effect_semantics(snapshot)
-    assert overlay["symbol_origins"]["malloc"] == ORIGIN_STANDARD_SOURCE_UNPROVEN
-    assert "malloc" not in local.allocators
+    local, overlay = materialize_effect_semantics(_snapshot(_build(scoped, scope)))
+    assert overlay["symbol_origins"]["malloc"] == ORIGIN_SYSTEM_RECEIPT
+    assert local.contracts.find("malloc")
 
 
 def _r31_native_with_flags(
-    root: Path, monkeypatch: pytest.MonkeyPatch, source_text: str, flags: List[str]
+    root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source_text: str,
+    flags: List[str],
+    *,
+    filename: str = "unit.c",
 ) -> Tuple[Any, Any, InstanceScope]:
     import os
 
@@ -2192,7 +2012,7 @@ def _r31_native_with_flags(
     executable = os.environ.get("Z_SCOPE_TEST_CLANG_INDEXER")
     if not executable:
         pytest.skip("real batch indexer required")
-    source = _write(root, "unit.c", source_text)
+    source = _write(root, filename, source_text)
     cdb = _write(
         root,
         "compile_commands.json",
@@ -2201,7 +2021,12 @@ def _r31_native_with_flags(
                 {
                     "directory": str(root),
                     "file": str(source),
-                    "arguments": ["clang", *flags, "-c", str(source)],
+                    "arguments": [
+                        "clang++" if filename.endswith(".cpp") else "clang",
+                        *flags,
+                        "-c",
+                        str(source),
+                    ],
                 }
             ]
         ),
@@ -2212,7 +2037,7 @@ def _r31_native_with_flags(
     backend = ClangBackend(frontend="batch", clang_indexer_path=executable, max_threads=1)
     assert backend.initialize(str(root), compile_commands_path=str(cdb))
     index = _native_index(backend, root, cdb)
-    plan = plan_entry_instances(index, [FunctionEntry("f", file_path="unit.c")])
+    plan = plan_entry_instances(index, [FunctionEntry("f", file_path=filename)])
     assert len(plan.instances) == 1
     return backend, index, instance_scope_from_entry_instance(plan.instances[0])
 
@@ -2289,12 +2114,15 @@ def test_r31_real_standard_origin_survives_unrelated_user_include_and_rechecks_i
         backend.close()
 
 
-@pytest.mark.parametrize("signature,system,expected", [
-    ("int (int, struct sockaddr *, unsigned int *)", True, ORIGIN_SYSTEM_RECEIPT),
-    ("int (int, __SOCKADDR_ARG, unsigned int *)", True, ORIGIN_SYSTEM_RECEIPT),
-    ("int (int, void *, unsigned int *)", True, ORIGIN_SIGNATURE_MISMATCH),
-    ("int (int, struct sockaddr *, unsigned int *)", False, ORIGIN_NON_SYSTEM_RECEIPT),
-])
+@pytest.mark.parametrize(
+    "signature,system,expected",
+    [
+        ("int (int, struct sockaddr *, unsigned int *)", True, ORIGIN_SYSTEM_RECEIPT),
+        ("int (int, __SOCKADDR_ARG, unsigned int *)", True, ORIGIN_SYSTEM_RECEIPT),
+        ("int (int, struct sockaddr *, socklen_t *)", True, ORIGIN_SYSTEM_RECEIPT),
+        ("int (int, struct sockaddr *, unsigned int *)", False, ORIGIN_NON_SYSTEM_RECEIPT),
+    ],
+)
 def test_accept_declaration_variants_keep_origin_gates(tmp_path, signature, system, expected):
     from zscope.semantics.instance_semantics import _builtin_origin_status
     from types import SimpleNamespace
@@ -2302,4 +2130,217 @@ def test_accept_declaration_variants_keep_origin_gates(tmp_path, signature, syst
     header.write_text("/* receipt fixture */")
     target = _call_receipt("accept", system=system, signature=signature, declaration_file=str(header))["target"]
     index = SimpleNamespace(get_function_program_facts=lambda *args: {"functions": [], "reason": "function_identity_not_found"})
-    assert _builtin_origin_status(index, "accept", [("accept", target)], [], False, frozenset({header})) == expected
+    assert _builtin_origin_status(index, "accept", [target], set(), set()) == expected
+
+
+@pytest.mark.parametrize(
+    "filename,flags",
+    [
+        ("unit.c", ["-O2", "-D_FORTIFY_SOURCE=2", "-Wp,-MD,foo.d", "-include", "config.h"]),
+        ("unit.c", ["-I/usr/include", "-I/nonexistent"]),
+        ("unit.cpp", []),
+    ],
+)
+def test_unreleased_allocation_and_system_copy_with_real_flags(
+    tmp_path, monkeypatch, filename, flags
+):
+    from zscope.core.candidates.adapters import clang_native_matcher_candidates_from_program_facts
+
+    if "-include" in flags:
+        _write(tmp_path, "config.h", "#define CFG 1\n")
+    cpp = filename.endswith(".cpp")
+    headers = (
+        "#include <cstdlib>\n#include <cstring>"
+        if cpp
+        else "#include <stdlib.h>\n#include <string.h>"
+    )
+    ns = "std::" if cpp else ""
+    code = (
+        headers
+        + f"\nvoid f(const char *s) {{ char *p = (char *){ns}malloc(8); {ns}strcpy(p,s); }}\n"
+    )
+    backend, index, scope = _r31_native_with_flags(
+        tmp_path, monkeypatch, code, flags, filename=filename
+    )
+    try:
+        scoped = ScopedCodeIndex(index, scope)
+        semantics, overlay = materialize_effect_semantics(_snapshot(_build(scoped, scope)))
+        assert overlay["symbol_origins"]["malloc"] == ORIGIN_SYSTEM_RECEIPT
+        assert overlay["symbol_origins"]["free"] == ORIGIN_NO_RECEIPT
+        assert semantics.contracts.allows("malloc", "free")
+        facts = scoped.get_function_program_facts(scope.usr, scope.source)
+        hits = clang_native_matcher_candidates_from_program_facts(
+            "f", scope.source, facts, semantics, restrict_to_semantics=True
+        )
+        assert "clang_ast_unbounded_copy_sink" in {i["rule"] for i in hits}
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("guard", ["limit <= ARRAY_SIZE(obj->values)", "limit > 0"])
+def test_system_contracts_from_compiled_declarations(tmp_path, monkeypatch, guard):
+    from zscope.core.candidates.adapters import clang_native_matcher_candidates_from_program_facts
+    from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
+    from zscope.core.candidates.graph import GraphCandidateGenerator
+
+    code = """#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <sys/ipc.h>
+#include <unistd.h>
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+struct items { int values[4]; };
+void *g_mapping;
+int f(struct items *obj, int limit, const char *path) {
+    char out[8];
+    int status;
+    sprintf(out, "%d", limit);
+    snprintf(out, 32, "%s", path);
+    munmap(g_mapping, 4096);
+    access(path, F_OK);
+    int key = ftok(path, 1);
+    if (GUARD) {
+        for (int i=0; i<limit; i++) {
+            obj->values[i] = 1;
+        }
+    }
+    waitpid(-1, &status, 0);
+    return WEXITSTATUS(status) + key;
+}
+""".replace("GUARD", guard)
+    backend, index, scope = _r31_native_with_flags(
+        tmp_path, monkeypatch, code, ["-I/usr/include/x86_64-linux-gnu"]
+    )
+    try:
+        scoped = ScopedCodeIndex(index, scope)
+        local, overlay = materialize_effect_semantics(_snapshot(_build(scoped, scope)))
+        for name in ("sprintf", "snprintf", "munmap", "waitpid", "ftok", "access"):
+            assert overlay["symbol_origins"][name] == ORIGIN_SYSTEM_RECEIPT
+        impl = scoped.get_function_impl("f", file_path=scope.source, include_context=False)
+        facts = scoped.get_function_program_facts(scope.usr, scope.source)
+        native = clang_native_matcher_candidates_from_program_facts(
+            "f", scope.source, facts, local, restrict_to_semantics=True
+        )
+        assert {"clang_ast_unbounded_copy_sink", "clang_ast_copy_size_relation"} <= {i["rule"] for i in native}
+        clang = ClangAstCfgCandidateGenerator(local, semantic_overlay=overlay,
+            program_facts_provider=scoped.get_function_program_facts, restrict_to_semantics=True)
+        rules = {i["rule"] for i in clang.generate_issues("f", impl["code"], scope.source)}
+        assert "zscope.c_cpp.cpp_clang_cfg.waitpid_status_read_without_success_check" in rules
+        assert "clang_cfg_global_mapping_unmapped_without_invalidation" in rules
+        graph = GraphCandidateGenerator(scoped, local, semantic_overlay=overlay, restrict_to_semantics=True)
+        rules = {i["rule"] for i in graph.generate_for_entry("f", impl, max_depth=0)}
+        assert "path_state_checked_separately_from_key_generation" in rules
+        assert ("caller_limit_indexes_fixed_member_array" in rules) == (guard == "limit > 0")
+    finally:
+        backend.close()
+
+
+def test_every_restricted_pattern_symbol_has_a_matching_contract():
+    from zscope.core.candidates.regex import _builtin_pattern_roles, _semantic_call_allowed
+
+    semantics = default_local_pattern_semantics()
+    roles = _builtin_pattern_roles()
+    for symbol, allowed in roles.items():
+        assert _semantic_call_allowed(semantics, True, symbol, *allowed), symbol
+    assert {"waitpid", "gets", "access", "ftok", "strcpy", "munmap"} <= roles.keys()
+    assert not {"ARRAY_SIZE", "kmalloc", "kfree", "IS_ERR"} & roles.keys()
+
+
+def test_public_allocation_parameter_and_bounded_alternative(tmp_path, monkeypatch):
+    from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
+    from zscope.core.candidates.decision_facts import DecisionFactGraph
+
+    code = """#include <stdlib.h>
+void *f(size_t wire_len) {
+    return malloc(wire_len);
+}
+void *bounded(size_t wire_len) {
+    if (wire_len > 128) return 0;
+    return malloc(wire_len);
+}
+"""
+    backend, index, scope = _r31_native_with_flags(tmp_path, monkeypatch, code, [])
+    try:
+        scoped = ScopedCodeIndex(index, scope)
+        local, _ = materialize_effect_semantics(_snapshot(_build(scoped, scope)))
+        generator = ClangAstCfgCandidateGenerator(
+            local,
+            program_facts_provider=scoped.get_function_program_facts,
+            restrict_to_semantics=True,
+        )
+        impl = scoped.get_function_impl("f", file_path=scope.source, include_context=False)
+        issues = generator.generate_issues("f", impl["code"], scope.source)
+        rule = "clang_cfg_external_size_allocation_without_limit"
+        issue = next(i for i in issues if i["rule"] == rule)
+        graph = DecisionFactGraph.from_issue(issue)
+        assert {"source_controllability", "guard_dominance"} <= {f.fact_kind for f in graph.facts}
+        bounded = "5 | void *bounded(size_t wire_len) {\n6 | if (wire_len > 128) return 0;\n7 | return malloc(wire_len);\n8 | }"
+        assert not any(
+            i["rule"] == rule
+            for i in ClangAstCfgCandidateGenerator(local).generate_issues(
+                "bounded", bounded, scope.source
+            )
+        )
+    finally:
+        backend.close()
+
+
+def test_project_includes_exclude_system_subtrees_symlinks_and_compiler_resources(tmp_path):
+    from zscope.semantics.instance_semantics import _user_include_roots
+
+    linked = tmp_path / "standard"
+    linked.symlink_to("/usr/include", target_is_directory=True)
+    project = tmp_path / "headers"
+    resource = tmp_path / "clang-resource"
+    (resource / "include").mkdir(parents=True)
+    project.mkdir()
+    sysroot = tmp_path / "sysroot"
+    (sysroot / "usr/local/include/detail").mkdir(parents=True)
+    paths = [
+        project,
+        "/usr/include/linux",
+        linked / "linux",
+        "/usr/local/include",
+        resource / "include",
+        sysroot / "usr/local/include/detail",
+    ]
+    command = {"directory": str(tmp_path), "arguments": ["cc", *["-I" + str(p) for p in paths]]}
+    lookups = {"resource_directory": str(resource), "sysroot": str(sysroot)}
+    assert _user_include_roots(command, lookups) == [project]
+
+
+
+@pytest.mark.parametrize("flags", [["--sysroot=root"], ["--sysroot", "root"], ["-isysroot", "root"], ["-isysrootroot"]])
+def test_toolchain_includes_in_command_sysroot(tmp_path, flags):
+    from zscope.semantics.instance_semantics import _user_include_roots
+
+    paths = [tmp_path / "root" / rel for rel in (
+        "usr/lib64/gcc/x86_64-linux-gnu/14/include-fixed", "usr/lib/clang/18/include",
+        "usr/aarch64-linux-gnu/include/bits", "usr/include/x86_64-linux-gnu",
+    )]
+    project = tmp_path / "vendor/include"
+    for path in [*paths, project]:
+        path.mkdir(parents=True)
+    command = {"directory": str(tmp_path), "arguments": ["cc", *flags, *["-I" + str(p) for p in [*paths, project]]]}
+    assert _user_include_roots(command) == [project]
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_clang_qualified_std_namespace_receipt(tmp_path, monkeypatch, inline):
+    from zscope.semantics.instance_semantics import _call_origin_receipts
+
+    code = """namespace std { inline namespace __cxx11 { int query(); } }
+int f() { return ::std::__cxx11::query(); }
+"""
+    if not inline:
+        code = code.replace("inline namespace", "namespace")
+    backend, index, scope = _r31_native_with_flags(
+        tmp_path, monkeypatch, code, [], filename="unit.cpp"
+    )
+    try:
+        receipts = _call_origin_receipts(ScopedCodeIndex(index, scope), scope)
+        name, target = next((n, t) for n, t in receipts if "@N@__cxx11@F@query" in t["usr"])
+        assert name == "query"
+        if not inline:
+            assert target["qualified_name"] == "std::__cxx11::query"
+    finally:
+        backend.close()

@@ -21,7 +21,7 @@
 .report-code button { color:inherit; background:transparent; border:0; cursor:pointer; white-space:nowrap; padding:2px 5px; }
 .report-code button:hover { background:#334155; border-radius:4px; }
 .report-code-scroll { overflow-x:auto; overscroll-behavior-x:contain; }
-.report-code table { min-width:100%; width:max-content; font:13px/1.7 ui-monospace,SFMono-Regular,Consolas,monospace; }
+.report-code table { min-width:100%; width:max-content; font:13px/1.55 ui-monospace,SFMono-Regular,Consolas,monospace; }
 .report-code td { vertical-align:top; padding:0; border:0; }
 .report-code .report-line { position:sticky; left:0; z-index:1; color:#94a3b8; background:#132036; text-align:right; width:58px; padding:0 10px; user-select:none; }
 .report-code .report-code-text { white-space:pre; padding:0 16px; }

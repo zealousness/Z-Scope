@@ -746,6 +746,7 @@ class RulePolicy:
         evidence["cwes"] = list(enriched["cwes"])
         descriptor_ref = {
             "rule_id": descriptor.id,
+            "rule_language": descriptor.language,
             "rule_engine": descriptor.engine,
             "rule_revision": descriptor.revision,
             "rule_source": descriptor.source,

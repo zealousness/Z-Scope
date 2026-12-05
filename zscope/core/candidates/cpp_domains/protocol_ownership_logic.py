@@ -1022,6 +1022,128 @@ class RegexProtocolOwnershipLogicRules:
                         return index
         return None
 
+    @staticmethod
+    def _is_signed_status_return_type(type_name: Any) -> bool:
+        """Accept signed integer error-status returns; ignore counters, booleans, and pointers."""
+        text = str(type_name or "").strip().lower()
+        if not text:
+            return False
+        if "*" in text or any(
+            token in text
+            for token in (
+                "unsigned",
+                "uint",
+                "size_t",
+                "bool",
+                "char",
+                "float",
+                "double",
+                "void",
+            )
+        ):
+            return False
+        return bool(re.search(r"\b(?:int|long|short|ssize_t|int\d+_t|status|err\w*)\b", text))
+
+    def _callee_always_returns_zero(
+        self, usr: str, *, call_callee: Mapping[str, Any] | None = None
+    ) -> bool:
+        build = self.program_facts.get("build_context_id")
+        if (
+            not build
+            or not usr
+            or self.callee_facts_provider is None
+            or self.program_facts.get("complete") is not True
+            or self.program_facts.get("reason")
+        ):
+            return False
+        facts = self.callee_facts_provider(build, usr) or {}
+        facts_build = facts.get("build_context_id")
+        bodies = facts.get("functions") or []
+        if (
+            not facts_build
+            or facts.get("complete") is not True
+            or facts.get("reason")
+            or len(bodies) != 1
+        ):
+            return False
+        body = bodies[0]
+        definition = body.get("callable") or {}
+        identity = facts.get("function_identity") or {}
+        if (
+            body.get("complete") is not True
+            or definition.get("usr") != usr
+            or definition.get("has_attributes")
+            or (body.get("owner") or {}).get("usr", usr) != usr
+            or identity.get("usr", usr) != usr
+            or identity.get("build_context_id", facts_build) != facts_build
+        ):
+            return False
+        if facts_build != build:
+            link = facts.get("status_callee_link")
+            callers = self.program_facts.get("functions") or []
+            if (
+                not call_callee
+                or call_callee.get("usr") != usr
+                or call_callee.get("has_definition")
+                or not isinstance(link, Mapping)
+                or link.get("kind") != "observed_link_group"
+                or link.get("caller_build_context_id") != build
+                or link.get("callee_build_context_id") != facts_build
+                or not isinstance(link.get("target_ids"), (list, tuple))
+                or not link["target_ids"]
+                or not all(isinstance(tid, str) and tid for tid in link["target_ids"])
+                or usr != "c:@F@" + str(link.get("symbol") or "")
+                or len(callers) != 1
+                or callers[0].get("linkage_facts_version") != "zscope.c-linkage.v1"
+                or body.get("linkage_facts_version") != "zscope.c-linkage.v1"
+                or call_callee.get("external_linkage") is not True
+                or definition.get("external_linkage") is not True
+                or call_callee.get("has_attributes")
+                or not call_callee.get("canonical_signature")
+                or call_callee["canonical_signature"] != definition.get("canonical_signature")
+                or call_callee.get("record_layouts_complete") is not True
+                or definition.get("record_layouts_complete") is not True
+                or not isinstance(call_callee.get("record_layouts"), Mapping)
+                or call_callee.get("record_layouts") != definition.get("record_layouts")
+            ):
+                return False
+        memory = body.get("memory_bounds") or {}
+        returns = memory.get("returns") or []
+        if (
+            memory.get("schema") != "zscope.memory-bounds-facts.v1"
+            or memory.get("returns_complete") is False
+            or not returns
+        ):
+            return False
+        # Cross-check the AST return values against every CFG return site and exit
+        # predecessor. A partial walk or an implicit fallthrough cannot prove success.
+        sites = set()
+        for row in returns:
+            value = row.get("value") or {}
+            block = row.get("block")
+            offset = (row.get("location") or {}).get("offset")
+            if (
+                not isinstance(block, int)
+                or block < 0
+                or not isinstance(offset, int)
+                or value.get("constant") != "0"
+                or value.get("kind") in {None, "CallExpr", "DeclRefExpr", "MemberExpr"}
+            ):
+                return False
+            sites.add((block, offset))
+        events = [e for e in body.get("events", ()) if e.get("event_kind") == "return"]
+        if any(e.get("macro_expansion") or e.get("contains_macro") for e in events):
+            return False
+        cfg_sites = {(e.get("block"), (e.get("location") or {}).get("offset")) for e in events}
+        exit_block = body.get("cfg_exit", -1)
+        exits = {e.get("from") for e in body.get("cfg_edges", ()) if e.get("to") == exit_block}
+        return (
+            isinstance(exit_block, int)
+            and exit_block >= 0
+            and sites == cfg_sites
+            and exits == {block for block, _ in sites}
+        )
+
     def _emit_unchecked_native_status_masking(self, lines: List[CodeLine], emit) -> None:
         """Find an ignored, exact non-void call masked by a later return.
 
@@ -1044,6 +1166,11 @@ class RegexProtocolOwnershipLogicRules:
             for e in body.get("events", ())
             if e.get("event_kind") == "call" and e.get("callee")
         }
+        direct_calls = {
+            (e["callee"].get("usr"), e["location"].get("offset"))
+            for e in body.get("events", ())
+            if e.get("ast_kind") == "CallExpr" and e.get("callee")
+        }
         for call in memory["calls"]:
             pos = call["location"]
             callee = native_callees.get((call["callee_usr"], pos.get("offset")), {})
@@ -1053,6 +1180,7 @@ class RegexProtocolOwnershipLogicRules:
                 or callee.get("is_system_header")
                 or not callee.get("usr")
                 or not call["result"].get("bits")
+                or not self._is_signed_status_return_type(call["result"].get("type"))
             ):
                 continue
             native = (call["callee"], callee["canonical_signature"])
@@ -1083,6 +1211,11 @@ class RegexProtocolOwnershipLogicRules:
                 returned_line = line_map.get(where["line"])
                 break
             if returned_line is None or returned_native is None:
+                continue
+            direct = (call["callee_usr"], pos.get("offset")) in direct_calls
+            if direct and self._callee_always_returns_zero(
+                call["callee_usr"], call_callee=callee
+            ):
                 continue
             emit(
                 defect_class="unchecked_return",

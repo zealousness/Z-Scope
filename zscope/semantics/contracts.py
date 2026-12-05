@@ -997,6 +997,7 @@ class ContractRegistry:
         signature: str = "",
         facts: Mapping[str, Any] | None = None,
         usr: str | None = None,
+        normal_path: bool = False,
     ) -> list[CallSemanticMatch]:
         from .call_context import unknown_reason, current_call_values, current_callee_usr
 
@@ -1013,6 +1014,13 @@ class ContractRegistry:
         if not matches:
             return []
         version = self.version
+        if (
+            normal_path
+            and len(matches) == 1
+            and matches[0].source == "builtin_defaults"
+            and "normal_path_return" in matches[0].verification
+        ):
+            facts.setdefault(returned, matches[0].verification["normal_path_return"])
         statuses = self._call_statuses(contracts, arguments, returned, facts)
         transitions = self._transitions(contracts, arguments, returned, facts, statuses, version)
         results: list[CallSemanticMatch] = []
@@ -1233,6 +1241,7 @@ class ContractRegistry:
         object_resolver: Any,
         *,
         possible: bool,
+        normal_path: bool = False,
         acquire_usr: str | None = None,
         release_usr: str | None = None,
     ) -> str:
@@ -1252,6 +1261,13 @@ class ContractRegistry:
             if resolve(argument) == acquired_object:
                 known.setdefault(re.sub(r"\s+", "", argument), object())
         known = {**current_call_values(self, release, arguments, ""), **known}
+        if (
+            normal_path
+            and len(contracts) == 1
+            and contracts[0].source == "builtin_defaults"
+            and "normal_path_return" in contracts[0].verification
+        ):
+            known.setdefault("", contracts[0].verification["normal_path_return"])
         statuses = self._call_statuses(contracts, arguments, "", known)
         matches = []
         domain_mismatches = set()
@@ -1337,11 +1353,13 @@ class ContractRegistry:
     def _text_effect(
         self, name: str, role: str, text: str, object_name: str, acquired: bool, *, possible: bool
     ) -> str:
-        facts = {re.sub(r"\s+", "", object_name): object()} if acquired and object_name else {}
+        facts: dict[str, Any] = {}
+        if acquired and object_name:
+            facts[re.sub(r"\s+", "", object_name)] = object()
         matches = [
             (m.applicability, m.effects_trusted)
             for _, args in self.calls_in_text({name}, text)
-            for m in self.match_call(name, role, args, facts=facts)
+            for m in self.match_call(name, role, args, facts=facts, normal_path=True)
             if not object_name or m.object == object_name
         ]
         return self._effect_result(matches, possible=possible)
@@ -1374,11 +1392,12 @@ class ContractRegistry:
                 release,
                 args,
                 object_name,
-                None,
+                {},
                 acquired_domain,
                 acquired_family,
                 object_resolver,
                 possible=possible,
+                normal_path=True,
             )
             for _, args in self.calls_in_text({release}, text)
         }

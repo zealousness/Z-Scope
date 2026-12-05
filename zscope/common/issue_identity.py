@@ -2808,6 +2808,7 @@ _CATEGORY_FAMILIES = {
         "race_condition",
         "data_race",
         "shared_state_race",
+        "unsynchronized_shared_state",
         "dynamic_array_race",
         "reader_state_race",
         "global_mode_race",

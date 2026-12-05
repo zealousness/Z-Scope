@@ -418,3 +418,52 @@ def test_java_range_fixture_has_one_candidate_for_every_java_rule() -> None:
             seen.add(issue["rule"])
 
     assert seen == {rule.rule_id for rule in JavaRuleCandidateGenerator._RULES}
+
+
+def test_request_tenant_and_principal_constrain_different_lookup_paths():
+    gen = JavaRuleCandidateGenerator()
+
+    def hits(source):
+        return {i["rule"] for i in gen.generate_issues("getOrder", source, "OrderController.java")}
+
+    signature = "public Order getOrder(Request req, Principal actor) {\n"
+    assert "java_missing_object_authorization" in hits(
+        signature + "return repo.findByTenantAndId(req.getTenantId(), req.getOrderId());\n}"
+    )
+    assert "java_missing_object_authorization" not in hits(
+        signature + "return repo.findByTenantAndId(actor.getName(), req.getOrderId());\n}"
+    )
+    assert "java_template_utext_xss" in hits('<div th:utext="${bio}"></div>')
+    assert "java_template_utext_xss" not in hits('<div th:utext="Hello"></div>')
+    assert "java_filter_unconditional_chain" in hits(
+        'void f(FilterChain filterChain) {\nString auth = req.getHeader("Authorization");\n'
+        "filterChain.doFilter(req, res);\n}"
+    )
+
+
+def test_authorization_and_html_input_stay_in_their_declaring_method():
+    def hits(code):
+        return {
+            i["rule"]
+            for i in JavaRuleCandidateGenerator().generate_issues(
+                "get", code, "OrderController.java"
+            )
+        }
+
+    lookup = "public Order get(String id) {\nreturn repo.findById(id);\n}"
+    annotation = """@PreAuthorize("hasPermission(#id, 'read')")\n"""
+    rule = "java_missing_object_authorization"
+    assert rule not in hits(annotation + lookup)
+    assert rule in hits(annotation + "public void other(String id) {}\n" + lookup)
+    assert "java_stored_xss_persistent_content" in hits(
+        "void put(String text) {\nrepo.save(text);\n}"
+    )
+    assert "java_stored_xss_persistent_content" not in hits(
+        'void put() {\nString text = "fixed";\nrepo.save(text);\n}'
+    )
+    assert "java_template_utext_xss" in hits(
+        'void show(Request req) {\nmodel.addAttribute("html", req.getParameter("bio"));\n}'
+    )
+    assert "java_template_utext_xss" not in hits(
+        'void show() {\nmodel.addAttribute("html", "fixed");\n}'
+    )

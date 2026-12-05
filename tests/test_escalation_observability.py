@@ -78,6 +78,7 @@ def test_v3_reattempt_switch_gates_investigation_budget() -> None:
     runner._scan_depth.return_value = "balanced"
     # getattr(config.analysis, ...) path used by the implementation.
     analysis = mock.MagicMock()
+    analysis.max_tool_iterations = 50
     analysis.validation_v3_reattempt = False
     runner.config = mock.MagicMock()
     runner.config.analysis = analysis
@@ -102,7 +103,6 @@ def test_v3_reattempt_switch_gates_investigation_budget() -> None:
 
 def test_runtime_spec_rung_flags_default_off() -> None:
     analysis = load_runtime_spec().analysis
-    assert analysis.validation_uncertain_confirm_threshold is None
     # v3_reattempt defaults to True: the balanced pipeline has always run the
     # V3 reattempt; the switch exists so reference runs can turn it off.
     assert analysis.validation_v3_reattempt is True
@@ -113,7 +113,6 @@ def test_runtime_spec_override_accepts_rung_flags(tmp_path: Path, monkeypatch) -
     override = tmp_path / "runtime_override.yaml"
     override.write_text(
         "analysis:\n"
-        "  validation_uncertain_confirm_threshold: 0.9\n"
         "  validation_v3_reattempt: true\n"
         "  validation_v2b_adjudication: false\n",
         encoding="utf-8",
@@ -121,20 +120,8 @@ def test_runtime_spec_override_accepts_rung_flags(tmp_path: Path, monkeypatch) -
     monkeypatch.setenv("Z_SCOPE_DEVELOPER_MODE", "1")
     monkeypatch.setenv("Z_SCOPE_RUNTIME_SPEC", str(override))
     analysis = load_runtime_spec().analysis
-    assert analysis.validation_uncertain_confirm_threshold == 0.9
     assert analysis.validation_v3_reattempt is True
     assert analysis.validation_v2b_adjudication is False
-
-
-@pytest.mark.parametrize("threshold", [0.5, 0.0, 1.2, -0.1])
-def test_runtime_analysis_rejects_threshold_outside_band(threshold) -> None:
-    with pytest.raises(ValueError, match="\\(0.5, 1.0\\]"):
-        _runtime_analysis({"validation_uncertain_confirm_threshold": threshold})
-
-
-def test_runtime_analysis_accepts_null_threshold() -> None:
-    analysis = _runtime_analysis({"validation_uncertain_confirm_threshold": None})
-    assert analysis.validation_uncertain_confirm_threshold is None
 
 
 def test_runtime_analysis_rejects_non_boolean_rung_flag() -> None:
@@ -142,18 +129,13 @@ def test_runtime_analysis_rejects_non_boolean_rung_flag() -> None:
         _runtime_analysis({"validation_v3_reattempt": "yes"})
 
 
-def test_analysis_config_dataclass_rejects_threshold_outside_band() -> None:
-    from zscope.config.config import AnalysisConfig
-
-    with pytest.raises(ValueError, match="\\(0.5, 1.0\\]"):
-        AnalysisConfig(validation_uncertain_confirm_threshold=0.5)
-    assert AnalysisConfig().validation_uncertain_confirm_threshold is None
-    assert (
-        AnalysisConfig(
-            validation_uncertain_confirm_threshold=1.0
-        ).validation_uncertain_confirm_threshold
-        == 1.0
-    )
+def test_removed_threshold_is_an_unknown_override(tmp_path, monkeypatch):
+    override = tmp_path / "runtime.yaml"
+    override.write_text("analysis:\n  validation_uncertain_confirm_threshold: 0.9\n")
+    monkeypatch.setenv("Z_SCOPE_DEVELOPER_MODE", "1")
+    monkeypatch.setenv("Z_SCOPE_RUNTIME_SPEC", str(override))
+    with pytest.raises(ValueError, match="validation_uncertain_confirm_threshold"):
+        load_runtime_spec()
 
 
 # --------------------------------------------------------------------------
@@ -168,7 +150,7 @@ def _uncertain_issue(**overrides) -> dict:
 
 
 def test_uncertain_verdict_never_confirms_from_high_confidence_or_score() -> None:
-    pipeline = ValidationPipeline(FakeUserConfig(), uncertain_confirm_threshold=0.9)
+    pipeline = ValidationPipeline(FakeUserConfig())
     issue = _uncertain_issue()
 
     outcome = pipeline.apply_validator_result(
@@ -204,7 +186,7 @@ def test_uncertain_verdict_stays_needs_review_when_rung_disabled() -> None:
 
 
 def test_uncertain_verdict_with_missing_facts_stays_needs_review() -> None:
-    pipeline = ValidationPipeline(FakeUserConfig(), uncertain_confirm_threshold=0.9)
+    pipeline = ValidationPipeline(FakeUserConfig())
     issue = _uncertain_issue(missing_fact_kinds=["svf_lock_pairing"])
 
     outcome = pipeline.apply_validator_result(
@@ -220,7 +202,7 @@ def test_uncertain_verdict_with_missing_facts_stays_needs_review() -> None:
 
 
 def test_uncertain_verdict_with_negative_evidence_stays_needs_review() -> None:
-    pipeline = ValidationPipeline(FakeUserConfig(), uncertain_confirm_threshold=0.9)
+    pipeline = ValidationPipeline(FakeUserConfig())
     issue = _uncertain_issue(negative_evidence=["release path guarded by quiescence flag"])
 
     outcome = pipeline.apply_validator_result(
@@ -234,7 +216,7 @@ def test_uncertain_verdict_with_negative_evidence_stays_needs_review() -> None:
 
 
 def test_uncertain_verdict_below_threshold_stays_needs_review() -> None:
-    pipeline = ValidationPipeline(FakeUserConfig(), uncertain_confirm_threshold=0.9)
+    pipeline = ValidationPipeline(FakeUserConfig())
     issue = _uncertain_issue()
 
     outcome = pipeline.apply_validator_result(

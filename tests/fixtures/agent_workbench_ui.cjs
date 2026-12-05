@@ -86,25 +86,25 @@ if (process.argv.includes('--browser-config')) (async () => {
     assert.equal(await page.getByLabel('目标 1 编译数据库',{exact:true}).inputValue(),'build/compile_commands.json');
     await page.screenshot({path:`${output}/01-editor-desktop.png`,fullPage:true});
     // Actual service validation errors retain typed values and disable scan starts.
-    await page.getByLabel('最大工作数 max_workers',{exact:true}).fill('0');
+    await page.getByLabel('默认并行任务数',{exact:true}).fill('0');
     await save(400);
-    assert.equal(await page.getByLabel('最大工作数 max_workers',{exact:true}).inputValue(),'0');
+    assert.equal(await page.getByLabel('默认并行任务数',{exact:true}).inputValue(),'0');
     await navigatePage(page,'prepare');
     assert.equal(await page.getByRole('button',{name:'开始扫描',exact:true}).isDisabled(),true);
     await navigatePage(page,'project');
     // Cancel reload must preserve draft and never make its stale preparation startable.
     page.once('dialog',dialog=>dialog.dismiss());
     await page.getByRole('button',{name:'重新载入',exact:true}).click();
-    assert.equal(await page.getByLabel('最大工作数 max_workers',{exact:true}).inputValue(),'0');
-    await page.getByLabel('最大工作数 max_workers',{exact:true}).fill('5');
-    await page.getByLabel('配置停止时间 stop_at',{exact:true}).fill('09:15');
+    assert.equal(await page.getByLabel('默认并行任务数',{exact:true}).inputValue(),'0');
+    await page.getByLabel('默认并行任务数',{exact:true}).fill('5');
+    await page.getByLabel('配置停止时间',{exact:true}).fill('09:15');
     await page.getByLabel('扫描预设',{exact:true}).selectOption('fast');
-    await page.getByLabel('扫描重点 focus',{exact:true}).fill('resources\nmemory');
+    await page.getByLabel('扫描重点',{exact:true}).fill('resources\nmemory');
     await page.getByText('模型 profile：default',{exact:true}).click();
     const profile=page.locator('.wb-config-profile').filter({has:page.getByText('模型 profile：default',{exact:true})});
     assert.equal(await profile.getByLabel('替换 API 密钥',{exact:true}).inputValue(),'');
-    assert.equal(await profile.getByLabel('模型 models',{exact:true}).inputValue(),'${ZSCOPE_UI_DUMMY_MODEL}');
-    await profile.getByLabel('模型 models',{exact:true}).fill('${ZSCOPE_UI_DUMMY_MODEL}\nfallback-model');
+    assert.equal(await profile.getByLabel('模型名称',{exact:true}).inputValue(),'${ZSCOPE_UI_DUMMY_MODEL}');
+    await profile.getByLabel('模型名称',{exact:true}).fill('${ZSCOPE_UI_DUMMY_MODEL}\nfallback-model');
     await save();
     const changed=await saved();
     assert.equal(changed.config_version,3); assert.equal('root' in changed.project,false);
@@ -121,8 +121,8 @@ if (process.argv.includes('--browser-config')) (async () => {
     await page.setViewportSize({width:390,height:844});
     await page.screenshot({path:`${output}/02-editor-mobile.png`,fullPage:true});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
-    await page.getByLabel('运行时区 timezone',{exact:true}).focus(); await page.keyboard.press('Tab');
-    assert.equal(await page.getByLabel('配置停止时间 stop_at',{exact:true}).evaluate(element=>element===document.activeElement),true);
+    await page.getByLabel('运行时区',{exact:true}).focus(); await page.keyboard.press('Tab');
+    assert.equal(await page.getByLabel('配置停止时间',{exact:true}).evaluate(element=>element===document.activeElement),true);
     await page.setViewportSize({width:1440,height:1100});
     // Every declared target saves through the real parser; execution stays blocked.
     await page.getByRole('button',{name:'添加目标',exact:true}).click();
@@ -149,17 +149,17 @@ if (process.argv.includes('--browser-config')) (async () => {
       if(route.request().method()!=='POST') return route.continue();
       const response=await route.fetch(); waiting.resolve(); await release.promise; await route.fulfill({response});
     });
-    await page.getByLabel('最大工作数 max_workers',{exact:true}).fill('6');
+    await page.getByLabel('默认并行任务数',{exact:true}).fill('6');
     await page.getByRole('button',{name:'保存项目配置',exact:true}).click(); await waiting.promise;
-    await page.getByLabel('最大工作数 max_workers',{exact:true}).fill('7'); release.resolve();
+    await page.getByLabel('默认并行任务数',{exact:true}).fill('7'); release.resolve();
     await page.getByText('已保存提交版本，后续修改仍未保存',{exact:true}).waitFor();
     assert.equal((await saved()).execution.max_workers,6);
-    assert.equal(await page.getByLabel('最大工作数 max_workers',{exact:true}).inputValue(),'7');
+    assert.equal(await page.getByLabel('默认并行任务数',{exact:true}).inputValue(),'7');
     await page.unroute('**/api/config/structured'); await save();
     assert.equal((await saved()).execution.max_workers,7);
     // Contract-only 409 and failed/empty GET. No claim of backend configuration CAS.
     await page.route('**/api/config/structured',route=>route.fulfill({status:409,contentType:'application/json',body:JSON.stringify({error:'fixture config conflict'})}));
-    await page.getByLabel('最大工作数 max_workers',{exact:true}).fill('8'); await save(409);
+    await page.getByLabel('默认并行任务数',{exact:true}).fill('8'); await save(409);
     await page.getByText('配置已发生冲突，草稿已保留。请核对文件后重试或重新载入。',{exact:true}).waitFor();
     await page.screenshot({path:`${output}/04-contract-conflict.png`,fullPage:true});
     await page.unroute('**/api/config/structured');
@@ -167,7 +167,7 @@ if (process.argv.includes('--browser-config')) (async () => {
     await page.getByRole('button',{name:'保存项目配置',exact:true}).click();
     await page.waitForFunction(()=>!Alpine.$data(document.querySelector('[x-data]')).configSaving);
     await page.getByText('保存未确认，草稿已保留',{exact:true}).waitFor();
-    assert.equal(await page.getByLabel('最大工作数 max_workers',{exact:true}).inputValue(),'8');
+    assert.equal(await page.getByLabel('默认并行任务数',{exact:true}).inputValue(),'8');
     await browserContext.setOffline(false); await save();
     assert.equal((await saved()).execution.max_workers,8);
     await page.route('**/api/config/structured',route=>route.fulfill({status:200,contentType:'application/json',body:'{"config":{}}'}));
@@ -185,11 +185,11 @@ if (process.argv.includes('--browser-config')) (async () => {
     assert.equal('compile_commands' in (await saved()).project.targets[0],false);
     await page.getByLabel('项目语言',{exact:true}).selectOption('c_cpp');
     await page.getByLabel('目标 1 编译数据库',{exact:true}).fill('build/compile_commands.json');
-    await page.getByLabel('运行时区 timezone',{exact:true}).fill('UTC'); await save();
+    await page.getByLabel('运行时区',{exact:true}).fill('UTC'); await save();
     assert.equal('root' in (await saved()).project,false); assert.equal((await saved()).execution.timezone,'UTC');
     await page.reload({waitUntil:'networkidle'});
     await navigatePage(page,'project'); await page.locator('#wb-v3-editor').waitFor();
-    assert.equal(await page.getByLabel('最大工作数 max_workers',{exact:true}).inputValue(),'8');
+    assert.equal(await page.getByLabel('默认并行任务数',{exact:true}).inputValue(),'8');
     assert.deepEqual(errors,[]); assert.deepEqual(external,[]);
     fs.writeFileSync(`${output}/acceptance.json`,JSON.stringify({actual_http:receipts.filter(item=>item.transport==='real-http'),contract_http:receipts.filter(item=>item.transport==='contract-fixture'),real:['v3 single-target load/save/reload','invalid max_workers rejected','relative paths and environment references preserved','untouched named profiles and blank password preserved','save reparses preparation','language and timezone edits','mobile and keyboard','offline retry'],multi_target_service:'real save + execution blocked',multi_target_evidence:multiTargetEvidence,contract_only:['409 response','empty document response','delayed response after real committed write'],external_requests:external,browser_errors:errors,scans_started:0,limitations:['No backend configuration CAS','No real model connection or analysis']},null,2));
     console.log('V3 editor real HTTP acceptance and explicitly labelled fault fixtures passed.');
@@ -569,7 +569,7 @@ if (process.argv.includes('--browser-jobs')) (async () => {
     assert.equal(firstResult.review_scope.shared_with_current,true);
     assert.equal(firstResult.findings.report_id,(await api('/api/findings?view=with_needs_review')).body.report_id);
     assert.equal((await state()).loaded,true);
-    await page.getByRole('button',{name:/待验证.*证据/}).click();
+    await page.getByRole('button',{name:/待确认.*证据尚未闭合/}).click();
     await page.screenshot({path:`${output}/01-bound-partial-report.png`,fullPage:true});
     async function resume(previous, changeInput=false) {
       if(changeInput) fs.appendFileSync(`${project}/unit.c`,'\n/* real projection input change */\n');
@@ -625,7 +625,7 @@ if (process.argv.includes('--browser-jobs')) (async () => {
     assert.equal(last.binding.input_revision,current.input_revision);
     assert.equal((await api(`/api/jobs/result?job_id=${id}`)).body.questions.length,1);
     assert.equal(current.pending_count,null);
-    await page.getByRole('button',{name:/待验证.*证据/}).click();
+    await page.getByRole('button',{name:/待确认.*证据尚未闭合/}).click();
     await page.screenshot({path:`${output}/03-current-run-report.png`,fullPage:true});
     await page.setViewportSize({width:390,height:844});
     await page.screenshot({path:`${output}/04-current-run-mobile.png`,fullPage:true});
@@ -757,7 +757,7 @@ if (process.argv.includes('--browser-jobs')) (async () => {
     assert.equal(await page.locator('dt').filter({hasText:/^剩余工作$/}).locator('..').locator('dd').innerText(),'未测量');
     await page.getByText('已记录业务问题：1',{exact:true}).waitFor();
     await page.getByRole('button',{name:'查看本轮结果',exact:true}).click();
-    await page.getByRole('button',{name:/待验证.*证据/}).click();
+    await page.getByRole('button',{name:/待确认.*证据尚未闭合/}).click();
     await page.getByRole('heading',{name:'合成扫描器结果 · 不代表真实分析',exact:true}).waitFor();
     await page.screenshot({path:`${output}/08-real-job-acceptance.png`,fullPage:true});
     await navigatePage(page,'coverage');
@@ -772,7 +772,7 @@ if (process.argv.includes('--browser-jobs')) (async () => {
     assert.equal(currentReport.findings.length,0);
     assert.notEqual(historic.findings.report_id,currentReport.report_id);
     await navigatePage(page,'jobs'); await page.getByRole('button',{name:'查看本轮结果',exact:true}).click();
-    await page.getByRole('button',{name:/待验证.*证据/}).click();
+    await page.getByRole('button',{name:/待确认.*证据尚未闭合/}).click();
     await page.getByRole('button',{name:'查看证据与反馈',exact:true}).click();
     await page.locator('section[aria-labelledby="wb-acceptance-title"]').getByText(/当前报告已变化/).waitFor();
     await page.screenshot({path:`${output}/09-real-historic-boundary.png`,fullPage:true});
@@ -907,7 +907,7 @@ if (process.argv.includes('--browser')) (async () => {
     await page.goto(process.env.ZSCOPE_UI_BASE_URL, {waitUntil: 'networkidle'});
     await navigatePage(page,'prepare');
     await page.locator('#wb-prepare-title').waitFor();
-    await page.locator('section[aria-labelledby="wb-prepare-title"]').getByText(process.env.ZSCOPE_UI_PROJECT_ROOT, {exact: true}).first().waitFor();
+    await page.locator('section[aria-labelledby="wb-prepare-title"]').getByRole('button', {name:'复制完整路径 ' + process.env.ZSCOPE_UI_PROJECT_ROOT + '/zscope.yaml', exact:true}).first().waitFor();
     assert.equal(await page.getByRole('button', {name: '开始扫描', exact: true}).isDisabled(), true);
     await page.screenshot({path: `${output}/01-real-prepare.png`, fullPage: true});
     await navigatePage(page,'findings');
@@ -1116,6 +1116,13 @@ if (process.argv.includes('--browser')) (async () => {
       questions: [{id: 'q1', question: '注销接口是否等待已开始的回调结束？', affected_scope: 'queue_shutdown',
         impact: '影响回调对象的释放责任', current_assumption: '保留未知，其他工作继续'}], report: {available: false}});
     let disconnected = false; let createCount = 0;
+    // This second half simulates a startable project. The real unprepared one above stays blocked.
+    await page.route('**/api/scan/prepare', async route => {
+      const prepared = await (await route.fetch()).json();
+      prepared.project_semantics = {ready:true};
+      if (prepared.version3) prepared.version3.start_capability = {startable:true,reasons:[]};
+      return route.fulfill({json:prepared});
+    });
     await page.route('**/api/schedules', async route => {
       if (disconnected) return route.abort('connectionfailed');
       if (route.request().method() === 'POST') {

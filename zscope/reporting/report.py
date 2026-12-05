@@ -461,7 +461,6 @@ class ReportGenerator:
             sub_state_labels = {
                 "model_uncertain": "模型未能判定",
                 "model_rejected_unproven": "模型否决但未获确定性证明",
-                "policy_pending_promotion": "证据完整，等待策略提升",
                 "business_conditional": "条件性风险：业务前提待核实",
                 "protocol_pending": "待补证：技术证据未闭合",
             }

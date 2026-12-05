@@ -60,10 +60,10 @@ def current_input_fact_records(
         ):
             continue
         dependency = fact.get("code_hash") or fact.get("dependency_code_hash")
-        if not dependency or dependency not in hashes or not build_context_id:
+        if not dependency or dependency not in hashes:
             continue
         if (
-            fact.get("build_context_id") != build_context_id
+            (fact.get("build_context_id") or "") != build_context_id
             or fact.get("completeness") == "failed"
             or fact.get("provider_outcome") == "proven_absent"
             or fact.get("polarity") == "negative"
@@ -86,8 +86,7 @@ def current_input_fact_records(
             "dependency_code_hash": dependency,
             "location": location,
             "fact_kind": fact.get("fact_kind"),
-            "build_context_ids": [build_context_id],
-            "external_source_observed": fact.get("external_source_observed") is True,
+            "build_context_ids": [build_context_id] if build_context_id else [],
         }
     return records
 
@@ -215,7 +214,10 @@ def validator_result_schema_v3() -> Dict[str, Any]:
     ] = "Concrete counter-facts in Simplified Chinese; missing context is not counter-evidence."
     return {
         "type": "object",
-        "properties": properties,
+        "properties": {
+            **properties,
+            "corrected_category": _string_schema(max_length=96),
+        },
         "required": list(properties),
         # 分开看每一栏都可能合格，合起来却可能矛盾。例如一边填“确认”，一边又说还缺关键证据。
         "oneOf": [
@@ -246,6 +248,9 @@ def validator_result_provider_schema_v3(
 
     schema = validator_result_schema_v3()
     schema.pop("oneOf", None)
+    # Strict gateways require every advertised property. Optional correction
+    # metadata is accepted by the reader when a gateway returns it.
+    schema["properties"].pop("corrected_category", None)
     if allowed_evidence_refs is not None:
         refs = sorted(
             {
@@ -329,10 +334,10 @@ def validator_decision_schema_v3(
 
 _DSML_PARAMETER = re.compile(
     r'\s*<｜DSML｜\s*parameter\s+name="(?P<name>[^"]+)"\s+'
-    r'string="(?P<string>true|false)">(?P<value>.*?)</parameter>',
+    r'string="(?P<string>true|false)">(?P<value>.*?)</(?:｜DSML｜\s*)?parameter>',
     re.DOTALL,
 )
-_DSML_TERMINAL = re.compile(r"<｜DSML｜\s*invoke>\s*$", re.DOTALL)
+_DSML_TERMINAL = re.compile(r"</?｜DSML｜\s*invoke>\s*$", re.DOTALL)
 
 
 def normalize_validator_provider_payload_v3(value: Any) -> Optional[Dict[str, Any]]:
@@ -341,25 +346,25 @@ def normalize_validator_provider_payload_v3(value: Any) -> Optional[Dict[str, An
     只有版本号、结尾标记和所有必填项都对得上，才还原这份答案。
     """
 
-    if not isinstance(value, Mapping) or set(value) != {"schema_version"}:
+    if not isinstance(value, Mapping) or len(value) != 1:
         return None
-    encoded = value.get("schema_version")
-    if not isinstance(encoded, str):
+    first, encoded = next(iter(value.items()))
+    if first not in _REQUIRED_FIELDS or not isinstance(encoded, str):
         return None
-    first_marker = encoded.find("<｜DSML｜")
-    if first_marker < 0:
+    start = re.match(r"(.*?)</(?:｜DSML｜\s*)?parameter>\s*", encoded, re.DOTALL)
+    if not start:
         return None
-    prefix = encoded[:first_marker].strip()
-    if prefix != f"{VALIDATOR_RESULT_VERSION}</parameter>":
+    prefix = start.group(1)
+    if first == "schema_version" and prefix != VALIDATOR_RESULT_VERSION:
         return None
-    payload: Dict[str, Any] = {"schema_version": VALIDATOR_RESULT_VERSION}
-    body = encoded[first_marker:]
+    payload: Dict[str, Any] = {first: prefix}
+    body = encoded[start.end() :]
     cursor = 0
     # 从上次读到的位置接着看，遇到坏格式就停，避免在同一段残缺文字里反复查找。
     while match := _DSML_PARAMETER.match(body, cursor):
         cursor = match.end()
         name = str(match.group("name") or "")
-        if name in payload or name not in _REQUIRED_FIELDS:
+        if name in payload or (name not in _REQUIRED_FIELDS and name != "corrected_category"):
             return None
         raw = match.group("value")
         if match.group("string") == "true":
@@ -372,7 +377,7 @@ def normalize_validator_provider_payload_v3(value: Any) -> Optional[Dict[str, An
     tail = body[cursor:]
     if _DSML_TERMINAL.fullmatch(tail.strip()) is None:
         return None
-    if set(payload) != _REQUIRED_FIELDS:
+    if set(payload) - {"corrected_category"} not in (_REQUIRED_FIELDS, _DECISION_FIELDS):
         return None
     return payload
 
@@ -390,6 +395,7 @@ class ValidatorResultV3:
     blocking_negative_evidence: bool
     missing_fact_request: Optional[Mapping[str, str]]
     stop_reason: str
+    corrected_category: str | None = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -407,6 +413,11 @@ class ValidatorResultV3:
                 raise ValueError(f"{name} violates the Validator v3 string contract")
         if self.validation_pass not in VALIDATOR_PASSES:
             raise ValueError("unsupported Validator v3 pass")
+        if self.corrected_category is not None and (
+            self.verdict != "rejected"
+            or _strict_string(self.corrected_category, required=True, max_length=96) is None
+        ):
+            raise ValueError("invalid Validator category correction")
         if self.verdict not in VALIDATOR_VERDICTS:
             raise ValueError("unsupported Validator v3 verdict")
         for name, (limit, max_length) in _EVIDENCE_LIMITS.items():
@@ -429,7 +440,10 @@ class ValidatorResultV3:
             raise ValueError("inconsistent verdict, missing_fact_request and stop_reason")
 
     def to_dict(self) -> Dict[str, Any]:
-        return {"schema_version": VALIDATOR_RESULT_VERSION, **_wire_fields(self, ValidatorResultV3)}
+        result = {"schema_version": VALIDATOR_RESULT_VERSION, **_wire_fields(self, ValidatorResultV3)}
+        if self.corrected_category is None:
+            result.pop("corrected_category")
+        return result
 
 
 @dataclass(frozen=True)
@@ -538,7 +552,7 @@ def parse_validator_result_v3(
 
     if not isinstance(value, Mapping):
         return None
-    if set(value) != _REQUIRED_FIELDS:
+    if set(value) - {"corrected_category"} != _REQUIRED_FIELDS:
         return None
     if value.get("schema_version") != VALIDATOR_RESULT_VERSION:
         return None
@@ -547,6 +561,7 @@ def parse_validator_result_v3(
     # 这样程序自己填的“待查”也会经过相同的检查。
     fields = {key: value[key] for key in _REQUIRED_FIELDS - {"schema_version", "pass"}}
     fields["validation_pass"] = value["pass"]
+    fields["corrected_category"] = value.get("corrected_category")
     for name in _EVIDENCE_LIMITS:
         if not isinstance(fields[name], list):
             return None
@@ -586,7 +601,25 @@ def bind_validator_decision(
         for item in (candidate_uid, validation_cluster_uid, expected_pass)
     ):
         return None
-    if set(value) == _DECISION_FIELDS:
+    value = dict(value)
+    value.pop("confidence_score", None)
+    value.setdefault("missing_fact_request", None)
+    value.setdefault("negative_evidence", [])
+
+    def bounded(text: str, limit: int) -> str:
+        marker = "…[truncated]"
+        return text if len(text) <= limit else text[: limit - len(marker)] + marker
+
+    if isinstance(value.get("reasoning"), str):
+        value["reasoning"] = bounded(value["reasoning"], 4000)
+    for key in ("positive_evidence", "negative_evidence"):
+        if isinstance(value.get(key), list):
+            value[key] = [
+                bounded(item, 1000) if isinstance(item, str) else item
+                for item in value[key]
+                if not isinstance(item, str) or item.strip()
+            ]
+    if set(value) - {"corrected_category"} == _DECISION_FIELDS:
         request = value["missing_fact_request"]
         if request is not None:
             if not isinstance(request, Mapping) or set(request) != {"fact_kind", "reason"}:
@@ -621,6 +654,43 @@ def bind_validator_decision(
         ):
             return None
     return result
+
+
+def validator_decision_error(value: Any, scope: Mapping[str, Any]) -> str:
+    if not isinstance(value, Mapping):
+        return "Expected one complete JSON decision object in the final assistant message."
+    for key in (
+        "verdict",
+        "reasoning",
+        "positive_evidence",
+        "evidence_refs",
+        "blocking_negative_evidence",
+    ):
+        if key not in value:
+            return f"{key}: required field is missing"
+    refs = value["evidence_refs"]
+    if isinstance(refs, list) and scope.get("allowed_evidence_refs") is not None:
+        for ref in refs:
+            if not isinstance(ref, str) or ref not in scope["allowed_evidence_refs"]:
+                return f"evidence_refs: unknown reference {str(ref)[:128]}"
+    for key, expected in (
+        ("candidate_uid", "candidate_uid"),
+        ("validation_cluster_uid", "validation_cluster_uid"),
+        ("pass", "expected_pass"),
+    ):
+        if key in value and value[key] != scope.get(expected):
+            return f"{key}: identity does not match this request"
+    from ..framework.base import validate_function_arguments
+
+    schema = (
+        validator_decision_schema_v3()
+        if "schema_version" not in value
+        else validator_result_schema_v3()
+    )
+    return str(
+        validate_function_arguments(schema, dict(value))
+        or "Check verdict, blocking_negative_evidence, stop_reason and missing_fact_request for consistency."
+    )
 
 
 def _strict_string(

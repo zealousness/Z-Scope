@@ -19,6 +19,7 @@ from ...common.validator_protocol import (
     VALIDATOR_PROTOCOL_VERSION as VALIDATOR_PROTOCOL_V3,
     ValidatorResultV3,
     bind_validator_decision,
+    validator_decision_error,
     decode_validator_json,
     validator_decision_schema_v3,
 )
@@ -243,7 +244,7 @@ class ValidatorAgent(JsonToolAgent):
             f"new_fact_count={self._v3_evidence_delta_count(evidence.get('evidence_delta'))}"
         )
 
-        def call(repair: str = "") -> Optional[Dict[str, Any]]:
+        def call(repair: str = "", diagnostic: str = "") -> Optional[Dict[str, Any]]:
             messages = self._messages(
                 input_data,
                 self._validator_v3_prompt(
@@ -252,6 +253,10 @@ class ValidatorAgent(JsonToolAgent):
                     compact=bool(repair),
                 ),
             )
+            if diagnostic:
+                messages.append(
+                    {"role": "user", "content": "This is the only repair attempt. Correct the previous result: " + diagnostic}
+                )
             overrides: Dict[str, Any] = (
                 {"max_tokens": self._v3_length_retry_max_tokens(), "thinking": {"type": "disabled"}}
                 if repair
@@ -293,7 +298,7 @@ class ValidatorAgent(JsonToolAgent):
                 metadata["validator_length_first_attempt_audit"] = audit
             else:
                 metadata["validator_repair_attempted"] = 1
-            retried = call(repair)
+            retried = call(repair, str(audit["protocol_error"]))
             metadata["validator_repair_thinking_disabled"] = 1
             if retried is not None:
                 result = retried
@@ -415,19 +420,32 @@ class ValidatorAgent(JsonToolAgent):
         except CancellationError:
             raise
         except Exception as exc:
-            # 服务报错就结束这次请求，避免换种方式再发一遍。
-            # 日志只记请求设置和错误类别，因为服务返回的原文可能含有敏感信息。
-            logger.warning(
-                "Validator v3 completion failed: %s | compatibility_adapter=%s "
-                "structured_output=%s response_format=%s tool_choice=%s max_tokens=%s",
-                type(exc).__name__,
-                not direct,
-                bool(response_format),
-                (response_format.get("type") if isinstance(response_format, dict) else None),
-                kwargs.get("tool_choice") or "auto(default)",
-                kwargs.get("max_tokens"),
+            status = getattr(exc, "status_code", None) or getattr(
+                getattr(exc, "response", None), "status_code", None
             )
-            return None, None
+            detail = str(exc).lower()
+            schema_error = getattr(exc, "schema_rejected", False) or getattr(exc, "category", "") == "400_schema_invalid" or (
+                status in (400, 422)
+                and any(word in detail for word in ("schema", "strict", "response_format"))
+            )
+            if not (callable(chat_completion) and response_format and schema_error):
+                logger.warning("Validator v3 completion failed: %s", type(exc).__name__)
+                return None, None
+            spec = self._validation_json_output_spec_v3(
+                allowed_missing_fact_kinds=allowed_missing_fact_kinds,
+                allowed_evidence_refs=allowed_evidence_refs,
+            )
+            kwargs.pop("response_format", None)
+            kwargs.update(tools=[self._final_json_tool_schema(spec)], tool_choice="required")
+            try:
+                response = chat_completion(messages, **kwargs)
+            except CancellationError:
+                raise
+            except Exception as fallback_error:
+                logger.warning(
+                    "Validator compatibility completion failed: %s", type(fallback_error).__name__
+                )
+                return None, None
         if not direct:
             legacy_message = current_message(response)
             return {
@@ -546,10 +564,10 @@ class ValidatorAgent(JsonToolAgent):
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
         output = DecisionOutput.from_result(result)
         parsed = bind_validator_decision(output.payload, **scope)
-        return (
-            parsed.to_dict() if parsed is not None else None,
-            output.audit(parsed is not None, result.get("finish_reason") or ""),
-        )
+        audit = output.audit(parsed is not None, result.get("finish_reason") or "")
+        if parsed is None:
+            audit["protocol_error"] = validator_decision_error(output.payload, scope)
+        return parsed.to_dict() if parsed is not None else None, audit
 
     @staticmethod
     def _merge_v3_response_metadata(
@@ -724,12 +742,16 @@ class ValidatorAgent(JsonToolAgent):
     ) -> AgentResponse:
         """调查即使停在“待查”，也要留下已经查到的材料和模型用量。"""
         output = session.terminal_output
-        if output is None:
+        if is_incomplete(result):
+            session.accepted_result = None
+            session.accepted_review.clear()
+            output = output or DecisionOutput(None, None)
+        elif session.accepted_result is None or output is None:
             # 有些客户端只返回对话。此时从本轮公开回答取结论，避免误用旧答案或未经检查的结果。
             output = DecisionOutput.from_result(result)
             if output.payload is not None:
                 session.accept_result(output)
-        parsed = None if is_incomplete(result) else session.accepted_result
+        parsed = session.accepted_result
         self._merge_result_metadata(aggregate, result)
         aggregate["tool_call_count"] += session.query_reuse["replayed_queries"]
         session.query_reuse["model_tasks"] = int(aggregate["validator_api_call_count"] > 0)

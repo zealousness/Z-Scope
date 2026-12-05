@@ -655,3 +655,45 @@ def test_cpp_run_restarts_inside_wsl_on_windows(monkeypatch) -> None:
     assert captured["argv"][:3] == ["wsl", "bash", "-lc"]
     assert "Z_SCOPE_BENCHMARK_IN_WSL" in captured["env"]["WSLENV"]
     assert "Z_SCOPE_BENCHMARK_WORK_ROOT/p" in captured["env"]["WSLENV"]
+
+
+def test_score_artifact_confirmed_count_uses_report_issue_count_under_multi_tp(
+    monkeypatch, tmp_path: Path
+) -> None:
+    report = tmp_path / "report.json"
+    truth = tmp_path / "truth.json"
+    output = tmp_path / "score.json"
+    report.write_text(json.dumps({"summary": {}, "run_manifest": {}}), encoding="utf-8")
+    truth.write_text(
+        json.dumps({"total_vulnerabilities": 0, "vulnerabilities": []}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        benchmark_runner,
+        "score_report_views",
+        lambda report_payload, truth_payload: {
+            "default": {
+                "report_issue_count": 2,
+                "true_positives": 2,
+                "false_negatives": 0,
+                "false_positives_raw": 1,
+                "recall": 1.0,
+                "actionable_precision": 0.5,
+                "root_cause_precision": 0.6667,
+            },
+            "with_needs_review": {
+                "report_issue_count": 2,
+                "true_positives": 2,
+                "false_negatives": 0,
+                "false_positives_raw": 1,
+                "recall": 1.0,
+                "actionable_precision": 0.5,
+                "root_cause_precision": 0.6667,
+            },
+        },
+    )
+
+    score = score_artifact(report, truth, output)
+
+    assert score["confirmed_count"] == 2
+    assert score["confirmed_precision"] == 0.5

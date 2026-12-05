@@ -7,7 +7,7 @@ rules:
   cwe: CWE-89
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: SQL execute
   summary: SQL 执行 API 使用动态参数，可能存在 SQL 注入或错误的参数化使用。
@@ -39,7 +39,7 @@ rules:
   cwe: CWE-89
   skill: java_injection
   default_severity: high
-  revision: 2
+  revision: 3
   status: stable
   title: concatenated JDBC SQL string
   summary: JDBC/JdbcTemplate SQL 字符串由外部参数拼接构造。
@@ -55,7 +55,7 @@ rules:
   cwe: CWE-89
   skill: java_injection
   default_severity: high
-  revision: 2
+  revision: 3
   status: stable
   title: PreparedStatement from dynamic SQL variable
   summary: PreparedStatement 使用已经拼接好的 SQL 变量创建，可能是伪预编译。
@@ -71,7 +71,7 @@ rules:
   cwe: CWE-89
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: MyBatis ${}
   summary: MyBatis `${}` 文本替换会把输入直接拼入 SQL。
@@ -87,7 +87,7 @@ rules:
   cwe: CWE-89
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: JPA/JPQL query construction
   summary: JPA/JPQL/NativeQuery 可能使用字符串拼接构造查询。
@@ -103,7 +103,7 @@ rules:
   cwe: CWE-943
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: NoSQL/raw query construction
   summary: MongoDB/Elasticsearch 等 NoSQL 查询可能拼接外部输入或 raw JSON。
@@ -119,7 +119,7 @@ rules:
   cwe: CWE-78
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: process execution
   summary: 进程执行 API 可能接收外部可控命令或参数。
@@ -135,7 +135,7 @@ rules:
   cwe: CWE-22
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: file/path API
   summary: 文件路径 API 可能使用外部输入构造路径，存在路径穿越风险。
@@ -151,7 +151,7 @@ rules:
   cwe: CWE-918
   skill: java_web_security
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: outbound URL/client
   summary: 出站 HTTP/URL API 可能使用外部可控地址，存在 SSRF 风险。
@@ -167,7 +167,7 @@ rules:
   cwe: CWE-434
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: file upload handling
   summary: 文件上传处理可能信任原始文件名、类型或直接写入目标路径。
@@ -183,7 +183,7 @@ rules:
   cwe: CWE-502
   skill: java_deserialization
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: object deserialization
   summary: 对象反序列化或 Jackson default typing 可能处理不可信数据。
@@ -199,7 +199,7 @@ rules:
   cwe: CWE-502
   skill: java_deserialization
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: third-party deserialization
   summary: Fastjson/Jackson/XStream/SnakeYAML 等反序列化入口可能处理不可信数据。
@@ -215,7 +215,7 @@ rules:
   cwe: CWE-611
   skill: java_deserialization
   default_severity: medium
-  revision: 2
+  revision: 3
   status: stable
   title: XML parser factory
   summary: XML 解析器工厂可能未禁用外部实体，存在 XXE 风险。
@@ -231,7 +231,7 @@ rules:
   cwe: CWE-502
   skill: java_deserialization
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: XMLDecoder deserialization
   summary: XMLDecoder 会实例化并调用 XML 中描述的对象/方法，处理不可信 XML 时可导致代码执行。
@@ -247,7 +247,7 @@ rules:
   cwe: CWE-94
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: template rendering
   summary: 模板内容或表达式若来自外部输入，可能导致服务端模板注入。
@@ -263,7 +263,7 @@ rules:
   cwe: CWE-532
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: sensitive logging
   summary: 日志输出可能包含密码、token、cookie 或 Authorization 等敏感信息。
@@ -279,7 +279,7 @@ rules:
   cwe: CWE-113
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: HTTP header write
   summary: 响应头值可能来自外部输入，存在响应拆分或不安全 header 写入风险。
@@ -295,7 +295,7 @@ rules:
   cwe: CWE-614
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: cookie creation
   summary: 认证或会话 Cookie 可能缺少 HttpOnly/Secure/SameSite 属性。
@@ -311,7 +311,7 @@ rules:
   cwe: CWE-942
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: permissive CORS
   summary: CORS 来源配置过宽，可能允许任意站点读取敏感响应。
@@ -327,7 +327,7 @@ rules:
   cwe: CWE-862
   skill: java_authz
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: Spring Security broad allow/disable
   summary: Spring Security 配置可能过宽或禁用 CSRF，导致认证/授权绕过。
@@ -343,7 +343,7 @@ rules:
   cwe: CWE-862
   skill: java_authz
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: sensitive state-changing operation
   summary: 敏感状态变更操作可能缺少认证、授权或对象归属检查。
@@ -359,7 +359,7 @@ rules:
   cwe: CWE-639
   skill: java_authz
   default_severity: high
-  revision: 2
+  revision: 5
   status: stable
   title: object lookup without owner check
   summary: 对象级查询可能直接使用外部传入的用户、订单或账户标识，缺少 owner/tenant/principal 校验。
@@ -375,7 +375,7 @@ rules:
   cwe: CWE-862
   skill: java_authz
   default_severity: high
-  revision: 1
+  revision: 3
   status: stable
   title: servlet filter chain continuation
   summary: Servlet filter 在认证失败、缺失或未验证 token 时仍继续调用 FilterChain.doFilter。
@@ -391,7 +391,7 @@ rules:
   cwe: CWE-327
   skill: java_crypto
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: weak crypto primitive
   summary: 使用弱加密算法、模式或摘要，可能导致机密性/完整性不足。
@@ -407,7 +407,7 @@ rules:
   cwe: CWE-329
   skill: java_crypto
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: fixed IV/salt/seed
   summary: 加密 IV、GCM nonce、KDF salt 或 SecureRandom seed 可能固定或可预测。
@@ -423,7 +423,7 @@ rules:
   cwe: CWE-347
   skill: java_web_security
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: JWT verification
   summary: JWT 可能只解码不验签、允许 none 算法或硬编码签名密钥。
@@ -439,7 +439,7 @@ rules:
   cwe: CWE-772
   skill: java_resource_lifecycle
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: closeable resource allocation
   summary: Closeable/AutoCloseable 资源创建后可能未被 try-with-resources 或 finally 关闭。
@@ -455,7 +455,7 @@ rules:
   cwe: CWE-400
   skill: java_resource_lifecycle
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: unbounded memory read
   summary: 一次性读取外部输入可能导致内存耗尽或请求放大。
@@ -471,7 +471,7 @@ rules:
   cwe: CWE-1333
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: regex evaluation
   summary: 外部可控正则或高复杂度正则可能造成 ReDoS。
@@ -487,7 +487,7 @@ rules:
   cwe: CWE-470
   skill: java_injection
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: reflection call
   summary: 反射类名、方法名或参数若可控，可能绕过预期边界执行危险代码。
@@ -503,7 +503,7 @@ rules:
   cwe: CWE-470
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: dynamic class loading
   summary: 动态类加载路径或字节码若可控，可能导致插件/代码加载风险。
@@ -519,7 +519,7 @@ rules:
   cwe: CWE-22
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: classpath/resource lookup
   summary: 类路径或 Web 资源查找可能使用外部输入构造资源路径。
@@ -535,7 +535,7 @@ rules:
   cwe: CWE-377
   skill: java_resource_lifecycle
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: temporary file handling
   summary: Temporary file handling / 临时文件创建、权限或清理策略可能不安全。
@@ -551,7 +551,7 @@ rules:
   cwe: CWE-732
   skill: java_resource_lifecycle
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: insecure file permission
   summary: 文件或目录权限可能被设置为 ownerOnly=false 或 world-readable/writable/executable。
@@ -567,7 +567,7 @@ rules:
   cwe: CWE-362
   skill: java_concurrency
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: shared mutable state
   summary: 单例/静态共享可变对象可能导致线程安全问题或跨请求状态污染。
@@ -583,7 +583,7 @@ rules:
   cwe: CWE-74
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: JNDI lookup
   summary: JNDI lookup 可能使用外部可控名称，导致远程资源解析或历史 JNDI 注入风险。
@@ -599,7 +599,7 @@ rules:
   cwe: CWE-90
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: LDAP search/filter
   summary: LDAP 查询过滤器可能拼接外部输入，存在 LDAP 注入风险。
@@ -615,7 +615,7 @@ rules:
   cwe: CWE-94
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: expression/script evaluation
   summary: 表达式或脚本解释器可能执行外部可控表达式。
@@ -631,7 +631,7 @@ rules:
   cwe: CWE-601
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: HTTP redirect
   summary: 重定向目标可能由外部输入控制，造成开放重定向或钓鱼跳转。
@@ -647,7 +647,7 @@ rules:
   cwe: CWE-643
   skill: java_injection
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: XPath expression evaluation
   summary: XPath 表达式可能由外部输入拼接构造，导致 XPath 注入。
@@ -663,7 +663,7 @@ rules:
   cwe: CWE-200
   skill: java_web_security
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: public management/monitor endpoint
   summary: Druid、Actuator 或 Swagger 等管理/文档入口可能公开暴露敏感运行信息。
@@ -679,7 +679,7 @@ rules:
   cwe: CWE-22
   skill: java_web_security
   default_severity: medium
-  revision: 2
+  revision: 3
   status: stable
   title: archive entry path
   summary: 压缩包条目名可能包含 `../` 或绝对路径，解压时造成 Zip Slip。
@@ -695,7 +695,7 @@ rules:
   cwe: CWE-338
   skill: java_crypto
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: predictable random
   summary: 安全敏感 token、密钥或验证码若使用可预测随机数会降低安全性。
@@ -711,7 +711,7 @@ rules:
   cwe: CWE-295
   skill: java_web_security
   default_severity: high
-  revision: 1
+  revision: 2
   status: stable
   title: TLS verification bypass
   summary: TLS 证书或主机名校验可能被禁用。
@@ -727,7 +727,7 @@ rules:
   cwe: CWE-798
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 2
   status: stable
   title: hardcoded secret
   summary: 源码或配置文件中可能硬编码 password、token、secret 或访问密钥。
@@ -743,7 +743,7 @@ rules:
   cwe: CWE-79
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 3
   status: stable
   title: reflected response body
   summary: Controller 直接把请求参数返回到响应体，前端或浏览器 HTML 解析时可能触发反射型 XSS。
@@ -759,7 +759,7 @@ rules:
   cwe: CWE-79
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 3
   status: stable
   title: stored XSS persistence
   summary: 用户输入或 User-Agent 被持久化，后续页面若不安全渲染会触发存储型 XSS。
@@ -775,7 +775,7 @@ rules:
   cwe: CWE-79
   skill: java_web_security
   default_severity: medium
-  revision: 1
+  revision: 4
   status: stable
   title: template unescaped HTML model attribute
   summary: 用户输入进入模板 HTML 模型字段，若模板使用 th:utext 等不转义输出会触发 XSS。
@@ -836,7 +836,7 @@ rules:
   cwe: CWE-190
   skill: bounds_and_integer
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Calloc Product Overflow
   summary: Built-in cpp_regex detector for integer overflow.
@@ -942,7 +942,7 @@ rules:
   cwe: CWE-252
   skill: null_and_failure
   default_severity: high
-  revision: 10
+  revision: 11
   status: stable
   title: Error Probe Can Return Success
   summary: Built-in cpp_regex detector for unchecked return.
@@ -1471,7 +1471,7 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 16
+  revision: 18
   status: stable
   default_enabled: true
   title: Acquire Without Release On Exit
@@ -1504,7 +1504,7 @@ rules:
   cwe: CWE-476
   skill: null_and_failure
   default_severity: high
-  revision: 13
+  revision: 15
   status: stable
   default_enabled: true
   title: Alloc Result Deref Without Null Guard
@@ -1650,7 +1650,7 @@ rules:
   cwe: CWE-770
   skill: resource_lifecycle
   default_severity: high
-  revision: 12
+  revision: 13
   status: stable
   title: External Size Allocation Without Limit
   summary: Built-in cpp_clang_cfg detector for resource allocation without limits.
@@ -2050,7 +2050,7 @@ rules:
   cwe: CWE-252
   skill: null_and_failure
   default_severity: high
-  revision: 12
+  revision: 14
   status: stable
   default_enabled: true
   title: Out Param Used Before Success Check
@@ -2148,7 +2148,7 @@ rules:
   additional_cwes: [CWE-457]
   skill: bounds_and_integer
   default_severity: high
-  revision: 10
+  revision: 11
   status: stable
   title: Pointer May Be Uninitialized Before Use
   summary: Built-in cpp_clang_cfg detector for uninitialized pointer.
@@ -2212,7 +2212,7 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 12
+  revision: 13
   status: stable
   default_enabled: true
   title: Realloc Lost Original
@@ -2293,7 +2293,7 @@ rules:
   cwe: CWE-667
   skill: concurrency_lock_order
   default_severity: high
-  revision: 10
+  revision: 12
   status: stable
   title: Return With Lock Held
   summary: Built-in cpp_clang_cfg detector for missing unlock.
@@ -2325,7 +2325,7 @@ rules:
   cwe: CWE-415
   skill: temporal_memory
   default_severity: high
-  revision: 13
+  revision: 15
   status: stable
   default_enabled: true
   title: Same Object Released Twice
@@ -2374,7 +2374,7 @@ rules:
   cwe: CWE-190
   skill: bounds_and_integer
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Size Addition Without Overflow Guard
   summary: Built-in cpp_clang_cfg detector for integer overflow.
@@ -2502,7 +2502,7 @@ rules:
   cwe: CWE-121
   skill: bounds_and_integer
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Unbounded Vla Or Stack Array
   summary: Built-in cpp_clang_cfg detector for stack overflow.
@@ -2582,7 +2582,7 @@ rules:
   cwe: CWE-832
   skill: concurrency_lock_order
   default_severity: high
-  revision: 13
+  revision: 15
   status: stable
   title: Unlock Without Matching Lock
   summary: Built-in cpp_clang_cfg detector for lock protocol violation.
@@ -2615,7 +2615,7 @@ rules:
   cwe: CWE-416
   skill: temporal_memory
   default_severity: high
-  revision: 13
+  revision: 15
   status: stable
   default_enabled: true
   title: Use After Release
@@ -2632,9 +2632,9 @@ rules:
   cwe: CWE-191
   skill: bounds_and_integer
   default_severity: high
-  default_enabled: false
-  revision: 2
-  status: experimental
+  default_enabled: true
+  revision: 3
+  status: stable
   title: Unsigned Subtraction Before Memory Sink
   summary: Unsigned subtraction supplies an array index or a memory length.
   required_capabilities: [clang_structure]
@@ -2648,9 +2648,9 @@ rules:
   additional_cwes: [CWE-125, CWE-787]
   skill: bounds_and_integer
   default_severity: high
-  default_enabled: false
-  revision: 2
-  status: experimental
+  default_enabled: true
+  revision: 3
+  status: stable
   title: Constant Access Outside a Fixed Array
   summary: The compiled subscript or copy length exceeds the extent of a specific array.
   required_capabilities: [clang_structure]
@@ -2663,9 +2663,9 @@ rules:
   cwe: CWE-197
   skill: bounds_and_integer
   default_severity: high
-  default_enabled: false
-  revision: 2
-  status: experimental
+  default_enabled: true
+  revision: 3
+  status: stable
   title: Integer Truncation Before Memory Sink
   summary: A narrowing integer conversion supplies an array index or a memory length.
   required_capabilities: [clang_structure]
@@ -2679,9 +2679,9 @@ rules:
   additional_cwes: [CWE-252]
   skill: bounds_and_integer
   default_severity: medium
-  default_enabled: false
-  revision: 2
-  status: experimental
+  default_enabled: true
+  revision: 4
+  status: stable
   title: Waitpid Status Read Without Success Check
   summary: Detects wait-status macro reads after an unchecked waitpid call may leave status uninitialized.
   required_capabilities:
@@ -2759,7 +2759,7 @@ rules:
   cwe: CWE-125
   skill: bounds_and_integer
   default_severity: high
-  revision: 4
+  revision: 6
   status: stable
   title: Copy Size Relation
   summary: Built-in cpp_clang_matcher detector for bounds.
@@ -2834,7 +2834,7 @@ rules:
   cwe: CWE-125
   skill: bounds_and_integer
   default_severity: high
-  revision: 3
+  revision: 4
   status: stable
   title: Unbounded Copy Sink
   summary: Built-in cpp_clang_matcher detector for bounds.
@@ -2913,7 +2913,7 @@ rules:
   cwe: CWE-125
   skill: bounds_and_integer
   default_severity: high
-  revision: 10
+  revision: 11
   status: stable
   title: Caller Limit Indexes Fixed Local Array
   summary: Built-in cpp_graph detector for bounds.
@@ -2929,7 +2929,7 @@ rules:
   cwe: CWE-125
   skill: bounds_and_integer
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Caller Limit Indexes Fixed Member Array
   summary: Built-in cpp_graph detector for bounds.
@@ -3666,9 +3666,9 @@ rules:
   cwe: CWE-762
   skill: temporal_memory
   default_severity: high
-  revision: 8
-  status: experimental
-  default_enabled: false
+  revision: 10
+  status: stable
+  default_enabled: true
   title: Resource Family Release Mismatch
   summary: Typed resource ownership and matching release candidate; path and ownership validation required.
   required_capabilities:
@@ -3683,9 +3683,9 @@ rules:
   cwe: CWE-772
   skill: resource_lifecycle
   default_severity: high
-  revision: 9
-  status: experimental
-  default_enabled: false
+  revision: 12
+  status: stable
+  default_enabled: true
   title: Typed Resource Leak
   summary: Typed resource ownership and matching release candidate; path and ownership validation required.
   required_capabilities:

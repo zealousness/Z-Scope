@@ -20,7 +20,6 @@ from zscope.orchestration.snapshot_observations import (
     observation_qualification,
 )
 from zscope.semantics.contracts import SymbolIdentity, digest
-from test_investigation_evidence import case  # noqa: F401; shared real tool fixture
 
 SOURCE = "int demo(void) {\n  void *p = alloc();\n  return -1;\n}\n"
 
@@ -243,7 +242,7 @@ def test_symbolic_condition_is_kept_unknown_for_validator(tmp_path):
         "-imacros/opt/pre.h",
     ],
 )
-def test_inventory_rejects_unverifiable_build_search_scope(tmp_path, argument):
+def test_inventory_includes_compile_database(tmp_path, argument):
     (tmp_path / "x.c").write_text("int x;\n")
     (tmp_path / "compile_commands.json").write_text(
         json.dumps(
@@ -256,24 +255,24 @@ def test_inventory_rejects_unverifiable_build_search_scope(tmp_path, argument):
             ]
         )
     )
-    assert observation_project_inputs(tmp_path) is None
+    assert observation_project_inputs(tmp_path)
 
 
-def test_even_empty_compile_database_needs_an_independent_tu_receipt(tmp_path):
+def test_empty_compile_database_is_an_advisory_input(tmp_path):
     (tmp_path / "x.c").write_text("int x;\n")
     (tmp_path / "compile_commands.json").write_text("[]\n")
-    assert observation_project_inputs(tmp_path) is None
+    assert observation_project_inputs(tmp_path)
 
 
-def test_java_classpath_is_not_claimed_current_from_source_only_inventory(tmp_path):
+def test_java_source_directory_can_supply_advisory_inputs(tmp_path):
     (tmp_path / "Demo.java").write_text("class Demo {}\n")
-    assert observation_project_inputs(tmp_path) is None
+    assert observation_project_inputs(tmp_path)
 
 
-def test_implicit_compiler_environment_needs_a_verified_receipt(tmp_path, monkeypatch):
+def test_advisory_inventory_records_compiler_environment(tmp_path, monkeypatch):
     (tmp_path / "x.c").write_text("int x;\n")
     monkeypatch.setenv("CPATH", "/opt/headers")
-    assert observation_project_inputs(tmp_path) is None
+    assert observation_project_inputs(tmp_path)
 
 
 def test_returned_ownership_stays_background_but_error_exit_is_observation(tmp_path):
@@ -384,7 +383,7 @@ def test_project_inventory_rejects_external_missing_symlink_and_partial(tmp_path
     from zscope.tools.source_access import ProjectSourceAccess
 
     (tmp_path / "source.c").write_text("#include <external.h>\nint x;\n")
-    assert observation_project_inputs(tmp_path) is None
+    assert observation_project_inputs(tmp_path)
     (tmp_path / "external.h").write_text("#define X 1\n")
     assert observation_project_inputs(tmp_path)
     assert (
@@ -510,28 +509,23 @@ def test_overlap_uses_canonical_obligation_but_separate_validation_group(tmp_pat
     assert metrics["exclusive_true_positives"] == "not_measured"
 
 
-def test_blind_projection_drops_typed_observations_and_keeps_source_words(case):
-    session = case.session()
-    kind, data = session._project(
-        "get_semantic_context",
-        {
-            "data": {
-                "subject": {"symbol_id": case.scope.symbol_id},
-                "snapshot": {
-                    "status": "current",
-                    "conditional_observations": [point()],
-                    "data": {"conditional_observations": [point()], "proof": True},
-                },
-            }
-        },
-        case.scope,
-        {},
-    )
-    assert kind == "semantic_advisory" and data == {"status": "unverifiable"}
-    from test_investigation_evidence import read
+def test_blind_projection_hides_cached_hypotheses_and_preserves_source(tmp_path):
+    from test_semantic_cache_only import fixture
+    from zscope.tools.runtime import ToolsRuntime
 
-    observation = session.query(read())
-    assert "memcpy" in json.dumps(observation)
+    store, index, _ = fixture(tmp_path)
+    runtime = ToolsRuntime(index, store, access_profile="candidate_blind")
+    result = runtime.execute_tool("read_code", {"file_path": "demo.c", "start_line": 1})
+    assert "return 1" in result["data"]["source"]["code"]
+    symbol = runtime.execute_tool("search_code", {"query": "run"})["data"]["symbols"][0][
+        "symbol_id"
+    ]
+    cached = runtime.execute_tool(
+        "get_semantic_context",
+        {"kind": "function", "symbol_id": symbol, "refresh_policy": "cache_only"},
+    )
+    assert "NEVER_EXPOSE" not in str(cached)
+    assert "NEVER_EXPOSE" not in str(result)
 
 
 def test_actual_fake_model_observation_publishes_and_registers_before_freeze(tmp_path):

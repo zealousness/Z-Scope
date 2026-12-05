@@ -553,7 +553,7 @@ class ScopedCodeIndex:
         expected_index = str(identity.get("index_name") or "")
 
         impl = self._base.get_function_impl(
-            func_name,
+            expected_index or func_name,
             max_lines=max_lines,
             warn_missing=warn_missing,
             include_context=False,
@@ -706,11 +706,48 @@ class ScopedCodeIndex:
         except Exception:
             return ""
 
+    def _pinned_navigation_records(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        exact = [row for row in rows if row.get("usr") == self.scope.usr]
+        if exact:
+            return exact
+        unspecified = [row for row in rows if not row.get("usr")]
+        if len(unspecified) < 2:
+            return unspecified
+        _, line = self._native_entry_location()
+        if not line:
+            return []
+        intersecting = [
+            row
+            for row in unspecified
+            if 0
+            < _as_positive_int(row.get("start_line") or row.get("line"))
+            <= line
+            <= _as_positive_int(row.get("end_line") or row.get("start_line") or row.get("line"))
+        ]
+        if len(intersecting) > 1:
+            facts, _ = self._native_probe()
+            body = (facts.get("functions") or [{}])[0]
+            declaration = body.get("callable") or {}
+            signatures = {
+                "".join(str(declaration.get(key) or "").split())
+                for key in ("signature", "canonical_signature")
+            } - {""}
+            matching = [
+                row
+                for row in intersecting
+                if signatures.intersection(
+                    "".join(str(row.get(key) or "").split())
+                    for key in ("signature", "canonical_signature")
+                )
+            ]
+            if matching:
+                return matching
+        return intersecting or unspecified
+
     def _entry_navigation_identity(self) -> Optional[Dict[str, Any]]:
         """The single navigation record for the pinned entry, or an explicit gap.
 
-        Overloads in the pinned source are refused rather than resolved to the
-        first record; the decision is cached for the instance's lifetime.
+        Prefer the native USR, then a unique source range for older navigation indexes.
         """
 
         cached = self.__dict__.get("_entry_nav_identity")
@@ -730,6 +767,7 @@ class ScopedCodeIndex:
         for name in names:
             matches = finder(name, file_path=self.scope.source)
             matches = [match for match in matches if isinstance(match, dict)]
+            matches = self._pinned_navigation_records(matches)
             if len(matches) == 1:
                 found = matches[0]
                 break
@@ -860,6 +898,7 @@ class ScopedCodeIndex:
                 str(info.get("file_path") or info.get("file") or self.scope.source)
             )
         ]
+        infos = self._pinned_navigation_records(infos)
         if len(infos) != 1:
             self._record_gap(
                 (
@@ -1892,7 +1931,17 @@ class ScopedCodeIndex:
             return GAP_INSTANCE_FACTS_INCOMPLETE
         if not self._source_matches(native_file):
             return GAP_IDENTITY_CONTEXT_MISMATCH
-        if _as_positive_int(start_line) != native_line:
+        start = _as_positive_int(start_line)
+        facts, _ = self._native_probe()
+        body = (facts.get("functions") or [{}])[0]
+        begin = body.get("definition_start") or {}
+        declaration_start = (
+            _as_positive_int(begin.get("line")) if begin.get("file") == native_file else 0
+        )
+        if (
+            not start
+            or not min(native_line - 3, declaration_start or native_line) <= start <= native_line
+        ):
             return GAP_IDENTITY_CONTEXT_MISMATCH
         return ""
 

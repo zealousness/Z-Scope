@@ -316,10 +316,8 @@ def deterministic_decision_proof(
         "clang_cfg_allocation_size_arithmetic_without_overflow_guard",
         "clang_cfg_callback_while_lock_held",
     }
-    compiler_receipt_required = expected == "reject" and (
-        compiler_required or issue.get("review_checked_proofs_enabled") is True
-    )
-    if compiler_receipt_required:
+    compiler_receipt_required = expected == "reject" and compiler_required
+    if expected == "reject":
         from .review_checks import checked_receipt
 
         receipt = checked_receipt(dict(issue))

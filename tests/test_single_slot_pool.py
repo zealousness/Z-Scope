@@ -522,3 +522,25 @@ def test_native_contract_cache_never_rebinds_old_proof_to_new_receipt(protocol_p
         assert third == second and not calls and stats.cache_hit_functions >= 1
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize("live,recognized", [(1, True), (0, False)])
+def test_compiled_pool_state_macro_and_null_guard(protocol_project, live, recognized):
+    root, source, _, database = protocol_project
+    source.write_text(
+        f"#define LIVE {live}\n"
+        + source.read_text()
+        .replace(
+            "    if (pool->live) return NULL;",
+            "    if (!pool) return NULL;\n    if (pool->live) return NULL;",
+        )
+        .replace("pool->live = 1;", "pool->live = LIVE;")
+    )
+    backend, index = native_index(root, source, database)
+    try:
+        row = verify_single_slot_pool(
+            proposal("allocator"), native_context(index, source, "pool_take")
+        )
+        assert bool(row) == recognized
+    finally:
+        backend.close()

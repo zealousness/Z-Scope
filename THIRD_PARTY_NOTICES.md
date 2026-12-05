@@ -17,7 +17,6 @@ checksum locks (`requirements/portable/web-assets.lock.json`):
 | Component | Version | License | License File |
 |---|---|---|---|
 | Alpine.js | 3.14.9 | MIT | `zscope/web/static/vendor/alpine.LICENSE` |
-| DaisyUI | 4.4.19 | MIT | `zscope/web/static/vendor/daisyui.LICENSE` |
 | fflate | 0.8.2 | MIT | `zscope/web/static/vendor/fflate.LICENSE` |
 | js-yaml | 4.1.1 | MIT | `zscope/web/static/vendor/js-yaml.LICENSE` |
 | markdown-it | 14.1.1 | MIT | `zscope/web/static/vendor/markdown-it.LICENSE` |

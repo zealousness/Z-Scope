@@ -290,7 +290,7 @@ def test_slice_only_gap_survives_empty_top_level_and_high_score(native_teardowns
     attach_decision_facts(issue)
     issue["missing_fact_kinds"] = []
     issue["negative_evidence"] = []
-    pipeline = ValidationPipeline(FakeUserConfig(), uncertain_confirm_threshold=0.8)
+    pipeline = ValidationPipeline(FakeUserConfig())
     pipeline.apply_validator_result(
         issue, {"confidence_score": 1.0}, verdict=verdict, score_data=_score(1.0)
     )

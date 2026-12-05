@@ -62,11 +62,15 @@ def test_model_schema_has_only_decisions_and_preserves_provider_restrictions():
 
 
 @pytest.mark.parametrize("field", tuple(_decision()))
-def test_every_decision_field_is_required(field):
+def test_wire_requires_all_fields_and_reader_supplies_only_documented_defaults(field):
     value = _decision()
     del value[field]
     assert validate_function_arguments(validator_decision_schema_v3(), value) is not None
-    assert _bind(value) is None
+    bound = _bind(value)
+    if field in {"negative_evidence", "missing_fact_request"}:
+        assert bound and bound.to_dict()[field] == _decision()[field]
+    else:
+        assert bound is None
 
 
 @pytest.mark.parametrize(
@@ -160,12 +164,18 @@ def test_fact_and_evidence_allowlists_apply_to_both_wire_formats():
         {"verdict": " verified"},
         {"evidence_refs": ("FACT_1",)},
         {"blocking_negative_evidence": 1},
-        {"positive_evidence": ["x" * 1001]},
+        {"positive_evidence": [123]},
         {"missing_fact_request": []},
     ],
 )
 def test_compact_payload_keeps_full_result_validation(changes):
     assert _bind(_decision(**changes)) is None
+
+
+def test_reader_marks_and_bounds_overlong_evidence():
+    bound = _bind(_decision(positive_evidence=["x" * 1001]))
+    assert bound and len(bound.positive_evidence[0]) == 1000
+    assert bound.positive_evidence[0].endswith("…[truncated]")
 
 
 @pytest.mark.parametrize(

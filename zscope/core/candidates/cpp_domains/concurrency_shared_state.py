@@ -1783,6 +1783,43 @@ class GraphConcurrencySharedStateRules:
 
 
 class ClangConcurrencySharedStateRules:
+    @staticmethod
+    def _lock_success_excludes_guard(
+        lines: Sequence[ClangCfgLine],
+        lock_state: LockState,
+        header: ClangCfgLine,
+        assigned_status: Optional[re.Match[str]],
+    ) -> bool:
+        from zscope.semantics.contract_compiler import closing, source_predicate
+        from zscope.semantics.contract_conditions import evaluate
+        from zscope.semantics.contracts import code_tokens
+
+        tokens = code_tokens(header.text)
+        if tokens[:1] == ["else"]:
+            tokens = tokens[1:]
+        if tokens[:2] != ["if", "("]:
+            return False
+        condition = tokens[2 : closing(tokens, 1)]
+        status = assigned_status[1] if assigned_status else ""
+        if header.index == lock_state.line.index and lock_state.api in condition:
+            start = condition.index(lock_state.api)
+            end = closing(condition, start + 1)
+            if status and condition[max(0, start - 2) : start] == [status, "="]:
+                start -= 2
+            status = status or "lock_result"
+            condition = condition[:start] + [status] + condition[end + 1 :]
+        elif not status or header.index <= lock_state.line.index or any(
+            re.search(rf"\b{re.escape(status)}\s*=(?!=)", step.text)
+            for step in lines[lock_state.line.index + 1 : header.index]
+        ):
+            return False
+        # EBUSY identifies an unsuccessful lock attempt independently of its numeric value.
+        if lock_state.api.startswith("pthread_") and condition in (
+            [status, "==", "EBUSY"], ["EBUSY", "==", status]
+        ):
+            return True
+        return evaluate(source_predicate(condition, [status], {}), ["0"]) == "does_not_apply"
+
     def _run_lock_state_machine(
         self,
         issues: List[Dict[str, Any]],
@@ -1914,6 +1951,14 @@ class ClangConcurrencySharedStateRules:
                 # A definitely acquired lock retains its obligation instead.
                 continue
             branch_return = self._is_terminal_conditional_branch_line(lines, line)
+            branch = self._enclosing_branch_start(lines, line) if branch_return else None
+            header = branch or line
+            assigned_status = re.search(
+                rf"\b([A-Za-z_]\w*)\s*=\s*{re.escape(lock_state.api)}\s*\(",
+                lock_state.line.text,
+            )
+            if self._lock_success_excludes_guard(lines, lock_state, header, assigned_status):
+                continue
             if branch_return:
                 # 终态分支内的 return：仅当分支体没有释放该锁、而
                 # fall-through 路径会释放（说明锁确实需要释放）时，
@@ -3098,7 +3143,7 @@ class ClangConcurrencySharedStateRules:
     ) -> None:
         for api, args in self._calls(line.text):
             if api not in {"munmap", "UnmapViewOfFile"} or not self._semantic_call_allowed(
-                api, "io_release"
+                api, "io_release", "deallocator"
             ):
                 continue
             first = self._resource_var(self._first_arg(args))

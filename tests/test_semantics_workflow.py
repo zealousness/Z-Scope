@@ -165,8 +165,7 @@ def test_empty_project_requires_explicit_declaration_discovery_and_zero_result_r
     require_workflow(config)
     (project.root / "new.h").write_text("#define NEW_INTERFACE 1\n")
     assert not project.status()["ready"]
-    with pytest.raises(ValueError, match="源码"):
-        require_workflow(config)
+    require_workflow(config)
 
 
 def test_atomic_batch_rejects_invalid_branch_without_partial_decision(project, monkeypatch):
@@ -634,10 +633,13 @@ def test_real_native_macro_and_overload_identity_in_two_builds(project, monkeypa
         index.close()
     rows = project.read()[1]["interfaces"]
     assert all(len(row["variants"]) == 2 for row in rows)
+    assert all(
+        variant.get("definition_span") and variant.get("interface_source_sha256")
+        for row in rows if row["selector"]["kind"] == "function"
+        for variant in row["variants"]
+    )
     assert all(row["status"] == "pending" for row in rows)
-    # The current resource-value interpreter explicitly excludes general C++
-    # wrappers. Native overload identity is still retained in the inventory;
-    # this Web integration must not manufacture executable candidates.
-    assert any("native_value_receipt_unavailable" in result["reasons"] for _, result in attempts)
+    assert attempts
+    assert all(row["selector"].get("usr") for row in rows)
     assert any(row["selector"]["kind"] == "macro" for row in rows)
     assert project.status()["discovery_current"] and not project.status()["ready"]

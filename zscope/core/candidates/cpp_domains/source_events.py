@@ -118,13 +118,33 @@ def has_terminating_guard(
 
 
 def null_rejection_condition(condition: str, variable: str) -> bool:
-    escaped = re.escape(str(variable or ""))
-    text = str(condition or "")
-    return bool(
-        re.search(rf"!\s*\b{escaped}\b", text)
-        or re.search(rf"\b{escaped}\b\s*==\s*(?:NULL|nullptr|0)\b", text)
-        or re.search(rf"\b(?:NULL|nullptr|0)\s*==\s*{escaped}\b", text)
-    )
+    return null_condition_value(condition, variable) == "applies"
+
+
+def null_condition_value(condition: str, variable: str, *, assigned_call: str = "") -> str:
+    """Evaluate the branch condition on the allocation-failure path."""
+    from zscope.semantics.contract_compiler import source_predicate
+    from zscope.semantics.contract_conditions import evaluate
+    from zscope.semantics.contracts import code_tokens
+
+    from zscope.semantics.contract_compiler import closing
+
+    tokens = code_tokens(condition)
+    subject = code_tokens(variable)
+    if not subject:
+        return "unknown"
+    pos = 0
+    while pos < len(tokens):
+        if tokens[pos : pos + len(subject)] != subject or (pos and tokens[pos - 1] in {".", "->"}):
+            pos += 1
+            continue
+        end = pos + len(subject)
+        if assigned_call and tokens[end : end + 3] == ["=", assigned_call, "("]:
+            end = closing(tokens, end + 2) + 1
+        tokens[pos:end] = ["$object"]
+        pos += 1
+    predicate = source_predicate(tokens, ["$object"], {})
+    return evaluate(predicate, ["$object"], facts={"$object": None})
 
 
 def overflow_rejection_condition(condition: str, operands: Iterable[str]) -> bool:

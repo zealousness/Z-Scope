@@ -21,6 +21,7 @@ def verify_pool_contract(
 ) -> dict[str, Any] | None:
     from .contract_compiler import closing, parameter_names, split_tokens
     from .build_scope import context_build_id, source_scope_problem
+    from .resource_protocols import protocol_matches
 
     if source_scope_problem(context):
         return None
@@ -70,7 +71,7 @@ def verify_pool_contract(
         if carrier.kind != "return" or carrier.member_path or carrier.address_of:
             return None
         # Bind the local result from the actual assignment, not proposal prose.
-        match = re.match(
+        match = re.search(
             r"(?:struct)?[A-Za-z_]\w*\*+(?P<node>[A-Za-z_]\w*)=" + re.escape(slot) + ";", body
         )
         if not match:
@@ -78,24 +79,31 @@ def verify_pool_contract(
         node = match["node"]
         if node in parameters:
             return None
-        tail = body[match.end() :]
+        node_declaration = "void *" + node + " = " + slot + ";"
         update = slot + "=" + node + link + ";"
-        ret = "return" + node + ";"
+        ret = "return " + node + ";"
         positive = (node, node + "!=NULL", node + "!=0", node + "!=nullptr")
         negative = ("!" + node, node + "==NULL", node + "==0", node + "==nullptr")
         legal = {"if(" + cond + "){" + update + "}" + ret for cond in positive}
         legal |= {"if(" + cond + ")" + update + ret for cond in positive}
         legal |= {
-            "if(" + cond + ")return" + null + ";" + update + ret
+            "if(" + cond + ")return " + null + ";" + update + ret
             for cond in negative
             for null in ("NULL", "0", "nullptr")
         }
         legal |= {
-            "if(" + cond + "){return" + null + ";}" + update + ret
+            "if(" + cond + "){return " + null + ";}" + update + ret
             for cond in negative
             for null in ("NULL", "0", "nullptr")
         }
-        if tail not in legal:
+        if not any(
+            protocol_matches(
+                context,
+                "{" + node_declaration + sequence + "}",
+                failure_returns=("0", "NULL", "nullptr"),
+            )
+            for sequence in legal
+        ):
             return None
         cases = [
             {"when": compare({"kind": "return"}, "!=", None), "effect": "applies"},
@@ -114,7 +122,10 @@ def verify_pool_contract(
         guarded = {
             "if(" + cond + "){" + update + "}" for cond in (node, node + "!=NULL", node + "!=0")
         }
-        if body not in unguarded | guarded:
+        if not any(
+            protocol_matches(context, "{" + sequence + "}", failure_returns=("",))
+            for sequence in unguarded | guarded
+        ):
             return None
         cases = [
             {

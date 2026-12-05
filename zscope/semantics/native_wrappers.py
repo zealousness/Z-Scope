@@ -1,10 +1,4 @@
-"""Bounded native value flow for direct C allocation wrappers.
-
-This adapts the existing CFG/USR receipt into ApiContract, not another lifetime
-checker. Unsupported input is diagnostic and cannot fall back to token authority.
-The supported slice includes direct malloc-family allocation/reallocation and
-release wrappers.  Protocol pools, indirect calls and C++ remain excluded.
-"""
+"""Infer allocation and release contracts from an instantiated Clang CFG."""
 
 from __future__ import annotations
 
@@ -12,7 +6,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 import re
 from pathlib import Path
-from typing import Any, Mapping, TypedDict
+from typing import Any, Mapping, NotRequired, TypedDict
 
 from .build_scope import context_build_id, source_scope_problem
 from .contract_conditions import compare, conjunction, evaluate, negate, predicate_errors
@@ -45,10 +39,15 @@ class NativeInference(TypedDict):
     attempted: bool
     contracts: list[dict[str, Any]]
     reasons: list[str]
+    conflicting_resource_effect: NotRequired[bool]
 
 
 class Unsupported(Exception):
     pass
+
+
+class ConflictingResourceEffect(Unsupported):
+    """A witnessed ownership effect contradicts a single-carrier contract."""
 
 
 def compact(value: Any) -> str:
@@ -98,7 +97,8 @@ class NativeWrapper:
         self.names: dict[str, str] = {}
         self.fields: dict[str, str] = {}
         self.locals: set[str] = set()
-        self.unsigned_parameters: set[str] = set()
+        self.assignment_types: dict[tuple[str, int], dict] = {}
+        self.integer_types: dict[str, tuple[int, bool]] = {}
         self.parameters: list[str] = []
         self.bindings: dict[str, ObjectBinding] = {}
         self.resources: dict[str, dict[str, Any]] = {}
@@ -126,9 +126,12 @@ class NativeWrapper:
         ):
             raise Unsupported("native_scope_unavailable")
         body = self.body = bodies[0]
+        for store in (body.get("memory_bounds") or {}).get("assignments", ()):
+            self.assignment_types[(store["target_usr"], store["location"]["line"])] = store[
+                "value"
+            ].get("operand_type", {})
         if (
-            not str(self.context.get("file_path", "")).endswith(".c")
-            or not body.get("complete")
+            not body.get("complete")
             or not body.get("owner", {}).get("usr")
             or self.source_file(str(body["owner"].get("file") or ""))
             != self.source_file(str(self.context.get("file_path") or ""))
@@ -143,18 +146,17 @@ class NativeWrapper:
             raise Unsupported("native_cfg_unavailable")
         if body.get("return_value_kind") not in {"pointer", "integer", "void"}:
             raise Unsupported("unsupported_wrapper_return")
-        if body.get("return_value_kind") == "integer" and (
-            body.get("return_integer_unsigned") or int(body.get("return_integer_bits") or 0) < 32
-        ):
-            raise Unsupported("return_conversion_unclosed")
         for parameter in body.get("parameters", []):
             name, usr = parameter.get("name"), parameter.get("usr")
             if not name or not usr or parameter.get("referenced_usr") != usr:
                 raise Unsupported("parameter_identity_missing")
             self.names[name] = usr
             self.locals.add(usr)
-            if parameter.get("integer_unsigned"):
-                self.unsigned_parameters.add(usr)
+            if parameter.get("integer_bits"):
+                self.integer_types[usr] = (
+                    parameter["integer_bits"],
+                    bool(parameter.get("integer_unsigned")),
+                )
             self.parameters.append(name)
         source = compact(self.context.get("code"))
         tokens = code_tokens(str(self.context.get("code") or ""))
@@ -217,18 +219,11 @@ class NativeWrapper:
                 ) or (value.get("record_value") and not allow_record_values):
                     raise Unsupported("unsupported_native_value_kind")
                 bits = value.get("integer_bits", 0)
-                if bits and (
-                    bits < 32
-                    or (
-                        value.get("integer_unsigned")
-                        and value.get("usr") not in self.unsigned_parameters
-                        and value.get("value_kind") != "local"
-                    )
-                ):
-                    raise Unsupported("scalar_conversion_unclosed")
                 name, usr = value.get("name"), value.get("usr")
                 if not name or not usr:
                     continue
+                if bits:
+                    self.integer_types[usr] = (bits, bool(value.get("integer_unsigned")))
                 if value.get("value_kind") == "field":
                     expr = compact(value.get("expression"))
                     if expr in self.fields and self.fields[expr] != usr:
@@ -240,6 +235,25 @@ class NativeWrapper:
                     self.names[name] = usr
                     if value.get("value_kind") == "local" or marker in usr:
                         self.locals.add(usr)
+
+    def converted_integer(self, value: dict, bits: int, unsigned: bool) -> dict:
+        number = value.get("value")
+        if value.get("kind") == "literal" and isinstance(number, int):
+            if unsigned:
+                return literal(number % (1 << bits))
+            if -(1 << (bits - 1)) <= number < (1 << (bits - 1)):
+                return value
+            raise Unsupported("scalar_conversion_unclosed")
+        if value.get("kind") == "argument":
+            source = self.integer_types.get(self.names[self.parameters[value["index"]]])
+            if source and (
+                (source[1] == unsigned and source[0] <= bits)
+                or (source[1] and not unsigned and source[0] < bits)
+            ):
+                return value
+        if bits < 32 or unsigned:
+            raise Unsupported("scalar_conversion_unclosed")
+        return value
 
     def location(self, text: str, state: State) -> str:
         from .contract_compiler import unparen
@@ -259,6 +273,10 @@ class NativeWrapper:
         match = re.fullmatch(r"([A-Za-z_]\w*)->([A-Za-z_]\w*)", text)
         if match and text in self.fields:
             receiver = self.value(match[1], state)
+            if receiver.get("kind") == "call_result" and receiver.get("name") in state.acquired:
+                key = "local_field:" + digest([receiver["name"], self.fields[text]])
+                self.locals.add(key)
+                return key
             if receiver.get("kind") == "argument" and not receiver.get("member_path"):
                 binding = ObjectBinding("argument", receiver["index"], member_path="->" + match[2])
                 key = "field:" + digest([asdict(binding), self.fields[text]])
@@ -385,7 +403,7 @@ class NativeWrapper:
             if isinstance(value, dict)
         }
         if tracked_locations & used:
-            raise Unsupported("opaque_call_observes_resource")
+            raise ConflictingResourceEffect("opaque_call_observes_resource")
         state.opaque_calls.append(str(event.get("event_id") or event.get("expression") or "call"))
 
     @staticmethod
@@ -405,6 +423,10 @@ class NativeWrapper:
     def call(self, event: dict[str, Any], state: State) -> None:
         from .contract_compiler import _base_cases
 
+        from .resource_protocols import protocol_log
+
+        if protocol_log(event):
+            return
         callee = event.get("callee") or {}
         if not callee.get("usr"):
             raise Unsupported("indirect_or_unresolved_call")
@@ -421,7 +443,7 @@ class NativeWrapper:
             and callee.get("has_definition")
             and not callee.get("is_system_header")
         ):
-            raise Unsupported("project_shadows_standard")
+            raise ConflictingResourceEffect("project_shadows_standard")
         if root.symbol.file_path and self.source_file(root.symbol.file_path) != self.source_file(
             str(callee.get("location", {}).get("file") or "")
         ):
@@ -451,7 +473,7 @@ class NativeWrapper:
         target = self.call_target(event)
         if target.get("usr"):
             if target["usr"] not in self.locals:
-                raise Unsupported("external_store")
+                raise ConflictingResourceEffect("external_store")
             state.values[target["usr"]] = returned
         if root.role == "standard_operation":
             return
@@ -495,7 +517,7 @@ class NativeWrapper:
             if value.get("kind") == "argument" and not value.get("member_path"):
                 uid = "input:" + digest(value)
                 if state.acquired or uid in state.outward_releases:
-                    raise Unsupported("mixed_or_repeated_input_release")
+                    raise ConflictingResourceEffect("mixed_or_repeated_input_release")
                 binding = ObjectBinding("argument", value["index"])
                 previous_release = self.input_resources.get(uid)
                 if previous_release and previous_release["root"] != root:
@@ -540,7 +562,7 @@ class NativeWrapper:
         uid = resource_value["name"]
         previous = self.resources.get(uid)
         if previous and previous["arguments"] != args:
-            raise Unsupported("branch_dependent_resource_arguments")
+            raise ConflictingResourceEffect("branch_dependent_resource_arguments")
         self.resources[uid] = {
             "root": root,
             "event": event,
@@ -628,20 +650,33 @@ class NativeWrapper:
                 self.call(event, state)
             elif kind in {"assignment", "declaration_initializer"}:
                 destination = self.location(event["assignment_target"], state)
-                if destination in self.unsigned_parameters:
-                    raise Unsupported("unsigned_parameter_write_unclosed")
                 value = self.value(event["assignment_value"], state)
+                if destination in self.integer_types:
+                    target_type = self.integer_types[destination]
+                    original = self.assignment_types.get(
+                        (destination, event["location"]["line"]), {}
+                    )
+                    if (original.get("bits"), original.get("is_unsigned")) != target_type:
+                        value = self.converted_integer(value, *target_type)
                 state.values[destination] = value
                 if destination in self.bindings:
                     state.outputs[destination] = value
                 elif destination not in self.locals:
-                    raise Unsupported("external_store")
+                    raise ConflictingResourceEffect("external_store")
             elif kind == "return":
                 state.returned = (
                     self.value(event["return_value"], state)
                     if event.get("return_value")
                     else literal(None)
                 )
+                if self.body["return_value_kind"] == "integer" and self.body.get(
+                    "return_integer_bits"
+                ):
+                    state.returned = self.converted_integer(
+                        state.returned,
+                        self.body["return_integer_bits"],
+                        self.body["return_integer_unsigned"],
+                    )
                 return [state]
             elif kind == "statement":
                 # Native guard leaves are pure only within this expression subset.
@@ -720,14 +755,14 @@ class NativeWrapper:
         cases: list[dict[str, Any]] = []
         for state in states:
             if len(state.outputs) > 1:
-                raise Unsupported("multiple_output_slots_without_alias_proof")
+                raise ConflictingResourceEffect("multiple_output_slots_without_alias_proof")
             returned = state.returned or {}
             exports = [key for key, value in state.outputs.items() if value == resource["value"]]
             if returned == resource["value"]:
                 if self.body["return_value_kind"] != "pointer":
                     raise Unsupported("resource_return_conversion_unclosed")
                 if exports:
-                    raise Unsupported("additional_external_retention")
+                    raise ConflictingResourceEffect("additional_external_retention")
                 current = ObjectBinding("return")
                 condition = compare({"kind": "return"}, "!=", None)
                 success = (
@@ -756,9 +791,9 @@ class NativeWrapper:
                 current = self.bindings[exports[0]]
                 success = any(implies(state.guard, c) for c in resource["success"])
             else:
-                raise Unsupported("borrowed_or_unresolved_return")
+                raise ConflictingResourceEffect("borrowed_or_unresolved_return")
             if uid in state.releases:
-                raise Unsupported("resource_released_before_export")
+                raise ConflictingResourceEffect("resource_released_before_export")
             if uid not in state.acquired or not success:
                 raise Unsupported("acquisition_success_unclosed")
             if state.opaque_calls:
@@ -768,10 +803,10 @@ class NativeWrapper:
             carrier = current
             cases.append({"when": condition, "effect": "applies"})
         if carrier is None:
-            raise Unsupported("no_live_resource_export")
+            raise ConflictingResourceEffect("no_live_resource_export")
         for case in cases:
             if any(c["when"] == case["when"] and c["effect"] != case["effect"] for c in cases):
-                raise Unsupported("ambiguous_return_status")
+                raise ConflictingResourceEffect("ambiguous_return_status")
         applies = list(
             {digest(c["when"]): c["when"] for c in cases if c["effect"] == "applies"}.values()
         )
@@ -932,7 +967,7 @@ def _infer_returned_standard_operation(
         and callee.get("has_definition")
         and not callee.get("is_system_header")
     ):
-        raise Unsupported("project_shadows_standard")
+        raise ConflictingResourceEffect("project_shadows_standard")
     callee_usr = str(callee.get("usr") or callee.get("referenced_usr") or "")
     if root.symbol.usr and callee_usr != root.symbol.usr:
         raise Unsupported("root_symbol_mismatch")
@@ -1039,11 +1074,214 @@ def _infer_returned_standard_operation(
     ]
 
 
+def infer_native_forwarder(context: Mapping[str, Any], registry: ContractRegistry) -> list[dict[str, Any]]:
+    """One native direct call with immutable parameter operands and early returns.
+
+    No arbitrary source-only composition is admitted here. Macro expansion,
+    local stores, pointer arithmetic, loops, result transformations and opaque
+    calls need a richer proof and remain gaps.
+    """
+    from .contract_compiler import _derive_source_contracts, read_source_facts, split_tokens
+
+    wrapper = NativeWrapper(context, registry)
+    wrapper.prepare()
+    body = wrapper.body
+    events = body["events"]
+    calls = {
+        (e.get("location", {}).get("offset"), e.get("expression")): e
+        for e in events
+        if e.get("event_kind") == "call"
+    }
+    if len(calls) != 1:
+        return []
+    event = next(iter(calls.values()))
+    callee = event.get("callee") or {}
+    if not callee.get("usr") or any(
+        e.get("contains_macro") and not e.get("null_pointer_constant") for e in events
+    ):
+        raise Unsupported("forwarder_macro_or_indirect_call")
+    # Clang can emit both the call and its enclosing initializer for one offset.
+    # The shared definition identifies the local that received the status.
+    local_defs = {
+        value["usr"]: value
+        for row in events
+        if row.get("event_kind") == "call"
+        for value in row.get("defs", ())
+        if value.get("usr") and value.get("value_kind") == "local"
+    }
+    local = next(iter(local_defs.values())) if len(local_defs) == 1 else {}
+    local_result = local.get("name")
+
+    def result_initializer(row):
+        return row.get("event_kind") == "declaration_initializer" and any(
+            value.get("usr") in local_defs for value in row.get("defs", ())
+        )
+
+    if any(
+        row.get("event_kind") not in {"call", "return", "statement"} and not result_initializer(row)
+        for row in events
+    ):
+        raise Unsupported("forwarder_mutation_or_local_state")
+    source = str(context.get("code") or "")
+    tokens = code_tokens(source[source.find("{") :])
+    if set(tokens) & {
+        "for",
+        "while",
+        "do",
+        "switch",
+        "goto",
+        "?",
+        "++",
+        "--",
+        "[",
+        "->",
+        ".",
+        "asm",
+    }:
+        raise Unsupported("forwarder_control_or_object_mapping")
+    arguments = ["".join(code_tokens(str(a))) for a in event.get("arguments", [])]
+    if any(a not in wrapper.parameters and a not in {"0", "NULL", "nullptr"} for a in arguments):
+        raise Unsupported("forwarder_argument_not_parameter")
+    # Some static consumers still use complete standard operand positions,
+    # not just the contract's primary object. Until all of those positions
+    # are explicitly represented, reordered/dropped/defaulted operands are a
+    # consumer capability gap, even if the primary carrier can be mapped.
+    if arguments != wrapper.parameters:
+        raise Unsupported("forwarder_operand_layout_unclosed")
+
+    def signature(value: str) -> tuple[str, list[str]]:
+        tokens = code_tokens(value)
+        if "(" not in tokens or tokens[-1:] != [")"]:
+            raise Unsupported("forwarder_native_signature_missing")
+        at = tokens.index("(")
+        return "".join(tokens[:at]), ["".join(t) for t in split_tokens(tokens[at + 1 : -1])]
+
+    own_return, own_params = signature(
+        str((body.get("callable") or {}).get("canonical_signature") or "")
+    )
+    target_return, target_params = signature(str(callee.get("canonical_signature") or ""))
+    for position, argument in enumerate(arguments):
+        if argument not in wrapper.parameters:
+            continue
+        if position >= len(target_params) or target_params[position] == "...":
+            continue
+        own_position = wrapper.parameters.index(argument)
+        if own_position >= len(own_params):
+            raise Unsupported("forwarder_native_signature_incomplete")
+        own = own_params[own_position]
+        target = target_params[position]
+        if own != target and not ("*" in own and "*" in target):
+            raise Unsupported("forwarder_argument_conversion_unclosed")
+    bases = wrapper.registry.find_for_call(str(callee.get("name") or ""), usr=str(callee["usr"]))
+    if not bases or any(not c.effects_trusted for c in bases):
+        raise Unsupported("forwarder_callee_unresolved")
+    if (
+        any(c.source == "builtin_defaults" for c in bases)
+        and callee.get("has_definition")
+        and not callee.get("is_system_header")
+    ):
+        raise Unsupported("project_shadows_standard")
+    facts = read_source_facts(context, registry.for_context(context))
+    if not facts.complete or len(facts.calls) != 1 or facts.unknown_calls:
+        raise Unsupported("forwarder_source_mapping_unclosed")
+    call = facts.calls[0]
+    if facts.assignments or "=" in tokens:
+        if not (
+            local_result
+            and tokens.count("=") == 1
+            and call.result == local_result
+            and all(value == local_result for value, _ in facts.returns)
+            and body.get("return_value_kind") == "integer"
+            and local.get("integer_bits") == body.get("return_integer_bits")
+            and local.get("integer_unsigned") == body.get("return_integer_unsigned")
+        ):
+            raise Unsupported("forwarder_source_mapping_unclosed")
+    if (
+        (call.result == "$return" or (local_result and call.result == local_result))
+        and own_return != target_return
+        and not ("*" in own_return and "*" in target_return)
+    ):
+        raise Unsupported("forwarder_return_conversion_unclosed")
+    if call.name != callee.get("name") or call.arguments != list(event.get("arguments", [])):
+        # Formatting differences are harmless; actual operands must be equal.
+        if (
+            call.name != callee.get("name")
+            or ["".join(code_tokens(a)) for a in call.arguments] != arguments
+        ):
+            raise Unsupported("forwarder_source_native_call_conflict")
+    # Returning an expression that contains a call is not returning its value.
+    from .contract_compiler import unparen
+
+    for returned in events:
+        if returned.get("event_kind") != "return":
+            continue
+        expression = code_tokens(str(returned.get("expression") or ""))
+        if callee.get("name") in expression and unparen(expression[1:]) != code_tokens(
+            str(event.get("expression"))
+        ):
+            raise Unsupported("forwarder_result_transformed")
+
+    def unobservable(value: Any) -> bool:
+        if isinstance(value, dict):
+            return (
+                value.get("op") == "unknown"
+                or value.get("kind") in {"unknown", "call_result"}
+                or any(unobservable(v) for v in value.values())
+            )
+        return isinstance(value, list) and any(unobservable(v) for v in value)
+
+    result = []
+    for raw in _derive_source_contracts(context, registry):
+        if raw.get("role") in {"allocator", "calloc", "reallocator", "deallocator"}:
+            # Resource failures never fall back to source-token authority.
+            continue
+        parsed = ApiContract.from_row({"contract": raw})
+        if not parsed or not parsed.effects_trusted:
+            continue
+        # A hidden status cannot authorize lock/unlock/close success. Unknown
+        # predicates stay investigation gaps rather than automatic effects.
+        if unobservable(raw.get("effect_cases")):
+            continue
+        raw["verification"].update(
+            checker="native_transparent_forwarder.v1", native_input_hash=digest(body)
+        )
+        raw["evidence"].append(
+            {
+                "function_usr": body["owner"]["usr"],
+                "build_context_id": wrapper.build,
+                "native_input_hash": digest(body),
+            }
+        )
+        result.append(raw)
+    return result
+
+
 def infer_native_wrapper(context: Mapping[str, Any], registry: ContractRegistry) -> NativeInference:
     """Claim bounded native resource and transparent standard wrappers."""
     facts = context.get("program_facts") or {}
     scoped_contracts = registry.for_context(context).contracts
     tokens = code_tokens(str(context.get("code") or ""))
+    io_lock_names = {
+        c.symbol.name
+        for c in scoped_contracts
+        if c.effects_trusted and c.role in {"io_acquire", "io_release", "lock", "unlock"}
+    }
+    if facts and any(
+        token in io_lock_names and tokens[i + 1] == "(" for i, token in enumerate(tokens[:-1])
+    ):
+        try:
+            forwarded = infer_native_forwarder(context, registry)
+        except Unsupported as exc:
+            if isinstance(exc, ConflictingResourceEffect):
+                return {
+                    "attempted": True,
+                    "contracts": [],
+                    "reasons": [str(exc)],
+                    "conflicting_resource_effect": True,
+                }
+        else:
+            if forwarded:
+                return {"attempted": True, "contracts": forwarded, "reasons": []}
     standard_names = {
         c.symbol.name
         for c in scoped_contracts
@@ -1079,21 +1317,6 @@ def infer_native_wrapper(context: Mapping[str, Any], registry: ContractRegistry)
         t in names and tokens[i + 1] == "(" for i, t in enumerate(tokens[:-1])
     )
     if not applicable:
-        lock_names = {
-            c.symbol.name
-            for c in scoped_contracts
-            if c.role in {"lock", "unlock"} and c.effects_trusted
-        }
-        lock_applicable = bool(facts) and any(
-            token in lock_names and tokens[index + 1] == "("
-            for index, token in enumerate(tokens[:-1])
-        )
-        if lock_applicable:
-            return {
-                "attempted": True,
-                "contracts": [],
-                "reasons": ["void_or_status_hiding_lock_wrapper_not_authorized"],
-            }
         if standard_error:
             return {"attempted": True, "contracts": [], "reasons": [standard_error]}
         return {"attempted": False, "contracts": [], "reasons": []}
@@ -1101,4 +1324,9 @@ def infer_native_wrapper(context: Mapping[str, Any], registry: ContractRegistry)
         contracts = NativeWrapper(context, registry).run()
         return {"attempted": True, "contracts": contracts, "reasons": []}
     except Unsupported as exc:
-        return {"attempted": True, "contracts": [], "reasons": [str(exc)]}
+        return {
+            "attempted": True,
+            "contracts": [],
+            "reasons": [str(exc)],
+            "conflicting_resource_effect": isinstance(exc, ConflictingResourceEffect),
+        }

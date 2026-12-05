@@ -1,14 +1,14 @@
-"""Observed Linux object-only links, separate from per-TU BuildContext identity.
+"""Resolve cross-TU calls from observed Linux links or unique native definitions.
 
-A compilation database is only a recipe. Recording explicitly recompiles the
-selected C objects and links them; ordinary scanning only reads the receipt.
-Archives, shared libraries, linker scripts, LTO and unrecorded objects remain
-unsupported. Nothing here infers a target from directory or function names.
+Recording rebuilds C/C++ objects and links them with the declared libraries.
+Scanning reads the resulting receipt. Projects without recorded links can
+resolve an exact external USR when it has only one current definition.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -57,7 +57,7 @@ def elf(path: Path) -> dict[str, int]:
     }
 
 
-def symbols(path: Path, *, strict: bool = False) -> dict[str, str]:
+def symbols(path: Path) -> dict[str, str]:
     run = subprocess.run(
         ["nm", "--defined-only", "--format=posix", str(path)],
         check=True,
@@ -70,8 +70,6 @@ def symbols(path: Path, *, strict: bool = False) -> dict[str, str]:
         values = line.split()
         if len(values) >= 2:
             name, kind = values[:2]
-            if strict and kind in {"W", "w", "V", "v", "i", "I", "C"}:
-                raise ValueError("weak, common and indirect symbols are not supported")
             result[name] = kind
     return result
 
@@ -88,10 +86,13 @@ def record_link(
         raise ValueError("link recording requires Linux user space")
     root, database = root.resolve(), database.resolve()
     directory = (directory or Path.cwd()).resolve()
-    if not args or not re.fullmatch(r"(?:[\w-]*-)?(?:clang|gcc|cc)(?:-\d+)?", Path(args[0]).name):
-        raise ValueError("a direct Linux C compiler driver is required")
+    if not args or not re.fullmatch(
+        r"(?:[\w-]*-)?(?:clang(?:\+\+)?|gcc|g\+\+|c\+\+|cc)(?:-\d+)?", Path(args[0]).name
+    ):
+        raise ValueError("a direct Linux C or C++ compiler driver is required")
     output = output_of(args, directory)
     objects = []
+    libraries: list[Path] = []
     skip = -1
     for i, arg in enumerate(args[1:], 1):
         if i == skip:
@@ -100,8 +101,15 @@ def record_link(
             skip = i + 1
         elif arg.endswith(".o") and not arg.startswith("-"):
             objects.append(absolute(arg, directory))
-        elif arg not in {"-g", "-O0", "-no-pie", "-pie"}:
-            raise ValueError("only explicit object files and -o/-g/-O0/-pie/-no-pie are supported")
+        elif arg in {"-l", "-L"}:
+            skip = i + 1
+        elif not arg.startswith("-") and re.search(r"\.(?:a|so(?:\.\d+)*)$", arg):
+            libraries.append(absolute(arg, directory))
+        elif not (
+            arg in {"-g", "-no-pie", "-pie", "-shared", "-pthread", "-fPIC", "-fPIE", "-rdynamic"}
+            or arg.startswith(("-O", "-l", "-L", "-Wl,"))
+        ):
+            raise ValueError(f"unsupported link argument: {arg}")
     if not objects or len(set(objects)) != len(objects) or output in objects:
         raise ValueError("missing, duplicate or overlapping link inputs")
     rows = load_commands(database)
@@ -120,12 +128,12 @@ def record_link(
         command = matches[0]
         argv = command["arguments"]
         if (
-            not command["source"].endswith(".c")
+            Path(command["source"]).suffix.lower() not in {".c", ".cc", ".cpp", ".cxx", ".c++"}
             or "-c" not in argv
             or command["response_files"]
             or any(x.startswith(("-flto", "-fplugin", "-Xclang")) for x in argv)
         ):
-            raise ValueError("only direct non-LTO C compilation is supported")
+            raise ValueError("only direct non-LTO C/C++ compilation is supported")
         selected.append((obj, command))
     store = root / DIRECTORY
     store.mkdir(parents=True, exist_ok=True)
@@ -176,10 +184,11 @@ def record_link(
                     "compiler": compiler,
                     "dependencies": after,
                     "elf": object_elf,
-                    "symbols": symbols(obj, strict=True),
+                    "symbols": symbols(obj),
                 }
             )
         linker = executable_identity(args[0])
+        library_inputs = dependency_snapshot(libraries)
         _run(args, directory)
         if any(
             not dependencies_current(m["dependencies"])
@@ -202,6 +211,7 @@ def record_link(
             "linker_driver": linker,
             "elf": target_elf,
             "symbols": symbols(output),
+            "libraries": library_inputs,
             "members": members,
         }
         receipt["target_id"] = digest_json(receipt)
@@ -211,6 +221,8 @@ def record_link(
 
 def receipt_status(receipt: dict[str, Any]) -> str:
     try:
+        if receipt.get("libraries") and not dependencies_current(receipt["libraries"]):
+            return "stale_link_library"
         if receipt.get("schema") != SCHEMA or receipt.get("target_id") != digest_json(
             {k: v for k, v in receipt.items() if k != "target_id"}
         ):
@@ -238,21 +250,6 @@ def receipt_status(receipt: dict[str, Any]) -> str:
         return "invalid_link_receipt"
 
 
-def compilation_profile(command: dict[str, Any]) -> list[str]:
-    """First slice requires the same frontend flags/directory, excluding TU/output."""
-    args = command["arguments"]
-    profile = [command["directory"]]
-    skip = False
-    for arg in args:
-        if skip:
-            skip = False
-        elif arg == "-o":
-            skip = True
-        elif arg != "-c" and str(absolute(arg, Path(command["directory"]))) != command["source"]:
-            profile.append(arg)
-    return profile
-
-
 class LinkedTargets:
     """Read-only binding of observed object memberships to current native instances."""
 
@@ -261,16 +258,17 @@ class LinkedTargets:
         self.targets: list[dict[str, Any]] = []
         self.diagnostics: list[dict[str, Any]] = []
         paths = sorted((Path(index.project_root) / DIRECTORY).glob("*.json"))
-        self.contexts = (
-            {c["build_context_id"]: c for c in index.get_build_contexts()} if paths else {}
-        )
+        self._receipt_files: dict[Path, tuple[int, ...]] = {}
+        self.contexts = {c["build_context_id"]: c for c in index.get_build_contexts()}
         validators: dict[str, InputValidator] = {}
         statuses: dict[str, str] = {}
         from .build_context import context_input_status
 
         for path in paths:
             try:
-                receipt = json.loads(path.read_text(encoding="utf-8"))
+                with path.open(encoding="utf-8") as stream:
+                    self._receipt_files[path] = self._file_version(os.fstat(stream.fileno()))
+                    receipt = json.load(stream)
                 if not isinstance(receipt, dict):
                     raise ValueError("link receipt must be an object")
                 reason = receipt_status(receipt)
@@ -289,12 +287,6 @@ class LinkedTargets:
                         statuses[build] = context_input_status(context, validator=validator)
                     reason = statuses[build]
                     if reason != "current":
-                        break
-                    clang = member.get("compiler", {}).get("clang_version")
-                    if not clang or clang != context.get("tool", {}).get("capability", {}).get(
-                        "clang_version"
-                    ):
-                        reason = "link_compiler_frontend_unverified"
                         break
                     observed = context.get("target", {})
                     pointer_bits = observed.get("target.pointer_bits")
@@ -319,7 +311,6 @@ class LinkedTargets:
                         reason = "link_native_dependency_conflict"
                         break
                     bound[context["build_context_id"]] = member
-                profiles = {digest_json(compilation_profile(m["command"])) for m in bound.values()}
                 abi_core = {
                     digest_json(
                         {
@@ -335,7 +326,7 @@ class LinkedTargets:
                     for k in bound
                     if str(self.contexts[k].get("target", {}).get("target.libc") or "")
                 }
-                if reason == "current" and (len(profiles) != 1 or len(abi_core) != 1 or len(libcs) > 1):
+                if reason == "current" and (len(abi_core) != 1 or len(libcs) > 1):
                     reason = "link_native_configuration_incompatible"
                 if reason == "current":
                     self.targets.append({"receipt": receipt, "members": bound, "path": str(path)})
@@ -345,6 +336,19 @@ class LinkedTargets:
             except (OSError, ValueError, KeyError, TypeError):
                 self.diagnostics.append({"path": str(path), "status": "invalid_link_receipt"})
 
+    @staticmethod
+    def _file_version(stat: os.stat_result) -> tuple[int, ...]:
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    def refresh_if_receipts_changed(self) -> LinkedTargets:
+        """Rediscover membership if a receipt was added, removed, replaced or edited."""
+        directory = Path(self.index.project_root) / DIRECTORY
+        try:
+            current = {path: self._file_version(path.stat()) for path in directory.glob("*.json")}
+        except OSError:
+            return LinkedTargets(self.index)
+        return self if current == self._receipt_files else LinkedTargets(self.index)
+
     def resolve(self, caller_build: str, usr: str, selected: str = "") -> dict[str, Any]:
         choices = [
             t
@@ -352,32 +356,65 @@ class LinkedTargets:
             if caller_build in t["members"]
             and (not selected or t["receipt"]["target_id"] == selected)
         ]
-        if len(choices) != 1:
+        if not usr or not caller_build or caller_build not in self.contexts:
             return {"complete": False, "reason": "link_target_missing_or_ambiguous"}
-        target = choices[0]
-        if not re.fullmatch(r"c:@F@[A-Za-z_]\w*", usr):
+        if not usr.startswith("c:@"):
             return {"complete": False, "reason": "non_external_c_function"}
-        name = usr.removeprefix("c:@F@")
+        if choices:
+            member_sets = [set(target["members"]) for target in choices]
+            builds = set.union(*member_sets)
+        elif selected or self.targets or self.diagnostics:
+            return {"complete": False, "reason": "link_target_missing_or_ambiguous"}
+        else:
+            builds = set(self.contexts)
+        from .build_context import context_input_status
+
+        if context_input_status(self.contexts[caller_build]) != "current":
+            return {"complete": False, "reason": "stale_caller"}
         definitions = []
-        for build, member in target["members"].items():
-            if member["symbols"].get(name) != "T":
-                continue
-            facts = self.index.get_function_program_facts(usr, build_context_id=build)
+        for build in sorted(builds):
+            try:
+                facts = self.index.get_function_program_facts(usr, build_context_id=build)
+            except (OSError, ValueError, KeyError):
+                return {"complete": False, "reason": "callee_inventory_unavailable"}
             bodies = facts.get("functions") or []
-            if (
-                len(bodies) == 1
-                and facts.get("complete")
-                and bodies[0].get("owner", {}).get("usr") == usr
-            ):
-                definitions.append(facts)
-        if len(definitions) != 1 or target["receipt"]["symbols"].get(name) != "T":
+            if len(bodies) != 1 or not facts.get("complete"):
+                continue
+            owner = bodies[0].get("owner") or {}
+            if owner.get("usr") != usr:
+                continue
+            if not owner.get("external_linkage", usr.startswith("c:@")):
+                return {"complete": False, "reason": "non_external_c_function"}
+            if context_input_status(self.contexts[build]) == "current":
+                definitions.append((build, facts))
+        if len(definitions) != 1:
             return {"complete": False, "reason": "linked_definition_missing_or_ambiguous"}
-        result = dict(definitions[0])
-        result["link_target"] = {
-            "target_id": target["receipt"]["target_id"],
-            "output": target["receipt"]["output"],
-            "members": sorted(target["members"]),
-        }
+        build, facts = definitions[0]
+        c_name = re.fullmatch(r"c:@F@(\w+)", usr)
+        if (
+            c_name
+            and choices
+            and any(
+                target["receipt"]["symbols"].get(c_name[1]) not in {"T", "W", "I", "i"}
+                or target["members"].get(build, {}).get("symbols", {}).get(c_name[1])
+                not in {"T", "W", "I", "i"}
+                for target in choices
+            )
+        ):
+            return {"complete": False, "reason": "linked_definition_missing_or_ambiguous"}
+        if choices and any(build not in target["members"] for target in choices):
+            return {"complete": False, "reason": "link_target_missing_or_ambiguous"}
+        result = dict(facts)
+        if choices:
+            target = choices[0]
+            result["link_target"] = {
+                "target_id": target["receipt"]["target_id"],
+                "output": target["receipt"]["output"],
+                "target_ids": sorted(t["receipt"]["target_id"] for t in choices),
+                "members": sorted(target["members"]),
+            }
+        else:
+            result["link_resolution"] = "unique_project_usr_fallback"
         return result
 
     def _input_validator(

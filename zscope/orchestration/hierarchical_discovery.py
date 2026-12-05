@@ -224,6 +224,31 @@ def make_function(scope: Any, impl: Mapping[str, Any], facts: Any) -> dict[str, 
     }
 
 
+def referenced_callee_usrs(facts: Mapping[str, Any], owner_usr: str) -> set[str]:
+    targets: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            callee = value.get("callee")
+            if (
+                isinstance(callee, dict)
+                and callee.get("usr")
+                and not callee.get("is_system_header")
+            ):
+                targets.add(str(callee["usr"]))
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    # Native facts can contain several functions. Never attribute a sibling's calls here.
+    for row in facts.get("functions", []):
+        if (row.get("owner") or {}).get("usr") == owner_usr:
+            walk(row)
+    return targets
+
+
 def build_hierarchy(
     functions: list[dict[str, Any]],
     links: list[dict[str, Any]],
@@ -244,27 +269,7 @@ def build_hierarchy(
     gaps: list[dict[str, Any]] = []
     groups = [set(g.get("members") or []) for g in links]
     for f in functions:
-        targets: set[str] = set()
-
-        def walk(value: Any) -> None:
-            if isinstance(value, dict):
-                callee = value.get("callee")
-                if (
-                    isinstance(callee, dict)
-                    and callee.get("usr")
-                    and not callee.get("is_system_header")
-                ):
-                    targets.add(str(callee["usr"]))
-                for child in value.values():
-                    walk(child)
-            elif isinstance(value, list):
-                for child in value:
-                    walk(child)
-
-        # Native facts can contain several functions. Never attribute a sibling's calls here.
-        for row in f["facts"].get("functions", []):
-            if (row.get("owner") or {}).get("usr") == f["usr"]:
-                walk(row)
+        targets = referenced_callee_usrs(f["facts"], f["usr"])
         for usr in sorted(targets):
             local = [
                 u
@@ -274,7 +279,8 @@ def build_hierarchy(
             eligible = local or [
                 u
                 for u in by_usr.get(usr, [])
-                if any(
+                if (not groups and len(by_usr.get(usr, [])) == 1)
+                or any(
                     {f["build_context_id"], inventory[u]["build_context_id"]} <= g for g in groups
                 )
             ]
@@ -582,7 +588,7 @@ class ContractDiscoveryAgent(JsonToolAgent):
             extractor=lambda content, result, conversation: self._extract_valid_payload(
                 content, result, conversation, validator=validator
             ),
-            trace_label=f"contract_discovery; unit_id={self.trace_unit_id or input_data['unit']['id']}",
+            trace_label=f"contract_discovery; unit_id={self.trace_unit_id or input_data.get('unit', {}).get('id', '')}",
             parse_label="contract_summary",
             retry_prompt="Emit the required contract summary using only read source references.",
             max_iterations=int(input_data.get("max_iterations", 12)),

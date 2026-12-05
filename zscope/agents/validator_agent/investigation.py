@@ -11,7 +11,10 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping
 
 from ...common.cancellation import current_cancellation_token
 from ...common.validator_protocol import (
-    VALIDATOR_MISSING_FACT_KINDS, bind_validator_decision, current_input_fact_records,
+    VALIDATOR_MISSING_FACT_KINDS,
+    bind_validator_decision,
+    current_input_fact_records,
+    validator_decision_error,
 )
 from ...framework.base import validate_function_arguments
 from .output import DecisionOutput
@@ -193,15 +196,10 @@ class InvestigationSession:
             from ...core.validation.evidence_completion import SUPPORTED_FACT_KINDS
 
             self.allowed_fact_kinds |= set(SUPPORTED_FACT_KINDS) | {
+                "access",
+                "shared_state_access",
                 "counterexample",
-                "uninitialized_on_reachable_path",
-                "overflow_value_reachable",
-                "overflow_reaches_security_sink",
-                "runtime_bound_controllable",
-                "safe_upper_bound_absent",
             }
-            if obligation.get("rule_id") == "clang_cfg_unlock_without_matching_lock":
-                self.allowed_fact_kinds.add("unheld_lock_at_reported_unlock")
         self.review_enabled = self.input_data.get("review_protocol_enabled") is True
         self.review_session = self.input_data.get("_review_session")
         self.review_schemas = (
@@ -226,6 +224,7 @@ class InvestigationSession:
         self.last_started_iteration = 0
         self.evidence_facts_at_iteration_start = 0
         self.no_new_evidence_fact_stop = False
+        self.completed_lookup = False
         self.conditions = None
         if (
             condition_tasks.ENABLED
@@ -368,6 +367,12 @@ class InvestigationSession:
                 )
                 + "\n"
             )
+        if self.assumptions:
+            session_directive += (
+                "To discharge an assumption, set discharge_assumption to its exact text and "
+                "source_line to a supporting excerpt from the current read_code result. "
+                f"Pending assumptions: {json.dumps(self.assumptions, ensure_ascii=False)}\n"
+            )
         registration = (
             "For an unchanged condition, check the current observations and cite its CONDITION_R* "
             "confirmation_ref in the final tool to register a fresh FACT_V3 in the same turn. "
@@ -375,8 +380,7 @@ class InvestigationSession:
             "The final tool also accepts registered FACT_V3 refs and input-catalog refs. "
             if self.conditions is not None
             else f"Record each resolved condition through {self.fact_tool_name} with its TOOLFACT "
-            "refs. Non-Review final decisions cite input-catalog or registered FACT_V3 refs, "
-            "never raw TOOLFACT refs; Review may cite current tool evidence. "
+            "refs. Final decisions may cite current TOOLFACT, registered FACT_V3 and input-catalog refs. "
         )
         session_directive += (
             f"Use the supplied read-only tools within {iteration_limit} model iterations; "
@@ -493,7 +497,6 @@ class InvestigationSession:
         if fact_kind == "counterexample" and (
             not subject_uid
             or subject_uid != self.subject_uid
-            or not self.build_context_id
             or args.get("claim_scope") not in {"candidate_premise", "all_paths", "all_accessors"}
         ):
             return {
@@ -501,10 +504,10 @@ class InvestigationSession:
                 "error": "counterclaim requires the current exact object, build and claim scope",
             }
         backing = [catalog[ref] for ref in refs]
+        from ...tools.read_code import current_tool_build
+
         if self.build_context_id and any(
-            observed != self.build_context_id
-            for value in backing
-            for observed in value["build_context_ids"]
+            not current_tool_build(value, self.build_context_id) for value in backing
         ):
             return {"success": False, "error": "fact evidence belongs to a different build"}
         if not any(ref in self.tool_fact_catalog for ref in refs) and not any(
@@ -519,14 +522,12 @@ class InvestigationSession:
             "subject_uid": subject_uid,
             "build_context_id": self.build_context_id,
         }
-        if fact_kind == "source_controllability":
-            fact["external_source_observed"] = any(
-                record.get("external_source_observed") for record in backing
-            )
         condition_ids = sorted(set(args.get("condition_ids") or []))
         assumption = args.get("discharge_assumption")
         if assumption or args.get("source_line"):
-            quote = re.sub(r"^[ \t]*\d+[ \t]*\| ?", "", str(args.get("source_line") or "")).strip()
+            quote = re.sub(
+                r"(?m)^[ \t]*\d+[ \t]*\| ?", "", str(args.get("source_line") or "")
+            ).strip()
             line_hash = hashlib.sha256(quote.encode("utf-8")).hexdigest()
             from ...tools.read_code import current_read_line
 
@@ -535,13 +536,12 @@ class InvestigationSession:
                 for ref in refs
                 if ref in self.tool_fact_catalog
                 and self.tool_fact_catalog[ref].get("source_revision")
-                and self.tool_fact_catalog[ref]["build_context_ids"] == [self.build_context_id]
-                and line_hash in self.tool_fact_catalog[ref].get("source_line_hashes", ())
                 and current_read_line(
                     self.tool_fact_catalog[ref].get("read_receipt") or "",
                     self.build_context_id,
                     self.tool_fact_catalog[ref]["source_revision"],
                     line_hash,
+                    quote,
                 )
             ]
             if (
@@ -557,6 +557,7 @@ class InvestigationSession:
             fact["assumption_witness"] = {
                 "assumption": assumption,
                 "source_line_hash": line_hash,
+                "source_quote": quote,
                 "source_ref": witnesses[0],
             }
         if condition_ids:
@@ -571,24 +572,6 @@ class InvestigationSession:
         ]
         if not locations or not all(dependencies):
             return {"success": False, "error": "source dependency or location missing"}
-        if fact_kind == "unheld_lock_at_reported_unlock":
-            file, _, line = str(self.evidence_slice["obligation"].get("location") or "").rpartition(
-                ":"
-            )
-            if not line.isdecimal() or not any(
-                (
-                    os.path.normpath(loc.get("file") or "") == os.path.normpath(file)
-                    or loc.get("absolute_path_hash")
-                    == hashlib.sha256(os.fsencode(os.path.normpath(file))).hexdigest()
-                )
-                and isinstance(loc.get("start_line"), int)
-                and loc["start_line"] <= int(line) <= (loc.get("end_line") or loc["start_line"])
-                for loc in locations
-            ):
-                return {
-                    "success": False,
-                    "error": "read the reported unlock site to establish its lock state",
-                }
         fact["satisfies_fact_kinds"] = (
             [] if fact.get("condition_outcome") == "refuted" else [fact_kind]
         )
@@ -727,6 +710,13 @@ class InvestigationSession:
         """工具确实带回新材料时才给它编号，后续可以凭编号找回来源。"""
         new_atoms = _tool_result_evidence_atoms(name, tool_result) - self.evidence_atoms
         if not new_atoms:
+            data = tool_result.get("data")
+            empty_lookup = isinstance(data, Mapping) and any(
+                isinstance(data.get(key), list) and not data[key]
+                for key in _RECORD_COLLECTIONS.get(name, ())
+            )
+            if (succeeded and empty_lookup) or tool_result.get("status") == "unsupported":
+                self.completed_lookup = True
             instruction = (
                 "This result adds no source evidence. Use existing TOOLFACT refs for "
                 "supported facts; do not infer safety from an empty observation."
@@ -798,22 +788,6 @@ class InvestigationSession:
                 record["build_context_ids"] = sorted(
                     set(record["build_context_ids"]) | {args["build_context_id"]}
                 )
-        if name == "read_code" and isinstance(code, str) and code:
-            from ...tools.source_access import has_external_input_call
-
-            record["external_source_observed"] = (
-                source["external_input_call"]
-                if "external_input_call" in source
-                else has_external_input_call(code)
-            )
-            if self.assumptions:
-                record["source_line_hashes"] = sorted(
-                    {
-                        hashlib.sha256(line.strip().encode("utf-8")).hexdigest()
-                        for line in code.splitlines()
-                        if line.strip()
-                    }
-                )
         self.tool_fact_catalog[ref] = record
         if self.conditions is not None:
             record["query_id"] = qid
@@ -826,15 +800,19 @@ class InvestigationSession:
         else:
             instruction = (
                 f"If this resolves a required condition, call {self.fact_tool_name} now, citing {ref}. "
-                "This TOOLFACT is raw evidence, not a final FACT_V3 reference. "
+                "You may also cite this observation directly in the final decision. "
                 "Do not defer supported fact registration until the iteration budget is exhausted."
             )
-        if self.review_enabled:
-            self.allowed_refs.add(ref)
+        self.allowed_refs.add(ref)
         return {"evidence_ref": ref, "validator_new_evidence": True, "instruction": instruction}
 
+    @property
+    def final_fact_tool(self) -> str:
+        """Only register observations backed by already collected evidence."""
+        return self.fact_tool_name if self.tool_fact_catalog else ""
+
     def _zscope_start_iteration(self, iteration: int) -> bool:
-        """连续两轮既没读到新材料，也没查清新条件，就请模型用已有材料收尾。"""
+        """连续三轮无调查进展后，用已获得的证据收尾。"""
         if self.terminal_schema is not None:
             refs = self.allowed_refs | {
                 value["confirmation_ref"]
@@ -850,13 +828,17 @@ class InvestigationSession:
             return self.no_new_evidence_fact_stop
         current_evidence_fact_count = len(self.tool_fact_catalog) + len(self.fact_progress)
         if self.last_started_iteration:
-            if current_evidence_fact_count > self.evidence_facts_at_iteration_start:
+            if (
+                current_evidence_fact_count > self.evidence_facts_at_iteration_start
+                or self.completed_lookup
+            ):
                 self.consecutive_no_evidence_fact_iterations = 0
             else:
                 self.consecutive_no_evidence_fact_iterations += 1
+        self.completed_lookup = False
         self.evidence_facts_at_iteration_start = current_evidence_fact_count
         self.last_started_iteration = normalized
-        self.no_new_evidence_fact_stop = self.consecutive_no_evidence_fact_iterations >= 2
+        self.no_new_evidence_fact_stop = self.consecutive_no_evidence_fact_iterations >= 3
         return self.no_new_evidence_fact_stop
 
     def replay_queries(self, messages: List[Dict[str, Any]]) -> None:
@@ -883,7 +865,11 @@ class InvestigationSession:
                 self.query_reuse["failed_queries"] += 1
                 change = "query_failed"
             else:
-                changed = observation != step["observation"]
+                from ...core.validation.condition_tasks import observation_view
+
+                changed = observation is None or observation_view(observation) != observation_view(
+                    step["observation"]
+                )
                 self.query_reuse["changed_results" if changed else "unchanged_results"] += 1
                 change = "changed" if changed else "unchanged"
             prefetched.append(
@@ -969,24 +955,6 @@ class InvestigationSession:
         decision = payload.get("decision") if self.review_enabled else payload
         if not isinstance(decision, dict):
             return {"valid": False, "error": "invalid review decision object"}
-        refs = decision.get("evidence_refs")
-        raw_refs = (
-            [ref for ref in refs if isinstance(ref, str) and ref in self.tool_fact_catalog]
-            if isinstance(refs, list)
-            else []
-        )
-        if raw_refs and not self.review_enabled:
-            # 普通调查要先写清“这条材料说明了什么”，交答案时才能引用登记好的事实。
-            return {
-                "valid": False,
-                "error": (
-                    "Final evidence_refs must cite recorded FACT_V3 refs or supplied catalog refs. "
-                    f"Call {self.fact_tool_name} with the supporting TOOLFACT refs and an allowed "
-                    "fact_kind, then cite the returned fact_uid. Do not rename raw refs or "
-                    "drop the evidence to bypass registration. Unresolved conditions stay uncertain."
-                ),
-                "unrecorded_tool_refs": raw_refs,
-            }
         request = decision.get("missing_fact_request")
         if (
             isinstance(request, dict)
@@ -1011,10 +979,14 @@ class InvestigationSession:
         if parsed is None:
             return {
                 "valid": False,
-                "error": (
-                    "Invalid Validator decision. Follow the supplied schema and cite current "
-                    "allowed refs. Use missing_fact_request only for an uncertain decision; "
-                    "otherwise use JSON null. Historical result identities must match this request."
+                "error": validator_decision_error(
+                    decision,
+                    {
+                        "candidate_uid": self.candidate_uid,
+                        "validation_cluster_uid": self.cluster_uid,
+                        "expected_pass": self.pass_kind,
+                        "allowed_evidence_refs": self.allowed_refs | set(confirmations),
+                    },
                 ),
             }
         # 如果本轮证据推翻了问题成立的必要条件，这次就不能接受“已确认”。

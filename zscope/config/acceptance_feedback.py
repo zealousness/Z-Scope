@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+import threading
 from typing import Any, Callable, Mapping, Optional
 
 from ..common.issue_identity import (
@@ -40,7 +41,7 @@ from ..reporting.issue_markdown import (
     context_revision,
     digest,
     issue_identity,
-    review_revision,
+    same_issue_revision,
 )
 from ..reporting.views import (
     DEFAULT_REPORT_VIEW,
@@ -181,35 +182,46 @@ def resolver_from_report(report: Mapping[str, Any], *, report_id: str) -> Resolv
     catalog: dict[str, dict[str, Any]] = {}
     ambiguous: set[str] = set()
     source = report if isinstance(report, Mapping) else {}
+    source_dict = source if isinstance(source, dict) else dict(source)
     for view in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW):
-        for issue in findings_for_view(dict(source), view):
+        for issue in findings_for_view(source_dict, view):
             key = issue_identity(issue)
-            if key in catalog and review_revision(catalog[key]) != review_revision(issue):
+            if key in catalog and not same_issue_revision(catalog[key], issue):
                 ambiguous.add(key)
             catalog.setdefault(key, issue)
-    scopes: dict[str, IssueScope] = {}
+    build_contexts: dict[str, Optional[str]] = {}
+    grouped_by_build: dict[Optional[str], list[str]] = {}
     for key, issue in catalog.items():
         if key in ambiguous:
             continue
-        scopes[key] = IssueScope(
-            report_id=report_id,
-            issue_id=key,
-            build_context_id=issue_build_context_id(issue) or None,
-            issue_digest=context_revision(issue),
-            object_digest=_issue_object_digest(issue),
-        )
+        build_id = issue_build_context_id(issue) or None
+        build_contexts[key] = build_id
+        grouped_by_build.setdefault(build_id, []).append(key)
+    by_build: dict[Optional[str], frozenset[str]] = {
+        build_id: frozenset(keys) for build_id, keys in grouped_by_build.items()
+    }
+    scopes: dict[str, IssueScope] = {}
+    scope_lock = threading.Lock()
 
     def resolve(requested_report_id: str, requested_issue_id: str) -> Optional[IssueResolution]:
         if requested_report_id != report_id:
             return None
-        scope = scopes.get(requested_issue_id)
-        if scope is None:
+        if requested_issue_id not in build_contexts:
             return None
-        targets = frozenset(
-            key
-            for key, candidate in scopes.items()
-            if key != scope.issue_id and candidate.build_context_id == scope.build_context_id
-        )
+        with scope_lock:
+            scope = scopes.get(requested_issue_id)
+        if scope is None:
+            issue = catalog[requested_issue_id]
+            computed = IssueScope(
+                report_id=report_id,
+                issue_id=requested_issue_id,
+                build_context_id=build_contexts[requested_issue_id],
+                issue_digest=context_revision(issue),
+                object_digest=_issue_object_digest(issue),
+            )
+            with scope_lock:
+                scope = scopes.setdefault(requested_issue_id, computed)
+        targets = by_build[scope.build_context_id] - {scope.issue_id}
         return IssueResolution(scope=scope, duplicate_targets=targets)
 
     return resolve

@@ -553,9 +553,8 @@ def test_rule_driven_validator_rejection_is_explicit_needs_review(tmp_path: Path
     assert issue.get("model_verdict") is None
     assert issue["candidate_disposition"] == "needs_review"
     assert issue["validation_status"] == "needs_review"
-    assert issue["validator_decision_readiness"]["reason"] == (
-        "validation_obligation_profile_missing"
-    )
+    assert issue["obligation_profile_id"] == "backend_signal"
+    assert issue["validator_decision_readiness"]["reason"] == "source_or_sink_missing"
     assert issue["attribution"]["discovered_by"] == ["backend_signal"]
     assert issue["attribution"]["decided_by"] == "unresolved"
     assert issue["attribution"]["decision_level"] == "none"
@@ -766,8 +765,9 @@ def test_rule_driven_uses_fact_resolution_v2_and_eligible_v3(tmp_path: Path) -> 
                     ]
                 },
                 "allowed_missing_fact_kinds": ["caller_contract"],
-                "obligation_required_fact_kinds": ["caller_contract"],
-                "missing_fact_kinds": ["caller_contract"],
+                # Initially optional; V1 specifically asks to check the caller.
+                "obligation_required_fact_kinds": [],
+                "missing_fact_kinds": [],
             }
         ],
     )

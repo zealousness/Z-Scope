@@ -9,7 +9,7 @@ from zscope.core.validation.review_checkpoint import ReviewCheckpointStore, asse
 from zscope.core.validation.review_checks import ReviewClaimChecker
 from zscope.reporting.evidence_objects import EvidenceObjectStore
 from zscope.retrieval.analysis_facts import scan_fact_cache
-from zscope.retrieval.lifecycle_analysis import lifecycle_facts
+from zscope.retrieval.lifecycle_analysis import LIFECYCLE_FACT_VERSION, lifecycle_facts
 from zscope.semantics.defaults import default_local_pattern_semantics
 
 
@@ -74,7 +74,7 @@ def test_old_lifecycle_cache_is_not_reused(compile_facts):
     )
     cache.compute(old_key, lambda: {"schema_version": old_key[0], "constraints": [{"truth": True}]})
     current = lifecycle_facts(store, registry, data, function, path.read_text())
-    assert current["schema_version"] == "zscope.lifecycle-obligations.v3"
+    assert current["schema_version"] == LIFECYCLE_FACT_VERSION != old_key[0]
     assert_answer_free(current)
     assert lifecycle_facts(store, registry, data, function, path.read_text()) == current
     assert cache.computations == 2

@@ -515,9 +515,8 @@ void tick(void) {
     queue.complete(issue, validator_data={"verdict": "rejected"}, validation_evidence=evidence)
 
     proof = deterministic_decision_proof(issue, outcome="reject")
-    assert proof is None
-    # Derived events and source snippets lack compiler-bound proof authority.
-    assert deterministic_decision_proof(issue, outcome="reject") is None
+    assert proof and proof.proof_kind == "balanced_lock_return_paths"
+    assert proof.completeness == "complete"
 
 
 def test_evidence_completion_confirms_failure_return_while_lock_is_held() -> None:

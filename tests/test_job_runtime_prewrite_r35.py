@@ -481,13 +481,19 @@ def test_unselected_indexed_tu_input_is_refused_before_any_runtime_write(
     assert header.read_text(encoding="utf-8") == "#define THIRD_TU_VALUE 41\n"
 
 
-def test_unselected_tu_with_ordinary_header_keeps_the_job_drained(project, record_property):
+@pytest.mark.parametrize("compile_error", [False, True])
+def test_unselected_tu_with_ordinary_header_keeps_the_job_drained(
+    project, record_property, compile_error
+):
     """The same shape with a non-output header must still complete normally."""
 
     root, _store = project
     header = _add_unselected_tu(root, "ordinary-other.h")
+    config = _config(root)
     before = _identity(header)
-    result = ScanSessionRunner(_config(root), task_id="prewrite/third-tu-control").run()
+    if compile_error:
+        (root / "other.c").write_text("int broken( ;\n", encoding="utf-8")
+    result = ScanSessionRunner(config, task_id="prewrite/third-tu-control").run()
     report = _read_report(root / "report.json")
     analysis = _instance_analysis(report)
     assert result.is_batch is False
@@ -500,6 +506,10 @@ def test_unselected_tu_with_ordinary_header_keeps_the_job_drained(project, recor
         "instance_validation": 1,
         "instance_checkpoint": 1,
     }
+    gaps = report["metadata"]["fast_static_scan"]["planning_gaps"]
+    skipped = [g for g in gaps if g["reason"] == "build_context_not_currently_indexed"]
+    assert bool(skipped) == compile_error
+    assert all(g["build_context_id"] for g in skipped)
     assert _identity(header) == before
     record_property(
         "third_tu_control",

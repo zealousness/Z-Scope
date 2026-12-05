@@ -27,7 +27,7 @@ def _issue(**overrides):
 
 
 def test_uncertain_explains_verified_claim_gap_not_confidence_gap():
-    pipeline = _pipeline(uncertain_confirm_threshold=0.9)
+    pipeline = _pipeline()
     issue = _issue()
     val_data = {"verdict": "uncertain", "confidence_score": 0.62, "reasoning": "证据不足"}
     outcome = pipeline.apply_validator_result(
@@ -54,7 +54,7 @@ def test_uncertain_does_not_advertise_a_score_promotion_knob():
 
 
 def test_uncertain_with_negative_evidence_names_it():
-    pipeline = _pipeline(uncertain_confirm_threshold=0.5)
+    pipeline = _pipeline()
     issue = _issue()
     val_data = {
         "verdict": "uncertain",
@@ -75,7 +75,6 @@ def test_uncertain_with_missing_facts_names_them():
         kind="uncertain_unpromoted",
         final_score=0.9,
         val_data={"confidence_score": 0.95},
-        uncertain_confirm_threshold=0.5,
     )
     assert "guard_dominance" in reason
     assert "caller_contract" in reason
@@ -142,7 +141,10 @@ def test_structural_rejection_review_sets_reason():
         evidence_pack={"sink": {"operation": "free(p)"}},
         positive_evidence=["缺少二次释放防护检查"],
     )
-    val_data = {"verdict": "rejected", "reasoning": "当前调用方未触发第二次释放"}
+    val_data = {
+        "verdict": "rejected",
+        "reasoning": "仅因当前调用方没有传入外部输入而认为不会触发第二次释放",
+    }
     outcome = pipeline.apply_validator_result(
         issue, val_data, verdict="rejected", score_data={"final_score": 0.5}
     )

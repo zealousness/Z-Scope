@@ -205,19 +205,6 @@ def _optional_bool_or_none(value: Any, path: str) -> Optional[bool]:
     return _boolean(value, path)
 
 
-def _optional_fraction_or_none(value: Any, path: str) -> Optional[float]:
-    """Validate an optional confidence threshold in (0.5, 1.0]; None disables."""
-
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{path} must be a number in (0.5, 1.0] or null")
-    parsed = float(value)
-    if not 0.5 < parsed <= 1.0:
-        raise ValueError(f"{path} must be in (0.5, 1.0] or null")
-    return parsed
-
-
 def _boolean(value: Any, path: str) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"{path} must be true or false")
@@ -331,7 +318,6 @@ def _validate_runtime_shape(raw: Mapping[str, Any], *, partial: bool) -> None:
             "subagent_skill_llm_refs",
             "subagent_skill_efforts",
             "tool_audit_log",
-            "validation_uncertain_confirm_threshold",
             "validation_v1_thinking_mode",
             "validation_v3_selection_policy",
             "validation_v3_reattempt",
@@ -341,9 +327,7 @@ def _validate_runtime_shape(raw: Mapping[str, Any], *, partial: bool) -> None:
             "validation_positive_case",
             "validation_related_findings",
             "validation_review_checkpoint",
-            "validation_uncertain_replay_review",
             "validation_demote_source_lifecycle_confirm",
-            "validation_obligation_infunction_release_guard",
         },
         "runtime.analysis",
     )
@@ -465,10 +449,6 @@ def _runtime_analysis(data: Mapping[str, Any]) -> AnalysisConfig:
             "runtime.analysis.tool_audit_log",
             allow_empty=True,
         ),
-        validation_uncertain_confirm_threshold=_optional_fraction_or_none(
-            data.get("validation_uncertain_confirm_threshold"),
-            "runtime.analysis.validation_uncertain_confirm_threshold",
-        ),
         validation_v1_thinking_mode=data.get("validation_v1_thinking_mode", "default"),
         validation_v3_selection_policy=data.get("validation_v3_selection_policy", "all"),
         validation_v3_reattempt=boolean("validation_v3_reattempt", True),
@@ -481,17 +461,9 @@ def _runtime_analysis(data: Mapping[str, Any]) -> AnalysisConfig:
         validation_positive_case=boolean("validation_positive_case", False),
         validation_related_findings=boolean("validation_related_findings", False),
         validation_review_checkpoint=boolean("validation_review_checkpoint", False),
-        validation_uncertain_replay_review=_optional_bool_or_none(
-            data.get("validation_uncertain_replay_review"),
-            "runtime.analysis.validation_uncertain_replay_review",
-        ),
         validation_demote_source_lifecycle_confirm=_optional_bool_or_none(
             data.get("validation_demote_source_lifecycle_confirm"),
             "runtime.analysis.validation_demote_source_lifecycle_confirm",
-        ),
-        validation_obligation_infunction_release_guard=_optional_bool_or_none(
-            data.get("validation_obligation_infunction_release_guard"),
-            "runtime.analysis.validation_obligation_infunction_release_guard",
         ),
     )
 

@@ -65,9 +65,7 @@ def test_model_and_generic_completion_cannot_supply_business_authority(
         issue["decision_fact_slice"]["missing_fact_kinds"] = []
         issue["decision_fact_slice"]["coverage"] = "complete"
         issue["candidate_promotion_eligible"] = True
-    result = ValidationPipeline(
-        FakeUserConfig(), uncertain_confirm_threshold=0.8
-    ).apply_validator_result(
+    result = ValidationPipeline(FakeUserConfig()).apply_validator_result(
         issue,
         {"confidence_score": 1.0, "protocol_assessment": {"state": "confirmed"}},
         verdict=verdict,

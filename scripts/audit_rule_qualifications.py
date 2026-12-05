@@ -215,7 +215,7 @@ def audit(
     registry = (
         QualificationRegistry.from_path(registry_path, catalog=catalog)
         if registry_path is not None
-        else QualificationRegistry.builtin(catalog=catalog)
+        else QualificationRegistry.builtin(catalog=catalog, verify_release=True)
     )
     rows = list(qualification_rows(catalog, registry))
     pending = [row for row in rows if row["qualification_state"] == "pending"]

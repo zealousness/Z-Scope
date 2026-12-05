@@ -1,9 +1,3 @@
-"""Tri-state depth-scoped validation flags (M1/M2/M3').
-
-``None`` resolves by scan depth: enabled for ``balanced``, disabled
-elsewhere.  Explicit True/False always wins.
-"""
-
 from types import SimpleNamespace
 
 from test_validation_runner import _runner
@@ -29,8 +23,8 @@ def _flag(depth, analysis):
     return runner._depth_scoped_flag("validation_demote_source_lifecycle_confirm")
 
 
-def test_balanced_depth_enables_unspecified_guards():
-    assert _flag("balanced", _analysis()) is True
+def test_balanced_depth_requires_explicit_guards():
+    assert _flag("balanced", _analysis()) is False
 
 
 def test_non_balanced_depth_disables_unspecified_guards():

@@ -112,7 +112,7 @@ def test_actual_cross_tu_object_and_cleanup(linked_project, name, expected):
 
 
 @pytest.mark.parametrize("change", ["receipt", "binary", "callee", "object"])
-def test_stale_or_absent_link_cannot_certify_path(linked_project, change):
+def test_unique_project_path_and_stale_link_inputs(linked_project, change):
     _, root, _, _, _ = linked_project
     if change == "receipt":
         for path in (root / ".zscope-link-targets").glob("*.json"):
@@ -121,8 +121,13 @@ def test_stale_or_absent_link_cannot_certify_path(linked_project, change):
         path = root / {"binary": "app", "callee": "b.c", "object": "b.o"}[change]
         path.write_bytes(path.read_bytes() + b"\n")
     result = analyze(linked_project, "failure_unreleased")
-    assert not result["complete"] and result["gaps"]
-    assert result["observations"] == []
+    if change == "receipt":
+        assert result["complete"] and result["scope"] == "concrete_unique_project_usr_path"
+        assert [row["kind"] for row in result["observations"]] == ["failed_retention_unreleased"]
+        assert not analyze(linked_project, "failure_clean")["observations"]
+    else:
+        assert not result["complete"] and result["gaps"]
+        assert result["observations"] == []
 
 
 @pytest.mark.parametrize("name", ["mutable_unknown", "recursive_unknown", "selector_unknown"])

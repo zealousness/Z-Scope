@@ -192,11 +192,15 @@ class ScanSessionRunner:
             with measure("project_semantics_ready_s"):
                 readiness = require_project_semantics_ready(self.config)
             self.emit(
-                "Project semantics ready: "
+                f"Project semantics ({'ready' if readiness.ready else 'partial'}): "
                 f"confirmed={readiness.confirmed}, rejected={readiness.rejected}, "
                 f"digest={readiness.digest[:12]}"
             )
         state = self._create_state()
+        if str(getattr(self.config.project, "language", "")) != "java" and not readiness.ready:
+            state.setdefault("notes", []).extend(
+                f"project semantics gap: {reason}" for reason in readiness.reasons
+            )
         try:
             self._plan_diff_impact_entries(state)
             if state.get("trivial_diff_only"):
@@ -1301,7 +1305,13 @@ class ScanSessionRunner:
         state["parallel_analyzer"] = analyzer
         semantics = analyzer.freeze_instance_semantics(plan)
         plan_fingerprint = compute_plan_fingerprint(
-            plan, self.config, semantics_by_instance=semantics.snapshots
+            plan,
+            self.config,
+            semantics_by_instance={
+                row.identity: semantics.snapshots[row.identity]
+                for row in getattr(plan, "instances", ())
+                if row.identity in semantics.snapshots
+            },
         )
 
         items = instance_work_items(plan)
@@ -1539,7 +1549,7 @@ class ScanSessionRunner:
             combined["scan_outcome"] = "partial"
         with self._publication_fence(context, input_revision):
             if analyzer is not None:
-                analyzer.require_current_instance_inputs(require_complete=completed)
+                analyzer.require_current_instance_inputs()
             runtime_outputs = (
                 getattr(analyzer.code_index, "_job_runtime_outputs", None)
                 if analyzer is not None
