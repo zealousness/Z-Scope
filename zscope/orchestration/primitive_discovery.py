@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
+
+from ..retrieval.indexing_runtime import local_workers
 from copy import deepcopy
 from dataclasses import asdict
 import hashlib
@@ -1648,7 +1650,7 @@ def _review_discovery_candidates(
                 f"{type(exc).__name__}:{exc}",
             )
 
-    with ThreadPoolExecutor(max_workers=min(4, max(1, len(initial_batches)))) as executor:
+    with ThreadPoolExecutor(max_workers=local_workers(4, max(1, len(initial_batches)))) as executor:
         initial_results = list(executor.map(initial_request, initial_batches))
     for batch_index, candidate_ids, prompt_chars, reviews, raw, error in initial_results:
         audit["max_prompt_chars"] = max(int(audit["max_prompt_chars"]), prompt_chars)
@@ -1792,7 +1794,7 @@ def _review_discovery_candidates(
                     f"{type(exc).__name__}:{exc}",
                 )
 
-        with ThreadPoolExecutor(max_workers=min(4, max(1, len(completion_batches)))) as executor:
+        with ThreadPoolExecutor(max_workers=local_workers(4, max(1, len(completion_batches)))) as executor:
             completion_results = list(executor.map(completion_request, completion_batches))
         for (
             batch_index,

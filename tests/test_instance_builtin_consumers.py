@@ -105,8 +105,10 @@ def generator(engine, local, *, restricted=True, overlay=None):
     return RegexCandidateGenerator(local, **kwargs)
 
 
-def emitted(engine, local, code, *, restricted=True, overlay=None):
+def emitted(engine, local, code, *, restricted=True, overlay=None, program=None):
     g = generator(engine, local, restricted=restricted, overlay=overlay)
+    if program is not None:
+        g.program_facts_provider = lambda *_: program
     if engine == "graph":
         view = FunctionView(
             "entry", "src/demo.c", "int entry(void)", tuple(g._parse_lines(code)), ()
@@ -377,8 +379,15 @@ int entry(void) {
 @pytest.mark.parametrize("shadow", [False, True], ids=["missing", "shadowed"])
 def test_instance_effects_change_actual_candidates_only_when_allowed(case, shadow):
     local = controlled_local()
-    allowed = emitted(case.engine, local, case.code)
-    denied = emitted(case.engine, without(local, case.roots, shadow=shadow), case.code)
+    program = None
+    if case.rule.endswith("cond_wait_guarded_by_if"):
+        api, = case.roots
+        line = next(i for i, text in enumerate(case.code.splitlines(), 1) if api in text)
+        program = {"build_context_id": "current", "complete": True, "functions": [{"complete": True,
+                   "candidate_structure": {"operations": [{"kind": "wait_if", "location": {"line": line},
+                                                            "api": api, "predicate": "g_pending == 0"}]}}]}
+    allowed = emitted(case.engine, local, case.code, program=program)
+    denied = emitted(case.engine, without(local, case.roots, shadow=shadow), case.code, program=program)
     assert (case.rule in allowed) is case.allowed_emits, allowed
     assert (case.rule in denied) is not case.allowed_emits, denied
 
@@ -673,7 +682,6 @@ REGEX_FIXTURES = [
             "global_callback_context_borrowed_under_lock",
             "callback_while_lock_held",
             "stack_address_to_thread",
-            "cond_wait_guarded_by_if",
             "negative_length_cast_to_size_t",
             "partial_struct_sent",
             "free_non_owner_pointer",
@@ -913,12 +921,6 @@ REGEX_EFFECT_CASES = [
     ),
     Case(
         "regex", "nonliteral_format_string", ("printf",), "int entry(char *fmt) {\n printf(fmt);\n}"
-    ),
-    Case(
-        "regex",
-        "error_probe_can_return_success",
-        ("printf",),
-        "int entry(int ret) {\n printf(msg);\n if (ret < 0) return ret;\n return 0;\n}",
     ),
     Case(
         "regex",

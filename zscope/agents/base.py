@@ -180,6 +180,8 @@ class ToolCallingAgent(BaseAgent):
         terminal_tool_required: bool = False,
         tool_executor: Optional[Callable[[str, Any], Dict[str, Any]]] = None,
         preserve_reasoning_metadata: bool = True,
+        on_terminal_length_retry: Optional[Callable[[], None]] = None,
+        on_terminal_json_retry: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         tools_schema = list(self.tools_schema)
         if additional_tools_schema:
@@ -196,6 +198,10 @@ class ToolCallingAgent(BaseAgent):
             call_kwargs["preserve_reasoning_metadata"] = True
         if terminal_tool_json_decoder is not None:
             call_kwargs["terminal_tool_json_decoder"] = terminal_tool_json_decoder
+        if on_terminal_json_retry is not None:
+            call_kwargs["on_terminal_json_retry"] = on_terminal_json_retry
+        if on_terminal_length_retry is not None:
+            call_kwargs["on_terminal_length_retry"] = on_terminal_length_retry
         if (
             terminal_tool_name
             or terminal_tool_handler

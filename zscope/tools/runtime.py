@@ -34,6 +34,7 @@ class ToolsRuntime:
         tools: Optional[Iterable[BaseTool]] = None,
         snapshot_resolver: Optional[Any] = None,
         candidate_ledger: Any = None,
+        project_knowledge_service: Any = None,
         access_profile: str = "default",
     ) -> None:
         self.code_index = code_index
@@ -52,6 +53,7 @@ class ToolsRuntime:
                 user_config,
                 snapshot_resolver=snapshot_resolver,
                 candidate_ledger=candidate_ledger,
+                project_knowledge_service=project_knowledge_service,
                 access_profile=access_profile,
             )
             if tools is None

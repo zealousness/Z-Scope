@@ -4,35 +4,40 @@ import json
 import os
 import sqlite3
 import hashlib
-from pathlib import Path
+import tempfile
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional
 
 from .identity import utc_now
+from .matcher import finding_tokens, pattern_tokens
 from .schema import validate_pattern, validate_pattern_match, validate_review_record
+from ..common.issue_identity import same_build_context
+from ..wiki.store.revision_store import resolve_project_state_root
 
 
 class ReviewMemoryStore:
     """Project-local store; Review Memory is intentionally separate from Wiki state."""
 
-    def __init__(self, project_root: Path, state_dir: str = ".zscope/review-memory") -> None:
+    def __init__(self, project_root: Path, state_dir: str = ".zscope/review-memory", *,
+                 baseline_store: Any = None) -> None:
         root = Path(project_root).resolve()
         relative = Path(state_dir)
-        if relative.is_absolute() or ".." in relative.parts:
+        if not relative.parts or PureWindowsPath(state_dir).anchor or "\\" in state_dir or ".." in relative.parts:
             raise ValueError("review memory state_dir must be project-root relative")
         self.root = root
+        self.baseline_store = baseline_store
         self.state = (root / relative).resolve()
         try:
             self.state.relative_to(root)
         except ValueError as exc:
             raise ValueError("review memory state_dir escapes project root") from exc
-        self.records_dir = self.state / "records"
-        self.proposals_dir = self.state / "proposals"
-        self.audit_dir = self.state / "audits"
-        self.replays_dir = self.state / "replays"
-        self.exports_dir = self.state / "exports"
+        self.records_dir = self._checked(self.state / "records")
+        self.proposals_dir = self._checked(self.state / "proposals")
+        self.audit_dir = self._checked(self.state / "audits")
+        self.replays_dir = self._checked(self.state / "replays")
+        self.exports_dir = self._checked(self.state / "exports")
         for directory in (self.records_dir, self.proposals_dir, self.audit_dir, self.replays_dir, self.exports_dir):
             directory.mkdir(parents=True, exist_ok=True)
-        self.db_path = self.state / "review-memory.db"
         with sqlite3.connect(self.db_path) as conn:
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS review_records (
@@ -51,6 +56,10 @@ class ReviewMemoryStore:
                     created_at TEXT NOT NULL,
                     PRIMARY KEY (pattern_id, scan_id, issue_identity_json)
                 );
+                CREATE TABLE IF NOT EXISTS knowledge_promotions (
+                    pattern_id TEXT NOT NULL, destination TEXT NOT NULL, receipt_json TEXT NOT NULL,
+                    PRIMARY KEY(pattern_id, destination)
+                );
                 CREATE TABLE IF NOT EXISTS extraction_jobs (
                     job_id TEXT PRIMARY KEY,
                     status TEXT NOT NULL,
@@ -64,14 +73,68 @@ class ReviewMemoryStore:
                 CREATE INDEX IF NOT EXISTS idx_pattern_scope ON pattern_proposals(project_id, status);
                 CREATE INDEX IF NOT EXISTS idx_pattern_matches_scan ON pattern_matches(scan_id);
             """)
+            self.fts_available = self._initialize_fts(conn)
+
+    def _checked(self, path: Path) -> Path:
+        return resolve_project_state_root(self.root, path.relative_to(self.root))
+
+    @property
+    def db_path(self) -> Path:
+        return self._checked(self.state / "review-memory.db")
+
+    @staticmethod
+    def _initialize_fts(conn: sqlite3.Connection) -> bool:
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name='patterns_fts'").fetchone():
+                conn.execute("SELECT pattern_id FROM patterns_fts LIMIT 0")
+                return True
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS patterns_fts USING fts5(pattern_id UNINDEXED, terms)")
+        except sqlite3.OperationalError as exc:
+            if "no such module" not in str(exc).lower():
+                raise
+            return False
+        conn.execute("DELETE FROM patterns_fts")
+        rows = conn.execute("SELECT pattern_json FROM pattern_proposals").fetchall()
+        for (raw,) in rows:
+            proposal = json.loads(raw)
+            conn.execute("INSERT INTO patterns_fts VALUES (?, ?)",
+                         (proposal["pattern_id"], " ".join(sorted(pattern_tokens(proposal)))))
+        return True
+
+    def recall_scores(self, finding: Dict[str, Any], project_id: str) -> Dict[str, float]:
+        terms = sorted(finding_tokens(finding))[:64]
+        if not terms or not self.fts_available:
+            return {}
+        query = " OR ".join(f'"{term}"' for term in terms)
+        with sqlite3.connect(self.db_path) as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT f.pattern_id, bm25(patterns_fts) FROM patterns_fts AS f "
+                    "JOIN pattern_proposals AS p ON f.pattern_id=p.pattern_id "
+                    "WHERE patterns_fts MATCH ? AND p.project_id=? AND p.status='advisory' "
+                    "ORDER BY bm25(patterns_fts), f.pattern_id LIMIT 128",
+                    (query, project_id),
+                )
+                return {pid: 1 / (rank + 1) for rank, (pid, _score) in enumerate(rows)}
+            except sqlite3.OperationalError as exc:
+                if "no such module" not in str(exc).lower():
+                    raise
+                return {}
 
     def _atomic_json(self, path: Path, value: Dict[str, Any]) -> None:
-        temporary = path.with_suffix(path.suffix + ".tmp")
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        os.replace(temporary, path)
+        path = self._checked(path)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8") as handle:
+            temporary = Path(handle.name)
+            try:
+                json.dump(value, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.close()
+                os.replace(temporary, path)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     def append_audit(self, event: str, payload: Dict[str, Any]) -> None:
-        path = self.audit_dir / "events.jsonl"
+        path = self._checked(self.audit_dir / "events.jsonl")
         previous_hash = ""
         if path.exists():
             with path.open("rb") as handle:
@@ -88,7 +151,7 @@ class ReviewMemoryStore:
             handle.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
 
     def verify_audit_integrity(self) -> Dict[str, Any]:
-        path = self.audit_dir / "events.jsonl"
+        path = self._checked(self.audit_dir / "events.jsonl")
         previous_hash = ""
         count = 0
         if not path.exists():
@@ -144,14 +207,36 @@ class ReviewMemoryStore:
         with sqlite3.connect(self.db_path) as conn:
             return [json.loads(row[0]) for row in conn.execute(query, args)]
 
-    def save_proposal(self, proposal: Dict[str, Any]) -> Dict[str, Any]:
-        validate_pattern(proposal)
-        now = str(proposal.get("updated_at") or utc_now())
-        proposal = dict(proposal, updated_at=now, created_at=proposal.get("created_at") or now)
-        self._atomic_json(self.proposals_dir / f"{proposal['pattern_id']}.json", proposal)
+    def save_proposal(
+        self, proposal: Dict[str, Any], *, preserve_disabled: bool = False
+    ) -> Dict[str, Any]:
         with sqlite3.connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT pattern_json FROM pattern_proposals WHERE pattern_id=?",
+                (proposal["pattern_id"],),
+            ).fetchone()
+            existing = json.loads(row[0]) if row else {}
+            was_disabled = existing.get("status") == "disabled"
+            proposal = dict(proposal)
+            if existing.get("overturn_count"):
+                proposal["overturn_count"] = max(
+                    int(existing["overturn_count"]), int(proposal.get("overturn_count", 0))
+                )
+            if preserve_disabled and was_disabled:
+                proposal["status"] = "disabled"
+            validate_pattern(proposal)
+            now = str(proposal.get("updated_at") or utc_now())
+            proposal.update(updated_at=now, created_at=proposal.get("created_at") or now)
+            self._atomic_json(self.proposals_dir / f"{proposal['pattern_id']}.json", proposal)
             conn.execute("INSERT OR REPLACE INTO pattern_proposals VALUES (?, ?, ?, ?, ?)", (proposal["pattern_id"], proposal["project_id"], proposal["status"], json.dumps(proposal, ensure_ascii=False), now))
+            if self.fts_available:
+                conn.execute("DELETE FROM patterns_fts WHERE pattern_id=?", (proposal["pattern_id"],))
+                conn.execute("INSERT INTO patterns_fts VALUES (?, ?)",
+                             (proposal["pattern_id"], " ".join(sorted(pattern_tokens(proposal)))))
         self.append_audit("proposal_saved", {"pattern_id": proposal["pattern_id"], "status": proposal["status"]})
+        if was_disabled and proposal["status"] == "advisory":
+            self.append_audit("review_pattern_reenabled", {"pattern_id": proposal["pattern_id"]})
         self._publish_active()
         return proposal
 
@@ -160,7 +245,7 @@ class ReviewMemoryStore:
         digest = hashlib.sha256(
             json.dumps(active, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-        pointer_path = self.state / "active.json"
+        pointer_path = self._checked(self.state / "active.json")
         revision = 0
         if pointer_path.exists():
             try:
@@ -178,7 +263,7 @@ class ReviewMemoryStore:
         return pointer
 
     def active_pointer(self) -> Dict[str, Any]:
-        path = self.state / "active.json"
+        path = self._checked(self.state / "active.json")
         if not path.exists():
             return self._publish_active()
         pointer: Dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
@@ -190,13 +275,14 @@ class ReviewMemoryStore:
             clauses.append("project_id = ?"); args.append(project_id)
         if status:
             clauses.append("status = ?"); args.append(status)
-        query = "SELECT pattern_json FROM pattern_proposals" + ((" WHERE " + " AND ".join(clauses)) if clauses else "") + " ORDER BY updated_at DESC"
+        query = "SELECT pattern_json FROM pattern_proposals" + ((" WHERE " + " AND ".join(clauses)) if clauses else "") + " ORDER BY updated_at DESC, pattern_id"
         with sqlite3.connect(self.db_path) as conn:
             return [json.loads(row[0]) for row in conn.execute(query, args)]
 
     def get_record(self, review_id: str) -> Optional[Dict[str, Any]]:
-        rows = [item for item in self.list_records() if item.get("review_id") == review_id]
-        return rows[0] if rows else None
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT record_json FROM review_records WHERE review_id=?", (review_id,)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def update_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
         return self.save_record(record)
@@ -204,11 +290,13 @@ class ReviewMemoryStore:
     @staticmethod
     def _finding_matches(record_finding: Dict[str, Any], finding: Dict[str, Any]) -> bool:
         """Match a feedback update to the immutable finding snapshot."""
-        for key in ("candidate_id", "issue_id", "id", "stable_fingerprint", "dedup_key"):
-            left = record_finding.get(key)
-            right = finding.get(key)
-            if left and right and str(left) == str(right):
-                return True
+        if not same_build_context(record_finding, finding):
+            return False
+        for keys in (("dedup_key", "stable_fingerprint"), ("candidate_uid", "candidate_id", "issue_id"), ("id",)):
+            comparable = [(record_finding[key], finding[key]) for key in keys
+                          if record_finding.get(key) and finding.get(key)]
+            if comparable:
+                return any(str(left) == str(right) for left, right in comparable)
         return False
 
     def supersede_for_finding(self, finding: Dict[str, Any], *, reason: str = "validated") -> Dict[str, Any]:
@@ -243,9 +331,72 @@ class ReviewMemoryStore:
             })
         return {"review_ids": changed_records, "pattern_ids": changed_patterns}
 
+    def record_overturn(self, finding: Dict[str, Any], *, pattern_id: str | None,
+                        new_status: str, reason: str) -> Dict[str, Any]:
+        """Record a human reversal and expire matching same-site feedback."""
+        if new_status not in {"validated", "true_positive", "needs_review", "disabled"}:
+            raise ValueError("invalid Review Memory overturn status")
+        cleared = bool(self.baseline_store and self.baseline_store.clear_false_positive_baseline(finding))
+        changed = 0
+        pattern = self.get_proposal(pattern_id) if pattern_id else None
+        metadata = finding.get("suppression_metadata") or {}
+        match_id = pattern_id or metadata.get("verified_match_id")
+        if match_id:
+            matches = [
+                match for match in self.list_matches(pattern_id=match_id)
+                if match.get("injected") and self._finding_matches(match["issue_identity"], finding)
+            ]
+            scan_id = metadata.get("scan_id")
+            selected = next((match for match in reversed(matches)
+                             if not scan_id or match["scan_id"] == scan_id), None)
+            if selected and not selected.get("overturned"):
+                self.save_match(dict(selected, overturned=True, overturn_reason=reason,
+                                     overturned_at=utc_now(), overturn_status=new_status))
+                changed = 1
+            if pattern and (changed or new_status == "disabled"):
+                new_overturn_count = int(pattern.get("overturn_count", 0)) + changed
+                disabled = new_overturn_count >= 2 or new_status == "disabled"
+                pattern = self.save_proposal(dict(
+                    pattern, overturn_count=new_overturn_count,
+                    status="disabled" if disabled else pattern["status"],
+                    updated_at=utc_now(),
+                ))
+                if disabled:
+                    self.append_audit("review_pattern_disabled_by_overturn", {"pattern_id": pattern_id})
+        superseded = self.supersede_for_finding(finding, reason=reason or new_status)
+        result = {
+            **superseded, "pattern_id": pattern_id, "overturned": True,
+            "matches_overturned": changed, "baseline_cleared": cleared,
+        }
+        self.append_audit("review_memory_overturned", {**result, "new_status": new_status, "reason": reason})
+        return result
+
+    def promotions(self, pattern_id: str | None = None) -> dict[str, dict]:
+        result: dict[str, dict] = {}
+        query = "SELECT pattern_id, destination, receipt_json FROM knowledge_promotions"
+        params: tuple[str, ...] = ()
+        if pattern_id is not None:
+            query += " WHERE pattern_id=?"
+            params = (pattern_id,)
+        with sqlite3.connect(self.db_path) as conn:
+            for key, dest, raw in conn.execute(query, params):
+                result.setdefault(key, {})[dest] = json.loads(raw)
+        return result
+
+    def record_promotion(self, key, destination, receipt):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO knowledge_promotions VALUES (?,?,?)",
+                (key, destination, json.dumps(receipt, ensure_ascii=False)),
+            )
+        self.append_audit(
+            "review_pattern_promoted", {"pattern_id": key, "destination": destination, **receipt}
+        )
+
     def get_proposal(self, pattern_id: str) -> Optional[Dict[str, Any]]:
-        rows = [item for item in self.list_proposals() if item.get("pattern_id") == pattern_id]
-        return rows[0] if rows else None
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute("SELECT pattern_json FROM pattern_proposals WHERE pattern_id=?", (pattern_id,)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def proposal_digest(self, project_id: Optional[str] = None) -> str:
         payload = json.dumps(self.list_proposals(project_id=project_id), ensure_ascii=False, sort_keys=True)
@@ -256,6 +407,7 @@ class ReviewMemoryStore:
             "schema_version": "zscope.review-memory-export.v1",
             "records": self.list_records(),
             "proposals": self.list_proposals(),
+            "promotions": self.promotions(),
             "matches": self.list_matches(),
             "jobs": self.list_extraction_jobs(),
             "active": self.active_pointer(),
@@ -284,7 +436,7 @@ class ReviewMemoryStore:
                     saved["created_at"],
                 ),
             )
-        replay_path = self.replays_dir / f"{saved['scan_id']}.jsonl"
+        replay_path = self._checked(self.replays_dir / f"{saved['scan_id']}.jsonl")
         with replay_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(saved, ensure_ascii=False, sort_keys=True) + "\n")
         self.append_audit(
@@ -306,7 +458,7 @@ class ReviewMemoryStore:
         query = "SELECT match_json FROM pattern_matches"
         if clauses:
             query += " WHERE " + " AND ".join(clauses)
-        query += " ORDER BY created_at"
+        query += " ORDER BY created_at, rowid"
         with sqlite3.connect(self.db_path) as conn:
             return [json.loads(row[0]) for row in conn.execute(query, args)]
 

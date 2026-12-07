@@ -8,6 +8,7 @@ import json
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from ..adapters import closed_literal_forward
 from .models import (
     ClangCfgLine,
     CodeLine,
@@ -223,7 +224,9 @@ class RegexProtocolOwnershipLogicRules:
             from ....semantics.call_operands import call_operands, is_literal_string
 
             for fmt in call_operands(self.semantics.contracts, line.text, "format_sink"):
-                if is_literal_string(fmt.expression):
+                if is_literal_string(fmt.expression) or closed_literal_forward(
+                    self.program_facts, line.number, fmt.name, fmt.argument_index, fmt.expression
+                ):
                     continue
                 emit(
                     defect_class="format_string",
@@ -557,31 +560,6 @@ class RegexProtocolOwnershipLogicRules:
                 ],
             )
             break
-
-        if (
-            re.search(rf"\b(?:{self._names_pattern(self._format_sink_names)})\s*\(", text)
-            and re.search(r"\breturn\s+(?:ret|rc|status)\s*;", text)
-            and re.search(r"\breturn\s+0\s*;", text)
-        ):
-            success_line = self._first_line_matching(
-                lines,
-                re.compile(r"\breturn\s+0\s*;"),
-            )
-            if success_line:
-                emit(
-                    defect_class="unchecked_return",
-                    rule="error_probe_can_return_success",
-                    line=success_line,
-                    description="错误/探测路径可能落入成功的返回值。",
-                    root_cause="该函数在一个分支中记录或返回低级状态，却把其他失败/不明确的探测状态当作成功处理。",
-                    suggested_fix="归一化低级的返回码，并对不明确的探测结果显式判为失败。",
-                    source="error/probe branch",
-                    sink=success_line.text.strip(),
-                    confidence=0.7,
-                    positive=[
-                        "function contains error logging/status return and a final success return"
-                    ],
-                )
 
         state_assign = next(
             (
@@ -1144,6 +1122,354 @@ class RegexProtocolOwnershipLogicRules:
             and exits == {block for block, _ in sites}
         )
 
+    def _returned_argument(self, build: str, call: dict, uid: str) -> bool:
+        """Check that a callee returns the exact by-value argument, without modifying it."""
+        if not self.callee_facts_provider:
+            return False
+        facts = self.callee_facts_provider(build, call["callee_usr"]) or {}
+        bodies: list[dict[str, Any]] = facts.get("functions") or []
+        if not (
+            facts.get("build_context_id") == build and facts.get("complete") and len(bodies) == 1
+        ):
+            return False
+        body = bodies[0]
+        if not (
+            body.get("complete")
+            and body["owner"]["usr"] == call["callee_usr"]
+            and body.get("direct_return_body")
+        ):
+            return False
+        returns = body["memory_bounds"]["returns"]
+        if len(returns) != 1 or returns[0]["value"].get("kind") != "DeclRefExpr":
+            return False
+        return any(
+            formal["usr"] == returns[0]["value"].get("usr")
+            and actual.get("usr") == uid
+            and actual.get("kind") == "DeclRefExpr"
+            for formal, actual in zip(body["parameters"], call["arguments"])
+        )
+
+    @staticmethod
+    def _status_subject(arg: dict) -> tuple[str, ...]:
+        """An exact scalar/object, or a field rooted at the same receiver."""
+        if arg.get("kind") == "DeclRefExpr" and arg.get("usr"):
+            return (arg["usr"],)
+        if arg.get("kind") == "MemberExpr" and arg.get("usr"):
+            base = RegexProtocolOwnershipLogicRules._status_subject(arg.get("base") or {})
+            if base:
+                return (*base, arg["usr"])
+        return ()
+
+    def _tail_releases_subject(self, build: str, call: dict, index: int) -> bool:
+        if call.get("release_argument") == index:
+            return True
+        args = [a.get("name") or f"@arg{i}" for i, a in enumerate(call["arguments"])]
+        for role in ("io_release", "deallocator", "unlock"):
+            matches = self.semantics.contracts.match_call(call["callee"], role, args, usr=call["callee_usr"],
+                                                          file_path=call["location"]["file"])
+            if any(m.effects_trusted and m.applicability == "applies" and m.object == args[index] for m in matches):
+                return True
+        receipt = self.callee_facts_provider(build, call["callee_usr"]) if self.callee_facts_provider else {}
+        bodies = (receipt or {}).get("functions") or []
+        if (not receipt or receipt.get("build_context_id") != build or not receipt.get("complete")
+                or len(bodies) != 1 or not bodies[0].get("complete") or bodies[0]["owner"]["usr"] != call["callee_usr"]
+                or index >= len(bodies[0].get("parameters", ()))):
+            return False
+        param = bodies[0]["parameters"][index]["usr"]
+        return any(arg.get("usr") == param and inner.get("release_argument") == i
+                   for inner in bodies[0]["memory_bounds"]["calls"] for i, arg in enumerate(inner["arguments"]))
+
+    def _status_flow(self, body: dict, call: dict, ret: dict) -> dict:
+        """Map callee writes through formal/actual USRs to later data consumers."""
+        build = self.program_facts.get("build_context_id")
+        facts = (
+            self.callee_facts_provider(build, call["callee_usr"])
+            if build and self.callee_facts_provider
+            else {}
+        )
+        definitions = (facts or {}).get("functions") or []
+        flow: dict[str, Any] = {
+            "build_context_id": build,
+            "callee_usr": call["callee_usr"],
+            "discard_site": call["location"],
+            "return_site": ret["location"],
+            "return_value": ret["value"],
+            "block": call["block"],
+            "observed_output_uses": [],
+            "output_dependencies": [],
+            "callee_failure_returns": [],
+        }
+        if not (
+            facts
+            and facts.get("complete")
+            and facts.get("build_context_id") == build
+            and len(definitions) == 1
+        ):
+            return flow
+        target = definitions[0]
+        if (
+            not target.get("complete")
+            or (target.get("owner") or {}).get("usr") != call["callee_usr"]
+        ):
+            return flow
+        mem = target.get("memory_bounds") or {}
+        flow["callee_failure_returns"] = [
+            r["location"]
+            for r in mem.get("returns", ())
+            if str(r["value"].get("constant", "")).startswith("-")
+        ]
+        from .native_memory import NativeMemoryFacts
+
+        failure_blocks = {
+            r["block"]
+            for r in mem.get("returns", ())
+            if str(r["value"].get("constant", "")).startswith("-")
+        }
+        local = body["memory_bounds"]
+        graph = NativeMemoryFacts(target)
+        global_writes = [
+            a
+            for a in mem.get("assignments", ())
+            if a.get("left", {}).get("storage") == "persistent" and a.get("target_usr")
+        ]
+        later = [
+            c
+            for c in local.get("calls", ())
+            if c["block"] == call["block"]
+            and call["location"]["offset"] < c["location"]["offset"] <= ret["end"]["offset"]
+        ]
+        returned_call = next(
+            (c for c in later if c["location"]["offset"] == ret["value"].get("offset")), None
+        )
+        if failure_blocks and (returned_call or ret["value"].get("constant") == "0"):
+            caller_outputs = {p["usr"] for p in body.get("parameters", ()) if p.get("writable_pointee")}
+            for formal, actual in zip(target.get("parameters", ()), call["arguments"]):
+                subject = self._status_subject(actual)
+                if not subject:
+                    continue
+                uid = subject[-1]
+                first = call["location"]["offset"]
+                last = ret["end"]["offset"]
+                writes = local.get("assignments", ())
+                if (uid in caller_outputs and formal.get("writable_pointee")
+                        and not any(a.get("target_usr") == uid and a["location"]["offset"] < first for a in writes)):
+                    stores = [d for d in mem.get("derefs", ())
+                              if d.get("access") in {"write", "read_write"} and d["base"].get("usr") == formal["usr"]]
+                    stores.extend(c for c in mem.get("calls", ()) if any(
+                        i == c.get("output_argument") and arg.get("usr") == formal["usr"]
+                        for i, arg in enumerate(c["arguments"])))
+                    if stores:
+                        flow["output_dependencies"].append({"kind": "caller_output", "object_usr": uid,
+                            "formal_usr": formal["usr"], "writes": [s["location"] for s in stores],
+                            "use": ret["location"]})
+                if returned_call and not any(a.get("target_usr") in subject and first < a["location"]["offset"] < last
+                                             for a in writes):
+                    for i, arg in enumerate(returned_call["arguments"]):
+                        if self._status_subject(arg) == subject and self._tail_releases_subject(build, returned_call, i):
+                            flow["output_dependencies"].append({"kind": "same_subject_cleanup", "object_usr": uid,
+                                "receiver_path": list(subject[:-1]), "first_call": call["location"], "cleanup": returned_call["location"],
+                                "cleanup_callee_usr": returned_call["callee_usr"], "return_site": ret["location"]})
+        returns_success = ret["value"].get("constant") == "0" or bool(
+            global_writes
+            and returned_call
+            and self._callee_always_returns_zero(returned_call["callee_usr"])
+        )
+        # A callee skips a persistent write on error. The immediately following
+        # operation reads that exact object, and the wrapper still returns success.
+        if returns_success and global_writes and later and self.callee_facts_provider:
+            consumer = min(later, key=lambda c: c["location"]["offset"])
+            next_facts = self.callee_facts_provider(build, consumer["callee_usr"]) or {}
+            next_bodies = next_facts.get("functions") or []
+            if (
+                next_facts.get("build_context_id") == build
+                and next_facts.get("complete")
+                and len(next_bodies) == 1
+                and next_bodies[0].get("complete")
+                and next_bodies[0]["owner"]["usr"] == consumer["callee_usr"]
+            ):
+                consumer_memory = next_bodies[0].get("memory_bounds") or {}
+                # A discarded pure read has no observable effect. Require an
+                # actual state write or a call which receives the stale value.
+                uses = [
+                    (a, [a["right"]])
+                    for a in consumer_memory.get("assignments", ())
+                    if a.get("left", {}).get("storage") == "persistent"
+                ]
+                uses.extend((c, c["arguments"]) for c in consumer_memory.get("calls", ()))
+                for write in global_writes:
+                    uid = write["target_usr"]
+                    blocked = {w["block"] for w in global_writes if w["target_usr"] == uid}
+                    if not any(
+                        graph.reachable(target["cfg_entry"], b, blocked=blocked)
+                        for b in failure_blocks
+                    ):
+                        continue
+                    if any(
+                        w.get("target_usr") == uid
+                        and call["location"]["offset"]
+                        < w["location"]["offset"]
+                        < consumer["location"]["offset"]
+                        for w in local.get("assignments", ())
+                    ):
+                        continue
+                    if any(
+                        a.get("target_usr") == uid for a in consumer_memory.get("assignments", ())
+                    ):
+                        continue
+                    for read, values in uses:
+                        if (
+                            any(
+                                v.get("usr") == uid and v.get("kind") == "DeclRefExpr"
+                                for v in values
+                            )
+                            and read["block"] >= 0
+                            and not any(
+                                c["location"]["offset"] < read["location"]["offset"]
+                                for c in consumer_memory.get("calls", ())
+                            )
+                        ):
+
+                            flow["observed_output_uses"].append(
+                                {
+                                    "object_usr": uid,
+                                    "write": write["location"],
+                                    "consumer": read["location"],
+                                    "consumer_call": consumer["location"],
+                                    "success_return": ret["location"],
+                                }
+                            )
+        for formal, actual in zip(target.get("parameters", ()), call.get("arguments", ())):
+            if actual.get("op") != "&" or not actual.get("operand_usr"):
+                continue
+            uid = actual["operand_usr"]
+            writes = [
+                a["location"]
+                for a in mem.get("assignments", ())
+                if a.get("left", {}).get("op") == "*"
+                and a["left"].get("operand_usr") == formal["usr"]
+            ]
+            write_blocks = {
+                a["block"] for a in mem.get("assignments", ()) if a["location"] in writes
+            }
+            if not writes or not any(
+                graph.reachable(target["cfg_entry"], block, blocked=write_blocks)
+                for block in failure_blocks
+            ):
+                continue
+            for use in local.get("status_uses", ()):
+                offset = use["location"]["offset"]
+                if (use["usr"] == uid and use.get("access") in {"read", "read_write"} and use["block"] == call["block"]
+                        and call["end"]["offset"] < offset <= ret.get("end", ret["location"])["offset"]
+                        and not any(a.get("target_usr") == uid and call["end"]["offset"] < a["location"]["offset"] < offset
+                                    for a in local.get("assignments", ()))):
+                    # Passing a scalar to a proven constant, side-effect-free tail call
+                    # cannot transmit the failure into the caller's result or state.
+                    consumer_call = next((c for c in local.get("calls", ())
+                                          if c["location"]["offset"] <= offset <= c["end"]["offset"]), None)
+                    if consumer_call and self.callee_facts_provider:
+                        receipt = self.callee_facts_provider(build, consumer_call["callee_usr"]) or {}
+                        definitions = receipt.get("functions") or []
+                        if (receipt.get("complete") and receipt.get("build_context_id") == build and len(definitions) == 1
+                                and definitions[0].get("direct_return_body")
+                                and self._callee_always_returns_zero(consumer_call["callee_usr"])):
+                            continue
+                    flow["output_dependencies"].append({"formal_usr": formal["usr"], "object_usr": uid,
+                                                        "writes": writes, "use": use["location"]})
+                    break
+            reads = [(r, [r["value"]]) for r in local.get("returns", ())]
+            reads.extend((c, c["arguments"]) for c in local.get("calls", ()) if c.get("arguments"))
+            for consumer, operands in reads:
+                offset = consumer["location"]["offset"]
+                start = call["location"]["offset"]
+                if (
+                    consumer["block"] != call["block"]
+                    or not start < offset <= ret.get("end", ret["location"])["offset"]
+                ):
+                    continue
+                if not any(
+                    v.get("kind") == "DeclRefExpr" and v.get("usr") == uid for v in operands
+                ):
+                    continue
+                if any(start < c["location"]["offset"] < offset for c in local.get("calls", ())):
+                    continue
+                if any(
+                    a.get("target_usr") == uid and start < a["location"]["offset"] < offset
+                    for a in local.get("assignments", ())
+                ):
+                    continue
+                if "arguments" in consumer and (
+                    consumer["location"]["offset"] != ret["value"].get("offset")
+                    or not self._returned_argument(build, consumer, uid)
+                ):
+                    continue
+                flow["observed_output_uses"].append(
+                    {
+                        "formal_usr": formal["usr"],
+                        "object_usr": uid,
+                        "writes": writes,
+                        "consumer": consumer["location"],
+                    }
+                )
+        return flow
+
+    def _emit_status_overwrites(self, body: dict, line_map: dict, emit) -> None:
+        memory = body["memory_bounds"]
+        if "status_uses" not in memory:
+            return
+        from .compiled_structure import OperationPaths
+
+        path = OperationPaths(body).permits
+
+        def point(event, at="location"):
+            return {"block": event["block"], "ordinal": event[at]["offset"]}
+
+        calls = {c["location"]["offset"]: c for c in memory["calls"]}
+        assignments = sorted(memory["assignments"], key=lambda a: a["location"]["offset"])
+        for first in assignments:
+            value = first["value"]
+            uid = first.get("target_usr")
+            op = calls.get(value.get("offset"))
+            if (not uid or value.get("kind") != "CallExpr" or not op or op["block"] < 0
+                    or first["left"].get("storage") != "local"
+                    or not self._is_signed_status_return_type(op["result"].get("type"))):
+                continue
+            definitions = [a for a in assignments if a.get("target_usr") == uid]
+            consumed = [point(use) for use in memory["status_uses"] if use["usr"] == uid]
+            for replacement in definitions:
+                if replacement is first or replacement["value"].get("kind") != "CallExpr":
+                    continue
+                overwrite = calls.get(replacement["value"].get("offset"))
+                if not overwrite:
+                    continue
+                other_defs = [point(a) for a in definitions if a is not first and a is not replacement]
+                if not path(point(op, "end"), point(overwrite, "end"), consumed + other_defs):
+                    continue
+                for ret in memory["returns"]:
+                    result = ret["value"]
+                    if not (result.get("usr") == uid or result.get("constant") == "0"):
+                        continue
+                    writes = [point(a) for a in assignments if a.get("target_usr") == uid and a is not replacement]
+                    if not path(point(overwrite, "end"), point(ret), writes):
+                        continue
+                    flow = self._status_flow(body, op, ret)
+                    if not flow["callee_failure_returns"]:
+                        continue
+                    line = line_map.get(op["location"]["line"])
+                    if line is None:
+                        continue
+                    flow.update(captured_var=first["left"].get("name"), captured_usr=uid,
+                                first_call={"callee_usr": op["callee_usr"], "location": op["location"]},
+                                overwriting_call={"callee_usr": overwrite["callee_usr"], "location": overwrite["location"]},
+                                dependency_kind="status_overwrite")
+                    emit(defect_class="unchecked_return", rule="error_probe_can_return_success", line=line,
+                         description="可失败调用的返回状态在检查前被另一调用覆写。",
+                         root_cause="第一个调用的失败状态无法传给调用者。",
+                         suggested_fix="在覆写状态前处理失败，或保留第一个错误。",
+                         source=op["callee"], sink=overwrite["callee"], confidence=0.84, impact_level="high",
+                         positive=[f"{op['callee']} -> {uid} -> {overwrite['callee']} -> return"],
+                         evidence={"status_flow": flow})
+                    break
+
     def _emit_unchecked_native_status_masking(self, lines: List[CodeLine], emit) -> None:
         """Find an ignored, exact non-void call masked by a later return.
 
@@ -1161,6 +1487,7 @@ class RegexProtocolOwnershipLogicRules:
         if memory.get("schema") != "zscope.memory-bounds-facts.v1":
             return
         line_map = {line.number: line for line in lines}
+        self._emit_status_overwrites(body, line_map, emit)
         native_callees = {
             (e["callee"].get("usr"), e["location"].get("offset")): e["callee"]
             for e in body.get("events", ())
@@ -1195,6 +1522,11 @@ class RegexProtocolOwnershipLogicRules:
                     continue
                 if ret["value"].get("constant") == "0":
                     returned_native = ("0", "int")
+                elif ret["value"].get("kind") == "DeclRefExpr" and ret["value"].get("usr") and any(
+                    arg.get("op") == "&" and arg.get("operand_usr") == ret["value"]["usr"]
+                    for arg in call.get("arguments", ())
+                ):
+                    returned_native = (ret["value"].get("name", ""), ret["value"].get("type", ""))
                 elif ret["value"].get("kind") == "CallExpr":
                     tail = next(
                         (
@@ -1217,9 +1549,14 @@ class RegexProtocolOwnershipLogicRules:
                 call["callee_usr"], call_callee=callee
             ):
                 continue
+            flow = self._status_flow(body, call, ret)
+            if not (flow["observed_output_uses"] or flow["output_dependencies"]):
+                continue
+            flow["dependency_kind"] = "output_or_persistent_state"
             emit(
                 defect_class="unchecked_return",
                 rule="error_probe_can_return_success",
+                evidence={"status_flow": flow},
                 line=line,
                 description=(
                     f"`{native[0]}` 的非 void 返回状态被丢弃，随后函数返回了"
@@ -1239,7 +1576,8 @@ class RegexProtocolOwnershipLogicRules:
                     f"line {line.number}: the returned status is neither assigned nor checked",
                     f"line {returned_line.number}: an independent result is returned instead",
                 ],
-                negative=[],
+                negative=["Show how the ignored failure propagates through the output/state or violates "
+                          "the caller's success contract. Independent fallible steps alone are insufficient."],
             )
 
     def _emit_borrowed_after_unlock(
@@ -3462,7 +3800,7 @@ class ClangProtocolOwnershipLogicRules:
             break
         if not arg:
             return
-        if self._is_format_forwarding_wrapper(func_name, lines, arg):
+        if closed_literal_forward(self.program_facts, line.number, api, operand.argument_index, arg):
             return
         self._emit(
             issues,
@@ -3700,33 +4038,6 @@ class ClangProtocolOwnershipLogicRules:
         if dangerous_use:
             return False
         return True
-
-    def _is_format_forwarding_wrapper(
-        self,
-        func_name: str,
-        lines: Sequence[ClangCfgLine],
-        fmt_arg: str,
-    ) -> bool:
-        if "[" in fmt_arg or not re.fullmatch(r"[A-Za-z_]\w*", fmt_arg):
-            return False
-        text = "\n".join(line.text for line in lines)
-        signature = lines[0].text if lines else ""
-        name_hint = bool(
-            re.search(
-                r"(?:log|printf|format|trace|debug|warn|error).*wrapper|wrapper", func_name, re.I
-            )
-        )
-        varargs_signature = "..." in signature or re.search(
-            self._literal_api_pattern(rf"\bva_start\s*\([^,]+,\s*{re.escape(fmt_arg)}\s*\)"), text
-        )
-        forwards_to_va_sink = re.search(
-            self._literal_api_pattern(rf"\bv(?:f)?printf\s*\([^;]*\b{re.escape(fmt_arg)}\b[^;]*\)"),
-            text,
-        ) or re.search(
-            self._literal_api_pattern(rf"\bvfprintf\s*\([^;]*\b{re.escape(fmt_arg)}\b[^;]*\)"),
-            text,
-        )
-        return bool((name_hint or varargs_signature) and varargs_signature and forwards_to_va_sink)
 
     def _is_path_check(self, text: str) -> bool:
         return bool(

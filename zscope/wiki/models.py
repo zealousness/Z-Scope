@@ -17,6 +17,7 @@ class DiscoveredFile:
     content_digest: str
     text: str
     is_symlink: bool = False
+    original_filename: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,8 @@ class DocumentSection:
     fragment_count: Optional[int] = None
     char_start: Optional[int] = None
     char_end: Optional[int] = None
+    page_start: Optional[int] = None
+    page_end: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -148,6 +151,7 @@ class SourceExcerpt:
     text: str
     match_reasons: Tuple[str, ...]
     score: float
+    source_metadata: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -159,6 +163,7 @@ class SourceExcerpt:
             "text": self.text,
             "match_reasons": list(self.match_reasons),
             "score": self.score,
+            **self.source_metadata,
         }
 
 

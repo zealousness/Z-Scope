@@ -90,6 +90,11 @@ def program_facts_result(
         "accesses": accesses,
         "events": [event for body in bodies for event in body.get("events", [])],
     }
+    # Store each exact object/receiver scope once and keep the V1 access rows compact.
+    scopes = [a["object_scope"] for a in accesses if a.get("object_scope")]
+    if scopes:
+        result["object_scopes"] = scopes
+        result["accesses"] = [{k: v for k, v in a.items() if k != "object_scope"} for a in accesses]
     if context is not None:
         result["build_context"] = context
         result["build_context_id"] = context["build_context_id"]

@@ -5,7 +5,14 @@ covers:
   - zscope/web
   - zscope/mcp
 sources:
+  - zscope/cli/serve.py
+  - zscope/mcp/assistant.py
+  - zscope/mcp/assistant_knowledge.py
+  - zscope/mcp/assistant_findings.py
+  - zscope/mcp/skills/zscope-assistant/SKILL.md
   - zscope/web/semantics_service.py
+  - zscope/web/wiki_service.py
+  - zscope/web/review_memory_service.py
   - zscope/reporting/assembler.py
   - zscope/reporting/artifact_reuse.py
   - zscope/reporting/schema.py
@@ -26,7 +33,18 @@ sources:
   - zscope/mcp/jobs_adapter.py
   - zscope/mcp/http_server.py
   - zscope/mcp/security.py
+  - zscope/web/static/index.html
+  - zscope/web/static/dashboard_review_memory.js
+  - zscope/web/static/dashboard_wiki.js
+  - zscope/web/static/dashboard_review_memory.css
+  - zscope/web/static/dashboard_wiki.css
+  - zscope/web/static/dashboard_config.js
+  - scripts/portable/web_assets.py
+  - requirements/portable/web-assets.lock.json
+  - zscope/reporting/views.py
 tests:
+  - tests/test_assistant_server.py
+  - tests/test_assistant_knowledge.py
   - tests/test_semantics_ui.py
   - tests/test_report_assembler.py
   - tests/test_shared_read_cache.py
@@ -52,6 +70,12 @@ tests:
   - tests/test_mcp_read_only.py
   - tests/test_mcp_saved_config_prepare_r37.py
   - tests/test_web_wiki_api.py
+  - tests/test_web_wiki_management_api.py
+  - tests/test_web_review_memory_api.py
+  - tests/test_report_suppressed_view.py
+  - tests/test_review_memory_promotion.py
+  - tests/fixtures/dashboard_knowledge.cjs
+  - tests/test_portable_release.py
 ---
 
 人工 rejected feedback may additionally create a project-local ReviewRecord
@@ -65,6 +89,18 @@ evidence references or source identity.
 # 接口与报告
 
 报告的 `metadata.artifact_reuse` 分开汇总分层摘要和初始结构化裁决的查询、命中、重算原因、本轮模型任务与 Token；分层摘要另列跨构建命中数。单入口和批量 Markdown 显示同一复用摘要。零查询的命中率为 null，历史产物用量不计入本轮，模型任务数不能当作包含重试的物理请求次数。真实扫描用量继续由 `llm_usage` 记录，复用统计不改 Finding 与报告视图的语义。
+
+## 项目知识库与误报记忆
+
+两个一级页面共用已选 YAML 的 `X-ZScope-Project`。新建向导复用 CLI 模板。旧工程可以分别启用两项功能，保存后刷新对应工程上下文并启动已配置的自动抽取 Worker。
+
+知识库管理位于 `/api/wiki`。上传使用 JSON 的 `files` 数组，每项提供 `filename`、`content_base64`，可选 `doc_kind`、`scope_paths`。收据列出已跳过的扫描页。预览通过登记的导入或来源 ID 读取。增量重编返回 202，可通过 `GET /api/wiki/rebuild` 轮询当前工程任务。人工钉选保存后随下一版本发布。
+
+误报记忆管理位于 `/api/review_memory`。质检、整理草稿与推翻使用报告颁发的 `report_id`、`issue_id` 和 `build_context_id`，未知构建传空字符串。补全保留原始反驳并生成新的抽取记录。推翻从当前报告的折叠行解析模式，撤销同点基线，把该行移到含需复核视图。已确认视图的数量保持原值。「知识升级建议」展示当前模式的草稿、核验条件及例外，按当前工程语言和建议状态提供升级按钮。
+
+`POST /api/review_memory/patterns/<pattern_id>/promote` 通过 `X-ZScope-Project` 绑定工程。正文的 `target` 与库中建议一致。选择 `wiki_constraint` 生成托管文档，可另传 `destination: project_brief` 同时钉选。选择 `project_semantics` 则在 C/C++ 项目中创建待审原语。列表提供 `suggestion_version`，页面回传它以检测过期草稿。服务从库中读取草稿和条件。
+
+响应给出来源标记和目标 ID。Wiki 首次写入同时返回后台任务，可在知识库页查看重编进度；原语首次写入返回 `status: pending`。建议卡上的查看按钮可打开来源文档预览或对应原语的审阅详情。相同操作返回已有收据及 `already_promoted: true`。跨工程模式 ID 返回 404，Java 请求原语升级或提交过期建议返回 400。
 
 ## 项目原语 Web 接口
 
@@ -130,7 +166,7 @@ evidence references or source identity.
   HTTP MCP 空批次返回 JSON-RPC invalid request，不能按无响应通知接受。Dashboard POST/DELETE 在进入业务服务前拒绝非法或负数 Content-Length、损坏 JSON/编码及非对象 JSON。
 - API 和日志不得泄露 LLM key、Bearer token、敏感源码范围或用户配置秘密。
 - Dashboard 不能依赖外部 CDN、在线字体或运行时安装前端工具；新增 Tailwind 类后同步生成的 CSS。
-- Wiki 控制面必须保持只读；query 的 subject 数量、候选相对路径、文档扫描上限和 context token 上限必须在进入 source index 前校验。
+- Wiki 的 status、query 及 MCP 查询入口保持只读。query 的 subject 数量、候选相对路径、文档扫描上限和 context token 上限须在进入 source index 前校验。Web 管理写入使用已绑定工程的专用接口。
 - 新 finding 必须显式携带 `zscope.finding-attribution.v1`；`discovered_by` 是可重叠集合，`decided_by` 与 `decision_level` 独立。旧报告可以推断，但必须标记 `attribution_inferred=true`。
 - `model_verdict` 与 `policy_disposition` 必须分别保存。没有 proof 的 LLM rejected 仍属于可报告待复核项，不能被接口层过滤。
 - `semantic_shadow` 中仅由 candidate-blind LLM 发现的候选即使模型或 V0 proof 判定成立，也只能闭合为 `shadow_observation`；它保留在 candidate terminal telemetry 中，但不得进入默认或 needs-review 用户视图。与确定性规则/backend 来源合并的同一 obligation 保留正常决策权。
@@ -156,7 +192,7 @@ Dashboard 轻量 findings 在压缩前从完整证据生成 `acceptance`，区�
 
 `GET /api/issue_report` 的 `business_review` 同时返回最新回答与版本。`POST /api/business_review` 只接受当前报告/问题/上下文版本及回答 ID、yes/no/unknown、来源说明、预期回答版本；适用范围由服务端报告取得，不能从客户端覆盖。同一问题的多条回答事务提交，冲突返回 409；保存不会调用原通用 finding feedback，也不直接改写历史报告。前端保留切换问题时的草稿和失败提交，拒绝失效证据草稿提交，迟到的读取/保存响应不能覆盖当前问题。页面明确提示下次扫描重验；普通离线复核导入仍不写业务回答。确认结果的 Markdown 保留用户声明与来源，避免丢失成立条件。
 
-同一函数内聚合发现时，报告同时比较主体、资源和调用位置。每组的行号容差从第一处位置计算。外部 SARIF 告警的代码流随证据传给 Validator，跨函数调查可以读取源码。有可引用源码支撑的否决会计入 rejected，缺少依据的告警保留待复核。
+同一函数内聚合发现时，报告同时比较主体、资源和调用位置。通常要求同组任意两处位置相距不超过 8 行。同一构建和函数内的 `resource_lifecycle` 告警在具体主体与分配文件、正行号逐项相等时，可以跨更远的退出点合并。主项的 `aggregation_exit_sites` 保留成员、位置及操作。空主体、不同成员与不同构建各自保留。外部 SARIF 告警的代码流随证据传给 Validator，跨函数调查可以读取源码。有可引用源码支撑的否决会计入 rejected，缺少依据的告警保留待复核。
 
 ## 对应测试与验证命令
 
@@ -248,3 +284,26 @@ Dashboard 使用随包提供的 Tailwind 工具类、Alpine.js 和项目自有 C
 Dashboard 从当前报告投影中的 `metadata.entry_instances` 展示精确 BuildContext 与 native USR 对应的实例结果；作业结果始终来自同轮绑定快照，不能借当前报告补齐旧任务的数据。轻量投影保留固定的实例与 `metadata.job` 字段，展示元数据不替代外层 job/run/input/report 绑定权限。
 
 计划、调度、已分析与本轮执行、复用分别计量；作业执行计数还须与外层 job/run 相符，缺字段或未知 schema 保持未测量。实例身份范围完整不等于 `scan_coverage_complete`，零候选不授予安全结论。报告验收投影将明确的 `scan_coverage_complete: false` 表示为一般 `entry_instance_coverage_incomplete`；不能从 False 或计数推断具体能力尚未接入。生产者明确提供的 `entry_instance_analysis_unwired` 及其他原始缺口继续保留，缺失覆盖数据保持未知。USR 等精确身份折叠展示，按实例查找不合并同名编译变体。本轮新增浏览器链使用真实双宏 native fixture、ScanSession、owner、SQLite 与 HTTP；它只验证受限 fixture 与界面消费，未验收真实项目、模型效果或完整扫描。
+
+## 无配置 Assistant 服务
+
+`zscope-serve` 和 `zscope --serve` 共享监听器。WebUI 使用根路径，Assistant MCP 默认使用 `/mcp`。握手和工具发现可以在空目录完成。工程选择器返回的 `project_id` 绑定后续配置、文件、原语、预检和作业请求。工程内文件读取检查解析后的真实路径。工具发现及 Prompt 可从 [Assistant provider](../../zscope/mcp/assistant.py) 查看。
+
+`onboard.inspect` 与 `config.apply` 的 `readiness` 列出缺项、歧义、建议追问与下一步。配置就绪后，`scan.plan` 返回预计规格，扫描报告的 `metadata.adaptive_spec` 保存实际开扫时的规格。
+
+同端口的 Web 请求沿用客户端地址和密码校验。`PATCH /api/wiki/imports/<id>` 更新导入状态或标题，`PUT /api/wiki/brief` 保存钉选；对 MCP endpoint 使用这两种方法均返回 405。
+
+### Assistant 项目知识与误报记忆
+
+各工具都需要工程选择器返回的 `project_id`。以下名称均以 `zscope.` 为前缀。
+
+| 工具组 | 入口与返回值 |
+|---|---|
+| Wiki 状态与导入 | `wiki.overview`、`wiki.enable`；`wiki.import_files` 接受工程内相对路径数组并返回 `receipts`；`wiki.import_markdown` 接受单个文件名及 UTF-8 正文并返回单份收据。检查 `conversion_status`、`warnings` 和 `skipped_scanned_pages`。 |
+| Wiki 维护与检索 | `wiki.update_import`、`wiki.remove_import` 按导入 ID 操作；`wiki.brief`、`wiki.set_brief_overrides` 读写整组人工钉选；`wiki.rebuild`、`wiki.rebuild_status` 启动和跟踪本工程重编；`wiki.search` 可按 `doc_kind`、`module_hint` 筛选。 |
+| 误报记忆 | `review_memory.overview`、`review_memory.enable`；`review_memory.records` 可按 `status` 过滤；`review_memory.clarify` 按 review ID 补全理由；`review_memory.overturn` 按当前报告、问题和构建身份恢复折叠行。 |
+| 知识升级 | `review_memory.patterns` 给出建议版本，用户明确确认后用 `review_memory.promote` 提交。Wiki 目标写入带来源的托管文档，C/C++ 原语目标创建待审候选。 |
+
+### Assistant 告警复核
+
+`findings.list` 使用 Web 的报告视图，支持目录前缀、函数、严重度、系统结论、验证状态、类别及关键词过滤。每页默认 20 条，最多 100 条。`view=suppressed` 的卡片返回构建身份、折叠类型、核验元数据及可追溯的原始理由。`findings.feedback` 支持在每条更新中传入 `build_context_id`；旧调用在身份唯一时可省略。传 `job_id` 时，列表和详情复用作业快照身份校验。`findings.detail` 复用报告 Markdown、源码摘录和处置查询。人工结论、处置和业务回答分别调用 Web 的反馈、处置和业务复核服务，处置与业务回答各使用自己的版本。

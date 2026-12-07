@@ -55,6 +55,11 @@ class Issue:
     analysis_scope: Optional[str] = None
     trigger_condition: Optional[str] = None
     user_rebuttal: Optional[str] = None
+    build_context_id: Optional[str] = None
+    wiki_excerpts: Optional[List[Dict[str, Any]]] = None
+    suppression_metadata: Optional[Dict[str, Any]] = None
+    reopened_after_code_drift: Optional[bool] = None
+    prior_human_rejection_summary: Optional[str] = None
     finding_kind: Optional[str] = None
     validator_verdict: Optional[str] = None
     cwe: Optional[str] = None

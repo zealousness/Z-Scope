@@ -56,9 +56,16 @@ def safe_document_path(path: str) -> bool:
 
 
 class ReportReviewService:
-    def __init__(self, feedback: Any, snippets: Any = None):
+    def __init__(
+        self,
+        feedback: Any,
+        snippets: Any = None,
+        *,
+        bound: tuple[dict[str, Any], str] | None = None,
+    ):
         self.feedback = feedback
         self.snippets = snippets
+        self.bound = bound
 
     def catalog(
         self,
@@ -66,7 +73,9 @@ class ReportReviewService:
         def _build(
             report: dict[str, Any],
         ) -> tuple[dict[str, Any], str, dict[str, dict[str, Any]], dict[str, list[str]], set[str]]:
-            report_id = report_identity(report, self.feedback.report_filename)
+            report_id = report_identity(
+                report, self.bound[1] if self.bound else self.feedback.report_filename
+            )
             issues: dict[str, dict[str, Any]] = {}
             views: dict[str, list[str]] = {}
             ambiguous: set[str] = set()
@@ -81,6 +90,8 @@ class ReportReviewService:
                         views[view].append(key)
             return report, report_id, issues, views, ambiguous
 
+        if self.bound is not None:
+            return _build(self.bound[0])
         cached = getattr(self.feedback, "cached_report_value", None)
         if callable(cached):
             return cast(

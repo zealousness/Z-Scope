@@ -51,8 +51,11 @@ from .support import (
     PROJECT_OPTION_KEYS,
     CONCURRENCY_KEYS,
     RULES_KEYS,
+    COMPILE_FLAG_KEYS,
     INDEXING_KEYS,
     _parse_project_options,
+    WIKI_KEYS,
+    REVIEW_MEMORY_KEYS,
     _parse_scan_options,
     _parse_concurrency,
     _parse_rules,
@@ -130,6 +133,7 @@ LOADER_ENFORCED_CONSTRAINTS = (
     "execution.stop_at must resolve to an unambiguous, existing local wall-clock "
     "time; daylight-saving gaps and folds are rejected at resolution time",
     "project.targets ids must be unique across the list",
+    "project.wiki.vision_llm_ref must reference a declared profile with supports_vision: true",
     "the configuration directory is the only project root and target "
     "compile_commands anchor to that directory (filesystem semantics)",
     "string values are whitespace-normalized (stripped) before validation",
@@ -230,6 +234,7 @@ class UserConfigV3:
     indexing: Optional[IndexingConfig] = field(default=None, repr=False, compare=False)
     concurrency: ConcurrencyConfig = field(default_factory=ConcurrencyConfig)
     rules: RulesConfig = field(default_factory=RulesConfig)
+    explicit_fields: frozenset[str] = field(default_factory=frozenset, repr=False)
 
 
 # --- Parsing --------------------------------------------------------------------
@@ -241,7 +246,17 @@ def parse_user_config_v3(
     """Parse one v3 document into the formal model without composing execution."""
 
     path = _resolve_config_path(config_path)
-    raw = _expand_env(load_yaml_unique(path))
+    from .project_env import project_environment
+
+    document = load_yaml_unique(path)
+    try:
+        raw = _expand_env(document, environment=project_environment(path))
+    except ValueError:
+        # A writer may just have retired the variables referenced by the old YAML.
+        current = load_yaml_unique(path)
+        if current == document:
+            raise
+        raw = _expand_env(current, environment=project_environment(path))
     return _parse_v3_model(path, raw, now=now)
 
 
@@ -272,6 +287,10 @@ def _parse_v3_model(
 
     llms = _parse_llms(raw.get("llms"))
     project = _parse_project_v3(path, raw.get("project"))
+    assert project.options is not None  # _parse_project_v3 materializes the v3 options
+    vision = project.options.wiki.vision_llm_ref
+    if vision is not None and (vision not in llms or not llms[vision].supports_vision):
+        raise ValueError("project.wiki.vision_llm_ref must name a declared profile with supports_vision: true")
     scan = _parse_scan_v3(raw.get("scan"), language=project.language, llms=llms)
     execution = _parse_execution_v3(raw.get("execution"), now=now)
     wiring = _wiring_notes(project, scan, execution)
@@ -306,6 +325,20 @@ def _parse_v3_model(
         scan=scan,
         execution=execution,
         wiring=wiring,
+        explicit_fields=frozenset(
+            [f"concurrency.{k}" for k in explicit]
+            + [
+                f"llms.{name}.supports_structured_output"
+                for name, profile in raw["llms"].items()
+                if "supports_structured_output" in profile
+            ]
+            + [f"indexing.{k}" for k in (raw.get("indexing") or {})]
+            + [
+                f"indexing.{section}.{k}"
+                for section in ("clang", "svf")
+                for k in ((raw.get("indexing") or {}).get(section) or {})
+            ]
+        ),
         indexing=indexing,
         concurrency=concurrency,
         rules=rules,
@@ -853,6 +886,8 @@ def _preset_availability_conditionals() -> List[Dict[str, Any]]:
             continue
         scan_then: Dict[str, Any] = {"properties": {"preset": {"enum": allowed}}}
         then: Dict[str, Any] = {"properties": {"scan": scan_then}}
+        if language == "java":
+            then["properties"]["indexing"] = {"not": {"required": ["compile_flags"]}}
         if SCAN_PRESETS[0] not in allowed:
             scan_then["required"] = ["preset"]
             then["required"] = ["scan"]
@@ -1042,6 +1077,7 @@ def public_json_schema() -> Dict[str, Any]:
             "default": False,
             "description": "Retry indefinitely on transient errors",
         },
+        "supports_vision": {"type": "boolean", "default": False},
         "supports_structured_output": {
             "type": "boolean",
             "default": False,
@@ -1059,6 +1095,20 @@ def public_json_schema() -> Dict[str, Any]:
             }
         else:
             project_fields[key] = {"type": ["string", "null"]}
+    for section, keys, additions in (
+        ("wiki", WIKI_KEYS, {
+            "imports_dir": {"type": "string", "default": ".zscope_knowledge/imports"},
+            "project_brief_enabled": {"type": "boolean", "default": True},
+            "vision_llm_ref": {"type": ["string", "null"], "minLength": 1, "default": None},
+            "vision_max_pages_per_doc": {"type": "integer", "minimum": 1, "default": 50},
+        }),
+        ("review_memory", REVIEW_MEMORY_KEYS, {
+            "auto_fold_verified_matches": {"type": "boolean", "default": True},
+        }),
+    ):
+        project_fields[section].update(
+            additionalProperties=False, properties={key: additions.get(key, {}) for key in sorted(keys)}
+        )
     scan_fields["task"] = {"type": "string", "default": ""}
     scan_fields["llm_profiles"] = _section_schema(
         ("modeling", "analysis", "validation"),
@@ -1148,6 +1198,14 @@ def public_json_schema() -> Dict[str, Any]:
                 description="Optional deterministic rule selection and extensions",
             ),
         }
+    )
+    compile_fields = {
+        key: ({"type": "object", "additionalProperties": {"type": "string"}}
+              if key == "replace_flags" else {"type": "array", "items": {"type": "string"}})
+        for key in COMPILE_FLAG_KEYS
+    }
+    schema["properties"]["indexing"]["properties"]["compile_flags"] = _section_schema(
+        COMPILE_FLAG_KEYS, compile_fields, required=(), description="C/C++ driver argument adaptation"
     )
     if root_all_of:
         schema["allOf"] = root_all_of

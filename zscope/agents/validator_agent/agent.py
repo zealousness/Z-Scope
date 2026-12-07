@@ -218,6 +218,9 @@ class ValidatorAgent(JsonToolAgent):
     def _run_validator_v3_protocol(self, input_data: Dict[str, Any]) -> AgentResponse:
         """先用现有材料问一次。答案写错格式或被截断时，最多请模型重答一次。"""
         evidence = input_data["evidence_slice"]
+        from ...review_memory.projector import injected_match_ids
+
+        review_memory_pattern_ids = injected_match_ids(evidence)
         obligation = evidence.get("obligation") or {}
         scope = {
             "candidate_uid": input_data.get("finding_uid") or obligation.get("candidate_uid", ""),
@@ -245,24 +248,38 @@ class ValidatorAgent(JsonToolAgent):
         )
 
         def call(repair: str = "", diagnostic: str = "") -> Optional[Dict[str, Any]]:
+            initial = scope["expected_pass"] == "initial"
+            concise = (
+                initial and input_data.get("scan_depth") in {"balanced", "deep"}
+            )
             messages = self._messages(
                 input_data,
                 self._validator_v3_prompt(
                     evidence,
                     scope["expected_pass"],
                     compact=bool(repair),
+                    concise=concise,
                 ),
             )
             if diagnostic:
                 messages.append(
-                    {"role": "user", "content": "This is the only repair attempt. Correct the previous result: " + diagnostic}
+                    {
+                        "role": "user",
+                        "content": "This is the only repair attempt. Correct the previous result: "
+                        + diagnostic,
+                    }
                 )
             overrides: Dict[str, Any] = (
                 {"max_tokens": self._v3_length_retry_max_tokens(), "thinking": {"type": "disabled"}}
                 if repair
                 else {}
             )
-            if not repair and scope["expected_pass"] == "initial":
+            if repair and initial:
+                overrides["max_tokens"] = max(
+                    overrides["max_tokens"], self._v1_max_tokens()
+                )
+            if not repair and initial:
+                overrides["max_tokens"] = self._v1_max_tokens()
                 mode = input_data.get("validation_v1_thinking_mode", "default")
                 if mode == "disabled":
                     overrides["thinking"] = {"type": "disabled"}
@@ -274,6 +291,7 @@ class ValidatorAgent(JsonToolAgent):
                 trace_label=trace_label + (f"; {repair}_retry=1; repair=true" if repair else ""),
                 allowed_missing_fact_kinds=scope["allowed_missing_fact_kinds"],
                 allowed_evidence_refs=scope["allowed_evidence_refs"],
+                review_memory_pattern_ids=review_memory_pattern_ids,
                 **overrides,
             )
             if response is not None:
@@ -347,12 +365,18 @@ class ValidatorAgent(JsonToolAgent):
         validation_pass: str,
         *,
         compact: bool = False,
+        concise: bool = False,
     ) -> str:
         return (
             f"Validator {validation_pass}: decide using only this evidence slice; do not browse. "
             "Cite only evidence_ref_catalog keys. Return the decision fields in the supplied schema; "
             "the runtime binds identities, stage and stop status. Request one allowed decisive fact "
             "only when uncertain; otherwise missing_fact_request is null. "
+            + (
+                "State the decisive evidence concisely with references. Avoid repeating source text. "
+                if concise
+                else ""
+            )
             + (
                 "This is the only repair attempt: return a complete object, keep reasoning under "
                 "600 characters and do not place XML/DSML markup in fields. "
@@ -373,6 +397,7 @@ class ValidatorAgent(JsonToolAgent):
         reasoning_effort: Optional[str] = None,
         allowed_missing_fact_kinds: Optional[set[str]] = None,
         allowed_evidence_refs: Optional[set[str]] = None,
+        review_memory_pattern_ids: frozenset[str] | set[str] = frozenset(),
     ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
         chat_completion = getattr(self.llm_client, "chat_completion", None)
         direct = callable(chat_completion)
@@ -382,6 +407,7 @@ class ValidatorAgent(JsonToolAgent):
                 self._direct_v3_request_options(
                     allowed_missing_fact_kinds=allowed_missing_fact_kinds,
                     allowed_evidence_refs=allowed_evidence_refs,
+                    review_memory_pattern_ids=review_memory_pattern_ids,
                 )
             )
             kwargs["trace_iteration"] = 1
@@ -397,6 +423,7 @@ class ValidatorAgent(JsonToolAgent):
             spec = self._validation_json_output_spec_v3(
                 allowed_missing_fact_kinds=allowed_missing_fact_kinds,
                 allowed_evidence_refs=allowed_evidence_refs,
+                review_memory_pattern_ids=review_memory_pattern_ids,
             )
             kwargs.update(
                 messages=messages,
@@ -434,6 +461,7 @@ class ValidatorAgent(JsonToolAgent):
             spec = self._validation_json_output_spec_v3(
                 allowed_missing_fact_kinds=allowed_missing_fact_kinds,
                 allowed_evidence_refs=allowed_evidence_refs,
+                review_memory_pattern_ids=review_memory_pattern_ids,
             )
             kwargs.pop("response_format", None)
             kwargs.update(tools=[self._final_json_tool_schema(spec)], tool_choice="required")
@@ -481,11 +509,13 @@ class ValidatorAgent(JsonToolAgent):
         *,
         allowed_missing_fact_kinds: Optional[set[str]] = None,
         allowed_evidence_refs: Optional[set[str]] = None,
+        review_memory_pattern_ids: frozenset[str] | set[str] = frozenset(),
     ) -> Dict[str, Any]:
         """发出请求和判断旧答案能否沿用，都从这里读取设置，避免两处规则走样。"""
         spec = self._validation_json_output_spec_v3(
             allowed_missing_fact_kinds=allowed_missing_fact_kinds,
             allowed_evidence_refs=allowed_evidence_refs,
+            review_memory_pattern_ids=review_memory_pattern_ids,
         )
         options: Dict[str, Any] = {"temperature": 0.1}
         if bool(getattr(self.llm_client, "supports_structured_output", False)):
@@ -514,15 +544,22 @@ class ValidatorAgent(JsonToolAgent):
         models = list(getattr(self.llm_client, "models", []) or [])
         if not models or not all(isinstance(model, str) and model for model in models):
             return None
+        from ...review_memory.projector import injected_match_ids
+
         options = self._direct_v3_request_options(
             allowed_missing_fact_kinds=set(evidence.get("allowed_missing_fact_kinds") or []),
             allowed_evidence_refs=set(evidence.get("evidence_ref_catalog") or {}),
+            review_memory_pattern_ids=injected_match_ids(evidence),
         )
+        concise = input_data.get("scan_depth") in {"balanced", "deep"}
+        options["max_tokens"] = self._v1_max_tokens()
         endpoints = getattr(self.llm_client, "base_urls", None) or [
             getattr(self.llm_client, "base_url", "")
         ]
         return {
-            "messages": self._messages(input_data, self._validator_v3_prompt(evidence, "initial")),
+            "messages": self._messages(
+                input_data, self._validator_v3_prompt(evidence, "initial", concise=concise)
+            ),
             "request_options": options,
             "thinking_mode": input_data.get("validation_v1_thinking_mode", "default"),
             "model_contract": {
@@ -549,6 +586,12 @@ class ValidatorAgent(JsonToolAgent):
     def _v3_length_retry_max_tokens(self) -> int:
         """回答写到一半就超长时，给重答留出更多篇幅。"""
 
+        return max(2 * self._v3_configured_max_tokens(), 8192)
+
+    def _v1_max_tokens(self) -> int:
+        return max(12288, self._v3_configured_max_tokens())
+
+    def _v3_configured_max_tokens(self) -> int:
         try:
             configured = int(getattr(self.llm_client, "max_tokens", None) or 0)
         except (TypeError, ValueError):
@@ -556,7 +599,7 @@ class ValidatorAgent(JsonToolAgent):
         if configured <= 0:
             # 与模型客户端约定的默认长度一致。
             configured = 8192
-        return max(2 * configured, 8192)
+        return configured
 
     @staticmethod
     def _read_v3_response(
@@ -631,10 +674,12 @@ class ValidatorAgent(JsonToolAgent):
         *,
         allowed_missing_fact_kinds: Optional[set[str]] = None,
         allowed_evidence_refs: Optional[set[str]] = None,
+        review_memory_pattern_ids: frozenset[str] | set[str] = frozenset(),
     ) -> JsonOutputSpec:
         schema = validator_decision_schema_v3(
             allowed_missing_fact_kinds=allowed_missing_fact_kinds,
             allowed_evidence_refs=allowed_evidence_refs,
+            review_memory_pattern_ids=review_memory_pattern_ids,
         )
         return JsonOutputSpec(
             type_name="validator_decision_v3",
@@ -671,12 +716,17 @@ class ValidatorAgent(JsonToolAgent):
             pass_kind=pass_kind,
         )
         aggregate = self._new_metadata(input_data)
+        from ...review_memory.projector import injected_match_ids
+
         spec = self._validation_json_output_spec_v3(
-            allowed_missing_fact_kinds=session.allowed_fact_kinds
+            allowed_missing_fact_kinds=session.allowed_fact_kinds,
+            review_memory_pattern_ids=injected_match_ids(evidence_slice),
         )
         terminal_schema = self._final_json_tool_schema(spec)
-        if not session.review_enabled:
-            session.terminal_schema = terminal_schema
+        if session.inline_facts_enabled:
+            properties = terminal_schema["function"]["parameters"]["properties"]
+            properties["evidence_refs"]["items"] = {"type": "string"}
+            properties["recorded_facts"] = session.recorded_facts_schema()
         if session.review_enabled:
             from ...core.validation.review_protocol import review_result_schema
 
@@ -685,10 +735,34 @@ class ValidatorAgent(JsonToolAgent):
             review_schema["required"].remove("schema_version")
             review_schema["properties"]["decision"] = spec.schema
             terminal_schema["function"]["parameters"] = review_schema
-        messages = self._messages(input_data, session.prompt(iteration_limit))
+        def record_terminal_json_retry(error: str) -> None:
+            session.terminal_output = None
+            aggregate["validator_json_retry_count"] = 1
+            aggregate["validator_json_retry_error"] = error
+            aggregate["validator_repair_thinking_disabled"] = 1
+
+        def record_terminal_length_retry() -> None:
+            session.terminal_output = None
+            aggregate["validator_length_retry_count"] = 1
+            aggregate["validator_length_first_attempt_audit"] = DecisionOutput(None, None).audit(
+                False, "length"
+            )
+            aggregate["validator_repair_thinking_disabled"] = 1
+
         attempts = []
         try:
-            session.replay_queries(messages)
+            context: List[Dict[str, Any]] = []
+            reader = self._tool_by_name.get("read_code")
+            replayed = session.replay_queries(context, read_tool=reader)
+            replay_messages = len(context)
+            wire_slice = session.prefetch_local_context(
+                context, read_tool=reader, replayed=replayed
+            )
+            prompt = session.prompt(iteration_limit, evidence_slice=wire_slice)
+            if len(context) > replay_messages:
+                prompt = "\n\n".join([prompt, *(message["content"] for message in context)])
+                context.clear()
+            messages = self._messages(input_data, prompt) + context
             trace_prefix = (
                 "validator_v3_investigation; call_kind=targeted_investigation; "
                 if session.pass_kind == "investigation_synthesis"
@@ -715,6 +789,12 @@ class ValidatorAgent(JsonToolAgent):
                     terminal_tool_required=True,
                     tool_executor=session,
                     preserve_reasoning_metadata=True,
+                    on_terminal_json_retry=record_terminal_json_retry if pass_kind == "investigation_synthesis" else None,
+                    on_terminal_length_retry=(
+                        record_terminal_length_retry
+                        if pass_kind == "investigation_synthesis"
+                        else None
+                    ),
                 )
         except CancellationError:
             raise
@@ -730,7 +810,10 @@ class ValidatorAgent(JsonToolAgent):
         aggregate["iterations_completed"] = (
             sum(e.outcome == "success" for e in attempts)
             if attempts
-            else int(result.get("api_call_count", result.get("iterations")) or 0)
+            else int(
+                result.get("iterations_completed", result.get("api_call_count", result.get("iterations")))
+                or 0
+            )
         )
         return self._finish_investigation(session, result, aggregate)
 
@@ -753,17 +836,18 @@ class ValidatorAgent(JsonToolAgent):
                 session.accept_result(output)
         parsed = session.accepted_result
         self._merge_result_metadata(aggregate, result)
-        aggregate["tool_call_count"] += session.query_reuse["replayed_queries"]
+        aggregate["tool_call_count"] += (
+            session.query_reuse["replayed_queries"] + session.local_prefetch_queries
+        )
         session.query_reuse["model_tasks"] = int(aggregate["validator_api_call_count"] > 0)
         session.query_reuse["tokens"] = int(aggregate.get("cumulative_total_tokens", 0))
         aggregate["validator_query_reuse"] = session.query_reuse
-        aggregate["validator_observed_queries"] = session.observed_queries
+        observations = session.reusable_queries()
+        aggregate["validator_observed_queries"] = observations
         if session.conditions is not None:
             table = session.conditions.snapshot()
             aggregate["validator_condition_table"] = table
-            aggregate["validator_condition_plan"] = session.conditions.export(
-                session.observed_queries
-            )
+            aggregate["validator_condition_plan"] = session.conditions.export(observations)
             session.query_reuse.update(table["metrics"])
         window_exceeded = result.get("finish_reason") == "context_window_exceeded"
         if window_exceeded:
@@ -790,7 +874,9 @@ class ValidatorAgent(JsonToolAgent):
             parsed is not None, result.get("finish_reason") or ""
         )
         if parsed is None:
-            error_kind = result.get("validator_error_type") or (
+            if aggregate.get("validator_length_retry_count"):
+                aggregate["validator_protocol_exhausted"] = 1
+            error_kind = result.get("validator_error_type") or result.get("provider_error_type") or (
                 "context_window_exceeded" if window_exceeded else ""
             )
             if not error_kind and result.get("finish_reason") == "error":

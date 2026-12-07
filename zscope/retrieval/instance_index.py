@@ -21,12 +21,18 @@ reuses the existing Analyzer, candidate ledger, cache and validation chain.
 
 from __future__ import annotations
 
+from copy import deepcopy
+from threading import Lock
 import logging
 import os
 import posixpath
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple, cast
+
+if TYPE_CHECKING:
+    from ..tools.source_access import ProjectSourceAccess
 
 logger = logging.getLogger(__name__)
 
@@ -294,6 +300,8 @@ class ScopedCodeIndex:
         object.__setattr__(self, "_base", base)
         object.__setattr__(self, "scope", scope)
         object.__setattr__(self, "_fact_queries", [])
+        object.__setattr__(self, "_program_rows", {})
+        object.__setattr__(self, "_program_lock", Lock())
         object.__setattr__(self, "_scope_gaps", [])
         object.__setattr__(self, "_blocked_calls", {})
 
@@ -419,10 +427,20 @@ class ScopedCodeIndex:
 
         is_entry = self.scope.names_entry(func_name, file_path)
         query_name = self.scope.usr if (is_entry and self.scope.usr) else func_name
-        facts = self._base.get_function_program_facts(
-            query_name, file_path, build_context_id=pinned
-        )
-        facts = facts if isinstance(facts, dict) else {}
+        # The context currency check above still runs on every access. Cache only
+        # exact positive reads for this scoped index; callers receive independent records.
+        key = (pinned, query_name, file_path)
+        cache: Dict[tuple[str, str, str], Dict[str, Any]] = self.__dict__["_program_rows"]
+        with self.__dict__["_program_lock"]:
+            if key in cache:
+                facts = deepcopy(cache[key])
+            else:
+                facts = self._base.get_function_program_facts(query_name, file_path, build_context_id=pinned)
+                facts = facts if isinstance(facts, dict) else {}
+                if facts.get("complete") and facts.get("build_context_id") == pinned:
+                    if len(cache) >= 8:
+                        del cache[next(iter(cache))]
+                    cache[key] = deepcopy(facts)
         observed = str(facts.get("build_context_id") or "")
         complete = bool(facts.get("complete"))
         record: Dict[str, Any] = {
@@ -613,6 +631,133 @@ class ScopedCodeIndex:
         self.__dict__["_entry_body_resolved"] = True
         self._record_served("get_function_impl", 1)
         return impl
+
+    def prefetch_function_span(
+        self, name: str, access: ProjectSourceAccess, *, usr: str = "", file_hint: str = "",
+        linked_neighbor: bool = False,
+    ) -> dict[str, Any] | None:
+        """Locate a native body in this TU or one uniquely observed link member."""
+        from .build_context import context_input_status
+
+        if not name or (file_hint and not access.relative_source(file_hint)):
+            return None
+        query = usr or name
+        if self._entry_query_matches(query):
+            view: ScopedCodeIndex | None = self
+        else:
+            view = self._scoped_callee_view(query)
+        if view is None and linked_neighbor and usr and not self._receipt_scope_problem():
+            factory = getattr(self._base, "linked_targets", None)
+            links = factory() if callable(factory) else None
+            # Without observed objects resolve() would search every build by USR.
+            if not links or not getattr(links, "targets", ()):
+                return None
+            resolved = links.resolve(self.scope.build_context_id, usr)
+            link_id = (resolved.get("link_target") or {}).get("target_id")
+            if resolved.get("complete") is not True or not link_id:
+                return None
+            build = resolved.get("build_context_id")
+            bodies = resolved.get("functions") or []
+            context = self._base.get_build_context(build) if build else None
+            if len(bodies) != 1 or not context or context_input_status(context) != "current":
+                return None
+            owner = self._row_owner(bodies[0])
+            owner_name = owner.get("name")
+            if owner.get("usr") != usr or not owner_name or not owner.get("file"):
+                return None
+            target_scope = InstanceScope(
+                build_context_id=build, usr=usr, identity=f"{build}:{usr}",
+                source=owner["file"], function_names=(owner_name,),
+            )
+            view = ScopedCodeIndex(self._base, target_scope)
+        if view is None or not access.relative_source(view._resolved_source(view.scope.source)):
+            return None
+        if usr and not view._entry_query_matches(name):
+            return None
+        if not linked_neighbor and file_hint and not view._source_matches(file_hint):
+            return None
+        impl = view.get_function_impl(
+            query, file_path=view.scope.source, include_context=False, max_lines=None,
+        )
+        if not impl or impl.get("declaration_only"):
+            return None
+        file = access.relative_source(impl.get("file"))
+        start = _as_positive_int(impl.get("start_line"))
+        end = _as_positive_int(impl.get("end_line"))
+        if not file or not (0 < start <= end):
+            return None
+        return {
+            "name": impl["func_name"], "kind": "method" if impl.get("class_name") else "function",
+            "file": file, "start_line": start, "end_line": end,
+            "build_context_id": view.scope.build_context_id, "usr": view.scope.usr,
+        }
+
+    def prefetch_macro_spans(
+        self, usr: str, file: str, identifiers: set[str], invoked: set[str], access: ProjectSourceAccess,
+    ) -> list[dict[str, Any]]:
+        """Locate macro definitions actually expanded in this function and build."""
+        from ..tools.source_access import SourceAccessError, source_lines
+        from .build_context import context_input_status
+        from .code_index import CodeIndex
+
+        context = self.get_build_context(self.scope.build_context_id)
+        if not context or context_input_status(context) != "current":
+            return []
+        view = self if self.scope.usr == usr else self._scoped_callee_view(usr, file)
+        if view is None or not view._source_matches(file) or view._receipt_scope_problem():
+            return []
+        locations: dict[str, set[tuple[str, int]]] = {}
+        for row in view._context_rows(("macro_reference",)):
+            target = self._row_target(row)
+            macro = target.get("name")
+            if macro not in identifiers or not view._owner_is_entry(self._row_owner(row)):
+                continue
+            loc = target.get("location") or {}
+            site = (str(loc.get("file") or ""), _as_positive_int(loc.get("line")))
+            locations.setdefault(macro, set()).add(site)
+
+        spans = []
+        files: dict[str, list[str]] = {}
+        for macro, sites in locations.items():
+            if len(sites) != 1:
+                continue
+            (path, start), = sites
+            relative = access.relative_source(self._resolved_source(path))
+            if not relative or not start or "CMakeFiles" in Path(relative).parts:
+                continue
+            expected = context["dependencies"].get(str(access.root / relative))
+            if not expected:
+                continue
+            if relative not in files:
+                try:
+                    text, digest, _ = access.read(relative)
+                except SourceAccessError:
+                    continue
+                files[relative] = source_lines(text) if digest == expected else []
+            lines = files[relative]
+            if start > len(lines):
+                continue
+            # Clang points at the macro name; a continued directive can begin
+            # earlier, and its parameter list can begin on the next physical line.
+            while start > 1 and lines[start - 2].rstrip("\r\n").endswith("\\"):
+                start -= 1
+            end = start
+            while end < len(lines) and lines[end - 1].rstrip("\r\n").endswith("\\"):
+                end += 1
+            logical = re.sub(r"\\(?:\r\n|\r|\n)", "", "".join(lines[start - 1:end]))
+            directive = CodeIndex._mask_c_comments_and_literals(logical).rstrip()
+            definition = CodeIndex._parse_macro_definition_line(directive)
+            if not definition or definition["name"] != macro:
+                continue
+            function_like = definition["is_function_like"]
+            if function_like and macro not in invoked:
+                continue
+            spans.append({
+                "name": macro, "kind": "macro", "file": relative, "start_line": start,
+                "end_line": end, "macro": {"form": "function_like" if function_like else "object_like"},
+                "build_context_id": self.scope.build_context_id,
+            })
+        return spans
 
     def _scoped_callee_view(
         self, func_name: str, file_path: str = ""

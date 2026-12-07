@@ -67,17 +67,40 @@ def _ref_catalog_for_sources(
         for name in ("fragment_index", "fragment_count", "char_start", "char_end"):
             if row[name] is not None:
                 item[name] = int(row[name])
+        item.update(index.source_metadata(item["ref_id"]))
         result.append(item)
     return tuple(result)
+
+
+# Treat declarations as opaque subject IDs. In particular a module path is
+# never opened, and namespaces in C++ type names stay intact.
+_DECLARED_SUBJECT = re.compile(
+    r"(?<![\w:/.-])(?:module|topic|type|config|project):"
+    r"[A-Za-z0-9_]+(?:(?:::|[./-])[A-Za-z0-9_]+)*(?![\w:/-]|\.[\w./-])"
+)
 
 
 def _allowed_subject_ids(project_id: str, sections: Sequence[Mapping[str, Any]]) -> Tuple[str, ...]:
     values = {f"project:{project_id}", project_id}
     for section in sections:
-        values.update(str(item) for item in section.get("module_hints", ()) if str(item))
+        for match in _DECLARED_SUBJECT.finditer(str(section.get("excerpt", ""))):
+            if len(match[0]) <= 300:
+                values.add(match[0])
+        values.update(
+            item
+            for item in section.get("module_hints", ())
+            if isinstance(item, str) and _DECLARED_SUBJECT.fullmatch(item)
+        )
         for raw in section.get("symbols", ()):
             symbol = str(raw).strip().strip("`")
             if not symbol:
+                continue
+            if (
+                symbol.partition(":")[0] in {"module", "topic", "type", "config", "project"}
+                and ":" in symbol
+            ):
+                if _DECLARED_SUBJECT.fullmatch(symbol):
+                    values.add(symbol)
                 continue
             values.add(symbol)
             name = symbol.split("(", 1)[0].strip()

@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict
 from typing import Mapping, Optional
 
+from ..common.issue_identity import issue_build_context_id, semantic_category_family
+
 
 CANDIDATE_STABLE_FIELDS_SCHEMA = "zscope.candidate-stable-fields.v1"
 
@@ -19,20 +21,19 @@ CANDIDATE_MATCHABLE_FIELDS = (
     "source_identity", "sink_identity", "resource_identity",
     "obligation_shape", "canonical_source", "canonical_sink",
     "skill", "cwe", "cwes", "category", "defect_class",
-    "subcategory",
+    "subcategory", "category_family",
 )
 CANDIDATE_SCOPE_FIELDS = (
-    "project_id", "rule", "rule_id", "rule_revision",
-    "rule_catalog_version", "rule_catalog_sha256",
-    "category", "defect_class", "subcategory",
-    "candidate_schema_version",
+    "project_id", "rule", "rule_id", "build_context_id",
+    "category", "defect_class", "subcategory", "category_family",
 )
+RULE_AUDIT_FIELDS = ("rule_revision", "rule_catalog_version", "rule_catalog_sha256", "candidate_schema_version")
 CANDIDATE_AUDIT_ONLY_FIELDS = (
     "candidate_id", "issue_id", "id", "dedup_key", "file",
     "file_path", "line", "location", "code_snippet",
     "call_path", "call_paths", "entry_function", "occurrence_uid",
     "run_issue_uid", "evidence_hash", "decision_evidence_hash",
-    "description", "reasoning",
+    "description", "reasoning", *RULE_AUDIT_FIELDS,
 )
 
 
@@ -54,6 +55,10 @@ def candidate_projection(finding: Optional[Mapping[str, Any]]) -> Dict[str, Any]
         value = issue.get(key)
         if value not in (None, "", [], {}):
             fields[key] = normalize_candidate_value(value)
+    if issue.get("category") and "category_family" not in fields:
+        fields["category_family"] = semantic_category_family(issue["category"])
+    if build := issue_build_context_id(issue):
+        fields["build_context_id"] = build
     # Rule identity is serialized under both names in historical reports.
     if "rule" not in fields and "rule_id" in fields:
         fields["rule"] = fields["rule_id"]
@@ -62,6 +67,7 @@ def candidate_projection(finding: Optional[Mapping[str, Any]]) -> Dict[str, Any]
     return {
         "schema_version": CANDIDATE_STABLE_FIELDS_SCHEMA,
         "candidate_schema_version": str(issue.get("candidate_schema_version") or ""),
+        "audit_provenance": {key: issue[key] for key in RULE_AUDIT_FIELDS if key in issue},
         "fields": fields,
     }
 
@@ -91,6 +97,7 @@ def review_subject_id(record: Dict[str, Any]) -> str:
         finding = {}
     identity = {
         "project_id": record.get("project_id", ""),
+        "build_context_id": issue_build_context_id(finding),
         "issue_id": finding.get("issue_id") or finding.get("id"),
         "dedup_key": finding.get("dedup_key"),
         "stable_fingerprint": finding.get("stable_fingerprint"),

@@ -6,6 +6,7 @@ covers:
   - zscope/skills
   - zscope/tools
 sources:
+  - zscope/framework/llm_capacity.py
   - zscope/framework/base.py
   - zscope/framework/llm_client.py
   - zscope/framework/chat_protocol.py
@@ -30,6 +31,7 @@ sources:
   - zscope/tools/source_access.py
   - zscope/tools/semantic_context.py
 tests:
+  - tests/test_assistant_adaptive.py
   - tests/test_spec_registry.py
   - tests/test_json_output_agents.py
   - tests/test_tool_policy.py
@@ -57,7 +59,15 @@ tests:
 
 balanced/deep 的 Validator 在同一候选内维护缺陷解释与反驳解释，使用只读工具及 `record_validator_investigation_fact` 积累当前证据。自主调查可以记录 provider 清单之外的受支持事实；`counterexample` 必须绑定精确 subject UID、BuildContext 和此前工具引用，并声明 `claim_scope`。只有 `candidate_premise` 的具体反驳可进入独立的有证据 LLM 拒绝路径；`all_paths`/`all_accessors` 仍需已有范围覆盖/证明路径。模型分数、失败查询和未发现问题都不授权结论。
 
-普通 V3 调查将原始 `TOOLFACT` 与已登记 `FACT_V3` 分开：终态只能引用当前已登记事实或输入目录中的证据，直接提交原始工具引用会收到登记指引，历史响应提取同样不接纳这些引用。Review envelope 保留其原有证据协议。调查按具体候选条件读取、及时登记，再补查未决条件；允许的事实类型是词汇范围，不要求逐项填满，事实登记也不授予程序证明权限。搜索契约明确区分文本／文件与符号参数，文本搜索的空 `kinds` 表示无过滤；非空过滤、不适用的匹配模式和无效分页标识仍返回错误。
+三个档位的 V1 初审均预留至少 12,288 个输出 Token。balanced 和 deep 请求精简表述，fast 沿用原初审指令。输出预算和指令都计入请求复用指纹。
+
+V3 会话按构建、工具和规范化参数复用成功只读查询的原 `TOOLFACT`。终结轮遇到长度截断时，保留已完成的证据交换，关闭 thinking，补发一次只能提交裁决的请求。成功修复保留首次截断的审计记录。补发失败时进入待复核并记录协议异常。
+
+balanced 的 V3 按风险、缺失事实种类数和待查的初审拒判选择轮数。初审没有获得新证据且未能指出具体缺口时，也会扩大调查预算。在仍可调查的轮次，累计输入加输出 Token 达到软上限后提示使用已登记证据收尾。强制收尾和截断补交时跳过这条提示。最近三轮之前超过 2,500 字符、带证据编号和源码位置的工具结果在模型请求中显示为编号、文件、行范围、摘要和结果哈希。会话日志和完整证据目录继续支持重放。deep 沿用配置的调查上限，默认 50 轮。
+
+普通 V3 的终态可以引用本轮 `TOOLFACT`、登记后的 `FACT_V3` 和输入目录中的证据。需要用事实补齐验证义务时，模型须登记对应事实；程序证明仍由流水线复核。Review envelope 依照其专用证据协议验收。调查围绕具体候选条件读取证据，按需使用允许的事实类型。文本搜索的空 `kinds` 表示无过滤，非空过滤、不适用的匹配模式和无效分页标识均返回错误。
+
+普通事实和反驳事实可随附 `source_line`。解除假设时，`discharge_assumption` 需要引用当前构建的 `read_code` 源码片段。登记正向 `rule_condition` 证明时，引用必须匹配读到的一整行源码。反驳事实保留 `refuted` 方向。登记反例时仍须核对候选对象、构建和反驳范围。
 
 普通 V3 的成立条件表来自当前规则义务。事实登记可附加 `condition_ids` 与 `condition_outcome`，把当前证据关联到具体条件；查询范围订阅生成成员增删和覆盖补齐任务。历史条件只作为提案进入本轮模型输入，已执行的当前查询与任务输入匹配时提供 `CONDITION_R*` 确认引用。模型复核后可在终态引用这些提案，程序完成当前事实登记并将引用转换为当前 `FACT_V3`；新条件继续调查和登记，稳定条件在终态一并确认。终态先校验裁决及整批事实，全部准入后才登记，避免后项失败留下部分确认。相同证据支持新条件或新结果计入进展，重复表述不计入。条件状态描述模型验证进展，最终程序证明及 Finding 分流保持原有职责。
 
@@ -79,10 +89,13 @@ deep 的 `ContractDiscoveryAgent` 使用同一 LLM 客户端、取消令牌和 R
 - `JsonOutputSpec.schema` 在本地终态、文本提取和兼容 fallback 三条路径共同执行；领域 validator 追加语义约束，不能替代公开 schema。修复提示携带实际字段错误，不向没有 `type` 字段的 schema 添加类型标签。Java 建模也校验其语言专属完整 schema。
 - `search_code` 的 text/files scope 与 `read_code` 共用 `ProjectSourceAccess`；符号搜索默认不变。字面检索独立于索引，以有界固定视图分页，文件版本变化要求重启；扫描覆盖与结果分页分开报告。源码读取缓存需重新核验文件身份、摘要及当前许可。
 - `get_semantic_context(refresh_policy=cache_only)` 独立读已提交状态，不经过建模 helper 或 resolver。服务端 read_only/candidate_blind profile 强制此路径；后者还隔离 findings、结论资源和历史快照正文。完整输入身份不足时不能声明 current。参数、限制及消费方式见 [只读 MCP](../guides/mcp-read-only.md)。
-- Validator v3 的 V1/V2 使用无状态、严格 schema 的直接 chat completion；V1 不进入通用工具循环，V2 只携带原候选摘要和新增证据。V3 才能按档位使用有界只读工具轨迹。
+- Validator v3 的 V1/V2 使用无状态、严格 schema 的直接 chat completion；V1 不进入通用工具循环，V2 只携带原候选摘要和新增证据。V3 才能按档位使用有界只读工具轨迹。balanced 的定向 V2 在初审未决并获得当前构建的新事实后运行一次。调查继续时，V3 可直接引用这批事实。并发调查还能看到同一对象的访问点、线程及信号注册位置和已知锁集合。
 - Validator 的 `AGENT.md` 只维护共通裁决、证据和领域约束；闭合裁决、调查、V2b 与 Review 的差异由各自入口提供。旧格式指令只进入 legacy/V2 及其快速路径和格式修复，不进入 V3 请求。
 - 模型只生成 `verdict/reasoning/positive_evidence/negative_evidence/evidence_refs/blocking_negative_evidence/missing_fact_request`，补事实请求只含 `fact_kind/reason`。程序绑定版本、候选/簇、阶段和请求目标，按裁决与请求派生停止状态；运行失败状态仍由运行时产生。完整 `ValidatorResultV3` 和历史回放协议保持原形，完整旧响应校验其原始身份，拒绝新旧字段混搭。Review 同样由程序补版本和内层裁决身份，再经过既有反驳与正面案例验收。
-- 普通 V3 每轮刷新本轮可引用的目录、已登记事实和条件建议。历史建议须经本轮确认才生效。当前证据明确推翻了确认缺陷所需的条件时，调查终态拒收 `verified`，流水线在将调查事实并入最终结果前也会独立复核。
+- balanced 和 deep 的 V3 调查在会话内使用固定终态工具 schema。运行时根据已登记的输入引用、`TOOLFACT_*`、`FACT_V3_*` 和当前可确认的条件提案验收引用。估算上下文超过 48,000 token 且已有足够历史轮次时，才推进旧工具正文的折叠位置。折叠只发生在发送副本上，下一轮沿用同一位置，直到上下文再次超过阈值。
+- 普通 V3 可在单次终态调用中用 `recorded_facts` 登记最多八条有当前证据支持的事实。先核对全部事实、终态与条件冲突，再登记并自动绑定 `FACT_V3_*` 引用。调查中途仍可使用独立事实工具。历史建议须经本轮确认才生效。当前证据明确推翻了确认缺陷所需的条件时，调查终态拒收 `verified`，流水线也会独立复核。
+- 普通 V3 在查询重放之后、第一轮模型请求之前，通过 `read_code` 读取候选函数，并提供调用关系涉及的 `zs1:` 符号 ID 与工程相对路径。项目头文件中的声明可定位到唯一的项目内函数定义。最多额外读取六个定义、合计 120 行，直接小函数优先，其次是调用过的函数式宏，再其次是对象式宏。宏定义受当前编译依赖限制，缺少依赖表时限于候选文件和 `CMakeFiles` 之外的项目头文件。模型引用 `TOOLFACT_*`，读取收据保存在会话证据目录中供复核。完整读取后，首轮把切片中重复的源码替换为工具引用，保留切片中额外的周边源码。
+- V3 调查用尽原有轮数时，若唯一的终态工具参数出现 JSON 语法错，可与截断修复共用一次额外提交。修复请求带解析器的错误位置和已有会话证据，只开放 `emit_validator_result_v3`。重提继续校验 schema 和事实引用，调用与用量写入同一 reserve 账本。再次提交失败进入 `malformed_output` 和人工复核，审计用 `json_retry_count` 和 `json_retry_error` 标识语法修复。
 - 一次 V3 响应的当前公开 JSON/DSML 只解码一次，裁决与审计共用 `DecisionOutput`。直接裁决与调查终态共用严格 JSON 解码器，任一层的重复键都会使这份裁决失效。调查复用 handler 已验收的结果，保留 Review 裁决后的状态。截断、终态失败和会话异常仍按未完成处理。未调用 handler 的兼容客户端必须通过当前公开回复验收，不能仅凭其声称的 `terminal_tool_payload` 恢复结果。
 - `ValidatorAgent` 负责模型请求、有界格式修复及响应归并。`InvestigationSession` 按候选隔离查询重放、事实登记、进展计数和终态验收。事实登记与 Review 工具都在本地按声明的 schema 校验参数。登记反例还须核对当前对象、构建及声明范围。
 - 仓库只读工具，以及 Review 的 `query_guard_coverage`、`query_validation_facts` 和 `check_validation_claim`，可凭本轮返回的新增源码或具体记录获得证据编号。调查只读取该工具约定的证据字段，例如调用图的 `edges` 和源码读取的 `source`。自定义只读工具可以返回 `data.records`。额外的诊断字段不会产生进展，`partial` 仅支持实际返回的部分。失败、空结果、陈旧快照、诊断和分页信息均不能单独成为证据。`propose_related_candidate` 的成功或拒绝回执只进入审计记录，不产生证据编号，也不延长调查。
@@ -181,3 +194,7 @@ python -m pytest -q tests/test_validator_v3_protocol.py
 curl 传输等待期间以有界间隔重读取消令牌和动态 deadline，中止时终止并回收进程、移除临时配置；取消异常不进入普通重试。绑定令牌的 requests adapter 使用 HTTPX 的可取消请求任务，覆盖响应头与流读取；同步入口须在同步 worker 中调用，不在已有 asyncio loop 内另起脱管线程。
 
 Validator V3 的终局可引用本轮只读工具返回的证据编号。尚缺的事实仍需按类型登记。调查用尽轮次时，如果已经读到相关源码，可以先登记这次读取支持的事实，再用一次仅允许提交结果的应答收尾。网关明确以 HTTP 400 或 422 拒绝严格 JSON schema 时，直接验证会改用结果提交工具。条件复用比较实际源码、位置与查询覆盖，读取回执只用于本轮核对。跨翻译单元的源码由该文件唯一且仍有效的编译上下文签发回执，假设消除可引用读取范围内的多行片段。语义建模按条检查接口契约，并在模型应答元数据中保留被丢弃契约的错误位置。
+
+## 模型端点的并发学习
+
+自适应扫描按端点、模型和配额身份分别学习并发。客户端从较小窗口起步，负载稳定时慢启动探顶，过载时减半，随后按连续成功次数逐步恢复。请求在可用端点间按近期响应速率与剩余额度分配。本机容量记录有效期为 24 小时，显式上限始终适用。实现见 [LLM 客户端](../../zscope/framework/llm_client.py) 和[并发窗口](../../zscope/framework/llm_capacity.py)。

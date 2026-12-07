@@ -48,12 +48,13 @@ class NativeMemoryFacts:
             work.extend(e["to"] for e in self.edges.get(block, ()) if (block, e["to"]) != skip)
         return False
 
-    def _guarded(self, site: dict, lhs: dict, rhs: dict | int, valid: set[str]) -> bool:
+    def _guarded(self, site: dict, lhs: dict, rhs: dict | int, valid: set[str],
+                 *, comparison: dict | None = None) -> bool:
         uid = lhs.get("usr")
         if not uid:
             return False
         inverse = {"<": ">=", "<=": ">", ">": "<=", ">=": "<", "==": "!=", "!=": "=="}
-        for cmp in self.memory["comparisons"]:
+        for cmp in [comparison] if comparison is not None else self.memory["comparisons"]:
             left, other = cmp["left"], cmp["right"]
             relation = cmp["op"]
             if relation not in inverse:
@@ -108,6 +109,40 @@ class NativeMemoryFacts:
                 ):
                     return True
         return False
+
+    def allocation_upper_bounds(self, site: dict, value: dict) -> list[dict]:
+        """Return dominating constant caps for this unsigned, non-escaped scalar."""
+        uid = value.get("usr")
+        if (
+            not uid
+            or not value.get("is_unsigned")
+            or value.get("storage") not in {"parameter", "local"}
+        ):
+            return []
+        # Address-taken operands can change without a direct assignment. Only
+        # use an unmodified scalar here, including across loop back-edges.
+        effects = self.memory.get("scalar_effects")
+        if effects is None or any(effect["usr"] == uid for effect in effects):
+            return []
+        if site["block"] < 0 or not self.reachable(self.body["cfg_entry"], site["block"]):
+            return []
+        if any(
+            uid in (arg.get("pointer_inputs") or ()) or arg.get("operand_usr") == uid
+            for call in self.memory["calls"]
+            for arg in call["arguments"]
+        ):
+            return []
+        if any(a.get("target_usr") == uid for a in self.memory["assignments"]):
+            return []
+        rows = []
+        for cmp in self.memory["comparisons"]:
+            for left, right in (("left", "right"), ("right", "left")):
+                bound = cmp[right].get("constant")
+                if cmp[left].get("usr") != uid or not str(bound).isdecimal():
+                    continue
+                if self._guarded(site, value, int(bound), {"<=", "<", "=="}, comparison=cmp):
+                    rows.append({"upper_bound": int(bound), "comparison_site": cmp["location"]})
+        return rows
 
     def _size_sink(self, context: dict) -> bool:
         if context.get("kind") == "array_index":

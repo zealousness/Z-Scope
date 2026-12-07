@@ -11,8 +11,10 @@ from ...config.function_entry import entry_root_context
 from ...common.issue_identity import (
     canonical_issue_key,
     flatten_issue_text,
+    issue_build_context_id,
     parse_issue_location_preserving_path_case,
 )
+from .indexed_evidence import indexed_receipt, indexed_ref, is_indexed_fact
 from ..candidates.evidence_models import build_evidence_models
 from ...snapshots.modeling_input import SemanticModelInputError, resolve_function_info
 from .context_budget import record_projection
@@ -870,6 +872,7 @@ def build_validator_project_knowledge_projection(
         "resolution_mode": knowledge.get("resolution_mode"),
         "wiki_revision_id": knowledge.get("wiki_revision_id"),
         "target": projected_target,
+        **({"project_brief": knowledge["project_brief"]} if knowledge.get("project_brief") else {}),
         "constraints": constraints,
         "source_excerpts": list(knowledge.get("source_excerpts") or []),
         "conflicts": list(knowledge.get("conflicts") or []),
@@ -943,6 +946,32 @@ def build_validator_evidence_slice_v3(
         ]
     elif not isinstance(fact_payloads, list):
         fact_payloads = []
+
+    # A legacy top-level projection may predate evidence bound to the decision slice.
+    # Keep the canonical record visible even when a later pass carries only its UID.
+    delta = dict(evidence_delta or {})
+    wanted = {f["fact_uid"] for f in delta.get("facts") or () if is_indexed_fact(f)}
+    ids = set(fact_slice.get("fact_uids") or ())
+    dependencies = set(fact_slice.get("dependency_code_hashes") or ())
+    build = issue_build_context_id(issue)
+    bound = {
+        f["fact_uid"]: indexed_receipt(f) for f in fact_slice.get("facts") or ()
+        if is_indexed_fact(f) and f["fact_uid"] in ids and f.get("dependency_code_hash") in dependencies
+        and build and f.get("build_context_id") == build
+    }
+    canonical = [fact for uid, fact in bound.items() if uid in wanted]
+    fact_payloads = canonical + [
+        indexed_receipt(f) if is_indexed_fact(f) else f for f in fact_payloads
+        if not (is_indexed_fact(f) and f["fact_uid"] in wanted and f["fact_uid"] in bound)
+    ]
+    if isinstance(delta.get("facts"), list):
+        projected_facts = []
+        for fact in delta["facts"]:
+            if is_indexed_fact(fact):
+                canonical_fact = bound.get(fact["fact_uid"])
+                fact = indexed_ref(canonical_fact) if canonical_fact is not None else indexed_receipt(fact)
+            projected_facts.append(fact)
+        delta["facts"] = projected_facts
     result["decision_facts"]["facts"] = [
         _compact_validation_value(item, max_list_items=12, max_string_chars=1600)
         for item in fact_payloads[:32]
@@ -991,7 +1020,7 @@ def build_validator_evidence_slice_v3(
         if isinstance(item, Mapping)
     ]
     result["evidence_delta"] = _compact_validation_value(
-        dict(evidence_delta or {}),
+        delta,
         max_list_items=24,
         max_string_chars=1800,
     )
@@ -1028,7 +1057,7 @@ def build_validator_evidence_slice_v3(
     record_projection(
         result,
         "evidence_delta",
-        dict(evidence_delta or {}),
+        delta,
         result["evidence_delta"],
         decision_critical=True,
     )
@@ -1051,32 +1080,51 @@ def build_validator_evidence_slice_v3(
 
     catalog: Dict[str, Dict[str, Any]] = {}
 
-    def add_ref(ref: Any, kind: str, summary: Any = "") -> None:
+    def add_ref(ref: Any, kind: str, summary: Any = "", *, current_build: str = "") -> None:
         normalized = str(ref or "").strip()
         if not normalized or summary in (None, "", {}, []):
             return
+        if is_indexed_fact(summary):
+            if kind == "evidence_delta_fact" and set(summary) <= {"fact_uid", "fact_kind"}:
+                return  # A reference alone cannot register a missing or unbound fact.
+            summary = {k: summary[k] for k in ("fact_kind", "location", "site_count") if k in summary}
         catalog.setdefault(
             normalized,
-            {"kind": kind, "summary": _compact_validation_value(summary, max_string_chars=600)},
+            {"kind": kind, "summary": _compact_validation_value(summary, max_string_chars=600),
+             **({"build_context_id": current_build} if current_build else {})},
         )
 
+    def current_code_build(item: Mapping[str, Any], ref: Any, ids: Any) -> str:
+        if (build and item.get("build_context_id") == build and ref in (ids or ())
+                and (item.get("dependency_code_hash") or item.get("code_hash")) in dependencies
+                and item.get("provider_outcome") not in {"unsupported", "failed"}
+                and item.get("completeness") != "failed"):
+            return build
+        return ""
+
+    from ...rules.validation_obligations import RULE_EFFECT_CONDITIONS, STATUS_EFFECT_REQUIREMENT
+
+    rule = result["obligation"].get("rule_id")
+    if rule in RULE_EFFECT_CONDITIONS:
+        native = _as_dict(issue.get("evidence_pack"))
+        details = {k: native[k] for k in ("status_flow", "size_origin", "caller_bound_guards") if k in native}
+        add_ref("rule-effect:" + rule, "rule_effect", details)
+        result["obligation"]["confirmation_requires"] = list(RULE_EFFECT_CONDITIONS[rule])
+        if rule == "error_probe_can_return_success":
+            result["obligation"]["effect_requirement"] = STATUS_EFFECT_REQUIREMENT
     decision = result.get("decision_facts") or {}
     for fact in decision.get("facts") or []:
         if not isinstance(fact, Mapping):
             continue
-        add_ref(
-            fact.get("fact_uid") or fact.get("uid") or fact.get("id"),
-            "decision_fact",
-            fact,
-        )
+        ref = fact.get("fact_uid") or fact.get("uid") or fact.get("id")
+        add_ref(ref, "decision_fact", fact,
+                current_build=current_code_build(fact, ref, fact_slice.get("fact_uids")))
     for edge in decision.get("edges") or []:
         if not isinstance(edge, Mapping):
             continue
-        add_ref(
-            edge.get("edge_uid") or edge.get("uid") or edge.get("id"),
-            "path_edge",
-            edge,
-        )
+        ref = edge.get("edge_uid") or edge.get("uid") or edge.get("id")
+        add_ref(ref, "path_edge", edge,
+                current_build=current_code_build(edge, ref, fact_slice.get("edge_uids")))
     for proof in decision.get("deterministic_proofs") or []:
         if not isinstance(proof, Mapping):
             continue
@@ -1099,9 +1147,9 @@ def build_validator_evidence_slice_v3(
         add_ref(claim.get("claim_id"), "semantic_claim", claim)
         for ref in claim.get("evidence_refs") or []:
             add_ref(ref, "semantic_claim_evidence", claim.get("kind"))
-    delta = result.get("evidence_delta")
-    if isinstance(delta, Mapping):
-        for fact in delta.get("facts") or []:
+    projected_delta = result["evidence_delta"]
+    if isinstance(projected_delta, Mapping):
+        for fact in projected_delta.get("facts") or []:
             if isinstance(fact, Mapping):
                 add_ref(
                     fact.get("fact_uid") or fact.get("uid") or fact.get("id"),

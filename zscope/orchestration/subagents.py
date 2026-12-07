@@ -375,7 +375,8 @@ class SubAgentOrchestrator:
                 )
                 for ticket in tickets
             ]
-        workers = max(1, min(int(max_workers or 1), len(tickets)))
+        from ..retrieval.indexing_runtime import local_workers
+        workers = local_workers(int(max_workers or 1), max(1, len(tickets)))
         # Budget thresholds are telemetry only.  Parent/user cancellation
         # remains authoritative, but a local ticket budget never kills work.
         budget_policy = "observe"

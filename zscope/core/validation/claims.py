@@ -8,6 +8,9 @@ ranking; they are deliberately absent from this module.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Sequence, Tuple
 
@@ -15,6 +18,7 @@ from ...common.issue_identity import issue_build_context_id
 from ...common.validator_protocol import VALIDATOR_RESULT_VERSION
 from ...rules.validation_obligations import binding_for_issue
 from .evidence import normalize_missing_fact_kinds, validation_verdict
+from .indexed_evidence import UNLINK_RULES, current_local_premises, current_scope, requires_object_scope
 
 
 CLAIM_REPLAY_VERSION = "zscope.validation-claim-replay.v1"
@@ -181,7 +185,7 @@ def _role_presence(issue: Mapping[str, Any]) -> set[str]:
         roles.add("release")
     if issue.get("lock_identity"):
         roles.add("lock")
-    if {"lockset", "happens_before", "event:lock", "event:unlock"} & fact_kinds:
+    if {"lockset", "indexed_access_locksets", "happens_before", "event:lock", "event:unlock"} & fact_kinds:
         roles.update({"synchronization", "lock"})
     if {"absent:lockset", "absent:happens_before"} & fact_kinds:
         roles.add("synchronization")
@@ -324,6 +328,69 @@ def _remaining_assumptions(issue: Mapping[str, Any], verdict: Mapping[str, Any])
     return remaining
 
 
+def _missing_rule_conditions(issue: Mapping[str, Any], refs: Sequence[str]) -> set[str]:
+    from ...rules.validation_obligations import RULE_EFFECT_CONDITIONS
+    from ...tools.read_code import current_read_line
+
+    rule = str(issue.get("rule_id") or issue.get("rule") or "")
+    missing = set(RULE_EFFECT_CONDITIONS.get(rule, ()))
+    if not missing:
+        return missing
+    build = issue_build_context_id(issue)
+    pack = _mapping(issue.get("evidence_pack"))
+    if build and "rule-effect:" + rule in refs:
+        flow = _mapping(pack.get("status_flow"))
+        if flow.get("build_context_id") == build and flow.get("callee_failure_returns"):
+            missing.discard("fallible_status")
+            if flow.get("observed_output_uses"):
+                missing.discard("failure_changes_output_or_success_contract")
+        origin = _mapping(pack.get("size_origin"))
+        if origin.get("build_context_id") == build and origin.get("network_size_witness"):
+            missing.discard("untrusted_size_origin")
+            if origin.get("uncapped_direct_flow"):
+                missing.discard("size_reaches_allocation_without_cap")
+    accepted = _mapping(issue.get("v3_evidence_closure")).get("fact_uids") or []
+    catalog = _mapping(issue.get("v3_tool_fact_catalog"))
+    witness_lines: dict[str, set[tuple[str, str]]] = {}
+    for fact in issue.get("v3_investigation_facts") or ():
+        if (
+            fact.get("fact_uid") not in refs
+            or fact.get("fact_uid") not in accepted
+            or fact.get("build_context_id") != build
+            or fact.get("condition_outcome") == "refuted"
+        ):
+            continue
+        w = _mapping(fact.get("rule_witness"))
+        source_ref = str(w.get("source_ref") or "")
+        observation = _mapping(catalog.get(source_ref))
+        if (
+            source_ref in (fact.get("evidence_refs") or ())
+            and observation.get("tool_name") == "read_code"
+            and w.get("source_quote")
+            and w.get("source_line_hash")
+            and current_read_line(
+                str(observation.get("read_receipt") or ""),
+                build,
+                str(observation.get("source_revision") or ""),
+                str(w["source_line_hash"]),
+            )
+        ):
+            condition = str(w.get("condition"))
+            witness_lines.setdefault(condition, set()).add(
+                (str(observation.get("source_revision")), str(w["source_line_hash"]))
+            )
+    if not missing:
+        return set()
+    # A partial native receipt (for example, a callee returning -1) cannot
+    # supply both halves of a model-grounded source-to-effect explanation.
+    required = RULE_EFFECT_CONDITIONS[rule]
+    if all(witness_lines.get(kind) for kind in required) and len(set().union(
+        *(witness_lines[kind] for kind in required)
+    )) >= len(required):
+        return set()
+    return missing
+
+
 def replay_positive_claim(
     issue: Mapping[str, Any],
     val_data: Mapping[str, Any],
@@ -376,6 +443,13 @@ def replay_positive_claim(
 
     cited_refs, catalog_failures = _catalog_checks(issue, val_data)
     failures.extend(catalog_failures)
+
+    if (issue.get("rule_id") or issue.get("rule")) in UNLINK_RULES and not any(
+        row.get("borrow_witness") and row["fact_uid"] in cited_refs for row in current_scope(issue)
+    ):
+        failures.append("concurrent_reader_or_escaped_borrow_missing")
+    for condition in sorted(_missing_rule_conditions(issue, cited_refs)):
+        failures.append("rule_condition_not_replayed:" + condition)
 
     present_roles = _role_presence(issue)
     required_roles = set(binding.profile.required_roles if binding is not None else ())
@@ -438,6 +512,8 @@ def replay_semantic_counter_claim(
     ):
         failures.append("decision_critical_omissions")
     closure = _mapping(issue.get("v3_evidence_closure"))
+    covered_scopes = {row["fact_uid"] for row in current_scope(issue)
+                      if row.get("complete") is True and row.get("same_lock_covers_all_accesses") and row["fact_uid"] in refs}
     admitted = set(closure.get("fact_uids") or [])
     if closure.get("complete") is not True:
         failures.append("investigation_evidence_closure_incomplete")
@@ -453,7 +529,15 @@ def replay_semantic_counter_claim(
         for f in counters
     ):
         failures.append("counterclaim_object_or_build_mismatch")
-    if not counters or any(f.get("claim_scope") != "candidate_premise" for f in counters):
+    if requires_object_scope(issue) and not covered_scopes:
+        local = current_local_premises(issue)
+        if not counters or any(f.get("claim_scope") != "candidate_premise"
+                               or not local.intersection(f.get("evidence_refs") or ()) for f in counters):
+            failures.append("shared_object_counterfact_incomplete")
+    allowed_scopes = {"candidate_premise"}
+    if covered_scopes:
+        allowed_scopes.add("all_accessors")
+    if not counters or any(f.get("claim_scope") not in allowed_scopes for f in counters):
         failures.append("concrete_candidate_refutation_missing_or_universal_scope")
     return ClaimReplayResult(
         accepted=not failures, claim_kind="semantic_counter",
@@ -463,30 +547,258 @@ def replay_semantic_counter_claim(
     )
 
 
+_LOCAL_REFUTATION_CONDITION = {
+    "arithmetic_size_before_sink": ("integer_overflow", "safe_value_range"),
+    "clang_cfg_allocation_result_used_without_null_check": ("unchecked_allocation", "sink_independent"),
+}
+
+
+def _local_counter_condition(issue: Mapping[str, Any]) -> str:
+    rule = str(issue.get("rule_id") or issue.get("rule") or "")
+    if rule not in _LOCAL_REFUTATION_CONDITION or "critical" in {
+        str(issue.get(k)).lower() for k in ("impact_level", "severity")
+    }:
+        return ""
+    category, condition = _LOCAL_REFUTATION_CONDITION[rule]
+    if any(issue.get(k) not in (None, "", category) for k in ("category", "defect_class")):
+        return ""
+    return condition
+
+
+def local_obligation_counterfact(issue: Mapping[str, Any], index: Any) -> dict[str, Any]:
+    """Build a narrow, readable witness from the pinned function before the V1 request."""
+    rule = issue.get("rule_id") or issue.get("rule")
+    if not _local_counter_condition(issue):
+        return {}
+    build = issue_build_context_id(issue)
+    binding = binding_for_issue(issue)
+    get = getattr(index, "get_function_program_facts", None)
+    if (
+        not build
+        or not binding
+        or getattr(index, "pinned_build_context_id", "") != build
+        or not callable(get)
+    ):
+        return {}
+    loc = str(issue.get("location") or "").rpartition(":")
+    filename = str(issue.get("file_path") or issue.get("file") or loc[0])
+    function = str(issue.get("function") or "")
+    if not filename or not function:
+        return {}
+    facts = get(function, filename, build_context_id=build) or {}
+    bodies = facts.get("functions") or []
+    if facts.get("build_context_id") != build or not facts.get("complete") or len(bodies) != 1:
+        return {}
+    body = _mapping(bodies[0])
+    owner = _mapping(body.get("owner"))
+    if (
+        not body.get("complete")
+        or owner.get("usr") != (facts.get("function_identity") or {}).get("usr")
+        or not owner.get("usr")
+    ):
+        return {}
+    memory = body.get("memory_bounds") or {}
+    if memory.get("schema") != "zscope.memory-bounds-facts.v1" or not all(
+        isinstance(memory.get(k), list)
+        for k in ("assignments", "derefs", "calls", "returns", "arith_ops")
+    ):
+        return {}
+    line = int(loc[2]) if loc[2].isdigit() else issue.get("line")
+    condition = ""
+    witness: dict[str, Any] = {}
+    if rule == "arithmetic_size_before_sink":
+        # Require a single literal operation, its exact initializer, and a
+        # representable result both before and after assignment conversion.
+        ops = [x for x in memory["arith_ops"] if x["location"]["line"] == line]
+        if len(ops) != 1:
+            return {}
+        op = ops[0]
+        left, right = op["left"], op["right"]
+        if op["op"] not in {"+", "*"} or any(
+            x.get("kind") != "IntegerLiteral" for x in (left, right)
+        ):
+            return {}
+        if not all(str(x.get("constant", "")).isdecimal() for x in (left, right)):
+            return {}
+        a, b = int(left["constant"]), int(right["constant"])
+        computed = a + b if op["op"] == "+" else a * b
+        expr = re.sub(r"\s+", "", str(issue.get("source") or ""))
+        if expr != f"{a}{op['op']}{b}":
+            return {}
+        assignments = [
+            x
+            for x in memory["assignments"]
+            if x["location"]["line"] == line
+            and x.get("value", {}).get("offset") == op["location"]["offset"]
+        ]
+        if len(assignments) != 1 or not assignments[0].get("target_usr"):
+            return {}
+        for typ in (op["result"], assignments[0]["value"]):
+            bits = typ.get("bits", 0)
+            if not 0 < bits <= 128 or computed >= 1 << (bits - int(not typ["is_unsigned"])):
+                return {}
+        condition = "safe_value_range"
+        witness = {
+            "expression": expr,
+            "result": computed,
+            "type": op["result"]["type"],
+            "destination_type": assignments[0]["value"]["type"],
+            "site": op["location"],
+        }
+    else:
+        # The alleged use is the null test of the stored result itself. Do
+        # not extrapolate this sink-specific fact to an ownership/exit claim.
+        events = _mapping(_mapping(issue.get("evidence_pack")).get("ast_cfg")).get("events") or []
+        sources = [e for e in events if e.get("kind") == "allocation_result"]
+        sinks = [
+            e
+            for e in events
+            if e.get("kind") == "unchecked_allocation_use" and e.get("line") == line
+        ]
+        if (
+            len(sources) != 1
+            or len(sinks) != 1
+            or sources[0].get("variable") != sinks[0].get("variable")
+        ):
+            return {}
+        reads = [x for x in memory["derefs"] if x["location"]["line"] == line]
+        if len(reads) != 1 or reads[0]["kind"] != "deref" or reads[0]["access"] != "read":
+            return {}
+        read = reads[0]
+        base = read["base"]
+        name, usr = base.get("name"), base.get("usr")
+        if not usr or base.get("kind") != "DeclRefExpr" or name != sinks[0].get("variable"):
+            return {}
+        stores = [
+            x
+            for x in memory["assignments"]
+            if x["block"] == read["block"]
+            and x["location"]["line"] == sources[0]["line"]
+            and x.get("left", {}).get("operand_usr") == usr
+            and x["left"].get("op") == "*"
+            and x.get("value", {}).get("kind") == "CallExpr"
+            and x["value"].get("is_pointer")
+        ]
+        if len(stores) != 1 or stores[0]["end"]["offset"] >= read["location"]["offset"]:
+            return {}
+        call_offset = stores[0]["value"].get("offset")
+        if not any(
+            c.get("forwarded_allocation_extent") is not None
+            or (
+                c["callee"] in {"malloc", "calloc", "realloc"}
+                and any(
+                    (e.get("callee") or {}).get("is_system_header")
+                    and e["callee"]["usr"] == c["callee_usr"]
+                    for e in body["events"]
+                )
+            )
+            for c in memory["calls"]
+            if c["location"].get("offset") == call_offset
+        ):
+            return {}
+        if any(
+            stores[0]["end"]["offset"] < x["location"]["offset"] < read["location"]["offset"]
+            for x in memory["calls"] + memory["assignments"]
+        ):
+            return {}
+        guards = [
+            e
+            for e in body["cfg_edges"]
+            if e["from"] == read["block"]
+            and e["branch"] == "true"
+            and re.sub(r"\s+", "", e.get("condition", "")) == "!*" + name
+            and e["condition_location"]["line"] == line
+            and e["condition_end"] == read["end"]
+        ]
+        if len(guards) != 1:
+            return {}
+        exits = [e for e in body["cfg_edges"] if e["from"] == guards[0]["to"]]
+        failure = [r for r in memory["returns"] if r["block"] == guards[0]["to"]]
+        if not exits or any(e["to"] != body["cfg_exit"] for e in exits) or len(failure) != 1:
+            return {}
+        if any(
+            x["block"] == guards[0]["to"]
+            for x in memory["calls"] + memory["assignments"] + memory["derefs"]
+        ):
+            return {}
+        if any(c["location"]["line"] == line for c in memory["calls"]):
+            return {}
+        condition = "sink_independent"
+        witness = {
+            "store": sources[0]["expression"],
+            "store_site": stores[0]["location"],
+            "object_usr": usr,
+            "guard": guards[0]["condition"],
+            "site": read["location"],
+            "failure_return": failure[0]["location"],
+        }
+    if condition not in binding.profile.counterfact_kinds:
+        return {}
+    return {
+        "rule": rule,
+        "binding": binding.binding_uid,
+        "candidate": issue.get("candidate_uid"),
+        "build": build,
+        "function_usr": owner["usr"],
+        "condition": condition,
+        **witness,
+    }
+
+
+def local_counterfact_ref(witness: Mapping[str, Any]) -> str:
+    return "LOCAL_" + hashlib.sha256(json.dumps(witness, sort_keys=True).encode()).hexdigest()[:32]
+
+
 def replay_local_semantic_counter_claim(
     issue: Mapping[str, Any], val_data: Mapping[str, Any]
 ) -> ClaimReplayResult:
-    """Admit a grounded single-pass rejection in ``fast`` mode for complete local slices.
-
-    Unlike V3 autonomous refutation (``replay_semantic_counter_claim``), ``fast``
-    runs single-pass V1 validation without read-only tool sessions.  When the
-    local decision slice is already complete with no missing facts, no omissions,
-    and no unresolved assumptions, a ``rejected`` verdict with explicit blocking
-    negative evidence and valid readable citations can close clear local FPs as
-    ``rejected_with_evidence`` rather than piling them into ``needs_review``.
-    """
+    """Replay a fast local rejection or a balanced rule-specific counterfact."""
     failures = _identity_checks(issue, val_data)
     refs, catalog_failures = _catalog_checks(issue, val_data)
     failures.extend(catalog_failures)
     if binding_for_issue(issue) is None:
         failures.append("validation_obligation_profile_missing")
-    if issue.get("validation_mode") != "fast":
-        failures.append("not_fast_validation_mode")
+    if issue.get("validation_mode") in {"balanced", "deep"}:
+        binding = binding_for_issue(issue)
+        catalog = _mapping(issue.get("validator_evidence_ref_catalog"))
+        witnesses = [
+            _mapping(_mapping(catalog.get(ref)).get("summary"))
+            for ref in refs
+            if _mapping(catalog.get(ref)).get("kind") == "local_rule_counterfact"
+        ]
+        if (
+            not binding
+            or binding.origin != "deterministic_rule"
+            or issue.get("rule_revision") not in (None, binding.rule_revision)
+            or not any(
+                w.get("binding") == binding.binding_uid
+                and w.get("rule") == binding.rule_id
+                and w.get("build") == issue_build_context_id(issue)
+                and w.get("candidate") == issue.get("candidate_uid")
+                and w.get("condition") == _local_counter_condition(issue)
+                and w.get("condition") in binding.profile.counterfact_kinds
+                and local_counterfact_ref(w) in refs
+                for w in witnesses
+            )
+        ):
+            failures.append("rule_local_refutation_incomplete")
+    elif issue.get("validation_mode") != "fast":
+        failures.append("local_rejection_disabled_at_depth")
     if val_data.get("schema_version") != VALIDATOR_RESULT_VERSION:
         failures.append("validator_protocol_not_current")
     if validation_verdict(dict(val_data)) != "rejected":
         failures.append("validator_verdict_not_rejected")
-    if str(val_data.get("pass") or "") != "initial":
+    if requires_object_scope(issue) and not any(
+        row.get("same_lock_covers_all_accesses") and row["fact_uid"] in refs for row in current_scope(issue)
+    ):
+        failures.append("shared_object_counterfact_incomplete")
+    v2 = val_data.get("pass") == "evidence_recheck" and issue.get("validation_mode") in {"balanced", "deep"}
+    if v2 and (
+        requires_object_scope(issue) or "critical" in (issue.get("severity"), issue.get("impact_level"))
+        or not issue.get("validator_indexed_delta") or issue.get("analysis_scope") == "conditional_source_branch"
+    ):
+        failures.append("v2_refutation_requires_full_investigation")
+    if not v2 and str(val_data.get("pass") or "") != "initial":
         failures.append("not_initial_local_pass")
     if val_data.get("stop_reason") not in {"decision_complete", "investigation_complete"}:
         failures.append("investigation_not_complete")
@@ -501,9 +813,9 @@ def replay_local_semantic_counter_claim(
     fact_slice = _mapping(issue.get("decision_fact_slice"))
     if str(fact_slice.get("coverage") or "") != "complete":
         failures.append("local_slice_incomplete")
-    if normalize_missing_fact_kinds(issue.get("missing_fact_kinds")) or normalize_missing_fact_kinds(
-        fact_slice.get("missing_fact_kinds")
-    ):
+    if normalize_missing_fact_kinds(
+        issue.get("missing_fact_kinds")
+    ) or normalize_missing_fact_kinds(fact_slice.get("missing_fact_kinds")):
         failures.append("missing_decision_facts")
     if _remaining_assumptions(issue, val_data):
         failures.append("unresolved_semantic_hypothesis_assumptions")

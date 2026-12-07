@@ -24,6 +24,8 @@ from ..reporting.schema import (
 )
 from ..reporting.views import (
     build_report_views,
+    build_suppressed_view,
+    SUPPRESSED_DISPOSITIONS,
     report_view_summary,
     review_governance_summary,
 )
@@ -112,6 +114,10 @@ class ReportAssembler:
             ]
             state["_canonical_report_issues"] = list(all_issues)
             state["_canonical_review_observations"] = list(observations)
+            state["_canonical_suppressed"] = [
+                item for item in canonical_outcomes
+                if item.get("candidate_disposition") in SUPPRESSED_DISPOSITIONS
+            ]
             lifecycle = state.get("candidate_lifecycle_snapshot")
             lifecycle_summary = lifecycle.get("summary") if isinstance(lifecycle, dict) else {}
             if int((lifecycle_summary or {}).get("nonterminal_validation_count") or 0):
@@ -306,6 +312,11 @@ class ReportAssembler:
                 canonical_projection=(
                     isinstance(canonical_issues, list) and isinstance(canonical_observations, list)
                 ),
+                suppressed=state.get("_canonical_suppressed", state.get("suppressed", [])),
+            )
+        else:
+            final_report.report_views.setdefault(
+                "suppressed", build_suppressed_view(state.get("_canonical_suppressed", state.get("suppressed", [])))
             )
         with_review = final_report.report_views.get("with_needs_review", {})
         governance = (
@@ -571,6 +582,7 @@ class ReportAssembler:
             "confirmed",
             "rejected_with_proof",
             "rejected_with_evidence",
+            *SUPPRESSED_DISPOSITIONS,
             "needs_review",
             "deferred_budget",
             "engine_failed",

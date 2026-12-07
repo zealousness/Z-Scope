@@ -9,6 +9,8 @@ excerpts of the original Markdown sections.
 
 from __future__ import annotations
 
+import threading
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -25,6 +27,7 @@ from .context.obligation import (
     _FACT_KIND_TERMS,
     canonical_obligation_kind,
 )
+from .ingestion.registry import DEFAULT_IMPORTS_DIR
 from .discovery import DiscoveryResult, discover_markdown
 from .markdown_parser import MarkdownDocument, parse_markdown
 from .models import (
@@ -187,6 +190,9 @@ class SourceIndex:
         self._fts_enabled = False
         self._memory_rows: List[Dict[str, Any]] = []
         self._memory_rows_loaded = False
+        self._knowledge: Dict[str, Dict[str, Any]] = {}
+        self._search_db: Optional[sqlite3.Connection] = None
+        self._search_lock = threading.Lock()
         self.project_id: Optional[str] = None
         self.source_manifest_digest: Optional[str] = None
         self._initialize()
@@ -201,9 +207,11 @@ class SourceIndex:
             str(row["name"])
             for row in self.connection.execute("PRAGMA table_info(sections)").fetchall()
         }
-        for name in ("fragment_index", "fragment_count", "char_start", "char_end"):
+        for name in ("fragment_index", "fragment_count", "char_start", "char_end", "page_start", "page_end"):
             if name not in columns:
                 self.connection.execute(f"ALTER TABLE sections ADD COLUMN {name} INTEGER")
+        if not any(row["name"] == "managed" for row in self.connection.execute("PRAGMA table_info(documents)")):
+            self.connection.execute("ALTER TABLE documents ADD COLUMN managed INTEGER NOT NULL DEFAULT 0")
         # FTS5 is optional in system SQLite.  Its shadow tables are SQLite
         # internals and the only additional business object is sections_fts.
         try:
@@ -216,6 +224,8 @@ class SourceIndex:
         self.connection.commit()
 
     def close(self) -> None:
+        if self._search_db is not None:
+            self._search_db.close()
         self.connection.close()
 
     def __enter__(self) -> "SourceIndex":
@@ -289,6 +299,7 @@ class SourceIndex:
         max_files: int = 10_000,
         max_total_bytes: int = 100 * 1024 * 1024,
         prune_paths: Optional[Union[Path, str, Iterable[Union[Path, str]]]] = None,
+        imports_dir: str = DEFAULT_IMPORTS_DIR,
         max_excerpt_chars: int = 8192,
     ) -> SourceIndexBuild:
         """Rebuild all index tables from the current explanatory Markdown.
@@ -315,6 +326,7 @@ class SourceIndex:
             manifest_obj = build_source_manifest(
                 project_root,
                 project_id=project_id,
+                imports_dir=imports_dir,
                 overrides=overrides,
                 max_file_bytes=max_file_bytes,
                 max_files=max_files,
@@ -328,6 +340,7 @@ class SourceIndex:
                 raise ValueError("project_root is required when discovered is not supplied")
             discovered = discover_markdown(
                 project_root,
+                imports_dir=manifest_obj.scanner.get("imports_dir", imports_dir),
                 max_file_bytes=max_file_bytes,
                 max_files=max_files,
                 max_total_bytes=max_total_bytes,
@@ -361,9 +374,9 @@ class SourceIndex:
             self.connection.execute("DELETE FROM documents")
             self.connection.execute("DELETE FROM classification_events")
 
-            for source, _document, parsed in documents:
+            for source, document, parsed in documents:
                 self.connection.execute(
-                    "INSERT INTO documents(source_id, project_id, relative_path, content_digest, size_bytes, input_language, module_hints_json, frontmatter_json, observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO documents(source_id, project_id, relative_path, content_digest, size_bytes, input_language, module_hints_json, frontmatter_json, observed_at, managed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         source.source_id,
                         source.project_id,
@@ -374,6 +387,7 @@ class SourceIndex:
                         _json(parsed.module_hints),
                         _json(parsed.frontmatter),
                         source.observed_at or observed_at,
+                        int(document.original_filename is not None),
                     ),
                 )
                 for section in parsed.sections:
@@ -420,7 +434,7 @@ class SourceIndex:
                     observed_at,
                 )
 
-        self._load_memory_rows()
+            self._load_memory_rows()
         self.project_id = manifest_obj.project_id
         self.source_manifest_digest = manifest_obj.source_manifest_digest
         section_count = sum(len(parsed.sections) for _source, _document, parsed in documents)
@@ -443,7 +457,7 @@ class SourceIndex:
 
     def _insert_section(self, section: DocumentSection) -> None:
         self.connection.execute(
-            "INSERT INTO sections(section_id, source_id, heading_path_json, heading_level, start_line, end_line, text_digest, excerpt, symbols_json, module_hints_json, normative_terms_json, fragment_index, fragment_count, char_start, char_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO sections(section_id, source_id, heading_path_json, heading_level, start_line, end_line, text_digest, excerpt, symbols_json, module_hints_json, normative_terms_json, fragment_index, fragment_count, char_start, char_end, page_start, page_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 section.section_id,
                 section.source_id,
@@ -460,6 +474,8 @@ class SourceIndex:
                 section.fragment_count,
                 section.char_start,
                 section.char_end,
+                section.page_start,
+                section.page_end,
             ),
         )
         if self._fts_enabled:
@@ -503,15 +519,105 @@ class SourceIndex:
                s.start_line, s.end_line, s.text_digest, s.excerpt,
                s.symbols_json, s.module_hints_json AS section_module_hints_json,
                s.normative_terms_json, s.fragment_index, s.fragment_count,
-               s.char_start, s.char_end
+               s.char_start, s.char_end, s.page_start, s.page_end, d.managed
         FROM sections AS s JOIN documents AS d ON d.source_id = s.source_id
         ORDER BY d.relative_path, s.start_line, s.section_id
         """
         for row in self.connection.execute(query):
             self._memory_rows.append(dict(row))
         self._memory_rows_loaded = True
+        self._knowledge = {}
+        for row in self._memory_rows:
+            ref = _ref_id(row["source_id"], row["section_id"])
+            metadata = _loads(row["frontmatter_json"], {}) if row["managed"] else {}
+            self._knowledge[ref] = {
+                "managed": bool(row["managed"]),
+                "ref_id": ref,
+                "relative_path": row["relative_path"],
+                "source_name": metadata.get("original_filename", Path(row["relative_path"]).name),
+                "doc_kind": metadata.get("doc_kind", "general"),
+                "scope_paths": metadata.get("scope_paths", []),
+                "heading_path": [heading[:160] for heading in _loads(row["heading_path_json"], [])],
+                "page_range": [row["page_start"], row["page_end"]] if row["page_start"] else [],
+                "line_range": [row["start_line"], row["end_line"]],
+                "text": row["excerpt"],
+            }
+        if self._search_db is not None:
+            self._search_db.close()
+            self._search_db = None
 
-    def _rows(self) -> Iterable[Dict[str, Any]]:
+    def pin_sections(self):
+        if not self._memory_rows_loaded:
+            self._load_memory_rows()
+
+    def source_metadata(self, ref):
+        item = self._knowledge.get(ref)
+        if not item or not item["managed"]:
+            return {}
+        metadata = {key: item[key] for key in ("doc_kind", "scope_paths")}
+        metadata["original_filename"] = item["source_name"]
+        if item["page_range"]:
+            metadata["page_start"], metadata["page_end"] = item["page_range"]
+        return metadata
+
+    def knowledge_section(self, ref):
+        item = self._knowledge.get(ref)
+        return (
+            {key: deepcopy(value) for key, value in item.items() if key != "managed"}
+            if item
+            else None
+        )
+
+    def search_sections(self, query):
+        terms = re.findall(r"\w+", query.casefold())[:24]
+        ranks = {}
+        if terms and self.fts_enabled:
+            # The persistent DB may be rebuilt by a different scan. Run BM25
+            # over this session's frozen rows; Validator workers share the snapshot.
+            with self._search_lock:
+                if self._search_db is None:
+                    db = sqlite3.connect(":memory:", check_same_thread=False)
+                    db.execute(
+                        "CREATE VIRTUAL TABLE corpus USING fts5(ref UNINDEXED, heading, body)"
+                    )
+                    db.executemany(
+                        "INSERT INTO corpus VALUES (?,?,?)",
+                        (
+                            (ref, " / ".join(item["heading_path"]), item["text"])
+                            for ref, item in self._knowledge.items()
+                        ),
+                    )
+                    self._search_db = db
+                expression = " OR ".join('"' + term + '"' for term in terms)
+                ranks = dict(
+                    self._search_db.execute(
+                        "SELECT ref, bm25(corpus) FROM corpus WHERE corpus MATCH ?", (expression,)
+                    )
+                )
+        hits = []
+        for ref, item in self._knowledge.items():
+            heading = " ".join(item["heading_path"] + [str(item["source_name"])]).casefold()
+            reasons = []
+            if any(t in heading for t in terms):
+                reasons.append("title")
+            if any(("`" + t + "`") in item["text"].casefold() for t in terms):
+                reasons.append("symbol")
+            if ref in ranks:
+                reasons.append("bm25")
+            elif any(t in item["text"].casefold() for t in terms):
+                reasons.append("text")
+            if reasons:
+                hits.append(
+                    (
+                        0 if "title" in reasons or "symbol" in reasons else 1,
+                        ranks.get(ref, 0),
+                        ref,
+                        reasons,
+                    )
+                )
+        return [(self.knowledge_section(ref), reasons) for _, _, ref, reasons in sorted(hits)]
+
+    def section_rows(self) -> Iterable[Dict[str, Any]]:
         if not self._memory_rows_loaded:
             self._load_memory_rows()
         return self._memory_rows
@@ -663,7 +769,7 @@ class SourceIndex:
         budget = min(budgets) if budgets else None
         query = self._coerce_obligation(obligation)
         ranked = []
-        for row in self._rows():
+        for row in self.section_rows():
             hit = self._rank_row(row_with_document_alias(row), query)
             if hit is not None:
                 ranked.append(hit)
@@ -698,6 +804,7 @@ class SourceIndex:
                     continue
             item = dict(item)
             item["text"] = text
+            item.update(self.source_metadata(item["ref_id"]))
             item.pop("_section_id", None)
             item.pop("_tokens", None)
             selected.append(item)

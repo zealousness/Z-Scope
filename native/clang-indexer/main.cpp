@@ -77,6 +77,7 @@ struct Location {
 struct FunctionRange {
   std::string name, usr, file;
   unsigned begin, end, line;
+  const FunctionDecl *decl;
 };
 
 struct State {
@@ -100,6 +101,44 @@ struct State {
   mutable std::map<const NamedDecl *, std::string> definitionHashes;
   mutable std::map<const FunctionDecl *, std::pair<Object, bool>> callableLayouts;
   std::vector<FunctionRange> functions;
+  std::map<unsigned, std::string> emptyStatementMacros;
+  // Collected before CFG emission, including references in global initializers.
+  std::map<const FunctionDecl *, std::vector<const DeclRefExpr *>> functionReferences;
+  llvm::DenseMap<const Expr *, const CallExpr *> directInvocations;
+  bool opaqueFunctionReferences = false;
+
+  std::map<const VarDecl *, std::vector<const DeclRefExpr *>> variableReferences;
+  std::map<const FunctionDecl *, std::vector<const CallExpr *>> registrations;
+
+  using FieldReceiver = std::pair<const FieldDecl *, const VarDecl *>;
+  std::map<FieldReceiver, std::vector<const MemberExpr *>> memberReferences;
+  std::vector<const MemberExpr *> protocolMemberStores;
+  static FieldReceiver fieldReceiver(const MemberExpr *member) {
+    const auto *base = dyn_cast<DeclRefExpr>(member->getBase()->IgnoreParenImpCasts());
+    const auto *var = base ? dyn_cast<VarDecl>(base->getDecl()) : nullptr;
+    const auto *field = dyn_cast<FieldDecl>(member->getMemberDecl());
+    if (member->isArrow() || !var || !var->isFileVarDecl() || !field) return {};
+    return {field, var->getCanonicalDecl()};
+  }
+
+  Object incomingCalls(const FunctionDecl *function) const {
+    Array calls;
+    bool complete = !context->getLangOpts().CPlusPlus && !function->hasExternalFormalLinkage()
+      && !function->hasAttrs() && !opaqueFunctionReferences;
+    auto found = functionReferences.find(function->getCanonicalDecl());
+    if (found != functionReferences.end()) {
+      for (auto *ref : found->second) {
+        auto *call = directInvocations.lookup(ref);
+        if (!call) { complete = false; continue; }
+        auto site = location(call->getBeginLoc());
+        auto caller = owner(site);
+        if (caller.empty() || call->getBeginLoc().isMacroID()) complete = false;
+        calls.push_back(Object{{"caller", std::move(caller)}, {"site", site.json()}});
+      }
+    }
+    return Object{{"complete", complete}, {"direct_sites", std::move(calls)}};
+  }
+
   FunctionOwnership functionOwners;
   std::vector<Object> macroUses;
   // Raw preprocessing receipts for the bounded C/glibc cleanup projection.
@@ -268,6 +307,49 @@ class Declarations : public RecursiveASTVisitor<Declarations> {
   State &state;
 public:
   explicit Declarations(State &state) : state(state) {}
+  bool VisitMemberExpr(MemberExpr *expr) {
+    if (!state.sm->isInSystemHeader(expr->getExprLoc()) && expr->getType()->isPointerType())
+      state.protocolMemberStores.push_back(expr);
+    auto key = State::fieldReceiver(expr);
+    if (key.first) state.memberReferences[key].push_back(expr);
+    return true;
+  }
+  bool VisitDeclRefExpr(DeclRefExpr *ref) {
+    if (const auto *fn = dyn_cast<FunctionDecl>(ref->getDecl()))
+      if (!state.sm->isInSystemHeader(fn->getLocation()))
+        state.functionReferences[fn->getCanonicalDecl()].push_back(ref);
+    if (const auto *var = dyn_cast<VarDecl>(ref->getDecl()))
+      if (!state.sm->isInSystemHeader(var->getLocation()))
+        state.variableReferences[var->getCanonicalDecl()].push_back(ref);
+    return true;
+  }
+  bool VisitCallExpr(CallExpr *call) {
+    const Expr *ref = call->getCallee()->IgnoreParenImpCasts();
+    if (isa<DeclRefExpr>(ref) && call->getDirectCallee())
+      state.directInvocations[ref] = call;
+    const auto *callee = call->getDirectCallee();
+    if (callee && state.sm->isInSystemHeader(callee->getLocation())) {
+      auto name = callee->getNameAsString();
+      int slot = name == "pthread_create" ? 2 : name == "signal" ? 1 : -1;
+      if (slot >= 0 && call->getNumArgs() > unsigned(slot)) {
+        const Expr *arg = call->getArg(slot)->IgnoreParenImpCasts();
+        if (const auto *address = dyn_cast<UnaryOperator>(arg))
+          if (address->getOpcode() == UO_AddrOf) arg = address->getSubExpr()->IgnoreParenImpCasts();
+        if (const auto *target = dyn_cast<DeclRefExpr>(arg))
+          if (const auto *fn = dyn_cast<FunctionDecl>(target->getDecl()))
+            state.registrations[fn->getCanonicalDecl()].push_back(call);
+      }
+    }
+    return true;
+  }
+  bool VisitGCCAsmStmt(GCCAsmStmt *) { state.opaqueFunctionReferences = true; return true; }
+  bool VisitFileScopeAsmDecl(FileScopeAsmDecl *) { state.opaqueFunctionReferences = true; return true; }
+  bool VisitNamedDecl(NamedDecl *decl) {
+    if (decl->hasAttr<AliasAttr>() || decl->hasAttr<IFuncAttr>())
+      state.opaqueFunctionReferences = true;
+    return true;
+  }
+
   bool VisitEnumConstantDecl(EnumConstantDecl *decl) {
     if (decl->getName() == "MSG_NOSIGNAL" && state.sm->isInSystemHeader(decl->getLocation()))
       state.targetConstants["MSG_NOSIGNAL"] = decl->getInitVal().getExtValue();
@@ -286,7 +368,7 @@ public:
       if (body.file == begin.file && body.offset >= begin.offset && body.offset - begin.offset <= signature.size())
         signature.resize(body.offset - begin.offset);
       state.functions.push_back({decl->getQualifiedNameAsString(), identity, loc.file,
-                                  begin.offset, end.offset, begin.line});
+                                  begin.offset, end.offset, begin.line, decl});
     }
     state.emit(Object{{"kind", "function"}, {"name", decl->getQualifiedNameAsString()},
                 {"usr", identity}, {"location", loc.json()}, {"begin", begin.json()}, {"end", end.json()},
@@ -675,6 +757,11 @@ public:
     auto target = state.location(info->getDefinitionLoc(), true);
     if (target.file.empty()) return;
     const std::string macroName = token.getIdentifierInfo()->getName().str();
+    if (!info->getNumTokens() && info->isFunctionLike() && !range.getBegin().isMacroID()) {
+      auto next = Lexer::findNextToken(range.getEnd(), *state.sm, pp.getLangOpts());
+      if (next && next->is(tok::semi))
+        state.emptyStatementMacros[next->getLocation().getRawEncoding()] = macroName;
+    }
     if ((macroName == "ETIMEDOUT" || macroName == "CLOCK_REALTIME" || macroName == "CLOCK_MONOTONIC") &&
         !range.getBegin().isMacroID() &&
         state.sm->isInSystemHeader(info->getDefinitionLoc()) &&

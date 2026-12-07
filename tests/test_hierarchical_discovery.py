@@ -1,5 +1,6 @@
 from copy import deepcopy
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -75,7 +76,7 @@ def summary(unit, *, hypothesis=False):
     }
 
 
-EMPTY_LIFECYCLE = {"boundaries": [], "lifetimes": []}
+EMPTY_LIFECYCLE: dict[str, list[Any]] = {"boundaries": [], "lifetimes": []}
 
 
 def test_same_usr_variant_is_never_wildcard_and_cross_tu_requires_link():
@@ -903,3 +904,273 @@ def test_cancellation_returns_while_a_leaf_request_is_blocked(monkeypatch, tmp_p
             assert len(requests) == 1 and not list(tmp_path.rglob("*.json"))
         finally:
             release.set()
+
+
+def test_bounded_unit_budget_prioritizes_blind_spots_and_skips_trivial(monkeypatch, tmp_path):
+    trivial = function("tiny", "b1")
+    trivial["start_line"], trivial["end_line"] = 1, 3
+    trivial["facts"]["functions"][0]["events"] = []
+
+    noisy_static = function("static_dense", "b1")
+    noisy_static["start_line"], noisy_static["end_line"] = 1, 20
+    noisy_static["facts"]["functions"][0]["events"] = [{"event_kind": "call"}]
+
+    blind_cross = function("cross_boundary", "b1", calls=["peer"])
+    blind_cross["start_line"], blind_cross["end_line"] = 1, 80
+    blind_cross["facts"]["functions"][0]["events"] = [
+        {"event_kind": "call", "callee": {"usr": "c:@F@peer"}},
+        {"event_kind": "acquire"},
+        {"event_kind": "lock"},
+        {"event_kind": "return"},
+    ]
+
+    peer = function("peer", "b2")
+    peer["start_line"], peer["end_line"] = 1, 50
+    peer["facts"]["functions"][0]["events"] = [{"event_kind": "release"}, {"event_kind": "unlock"}]
+
+    links = [{"target_id": "app", "members": ["b1", "b2"]}]
+    tree = build_hierarchy([trivial, noisy_static, blind_cross, peer], links, EMPTY_LIFECYCLE)
+
+    seen_requests = []
+
+    def run_unit(agent, request):
+        seen_requests.append((request["unit"]["level"], request["unit"]["id"], request["max_iterations"], deepcopy(request)))
+        agent.visible.update(agent.members)
+        leaf = agent.inventory[sorted(agent.members)[0]]
+        return AgentResponse(success=True, data=summary(leaf), metadata={"cumulative_total_tokens": 10})
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", run_unit)
+    discovery = HierarchicalDiscovery(
+        client=SimpleNamespace(),
+        cache_dir=tmp_path,
+        require_current=lambda: None,
+        max_iterations=8,
+        leaf_max_iterations=4,
+        max_units=4,
+        max_function_units=2,
+        max_feature_units=1,
+        max_module_units=1,
+        trivial_function_max_lines=5,
+        static_candidate_counts={
+            ("b1", "c:@F@static_dense"): 6,
+            ("b1", "c:@F@cross_boundary"): 0,
+            ("b2", "c:@F@peer"): 0,
+        },
+    )
+    report = discovery.run(tree, EMPTY_LIFECYCLE)
+    fn_calls = [item for item in seen_requests if item[0] == "function"]
+    comp_calls = [item for item in seen_requests if item[0] != "function"]
+    assert {item[1] for item in fn_calls} == {blind_cross["id"], peer["id"]}
+    assert all(item[2] == 4 for item in fn_calls)
+    assert all(item[2] == 8 for item in comp_calls)
+    # Candidate-blindness: static_candidate_counts must never enter any prompt payload.
+    assert all("static_candidate" not in str(item[3]) for item in seen_requests)
+    assert report["budget"]["skipped_trivial_units"] == 1
+    assert report["budget"]["skipped_budget_units"] >= 1
+    assert report["budget"]["executed_units"]["function"] == 2
+    assert any(g.get("reason") == "active_discovery_unit_budget_cap" for g in report["gaps"])
+
+
+def test_soft_token_budget_stops_new_units_and_keeps_completed_results(monkeypatch, tmp_path):
+    from zscope.framework.llm_usage import ScanTokenUsageLedger
+    from zscope.orchestration.hierarchical_discovery import mode_outcomes
+
+    ledger = ScanTokenUsageLedger()
+    funcs = [function(f"f{i}", "b1") for i in range(4)]
+    tree = build_hierarchy(funcs, [], EMPTY_LIFECYCLE)
+    calls = []
+
+    def run_unit(agent, request):
+        calls.append(request["unit"]["id"])
+        ledger.settle(ledger.reserve(60, 40), prompt_tokens=60, completion_tokens=40)
+        agent.visible.update(agent.members)
+        leaf = agent.inventory[sorted(agent.members)[0]]
+        return AgentResponse(
+            success=True,
+            data=summary(leaf, hypothesis=True),
+            metadata={"cumulative_total_tokens": 100},
+        )
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", run_unit)
+    discovery = HierarchicalDiscovery(
+        client=SimpleNamespace(),
+        cache_dir=tmp_path,
+        require_current=lambda: None,
+        hierarchical_workers=1,
+        soft_token_budget=150,
+    )
+    report = discovery.run(tree, EMPTY_LIFECYCLE)
+    assert len(calls) == 2
+    assert report["status"] == "budget_limited"
+    assert report["budget"]["soft_token_budget_reached"] is True
+    assert report["budget"]["skipped_soft_token_budget_units"] >= 2
+    assert report["ledger_total_tokens"] == 200
+    assert len(report["summaries"]) == 2
+    assert len(report["candidates"]) == 2
+    assert all(c["location"].endswith(":2") for c in report["candidates"])
+    assert any(g.get("reason") == "active_discovery_soft_token_budget_reached" for g in report["gaps"])
+    outcomes = mode_outcomes([], report)
+    assert outcomes["discovery_tokens"] == 200
+
+
+def test_filter_active_discovery_candidates_suppresses_static_duplicates_and_keeps_blind_spots(monkeypatch, tmp_path):
+    from zscope.orchestration.hierarchical_discovery import filter_active_discovery_candidates
+
+    a = function("worker", "b1")
+    a["end_line"] = 80
+    b = function("caller", "b1")
+    b["end_line"] = 80
+    inv = {a["id"]: a, b["id"]: b}
+
+    def make_cand(defect, sink_line, source_unit, source_line, obj, level="function", assumptions=()):
+        h = summary(a, hypothesis=True)["hypotheses"][0]
+        h["defect_class"] = defect
+        h["source_ref"] = f"{source_unit['id']}:{source_line}"
+        h["sink_ref"] = f"{a['id']}:{sink_line}"
+        h["object"] = obj
+        h["assumptions"] = list(assumptions)
+        unit = {"id": f"{level.upper()}_1", "level": level}
+        return HierarchicalDiscovery.candidate(h, inv, unit, "digest")
+
+    # 1) Same anchor/mechanism emitted at both function and feature level -> dedup to feature.
+    fn_dup = make_cand("resource_leak", 20, a, 10, "ctx.buf", level="function")
+    feat_dup = make_cand("resource_leak", 21, b, 15, "ctx.buf", level="feature")
+    # 2) Covered by deterministic static candidate (same function, same mechanism_family, nearby line).
+    static_dup = make_cand("memory_leak", 42, a, 30, "req.ptr", level="function")
+    # 3) Different mechanism family at the SAME line -> must NOT be suppressed.
+    novel_diff_mech = make_cand("race", 42, a, 40, "req.state", level="function")
+    # 4) Same mechanism family, different object & far line -> must NOT be suppressed.
+    novel_far_line = make_cand("resource_leak", 70, b, 5, "other.fd", level="feature")
+
+    static_anchors = [
+        {
+            "build_context_id": "b1",
+            "function_usr": "c:@F@worker",
+            "function": "worker",
+            "line": 40,
+            "source_line": 31,
+            "mechanism_family": "resource_lifecycle",
+            "subject": "req.ptr",
+            "candidate_uid": "CAND_STATIC_1",
+            "validation_cluster_uid": "VAL_STATIC_1",
+        }
+    ]
+    filtered = filter_active_discovery_candidates(
+        [fn_dup, feat_dup, static_dup, novel_diff_mech, novel_far_line],
+        static_anchors=static_anchors,
+        max_candidates=2,
+    )
+    assert filtered["raw_count"] == 5
+    assert filtered["suppressed_duplicate_discovery"] == 1
+    assert filtered["suppressed_duplicate_static"] == 1
+    assert filtered["suppressed_budget_cap"] == 1
+    assert len(filtered["submitted"]) == 2
+    # Cross-function feature hypotheses rank ahead of single-function ones under global cap.
+    assert {c["id"] for c in filtered["submitted"]} == {feat_dup["id"], novel_far_line["id"]}
+
+    # Without cap, both novel candidates (different mechanism & far line) survive.
+    uncapped = filter_active_discovery_candidates(
+        [static_dup, novel_diff_mech, novel_far_line],
+        static_anchors=static_anchors,
+        max_candidates=0,
+    )
+    assert {c["id"] for c in uncapped["submitted"]} == {novel_diff_mech["id"], novel_far_line["id"]}
+
+    # Per-unit cap inside HierarchicalDiscovery limits hypotheses emitted by one noisy unit.
+    def noisy_run(agent, request):
+        agent.visible.update(agent.members)
+        val = summary(a, hypothesis=False)
+        for line in (10, 20, 30, 40):
+            h = summary(a, hypothesis=True)["hypotheses"][0]
+            h["source_ref"] = f"{a['id']}:{line}"
+            h["sink_ref"] = f"{a['id']}:{line}"
+            h["violated_condition"] = f"leak at {line}"
+            val["hypotheses"].append(h)
+        return AgentResponse(success=True, data=val, metadata={"cumulative_total_tokens": 5})
+
+    monkeypatch.setattr(ContractDiscoveryAgent, "run", noisy_run)
+    capped_run = HierarchicalDiscovery(
+        client=SimpleNamespace(),
+        cache_dir=tmp_path,
+        require_current=lambda: None,
+        max_candidates_per_unit=2,
+    ).run(build_hierarchy([a], [], EMPTY_LIFECYCLE), EMPTY_LIFECYCLE, compose=False)
+    assert len(capped_run["candidates"]) == 2
+    assert capped_run["budget"]["per_unit_candidates_capped"] == 2
+
+
+def test_hierarchical_discovery_usage_attributed_to_active_discovery_stage():
+    from zscope.framework.llm_usage import LLMUsageAttribution, ScanTokenUsageLedger
+
+    attr = LLMUsageAttribution.from_trace(
+        trace_agent="hierarchical_discovery",
+        trace_label="contract_discovery; unit_id=FN_abc",
+        llm_ref="default",
+    )
+    assert attr.stage == "active_discovery"
+    assert attr.agent == "hierarchical_discovery"
+    assert attr.audit_unit_uid == "FN_abc"
+
+    ledger = ScanTokenUsageLedger()
+    res = ledger.reserve(100, 50, attribution=attr)
+    ledger.settle(res, prompt_tokens=100, completion_tokens=25, provider_reported=True)
+    snap = ledger.snapshot()
+    assert snap["usage_attribution"]["by_stage"]["active_discovery"]["total_tokens"] == 125
+    assert snap["usage_attribution"]["by_agent"]["hierarchical_discovery"]["total_tokens"] == 125
+    assert snap["usage_attribution"]["totals"]["total_tokens"] == 125
+
+
+def test_compact_hierarchical_supplement_evicted_before_function_source():
+    from zscope.core.validation.context_budget import fit_evidence
+
+    source_text = "\n".join(f"{i}: int x{i} = {i};" for i in range(1, 30))
+    evidence_slice = {
+        "code": {"function_context": source_text},
+        "obligation": {"function": "demo", "location": "demo.c:10"},
+        "evidence": {"source": "x1", "sink": "x2"},
+        "decision_facts": {"fact_uids": ["FACT_1"], "missing_fact_kinds": []},
+        "hierarchical_supplement": {
+            "authority": "unverified_context",
+            "summary": {"unknowns": ["x" * 60_000]},
+        },
+    }
+    fitted = fit_evidence(evidence_slice, max_tokens=12_000)
+    assert fitted["code"]["function_context"] == source_text
+    assert fitted["decision_critical_omissions"] == []
+    assert fitted["hierarchical_supplement"] == {}
+    assert "hierarchical_supplement" in fitted["slice_truncated_sections"]
+
+
+def test_active_discovery_runtime_defaults_and_tier_isolation():
+    from zscope.config.config import AnalysisConfig
+    from zscope.config.support import load_runtime_spec
+    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
+
+    runtime = load_runtime_spec()
+    assert runtime.analysis.active_discovery_max_units == 96
+    assert runtime.analysis.active_discovery_max_function_units == 64
+    assert runtime.analysis.active_discovery_max_feature_units == 24
+    assert runtime.analysis.active_discovery_max_module_units == 8
+    assert runtime.analysis.active_discovery_max_iterations == 8
+    assert runtime.analysis.active_discovery_leaf_max_iterations == 4
+    assert runtime.analysis.active_discovery_soft_token_budget == 15_000_000
+    assert runtime.analysis.active_discovery_max_candidates == 60
+    assert runtime.analysis.active_discovery_max_candidates_per_unit == 3
+
+    with pytest.raises(ValueError):
+        AnalysisConfig(active_discovery_max_units=0)
+    with pytest.raises(ValueError):
+        AnalysisConfig(active_discovery_soft_token_budget=-1)
+
+    for depth in ("fast", "balanced"):
+        stub = ParallelAnalyzer.__new__(ParallelAnalyzer)
+        stub.base_config = SimpleNamespace(
+            analysis=runtime.analysis,
+            scan=SimpleNamespace(depth=depth),
+        )
+        stub._hierarchical_discovery_done = False
+        stub._active_discovery_state = {"enabled": False, "profile": depth, "status": "not_run"}
+        stub._run_hierarchical_discovery()
+        assert stub._hierarchical_discovery_done is False
+        assert stub._active_discovery_state["enabled"] is False
+

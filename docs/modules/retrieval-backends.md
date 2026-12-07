@@ -38,6 +38,7 @@ sources:
   - zscope/retrieval/build_llvm.py
   - zscope/retrieval/bitcode_scope.py
 tests:
+  - tests/test_assistant_build.py
   - tests/test_native_source_roots.py
   - tests/test_mcp_read_only.py
   - tests/test_portable_runtime.py
@@ -292,6 +293,8 @@ native v5 的附加 `zscope.c-linkage.v1` 提供函数 canonical signature、外
 
 `CodeIndex.get_compilation_facts` 按精确 BuildContext 读取 native 成员收据；`ScopedCodeIndex` 逐次核对当前构建依赖和完整 native 入口身份，再解析 callee/caller 的唯一 USR、文件与位置。宏调用的 AST callee 是展开后的 wrapper，因此 scoped program facts 还携带同一 owner 的精确 `macro_reference` 名称、USR 和 BuildContext；规则用该收据把源码中 `LOCK(x)`/`SAFE_FREE(x)` 绑定到 confirmed macro contract，不从名称猜测。缺少 owner 文件、导航别名不符、歧义重载、外来 callee_file 或不完整事实均返回空与缺口。真实头文件变化会撤回已有调用、宏和类型缓存。默认索引的其他导航 API 不因此获得逐实例证明权限。
 
+Validator V3 首轮预取通过 `ScopedCodeIndex.prefetch_function_span` 获取项目相对路径和定义行号。同一翻译单元中的定义由当前构建的函数身份定位。跨翻译单元时，实际链接记录必须将 USR 唯一绑定到一个当前构建，再由目标实例核对定义范围。`prefetch_macro_spans` 用候选函数的宏展开记录定位生效的定义，并核对依赖文件摘要。模型通过 `read_code` 的行范围和证据引用使用这些源码。
+
 当前只提供已有收据能核验的引用；类型完整定义、复杂图/链接与其余消费端的共享调用链尚未闭合。精确调用边、函数清单以及同 TU 唯一 native owner 的完整正文记入 `served_consumers`，不再仅因消费成功而保留 blocked 标签；Graph 缓存以 BuildContext 为实例身份，外部/系统调用无项目正文时直接停止项目函数遍历。歧义、跨 TU 无链接依据、陈旧或缺失收据仍明确 blocked/incomplete。真实 native C/C++ fixture 与受控模型回归不能代替真实项目效果验收。
 
 普通 C/C++ `ScanSessionRunner` 已按实际 `EntryInstancePlan` 执行这些实例：索引就绪后枚举精确 `(BuildContext, USR)`，可解析时逐实例运行真实 Analyzer，并在冻结台账上集中运行一次扫描级验证；实例间共用候选台账、验证缓存和裁决队列，验证按唯一精确实例选择 scoped index，且不构建项目级语义模型。Java 与无实例场景保留各自 `legacy` 路径；C/C++ 若枚举不到可核验实例，报告 `instance_execution.mode=gap` 并保持 incomplete，不退回按名称分析未知构建。全建模、SVF、链接、全部消费端和逐实例 durable 仍未完成，本切片不代表全项目扫描覆盖。
@@ -319,3 +322,9 @@ Clang 精确构建事实使用提取器的 `source_root` 相对路径；`CodeInd
 原生索引器在已有函数 CFG 中附带 `zscope.memory-bounds-facts.v1`。数组元素数与字节数、指针与成员、隐式转换、解引用、指针偏移和未初始化变量的读写共享同一组编译位置与块编号。函数事实查询连同构建身份返回这些数据，七条 Clang matcher 可直接使用。
 
 Saber 按工具帮助中列出的能力分别执行检查器。输出目录保存各检查器原文及 `saber_raw.log` 摘要。解析器保留后端实际给出的函数、文件、行和路径节点，KnowledgeDB 在重开数据库后仍可还原。原生告警头兼容 `Double Free` 等带空格的拼写。告警缺少源函数名时，只在翻译单元归属明确且该行仅落入一个函数定义时，从知识库补入源函数名。只有部分位置时，候选记录 `parse_completeness: partial` 及原始告警。文件检查器的诊断映射到 CWE-775。
+
+## 编译选项与真实目标分组
+
+仅 C/C++ v3 支持 `indexing.compile_flags`。准备器从原始编译库重新展开响应文件，按完整 driver token 移除单参数、移除参数对、替换或追加选项，保留转发参数。规则纳入准备收据。单 TU 缓存使用实际生效的编译参数，所以规则变更只使受影响的 TU 失效。
+
+bitcode builder 从有效链接记录解析目标与编译实例，分别链接多个可执行目标。遇到缺少归属证据或未解析的重复符号时，诊断列出覆盖和冲突。后台深检和正式扫描共用编译、分组与缓存目录。见[真实多目标回归](../../tests/test_assistant_build.py)。

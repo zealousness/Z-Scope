@@ -118,6 +118,7 @@ class InputStampWatch:
     def _parallel_stamps(self, paths: list[Path]) -> Dict[Path, Stamp]:
         if len(paths) <= 1 or self.stat_workers <= 1:
             return {path: input_stamp(path) for path in paths}
-        workers = min(self.stat_workers, len(paths))
+        from .indexing_runtime import local_workers
+        workers = local_workers(self.stat_workers, len(paths), 16)
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="InputStamp") as pool:
             return {path: stamp for path, stamp in zip(paths, pool.map(input_stamp, paths))}

@@ -76,6 +76,7 @@ def fit_evidence(source: dict[str, Any], *, max_tokens: int) -> dict[str, Any]:
     code = result.setdefault("code", {})
     # Auxiliary summaries must not evict a short, complete function.
     for owner, key in (
+        (result, "hierarchical_supplement"),
         (code, "snapshot_summary"),
         (result, "project_knowledge"),
         (result, "semantic_claims"),
@@ -162,6 +163,7 @@ def fit_evidence(source: dict[str, Any], *, max_tokens: int) -> dict[str, Any]:
     # Large optional sections can crowd out even a small function. Preserve
     # their identity commitments elsewhere; never silently cut proof/contract.
     for owner, key in (
+        (result, "hierarchical_supplement"),
         (code, "callers"),
         (code, "callees"),
         (code, "snapshot_summary"),

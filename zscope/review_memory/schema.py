@@ -56,8 +56,10 @@ def validate_pattern(value: Dict[str, Any]) -> Dict[str, Any]:
             raise ValueError(f"pattern missing {key}")
     if not isinstance(value["trigger_features"], list):
         raise ValueError("pattern trigger_features must be a list")
-    if value.get("status") not in {"pending_extraction", "proposal_failed", "proposed", "semantic_only", "advisory", "stale", "disabled", "deprecated", "superseded"}:
+    if value.get("status") not in {"pending_extraction", "proposal_failed", "proposed", "semantic_only", "advisory", "stale", "disabled", "deprecated", "superseded", "needs_clarification", "conflict_warning"}:
         raise ValueError("invalid pattern status")
+    if value["status"] == "advisory" and value.get("rebuttal_quality", "actionable") != "actionable":
+        raise ValueError("only actionable review patterns can be advisory")
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", str(value["pattern_id"])):
         raise ValueError("invalid pattern_id")
     contract = value.get("match_contract")

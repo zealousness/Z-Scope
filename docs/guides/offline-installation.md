@@ -6,8 +6,8 @@ Linux portable 发布按语言与宿主架构提供四个独立的 `tar.gz`：`z
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf zscope-1.3.2-linux-x86_64-cpp-portable.tar.gz
-export PATH="$PWD/zscope-1.3.2-linux-x86_64-cpp-portable/bin:$PATH"
+tar -xzf zscope-1.3.5-linux-x86_64-cpp-portable.tar.gz
+export PATH="$PWD/zscope-1.3.5-linux-x86_64-cpp-portable/bin:$PATH"
 cd /path/to/project
 zscope-init --help
 zscope-doctor --json-output
@@ -23,7 +23,7 @@ zscope --help
 
 C/C++ 包不含 Java 专属依赖，Java 包不含 C/C++ 开发工具链或 Gradle。Git、证书及必要原生运行库随包提供。Java 工具默认使用预编译 JAR；Maven 种子缓存复制到 `~/.cache/zscope/maven`，与业务依赖导入共用目录，也可通过 `Z_SCOPE_MAVEN_REPO` 或 Maven 原生 `-Dmaven.repo.local` 指定工程缓存。
 
-两份语言模板和 `zscope-init` 只展示分析配置。工具字段仍保留在 public config v3 中，开发实验可手工覆盖，优先级为显式配置、包内资源，源码安装继续使用 PATH；错误显式覆盖会失败，不改用其他工具。CodeQL、业务工程依赖和 LLM 服务由用户提供。维护、构建、兼容性验证及签名命令见 [AGENTS.md 的 Linux Portable 发布路线](../../AGENTS.md#linux-portable-发布路线)。
+两份语言模板和 `zscope-init` 只展示分析配置。工具字段仍保留在 public config v3 中，开发实验可手工覆盖，优先级为显式配置、包内资源，源码安装继续使用 PATH；错误显式覆盖会失败，不改用其他工具。CodeQL、业务工程依赖和 LLM 服务由用户提供。维护、构建、兼容性验证及签名命令见 [Linux Portable 发布路线](../agent-rules/portable-release/AGENTS.md)。
 
 ## 旧版分体资产兼容
 

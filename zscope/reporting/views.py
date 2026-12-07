@@ -13,6 +13,7 @@ from ..common.issue_identity import (
     deduplicate_issues,
     flatten_issue_text,
     issue_call_path_signature,
+    issue_build_context_id,
     issue_resource_signature,
     issue_sink_signature,
     normalize_issue_fields,
@@ -24,6 +25,8 @@ from ..core.validation.evidence import compact_validation_evidence_pack
 
 DEFAULT_REPORT_VIEW = "default"
 WITH_NEEDS_REVIEW_REPORT_VIEW = "with_needs_review"
+SUPPRESSED_REPORT_VIEW = "suppressed"
+SUPPRESSED_DISPOSITIONS = {"suppressed_by_human_baseline", "suppressed_by_review_memory"}
 NEEDS_REVIEW_STATUSES = {
     "needs_review",
     "uncertain",
@@ -709,6 +712,7 @@ def build_report_views(
     *,
     canonical_projection: bool = False,
     demote_unproven_rejections: bool = False,
+    suppressed: Iterable[Any] = (),
 ) -> Dict[str, Dict[str, Any]]:
     """Build default and needs-review-inclusive issue lists.
 
@@ -791,6 +795,35 @@ def build_report_views(
             "issues": with_review,
             "issues_by_severity": group_by_severity(with_review),
         },
+        SUPPRESSED_REPORT_VIEW: build_suppressed_view(suppressed),
+    }
+
+
+def build_suppressed_view(items: Iterable[Any]) -> Dict[str, Any]:
+    from .schema import terminal_candidate_identity
+
+    issues = []
+    seen = set()
+    for item in issue_dicts(items):
+        if item.get("candidate_disposition") not in SUPPRESSED_DISPOSITIONS:
+            continue
+        identity = terminal_candidate_identity(item)
+        if identity:
+            key = issue_build_context_id(item), identity
+            if key in seen:
+                continue
+            seen.add(key)
+        for field in ("_review_memory_injected", "_auto_fold_review_memory"):
+            item.pop(field, None)
+        issues.append(item)
+    same_site = sum(item["candidate_disposition"] == "suppressed_by_human_baseline" for item in issues)
+    return {
+        "label": "Suppressed by review memory",
+        "description": "Findings suppressed by exact human baseline or verified against historical review memory.",
+        "issue_count": len(issues),
+        "same_site_baseline_count": same_site,
+        "review_memory_verified_count": len(issues) - same_site,
+        "issues": issues,
     }
 
 
@@ -800,7 +833,7 @@ def findings_for_view(
     """Read findings from a report view, falling back to legacy report shapes."""
     normalized_view = (
         view
-        if view in {DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW}
+        if view in {DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW, SUPPRESSED_REPORT_VIEW}
         else DEFAULT_REPORT_VIEW
     )
     report_views = report.get("report_views")
@@ -808,6 +841,8 @@ def findings_for_view(
         selected = report_views.get(normalized_view)
         if isinstance(selected, dict) and isinstance(selected.get("issues"), list):
             return [item for item in selected["issues"] if isinstance(item, dict)]
+    if normalized_view == SUPPRESSED_REPORT_VIEW:
+        return []
 
     issues = report.get("issues")
     if isinstance(issues, list):
@@ -860,12 +895,20 @@ def report_view_summary(report: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
             ),
         )
     summary: Dict[str, Dict[str, Any]] = {}
-    for name in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW):
+    for name in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW, SUPPRESSED_REPORT_VIEW):
         view = views.get(name) if isinstance(views, dict) else None
         if not isinstance(view, dict):
             continue
         issues = view.get("issues", [])
         issue_count = len(issues) if isinstance(issues, list) else int(view.get("issue_count") or 0)
+        if name == SUPPRESSED_REPORT_VIEW:
+            summary[name] = {
+                "label": view.get("label", name), "description": view.get("description", ""),
+                "issue_count": issue_count,
+                "same_site_baseline_count": int(view.get("same_site_baseline_count") or 0),
+                "review_memory_verified_count": int(view.get("review_memory_verified_count") or 0),
+            }
+            continue
         if "included_needs_review_count" in view:
             needs_review_count = int(view.get("included_needs_review_count") or 0)
         elif isinstance(issues, list):

@@ -420,6 +420,8 @@ class Owner:
         # in the job store).  A session without these identifiers keeps its
         # current unwired behaviour.
         scanner_env = dict(os.environ)
+        if self.launch.get("static_only"):
+            scanner_env["ZSCOPE_STATIC_JOB"] = "1"
         scanner_env[JOB_ENV_STORE] = str(self.store.db_path)
         scanner_env[JOB_ENV_JOB_ID] = self.job_id
         scanner_env[JOB_ENV_RUN_ID] = self.run_id

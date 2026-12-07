@@ -14,6 +14,8 @@ from typing import Optional, Dict, Any, List, cast
 
 from ..common.issue_identity import (
     ensure_source_context_fingerprint,
+    issue_build_context_id,
+    same_build_context,
     source_context_fingerprints_compatible,
     stable_issue_fingerprint,
 )
@@ -32,15 +34,16 @@ class UserConfigStore:
     reviewed YAML authority.
     """
 
-    def __init__(self, user_config_path: Path):
-        raw_path = Path(user_config_path)
+    def __init__(self, user_config_path: Path, *, project_root: Path | None = None):
+        self._project_root = project_root
+        raw_path = self._project_path(Path(user_config_path))
         self.project_semantics: ProjectSemanticsStore | None = None
         self.workbook: Any
         if raw_path.suffix.lower() in {".yaml", ".yml"}:
             if raw_path.exists() and not raw_path.is_file():
                 raise ValueError("project semantics path must be a YAML file")
             self.project_semantics = ProjectSemanticsStore(raw_path)
-            self.db_dir = raw_path.parent / ".zscope_snapshots"
+            self.db_dir = self._project_path(raw_path.parent / ".zscope_snapshots")
             self.workbook = SimpleNamespace(path=raw_path)
             self.db_dir.mkdir(parents=True, exist_ok=True)
             self.db_path = self.db_dir / "user_config.state.db"
@@ -63,7 +66,15 @@ class UserConfigStore:
         self.db_path = workbook_path.with_suffix(".state.db")
         self._init_db()
 
+    def _project_path(self, path: Path) -> Path:
+        if self._project_root is None:
+            return path
+        from ..wiki.store.revision_store import resolve_project_state_root
+
+        return resolve_project_state_root(self._project_root, path.relative_to(self._project_root))
+
     def _connect(self) -> sqlite3.Connection:
+        self._project_path(self.db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.execute("PRAGMA busy_timeout=30000")
@@ -401,6 +412,16 @@ class UserConfigStore:
         finally:
             conn.close()
 
+    def list_false_positive_baselines(self) -> List[Dict[str, Any]]:
+        conn = self._connect()
+        try:
+            return [self._row_to_dict(row) for row in conn.execute(
+                "SELECT * FROM finding_baselines WHERE status IN ('false_positive','suppressed') "
+                "ORDER BY updated_at DESC, id DESC"
+            )]
+        finally:
+            conn.close()
+
     def get_finding_baseline(self, dedup_key: str) -> Optional[Dict[str, Any]]:
         conn = self._connect()
         try:
@@ -417,15 +438,27 @@ class UserConfigStore:
         issue: Dict[str, Any],
         dedup_key: str = "",
     ) -> Optional[Dict[str, Any]]:
-        """Find a baseline by exact key first, then by line-insensitive fingerprint."""
+        """Find a build-bound baseline and identify code drift."""
+        def classify(row: Dict[str, Any], strategy: str) -> Optional[Dict[str, Any]]:
+            previous = self._parse_json_value(str(row.get("issue_json") or ""), {})
+            if not isinstance(previous, dict) or not same_build_context(issue, previous):
+                return None
+            def dependency_hashes(item: Dict[str, Any]) -> Any:
+                return item.get("dependency_code_hash") or sorted(
+                    str(value) for value in (item.get("decision_fact_slice") or {}).get("dependency_code_hashes", [])
+                )
+            drift = (not source_context_fingerprints_compatible(issue, previous)
+                     or dependency_hashes(issue) != dependency_hashes(previous))
+            if drift and row.get("status") not in {"false_positive", "suppressed"}:
+                return None
+            return dict(row, match_strategy=strategy, drift_detected=drift, baseline_id=row.get("id"),
+                        user_rebuttal=str(previous.get("user_rebuttal") or ""))
+
         exact_key = dedup_key or str((issue or {}).get("dedup_key") or "")
         if exact_key:
             exact = self.get_finding_baseline(exact_key)
-            if exact:
-                baseline_issue = self._parse_json_value(str(exact.get("issue_json") or ""), {})
-                if source_context_fingerprints_compatible(issue or {}, baseline_issue):
-                    exact["match_strategy"] = "dedup_key"
-                    return exact
+            if exact and (matched := classify(exact, "dedup_key")):
+                return matched
 
         fingerprint = stable_issue_fingerprint(issue or {})
         if not fingerprint:
@@ -441,11 +474,8 @@ class UserConfigStore:
                 (fingerprint,),
             ).fetchall()
             for row in rows:
-                result = self._row_to_dict(row)
-                baseline_issue = self._parse_json_value(str(result.get("issue_json") or ""), {})
-                if source_context_fingerprints_compatible(issue or {}, baseline_issue):
-                    result["match_strategy"] = "stable_fingerprint"
-                    return result
+                if matched := classify(self._row_to_dict(row), "stable_fingerprint"):
+                    return matched
 
             rows = conn.execute("""SELECT * FROM finding_baselines
                    WHERE stable_fingerprint = ''
@@ -456,20 +486,47 @@ class UserConfigStore:
                 if (
                     old_fingerprint
                     and old_fingerprint == fingerprint
-                    and source_context_fingerprints_compatible(issue or {}, old_issue)
+                    and (matched := classify(self._row_to_dict(old_row), "backfilled_stable_fingerprint"))
                 ):
                     conn.execute(
                         "UPDATE finding_baselines SET stable_fingerprint = ? WHERE id = ?",
                         (fingerprint, old_row["id"]),
                     )
                     conn.commit()
-                    result = self._row_to_dict(old_row)
-                    result["stable_fingerprint"] = fingerprint
-                    result["match_strategy"] = "backfilled_stable_fingerprint"
-                    return result
+                    matched["stable_fingerprint"] = fingerprint
+                    return matched
             return None
         finally:
             conn.close()
+
+    def clear_false_positive_baseline(self, issue: Dict[str, Any]) -> bool:
+        exact = self._normalize_key(str(issue.get("dedup_key") or ""))
+        fingerprint = stable_issue_fingerprint(issue)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT id, dedup_key, stable_fingerprint, issue_json FROM finding_baselines "
+                "WHERE status IN ('false_positive', 'suppressed') "
+                "AND (dedup_key=? OR stable_fingerprint=? OR stable_fingerprint='')",
+                (exact, fingerprint),
+            ).fetchall()
+            matches: List[int] = []
+            for row in rows:
+                previous = self._parse_json_value(row["issue_json"], {})
+                if not isinstance(previous, dict) or not same_build_context(issue, previous):
+                    continue
+                old_fingerprint = row["stable_fingerprint"] or stable_issue_fingerprint(previous)
+                if not ((exact and row["dedup_key"] == exact) or (fingerprint and old_fingerprint == fingerprint)):
+                    continue
+                matches.append(row["id"])
+                if not issue_build_context_id(issue) and previous.get("location") and previous.get("function"):
+                    category = previous.get("defect_class") or previous.get("subcategory") or previous.get("category") or ""
+                    conn.execute(
+                        "DELETE FROM finding_suppressions WHERE func_name=? AND location=? AND category=? AND scope='finding'",
+                        tuple(self._normalize_key(str(value)) for value in (previous["function"], previous["location"], category)),
+                    )
+            conn.executemany("DELETE FROM finding_baselines WHERE id=?", [(key,) for key in matches])
+            return bool(matches)
 
     # ── Context Injection Helpers ──
 

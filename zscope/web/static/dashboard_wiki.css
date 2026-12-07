@@ -1,0 +1,16 @@
+.knowledge-stack { display: grid; gap: 1.25rem; min-width: 0; }
+.knowledge-page, .memory-page { min-width: 0; display: grid; gap: 1.25rem; max-width: 1680px; margin: 0 auto; }
+.knowledge-status, .wiki-preview header { display: flex; gap: 1rem; flex-wrap: wrap; justify-content: space-between; }
+.knowledge-status { padding: .75rem 1rem; border-left: 3px solid #337268; background: #f0f6f4; font-size: .86rem; }
+.wiki-drop { border: 1px dashed #879b9a; border-radius: .6rem; padding: 1.6rem; display: flex; align-items: center; gap: .75rem; flex-wrap: wrap; }
+.wiki-drop.is-dragging { outline: 2px solid #337268; background: #eef8f5; }
+.wiki-drop span, .wiki-receipt { font-size: .85rem; }
+.wiki-receipt, .wiki-hit { margin-top: .8rem; }
+.knowledge-scroll { overflow: auto; }
+.knowledge-editor { display: grid; gap: .4rem; margin: .75rem 0; }
+.knowledge-editor textarea, .wiki-drop select, .knowledge-page form input { padding: .5rem; border: 1px solid #a3b2b4; border-radius: .35rem; }
+.wiki-preview { position: fixed; z-index: 45; right: 0; top: 0; height: 100dvh; width: min(42rem,100vw); overflow: auto; box-shadow: -10px 0 45px #10202835; }
+.wiki-preview pre, .memory-record pre { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 1rem; }
+.wiki-brief-row { display: grid; grid-template-columns: minmax(5rem, 20%) 1fr; gap: .75rem; border-bottom: 1px solid #dde4e4; padding: .6rem 0; }
+.wiki-hit { border-left: 2px solid #809d97; padding-left: .7rem; }
+

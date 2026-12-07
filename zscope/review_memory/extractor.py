@@ -5,6 +5,8 @@ import json
 
 from .schema import validate_pattern
 
+QUALITY_FIELDS = ("rebuttal_quality", "clarification_questions", "code_contradiction", "promotion_suggestion")
+
 from .identity import (
     CANDIDATE_STABLE_FIELDS_SCHEMA, candidate_projection, candidate_scope,
     normalize_candidate_value, review_subject_id, stable_id, utc_now,
@@ -76,10 +78,24 @@ def extract_with_llm(record: Dict[str, Any], llm_client: Any) -> Dict[str, Any]:
     program_features = list(base.get("trigger_features") or [])
     program_contract = base.get("match_contract") or {}
     from ..agents.review_memory.agent import ReviewMemoryAgent
-    response = ReviewMemoryAgent(llm_client).run({"extraction_input": build_extraction_input(record)})
+    require_audit = record.get("rebuttal_quality") is not None
+    response = ReviewMemoryAgent(llm_client).run({
+        "extraction_input": build_extraction_input(record), "require_audit": require_audit
+    })
     if not response.success:
         raise ValueError(response.error or "review pattern finalization failed")
     parsed = response.data
+    if require_audit and not all(key in parsed for key in QUALITY_FIELDS):
+        raise ValueError("review pattern missing rebuttal quality audit")
+    for key in QUALITY_FIELDS:
+        if key in parsed:
+            base[key] = parsed[key]
+    contradiction = parsed.get("code_contradiction")
+    if contradiction is not None and (
+        not isinstance(contradiction, dict) or not contradiction.get("evidence_refs")
+        or not set(contradiction["evidence_refs"]) <= set(record.get("evidence_refs") or [])
+    ):
+        raise ValueError("code contradiction must cite evidence from the review record")
     for key in ("false_positive_reason", "required_checks", "counter_conditions"):
         if key in parsed:
             base[key] = parsed[key]
@@ -132,6 +148,16 @@ def extract_with_llm(record: Dict[str, Any], llm_client: Any) -> Dict[str, Any]:
             base["match_contract"] = {"schema_version": CANDIDATE_STABLE_FIELDS_SCHEMA, "groups": [{"all": [item]} for item in selected]}
             base["contract_digest"] = stable_id("contract", base["match_contract"])
     base["generator"] = {"kind": "llm", "extractor_version": "v1", "model": getattr(llm_client, "models", [""])[0]}
-    base["status"] = "proposed"
+    base["status"] = {"needs_clarification": "needs_clarification", "contradicts_code": "conflict_warning"}.get(
+        str(base.get("rebuttal_quality") or ""), "proposed"
+    )
     validate_pattern(base)
     return base
+
+
+def audited_record(record: Dict[str, Any], proposal: Dict[str, Any]) -> Dict[str, Any]:
+    status = proposal["status"] if proposal["status"] in {"needs_clarification", "conflict_warning"} else "extracted"
+    audit = {key: proposal[key] for key in QUALITY_FIELDS if key in proposal}
+    if record.get("rebuttal_quality") == "pending_audit" and not audit:
+        return dict(record, status="pending_extraction", extraction_error="LLM quality audit unavailable")
+    return dict(record, **audit, status=status, extraction_error="")

@@ -142,6 +142,11 @@ class ScanSessionRunner:
         from ..config.semantics_workflow import project_activity
 
         with project_activity(self.config.project.project_root):
+            model = getattr(self.config, "user_config_v3", None)
+            if model is not None and self.config.analysis.dynamic_reproduction_mode == "off":
+                from .adaptive_spec import AdaptiveSpecPlanner
+
+                AdaptiveSpecPlanner().apply(self.config)
             ledger = ensure_scan_token_usage_ledger(self.config)
             profile = ScanProfile()
             ledger.profile = profile
@@ -154,6 +159,10 @@ class ScanSessionRunner:
                 ledger.profile = None
 
     def _attach_profile(self, report: dict[str, Any]) -> None:
+        if getattr(self.config, "adaptive_spec", None):
+            report.setdefault("metadata", {})["adaptive_spec"] = self.config.adaptive_spec
+        if getattr(self, "_semantics_mode", "") == "builtin_only_skipped":
+            report.setdefault("metadata", {}).update(semantics_mode="builtin_only_skipped", formal_qualified=False)
         profile = current_profile()
         if profile is None:
             return
@@ -191,6 +200,7 @@ class ScanSessionRunner:
 
             with measure("project_semantics_ready_s"):
                 readiness = require_project_semantics_ready(self.config)
+                self._semantics_mode = getattr(readiness, "mode", "strict")
             self.emit(
                 f"Project semantics ({'ready' if readiness.ready else 'partial'}): "
                 f"confirmed={readiness.confirmed}, rejected={readiness.rejected}, "
@@ -1867,6 +1877,8 @@ class ScanSessionRunner:
                     "confirmed",
                     "rejected_with_proof",
                     "rejected_with_evidence",
+                    "suppressed_by_human_baseline",
+                    "suppressed_by_review_memory",
                     "deduplicated_alias",
                     "shadow_observation",
                 }

@@ -46,6 +46,16 @@ analysis:
   llm_decision_explanation_budget: 50
   enable_subagent_workers: false
   active_investigation_timeout_seconds: 120
+  # Bounded Active Discovery controls (deep preset only; fast/balanced ignore these).
+  active_discovery_max_units: 96
+  active_discovery_max_function_units: 64
+  active_discovery_max_feature_units: 24
+  active_discovery_max_module_units: 8
+  active_discovery_max_iterations: 8
+  active_discovery_leaf_max_iterations: 4
+  active_discovery_soft_token_budget: 15000000
+  active_discovery_max_candidates: 60
+  active_discovery_max_candidates_per_unit: 3
   semantic_snapshot_candidate_mode: "off"
   semantic_model_demand_mode: "off"
   # V01 controlled dynamic reproduction (ASAN/TSAN harness execution).  "off"

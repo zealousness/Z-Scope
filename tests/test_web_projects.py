@@ -513,7 +513,7 @@ def test_review_memory_workers_activate_once_per_verified_context_and_close(
 
     monkeypatch.setattr(
         "zscope.web.services.ReviewMemoryStore",
-        lambda root, state_dir: SimpleNamespace(root=Path(root)),
+        lambda root, state_dir, *, baseline_store: SimpleNamespace(root=Path(root)),
     )
     monkeypatch.setattr("zscope.review_memory.worker.ReviewMemoryWorker", FakeWorker)
     monkeypatch.setattr(

@@ -1,4 +1,4 @@
-# Z-SCOPE 架构文档（v1.3.2）
+# Z-SCOPE 架构文档（v1.3.5）
 
 ## 1. 架构定位
 
@@ -10,7 +10,7 @@ Review 完整事实实验默认关闭：底层保留绑定编译配置的完整�
 
 Native 编译事实已新增按 BuildContext 隔离的持久化与精确查询，保留同一源码的不同编译实例。单实例内的同名函数通过 native USR 消歧，函数事实身份绑定 BuildContext 与 USR；未消歧时仅提供函数选项，不合并证明事件。旧函数导航投影尚不覆盖全部变体，完整扫描消费者仍在迁移；歧义程序事实不能作为单一实例证明，未知链接归属不能推出跨 TU 路径完整。具体合同见[代码检索与后端](modules/retrieval-backends.md#编译实例事实与导航投影)。
 
-C/C++ 三种模式共享“项目级静态发现、入口后置归因、全局候选裁决”：compile database 中每个当前 BuildContext 都先取得精确 native owner 清单，每个 `(BuildContext, USR)` 的 AST/CFG/本地规则只执行一次，TU 图与实例 backend 单元各执行一次；入口不再重复触发发现，只附加 reachability 与 call path。候选携带稳定 `analysis_unit_id` 和构建身份，经全局 Ledger 去重后由 V0 与 Validator 收敛。fast 采用低成本裁决，balanced/deep 追加未闭合义务调查，只有 deep 默认运行分层 LLM 主动发现。真实 link record 未闭合时仍扫描可证明的本地单元，但本轮不得取得 formal qualification。
+C/C++ 三种模式共享“项目级静态发现、入口后置归因、全局候选裁决”：compile database 中每个当前 BuildContext 都先取得精确 native owner 清单，每个 `(BuildContext, USR)` 的 AST/CFG/本地规则只执行一次，TU 图与实例 backend 单元各执行一次；入口不再重复触发发现，只附加 reachability 与 call path。候选携带稳定 `analysis_unit_id` 和构建身份，经全局 Ledger 去重后由 V0 与 Validator 收敛。fast 采用低成本裁决，balanced/deep 追加未闭合义务调查，只有 deep 默认运行分层 LLM 主动发现（**当前 `deep` 仍处于实验阶段，日常与生产审计优先推荐 `fast` 或 `balanced`**）。真实 link record 未闭合时仍扫描可证明的本地单元，但本轮不得取得 formal qualification。
 
 受限跨 TU 对象路径通过显式本地构建记录核对实际 C executable 成员，保留各 TU 的 BuildContext，并按 USR/签名连接调用与具体对象。只读、完整初始化的有限 ops 表可以按已知选择解析；未知目标或选择仍为缺口。链接产物与全部成员参与当前性检查和 Validator 重放，不把普通调用图或同名符号当作链接证明。该切片复用既有单槽池/留存路径，实验规则维持默认关闭。
 
@@ -79,7 +79,7 @@ flowchart TB
         JavaSource["Java source structure"]
         JavaUnified["Java unified<br/>SootUp + WALA + Joern signals"]
         Unified["Unified<br/>Clang + SVF<br/>entry clusters"]
-        KDB["KnowledgeDB v7<br/>代码事实 + macro + IR"]
+        KDB["KnowledgeDB v14<br/>代码事实 + macro + IR"]
     end
 
     subgraph EvidencePlane["证据平面"]
@@ -138,16 +138,9 @@ ReviewMemory["ReviewMemory<br/>baseline + suppression + advisory review patterns
     Report --> Snapshot
 ```
 
-人工 false-positive review patterns 属于独立的 Validator Review Memory
-语义域。它可以保存人工 rebuttal、源码上下文和 advisory hints，但不属于
-Wiki constraint，也不能生成 deterministic proof、直接 suppression 或当前
-finding 的 verdict。Review Memory 按项目、规则和类别隔离，并在源码上下文
-发生漂移时失效。
+人工误报反馈保存在当前工程的 Review Memory。同点基线按构建身份隔离，源码漂移后交给 Validator 复检。质检合格的理由在 `project.review_memory.mode=extract` 或 `active` 且 `extraction=auto_extract` 时进入抽取队列。只有 `active` 才把匹配到的模式作为 advisory hint 注入；跨点折叠要求 Validator 核验当前构建的可解析源码证据。
 
-配置 `review_memory.mode=extract` 或 `active` 且使用 `extraction=auto_extract`
-时，人工 rejected feedback 会进入独立的持久化抽取队列；后台 worker 生成
-proposal。只有 `active` 才将合格 proposal 作为 `authority=advisory` 的
-Validator 上下文使用。
+人工可在误报记忆页把一条升级建议转成有来源的托管 Wiki 文档，或同时钉选到全局背景卡片。Wiki 把资料按 L1 全局卡片、L2 按路径/模块、符号/结构体和缺陷族检索的约束、L3 只读章节查询提供给分析流程。每个会话固定 Wiki revision，文档知识只提供上下文。C/C++ 原语建议进入项目语义 YAML 的待审队列，绑定和确认沿用原语审阅流程。升级收据将模式与生成的导入 ID 或原语 ID 关联起来。
 
 总体架构由事实、证据、验证和反馈四个主平面组成。事实平面负责代码索引和程序事实沉淀；证据平面共享项目级静态 pass，并在 deep 中用分层契约摘要与 candidate-blind 探索扩展主动发现；所有来源统一进入全局 Candidate Ledger。验证平面只让完整 proof 或分层 Validator 改变终态，模型 hypothesis 不能直接确认漏洞。反馈平面通过 SnapshotStore、项目语义 YAML、状态库与 ReviewMemory 分别保留中间产物、人工契约、最终报告和人工决策。LLMClient 的所有 profile 共享 scan-wide token 账本；ToolsRuntime 向调查和受控发现开放白名单内的只读查询。
 
@@ -163,7 +156,7 @@ v1.2 没有替换 v1.1 的主平面；该版本的架构增量集中在性能、
 | Validation | `zscope/core/validation/` | Validator evidence pack、验证运行、suppression、baseline、score、`needs_review` 分流 |
 | Reporting | `zscope/reporting/` | `FinalReport`、JSON/Markdown、report views、semantic dedup metadata、SARIF v2.1.0 |
 | Identity | `zscope/common/issue_identity.py` | `canonical_issue_key`、`stable_issue_fingerprint`、source context fingerprint、根因级去重 |
-| Review Memory | `zscope/memory/review_memory.py`、`zscope/review_memory/` | 人工 false-positive 原始记录、模式 proposal、advisory hint；与 Wiki constraint 隔离 |
+| Review Memory | `zscope/memory/review_memory.py`、`zscope/review_memory/` | 人工误报记录、模式、advisory hint 与显式升级收据 |
 | Semantics | `zscope/semantics/` | 内置默认 API 语义、项目 overlay、用户配置上下文、语义推断 |
 | Orchestration | `zscope/orchestration/` | workflow、entry discovery、diff impact、risk budget、subagent、history reconciler、parallel analyzer |
 | Tools | `zscope/tools/` | LLM 工具运行时、参数校验、ToolPolicy、敏感路径 hook 和审计 |
@@ -395,7 +388,7 @@ Issue identity 由 `zscope/common/issue_identity.py` 统一提供。`canonical_i
 
 Project contract 以当前调用点的 native callee identity、BuildContext 与证据摘要选择；unknown build 不是通配符。名称、描述和 LLM 建议只能进入 advisory 审计，不能补充执行角色。
 
-报告层默认生成两类视图：`report_views.default` 只包含可报告的确认问题；`report_views.with_needs_review` 会把 `needs_review` 审计观察项也并入列表，供人工复核或 WebUI 切换查看。在视图构建前，`zscope/reporting/issue_aggregation.py` 会把同缺陷家族、同函数、同结构化 sink 锚点（行距链式聚类）的 confirmed/needs_review 结果折叠为一个 primary，CWE 与类别标签取成员并集（issue 级 `cwes`/`categories`，可归属多个 CWE），成员转 `deduplicated_alias` 终态保留审计；报告侧的 `zscope/common/defect_cwe_map.py` 集中维护类别→CWE 集合的兜底映射，保证可分类 finding 的 `cwes` 非空。`ReportAssembler` 负责最终 report、views、metadata、JSON/Markdown 和 snapshot 持久化，并支持 `deduplicate_report_issues` 钩子，让最终报告在构建视图前应用语义去重。`semantic_dedup_summary` 会记录程序化合并、LLM 小簇判重、cache hit、合并数和拒绝合并数；issue 本身保留 `duplicate_sources`、`alternate_evidence`、`dedup_decisions`、`category_family` 与 `resource_signature`。报告 metadata 另外记录规则目录 schema/hash、enabled/disabled/unavailable IDs、扩展来源和按 engine/rule 聚合的已产生候选数。CLI 的 `--export-sarif` 输出 SARIF v2.1.0：`ruleId` 直接使用 canonical `rule_id`，CWE 进入 tags/properties，历史 `CWE:rule` 写入 `properties.legacyRuleId`，engine/revision/Skill/catalog hash 进入 rule descriptor；`partialFingerprints.zscopeStableIssueFingerprint` 与 finding 身份算法保持不变。读取旧报告时仍会回退到历史 `rule` 字段，不就地改写归档。
+报告层输出三类视图：`report_views.default` 只包含可报告的确认问题；`report_views.with_needs_review` 会把 `needs_review` 审计观察项也并入列表，供人工复核或 WebUI 切换查看；`report_views.suppressed` 独立承接经同点基线或 Review Memory 当前源码核验后折叠的误报记录，保留原始理由、构建身份与核验依据并支持一键恢复。在视图构建前，`zscope/reporting/issue_aggregation.py` 会把同缺陷家族、同函数、同结构化 sink 锚点（行距链式聚类）的 confirmed/needs_review 结果折叠为一个 primary，CWE 与类别标签取成员并集（issue 级 `cwes`/`categories`，可归属多个 CWE），成员转 `deduplicated_alias` 终态保留审计；报告侧的 `zscope/common/defect_cwe_map.py` 集中维护类别→CWE 集合的兜底映射，保证可分类 finding 的 `cwes` 非空。`ReportAssembler` 负责最终 report、views、metadata、JSON/Markdown 和 snapshot 持久化，并支持 `deduplicate_report_issues` 钩子，让最终报告在构建视图前应用语义去重。`semantic_dedup_summary` 会记录程序化合并、LLM 小簇判重、cache hit、合并数和拒绝合并数；issue 本身保留 `duplicate_sources`、`alternate_evidence`、`dedup_decisions`、`category_family` 与 `resource_signature`。报告 metadata 另外记录规则目录 schema/hash、enabled/disabled/unavailable IDs、扩展来源和按 engine/rule 聚合的已产生候选数。CLI 的 `--export-sarif` 输出 SARIF v2.1.0：`ruleId` 直接使用 canonical `rule_id`，CWE 进入 tags/properties，历史 `CWE:rule` 写入 `properties.legacyRuleId`，engine/revision/Skill/catalog hash 进入 rule descriptor；`partialFingerprints.zscopeStableIssueFingerprint` 与 finding 身份算法保持不变。读取旧报告时仍会回退到历史 `rule` 字段，不就地改写归档。
 
 ## 6. 架构优势
 
@@ -480,7 +473,7 @@ Z-SCOPE 的差异化不在单个算法，而在“程序事实、候选证据、
 - Unified 后端叠加 SVF Andersen 间接调用和 Saber 内存缺陷信号。
 - Joern 后端可用于规则驱动模式和 CPG 查询。
 - Regex 后端保证最小依赖下仍可检索源码。
-- KnowledgeDB schema v7 将函数事实、调用边、污点签名、IR statement、资源事件、锁事件、共享访问和路径切片沉淀到统一数据层。
+- KnowledgeDB schema v14 将函数事实、调用边、宏定义、污点签名、IR statement、资源事件、锁事件、共享访问和路径切片沉淀到统一数据层。
 
 ### 8.4 候选覆盖
 
@@ -587,10 +580,18 @@ WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后�
 | `zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD --diff-repo-root /repo --diff-path src/net` | 指定 git worktree 并只纳入特定路径下的变更函数；必要扫描 root 可位于路径外 |
 | `zscope -c zscope.yaml --discover-primitives` | 项目级发现 wrapper/macro/pointer/dispatcher，合并待复核 YAML 后退出 |
 | `zscope-config migrate-semantics --config zscope.yaml --from-xlsx old.xlsx --output zscope.semantics.yaml` | 一次性迁移旧工作簿并生成删除/重绑定报告 |
+| `zscope-serve` / `zscope --serve` | 无配置单端口启动 WebUI + 多工程副驾驶 HTTP `/mcp` |
+| `zscope-init --project-root . --output zscope.yaml` | 交互式/非交互式生成严格 v3 配置 |
+| `zscope-config validate|prepare|migrate|review-semantics` | 校验、只读准备检查、v2→v3 迁移与项目原语审阅 |
+| `zscope-doctor --config zscope.yaml` | 完整环境与后端工具链诊断 |
 | `zscope -c zscope.yaml --build-index` | 仅构建索引（`--build-cpg` 为弃用别名） |
-| `zscope -c zscope.yaml --dashboard` | 启动 Web 仪表盘 |
-| `zscope -c zscope.yaml --mcp-stdio` | 启动 MCP stdio server |
-| `zscope -c zscope.yaml --mcp-http --mcp-host 127.0.0.1 --mcp-port 8765` | 启动实验性 Streamable HTTP MCP server |
+| `zscope --web [-c zscope.yaml]` | 启动 Web 仪表盘（可无配置进入工程选择与向导；`--dashboard` 为别名） |
+| `zscope -c zscope.yaml --mcp-stdio` | 启动单工程 MCP stdio server（支持 `--mcp-profile default|read_only|candidate_blind`） |
+| `zscope -c zscope.yaml --mcp-http --mcp-host 127.0.0.1 --mcp-port 8765` | 启动单工程 Streamable HTTP MCP server |
+| `zscope-wiki -c zscope.yaml import|imports|remove-import` | 管理 LLM Wiki 多格式托管导入与收据 |
+| `zscope-review-memory -c zscope.yaml list|extract|jobs|proposals|replay|export` | 管理 Review Memory 误报反馈、模式与离线回放 |
+| `zscope-link-record --project-root . --compile-commands ... -- <link cmd>` | 记录真实 C 链接目标，供多可执行体 SVF 分组与受限跨 TU 分析消费 |
+| `zscope-report export --input report.json --output legacy.json --format legacy-json` | 将共享对象格式报告导出为兼容旧工具的完整展开 JSON |
 | `zscope -c zscope.yaml --export-sarif zscope-results.sarif` | 扫描完成后导出 SARIF v2.1.0 |
 | `zscope-rules list --config zscope.yaml [--language/--engine/--status] [--json]` | 查看规则 descriptor、来源与 effective status |
 | `zscope-rules show RULE_ID --config zscope.yaml [--json]` | 查看单条规则、启停原因与 capability |
@@ -607,6 +608,9 @@ WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后�
 | `ConfigService` | `zscope.yaml` 文本与结构化配置读写 |
 | `ProjectLibrary`（`web/projects.py`） | 最近工程、执行机目录浏览、创建与打开 YAML、按工程隔离服务 |
 | `SemanticsService`（`web/semantics_service.py`） | 项目语义 YAML、独立发现任务、人工审阅、当前性与扫描就绪 |
+| `WikiService`（`web/wiki_service.py`） | LLM Wiki 多格式导入、归一化预览、背景卡片钉选、增量重编与检索 |
+| `ReviewMemoryService`（`web/review_memory_service.py`） | 误报理由质检、源码冲突预警、折叠推翻（overturn）与显式知识升级 |
+| `AcceptanceService`（`web/acceptance_service.py`） | 独立处置记录（重复标记、风险接受、后续待办）与版本化业务前提回答 |
 | `ScanJobsHttpService`（`web/scan_jobs_service.py`） | 持久作业、结果快照及时间计划；执行复用 `ScanJobService` 与 owner |
 | `WorkbookService` / `UserConfigService` | 历史工作簿及配置接口；C/C++ 已迁移语义接口返回 `410 semantics_moved`，warnings 保留 |
 | `CpgService` | CPG/索引状态查询和异步构建触发 |
@@ -622,6 +626,9 @@ WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后�
 | `POST /api/projects/open`、`POST /api/projects/create` | 打开已有 YAML 或在已有工程目录创建配置 |
 | `GET /api/semantics`、`GET /api/semantics/entries` | 当前工程原语就绪状态与语义条目 |
 | `POST /api/semantics/tasks`、`POST /api/semantics/review`、`POST /api/semantics/complete` | 独立发现、审阅与完成确认 |
+| `GET/POST/PATCH/DELETE /api/wiki/*`、`PUT /api/wiki/brief` | LLM Wiki 文档台账、多格式上传、背景卡片钉选、增量重编与检索 |
+| `GET/POST /api/review_memory/*` | Review Memory 概览、理由补全、折叠推翻与模式知识升级 |
+| `GET/POST /api/acceptance/dispositions`、`POST /api/business_review` | 问题独立处置与业务前提验收回答 |
 | `GET/POST /api/jobs`、`GET /api/jobs/<id>/result` | 持久扫描作业及绑定本轮的结果 |
 | `GET/POST /api/schedules`、`POST /api/schedules/cancel` | 单次或每日运行窗口，按 YAML 作用域持久保存 |
 | `GET /api/findings` | 读取当前报告中的 findings |
@@ -648,13 +655,19 @@ WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后�
 
 ### 11.3 MCP
 
-MCP 暴露三类能力，并统一经过 `ToolPolicy` 过滤：
+Z-SCOPE 提供两类 MCP 接入形态：
 
-- Resources：`zscope://config`、`zscope://knowledge/stats`、`zscope://knowledge/functions`、`zscope://snapshots/list`
-- Prompts：`zscope.entry_discovery`、`zscope.resource_lifecycle_audit`、`zscope.concurrency_audit`
-- Tools：六个证据工具 `zscope.code.search`、`zscope.code.read`、`zscope.semantic.context`、`zscope.graph.query`、`zscope.flow.trace`、`zscope.findings.query`，以及 `zscope.knowledge.query`、`zscope.entries.discover`、`zscope.scan.run`、`zscope.scan.status`、`zscope.wiki.status`、`zscope.wiki.query` 和五个持久作业工具 `zscope.jobs.list/events/result/cancel/resume`；作业工具在 Linux/default profile 复用保存配置对应的 ScanJobService，read_only/candidate_blind 不创建作业服务，不暴露 raw 名称或重复 alias
+1. **多工程副驾驶 HTTP MCP（`zscope-serve` / `zscope --serve`）**：
+   - 与 WebUI 共享同一 HTTP 端口（默认 `/mcp`），支持空目录启动并按工程选择器返回的 `project_id` 懒绑定工程服务。
+   - 暴露覆盖工程浏览、模型配置与测活、入口预览、编译预检与链接记录、对话式项目原语审阅/跳过、Wiki 托管导入与检索、Review Memory 质检/推翻/升级、扫描规划与定时预约、告警分页与反馈回写的完整副驾驶工具集，以及内置引导 Prompt `zscope.guided_setup_and_scan` 与随包 `zscope-assistant` Skill。
+   - 远端非 loopback 绑定未显式配置 token/allowlist 时，自动生成本次启动的临时 Bearer token（浏览器访问共用该密码）。
+2. **单工程 MCP Server（`--mcp-stdio` / `--mcp-http`）**：
+   - 绑定单个 `zscope.yaml`，支持 `default`、`read_only`、`candidate_blind` 三种 profile，并与 `ToolPolicy` 取交集：
+   - Resources：`zscope://config`、`zscope://config/preparation`、`zscope://knowledge/stats`、`zscope://knowledge/functions`、`zscope://snapshots/list`、`zscope://reports/latest`、`zscope://rules/effective`
+   - Prompts：`zscope.entry_discovery`、`zscope.resource_lifecycle_audit`、`zscope.concurrency_audit`
+   - Tools：六个核心证据工具（`zscope.code.search`、`zscope.code.read`、`zscope.semantic.context`、`zscope.graph.query`、`zscope.flow.trace`、`zscope.findings.query`），以及 `zscope.config.prepare`、`zscope.knowledge.query`、`zscope.entries.discover`、`zscope.scan.run`、`zscope.scan.status`、`zscope.wiki.status`、`zscope.wiki.query`、`zscope.wiki.read_section` 和五个持久作业工具 `zscope.jobs.list/events/result/cancel/resume`（作业工具仅在 Linux + `default` profile 开放）。
 
-stdio MCP 适合作为本地 IDE/Agent 接入。协议优先协商 `2025-06-18`，此时 tool list 携带原生 `inputSchema/outputSchema`，调用结果同时返回 text 和 `structuredContent`；兼容 `2024-11-05` 时省略后两项新能力但仍使用 namespaced 名称。HTTP MCP 是显式开启的远程实验入口：默认绑定 loopback；当绑定非 loopback 地址时，CLI 会强制要求 `--mcp-auth-token-env` 和至少一个 `--mcp-client-allowlist`，HTTP 层再做 Bearer token 与客户端 IP allowlist 校验。
+协议优先协商 `2025-06-18`，此时 tool list 携带原生 `inputSchema/outputSchema`，调用结果同时返回 text 和 `structuredContent`；兼容 `2024-11-05` 时省略后两项新能力但仍使用 namespaced 名称。单工程 `--mcp-http` 绑定非 loopback 地址时，CLI 强制要求 `--mcp-auth-token-env` 与 `--mcp-client-allowlist`。
 
 ## 12. 扩展点
 
@@ -674,56 +687,26 @@ stdio MCP 适合作为本地 IDE/Agent 接入。协议优先协商 `2025-06-18`�
 | 新增领域知识源 | 引入手册、接口规范、设计文档、受限使用说明等非代码知识，并映射为可检索领域契约 |
 | 新增回归场景 | 在外部 benchmark fixture、`tests/` 或独立 harness 中增加源码、ground truth 和评测脚本；新单轮输出 `zscope.benchmark.v4`，五轮正式输出 formal v3 |
 
-## 13. 当前边界与后续方向
+## 13. 当前边界与演进方向
 
-Z-SCOPE 已经具备证据优先、多后端、自适应语义发现、分层三态验证和反馈闭环，但仍有清晰的演进空间：
+截至 v1.3.5，Z-SCOPE 已打通“静态事实先行 → 多源候选汇聚 → V0–V3 分层验证 → LLM Wiki 项目知识库 → Review Memory 三级误报闭环 → WebUI 引导与 Coding Agent 副驾驶”的完整链路，同时仍保留清晰的工程边界与演进重点：
 
-- 跨函数 alias/ownership 证明还可以进一步结构化，减少当前图候选依赖启发式的边界。
-- 锁顺序图和线程上下文已经进入局部图候选，后续可扩展为项目级全局图。
-- 更多 SVF/Saber/Joern 输出可以从查询信号升级为稳定候选 IR。
-- V4 动态复现只预留契约；PoC、sanitizer harness 与隔离执行仍是后续独立里程碑。
-- Range 只保留分布内回归定位；生产泛化依赖 public external、独立 sealed vulnerable/fixed pairs 与真实项目 shadow scan。
+- **`deep` 档位仍处于实验阶段**：分层契约摘要（函数 → 功能 → 模块）与候选盲态主动发现的组合层上下文收敛、噪声控制与长任务成本仍在持续调优；生产与日常审计优先使用 `fast` 或 `balanced`。
+- **跨函数与跨 TU 证明深度**：受限跨 TU 对象协议、非原子引用计数、句柄表、锁覆盖、有限 C++ RAII 与受限 pthread 并发路径已作为默认关闭的实验规则落地，通用形状分析、任意容器别名与多工作者复杂调度仍在持续扩展。
+- **受控动态复现**：`scan.reproduction: auto` 在 Linux C/C++ 单编译实例含 `main` 场景可尝试隔离复现；多 TU 链接复现与通用输入生成仍未完成。
+- **Java Preview**：已具备源码结构与信号提供器框架，但当前仅开放 `fast` 档位，尚未达到 C/C++ 主力的完整验证深度。
+- **评测与泛化**：Range 仅作分布内回归基线；正式发布须在精确发布 SHA 上完成受保护 benchmark，并通过外部项目与真实工程持续验证泛化效果。
 
-### 13.1 下一阶段：领域知识引导
+### 13.1 领域知识引导的已落地形态（LLM Wiki + Review Memory）
 
-下一阶段的重点演进方向是增强用户领域内部知识对 Z-SCOPE 的分析引导能力。大型 C 项目的真实安全约束往往并不完全体现在源码中，许多约束存在于接口手册、开发规范、设计文档、运维手册、受限使用说明、历史审计结论和团队约定中。例如，某个 API 只能在初始化阶段调用，某个回调在持锁状态下禁止重入，某个长度参数包含结尾符，某个对象释放权在特定状态机转换后转移，某类输入在生产部署中来自受信边界。
+大型项目的许多安全约束不在单个函数源码中，而散落在架构文档、协议规范、接口手册、部署前提和历史人工审计经验里。v1.3.5 通过两个边界清晰、互不混用的子系统把这类知识接入分析闭环：
 
-这些非代码知识会被规划为独立的领域知识层，作为现有 `UserConfigStore` 和 KnowledgeDB 的上层补充：
+| 子系统 | 知识来源 | 消费层级与治理边界 |
+|---|---|---|
+| **LLM Wiki**（`zscope/wiki/`） | 仓库说明性 Markdown + 托管导入的 PDF/DOCX/HTML/XLSX/CSV/TXT/RST/AsciiDoc（扫描版 PDF 可选视觉转写） | **L1** 全局背景卡片（含人工钉选）+ **L2** 按路径/符号/缺陷族检索的作用域约束 + **L3** Agent 只读查文档工具；所有约束带原文出处，仅作上下文前提，不覆盖当前源码事实。 |
+| **Review Memory**（`zscope/review_memory/`） | WebUI / 副驾驶中人工标记的误报反馈与代码依据 | 理由实时质检与 `local_only` 防污染分流；同点精确抑制 → 源码漂移自动复检 → 跨点核验折叠到 `report_views.suppressed`（可审计、可一键推翻）；成熟模式仅在人工显式确认后升级为 Wiki 约束、背景卡片或 C/C++ 待审原语。 |
 
-| 知识类型 | 示例 | 对分析的价值 |
-|----------|------|--------------|
-| 接口调用约束 | 前置条件、后置条件、调用顺序、错误码语义 | 发现违反调用契约的隐藏缺陷 |
-| 生命周期约束 | acquire/release 配对、所有权转移、对象状态机 | 提升泄漏、UAF、double free、stale pointer 检出率 |
-| 并发约束 | 持锁要求、禁止重入、线程亲和性、回调上下文 | 降低锁误报并发现跨线程真实风险 |
-| 受限使用场景 | 初始化期限定、单线程假设、可信输入边界、部署开关 | 区分真实漏洞、受限风险和可接受行为 |
-| 安全规范与手册 | 禁用 API、敏感参数要求、边界检查规范 | 将组织内部安全规则转化为候选生成依据 |
-| 历史审计知识 | 已确认误报、真实漏洞根因、团队修复约定 | 复用人工经验，避免重复 triage |
-
-### 13.2 规划中的架构形态
-
-领域知识引导能力可以按四个阶段演进：
-
-1. **文档摄取**：支持 Markdown、HTML、PDF、Word、纯文本等内部资料，按项目、模块、版本、来源和适用范围建立索引。
-2. **契约归一化**：从自然语言文档中抽取 API 契约、状态机、资源所有权、并发约束、输入边界和禁止用法，形成结构化 `domain_contracts`。
-3. **检索注入**：在分层契约发现、候选生成和 V3 调查阶段，按函数名、类型名、文件路径、模块标签和调用关系检索相关领域契约。
-4. **证据治理**：每条领域契约保留来源文档、章节、版本、适用范围、更新时间和置信度。文档知识作为可解释证据参与判断，但不直接覆盖源码事实。
-
-在实现上，领域知识层应避免把整份手册直接塞入 LLM 上下文，而是将文档约束切分为可检索、可引用、可评分的最小契约单元。这样既能让 Agent 获得项目内部语义，又能保证报告中的判断可以追溯到具体文档来源。
-
-### 13.3 对检出率和误报率的影响
-
-领域知识会同时提升检出率和降低误报率：
-
-| 目标 | 作用机制 |
-|------|----------|
-| 提升检出率 | 文档中的调用顺序、状态机、所有权转移和受限 API 规则可以生成新的候选来源，发现源码局部分析难以识别的契约违背 |
-| 降低误报率 | 文档中的部署边界、初始化期限制、可信输入假设和线程模型可以作为反证或降权依据，减少把受限场景误判为通用漏洞 |
-| 提升可解释性 | 报告不仅引用代码路径，也能引用内部手册章节和领域契约，使审计结论更容易被研发团队接受 |
-| 提升持续治理能力 | 当手册或设计约束变化时，相关契约可以重新索引并影响后续扫描，实现“代码事实 + 领域约束”的持续同步 |
-
-这一方向本质上是把 Z-SCOPE 从代码事实驱动的 AI SAST，进一步演进为“代码事实 + 用户领域知识”共同驱动的安全审计平台。代码仍然是最终事实基础，领域文档提供项目语义和使用边界，两者共同进入候选、验证、评分和反馈链路，以持续提高高检出、低误报能力。
-
-架构上，这些增强都可以沿用主线分层：继续把事实、候选、验证、反馈拆开，用结构化证据驱动 LLM，降低模型独自承担静态分析本体的风险。
+架构上，领域知识始终服务于“代码事实优先、证据可追溯”的原则：代码索引与编译事实仍是最终裁决基础，文档约束与历史反馈帮助 Validator 更准确地理解业务边界与减少重复人工 triage，而不会跳过验证或伪造证明。
 
 ## 规则前的项目原语契约
 

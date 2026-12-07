@@ -24,10 +24,16 @@ RUNTIME_NAMES = frozenset({"agents.md", "claude.md", "gemini.md", "skill.md"})
 TRUTH_NAMES = frozenset({"ground_truth.md", "ground-truth.md", "answer.md", "answers.md"})
 _SECRET_PATTERNS = (
     re.compile(r"(?im)^\s*authorization\s*:\s*(?:bearer|basic)\s+\S+"),
-    re.compile(r"(?i)private[_ -]?endpoint|private response|fixture-token|api[_ -]?key\s*[:=]"),
+    re.compile(r"""(?i)private[_ -]?endpoint|private response|fixture-token|api[_ -]?key["']?\s*[:=]"""),
+    re.compile(r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{12,}"),
+    re.compile(r"""(?i)\b(?:password|access_token|client_secret)["']?\s*[:=]\s*["']?(?!\$\{)[^\s"'{}]+"""),
     re.compile(r"(?i)chain[- ]of[- ]thought|raw reasoning|internal reasoning"),
 )
 _NORMATIVE_HINT = re.compile(r"(?i)\b(must|shall|required|only|range|contract|accepts?|returns?|error|ownership|lock)\b")
+
+
+def has_sensitive_content(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
 
 
 def _frontmatter_block(text: str) -> Optional[str]:
@@ -141,7 +147,7 @@ def classify_document(
 
     relative = document.relative_path.replace("\\", "/")
     normalized = validate_overrides(overrides)
-    mandatory = _mandatory(relative)
+    mandatory = _mandatory(document.original_filename or relative)
     if mandatory:
         return ClassificationResult(relative, mandatory[0], mandatory[1], (mandatory[1],), document.content_digest)
 
@@ -151,15 +157,14 @@ def classify_document(
     for marker in ("generated_by", "artifact_kind", "source_manifest_digest", "producer", "do_not_edit"):
         if marker in metadata:
             return ClassificationResult(relative, "generated_artifact", f"generated_frontmatter_{marker}", (f"frontmatter:{marker}",), document.content_digest)
-    for secret_pattern in _SECRET_PATTERNS:
-        if secret_pattern.search(document.text):
-            return ClassificationResult(relative, "sensitive_rejected", "sensitive_content_marker", ("sensitive:content_marker",), document.content_digest)
+    if has_sensitive_content(document.text):
+        return ClassificationResult(relative, "sensitive_rejected", "sensitive_content_marker", ("sensitive:content_marker",), document.content_digest)
 
     # Public exclusions are fail-closed corpus filters.  They cannot weaken a
     # mandatory, generated-provenance, or sensitive classification, but they
     # must be able to exclude otherwise explanatory README/docs content.
     for override_id, pattern in normalized["exclude"]:
-        if _matches(relative, pattern):
+        if _matches(relative, pattern) or (document.original_filename and _matches(document.original_filename, pattern)):
             return ClassificationResult(
                 relative,
                 "unknown",
@@ -168,6 +173,13 @@ def classify_document(
                 document.content_digest,
                 override_id,
             )
+
+    if document.original_filename:
+        for override_id, pattern in normalized["generated"]:
+            if _matches(relative, pattern) or _matches(document.original_filename, pattern):
+                return ClassificationResult(relative, "generated_artifact", "generated_override",
+                                            (f"override:{override_id}",), document.content_digest, override_id)
+        return ClassificationResult(relative, "explanatory", "managed_import", ("managed_import",), document.content_digest)
 
     contract = metadata.get("zscope_document")
     if isinstance(contract, Mapping):

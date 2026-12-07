@@ -7,6 +7,8 @@ from collections import Counter, defaultdict
 import re
 from typing import Any, Mapping, Sequence
 
+from .compiled_structure import concurrent_accesses, structure_body
+
 
 class SharedAccessIndex:
     """Build declarations, accesses and lexical lock prefixes once per function.
@@ -29,7 +31,13 @@ class SharedAccessIndex:
         self.restrict_to_semantics = restrict_to_semantics
         self.complete = bool(facts.get("complete"))
         self.accesses: dict[int, set[str]] = defaultdict(set)
+        exact = dict(facts)
+        compiled = "candidate_structure" in structure_body(exact)
+        concurrent = {(scope["object_usr"], site["location"]["offset"])
+                      for scope, site, _ in concurrent_accesses(exact, contracts)} if compiled else set()
         for row in facts.get("accesses", []):
+            if compiled and ((row.get("target") or {}).get("usr"), row["location"]["offset"]) not in concurrent:
+                continue
             if row.get("atomic") or row.get("const") or row.get("storage_class") == "thread_local":
                 continue
             name = str((row.get("target") or {}).get("name") or "")

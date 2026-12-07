@@ -24,6 +24,19 @@ sources:
   - zscope/cli/wiki.py
   - zscope/wiki/context/obligation.py
   - zscope/wiki/context/direct_documents.py
+  - zscope/wiki/ingestion/registry.py
+  - zscope/wiki/ingestion/converters.py
+  - zscope/wiki/compiler/project_brief.py
+  - zscope/wiki/schemas/project-brief.schema.json
+  - zscope/wiki/schemas/schema-registry.json
+  - zscope/agents/wiki_compiler/AGENT.md
+  - zscope/tools/project_knowledge.py
+  - zscope/tools/policy.py
+  - zscope/tools/registry.py
+  - zscope/mcp/provider.py
+  - zscope/web/wiki_service.py
+  - zscope/orchestration/hierarchical_discovery.py
+  - zscope/orchestration/parallel_analyzer.py
 tests:
   - tests/test_wiki_ingestion.py
   - tests/test_wiki_source_index.py
@@ -39,6 +52,14 @@ tests:
   - tests/test_wiki_control.py
   - tests/test_wiki_context_replay.py
   - tests/test_wiki_workflow.py
+  - tests/test_wiki_ingestion_multiformat.py
+  - tests/test_wiki_project_brief.py
+  - tests/test_tool_project_knowledge.py
+  - tests/test_wiki_llm_compiler.py
+  - tests/test_wiki_chunker.py
+  - tests/test_web_wiki_management_api.py
+  - tests/test_wiki_constraint_relevance.py
+  - tests/test_review_memory_promotion.py
 ---
 
 # LLM Wiki
@@ -48,6 +69,22 @@ tests:
 本模块从所加载 YAML 的父目录（唯一工程根）递归发现 Markdown，确定性地区分说明性文档、生成物、运行时指令、benchmark truth、敏感内容和未知文件。只有 explanatory 文档进入 source index 或 Wiki 编译输入；原始文档只读。
 
 模块还负责按 heading 和行号建立稳定 source section、生成 manifest、执行无 LLM 的候选相关文档查询，并为后续 Wiki revision/compiler 提供版本化来源身份。它不负责漏洞证明、candidate 终态、Validator verdict 或修改原始项目文档。
+
+## 托管资料与项目背景
+
+`zscope-wiki -c <yaml> import <工程内相对路径...>` 支持 Markdown、纯文本、RST、AsciiDoc、DOCX、HTML、XLSX、CSV 和 PDF。每份资料在 `project.wiki.imports_dir` 有原件、归一化 Markdown 和收据。`imports` 可查看收据，`remove-import` 按 ID 移除。发现阶段单独读取已启用且摘要匹配的托管文档，沿用敏感内容过滤。检索结果携带原名、类型、作用域、页码和行号。PDF 的图像页仅在选定视觉 profile 后送去转写，缺少渲染依赖、超过上限或转写失败时，收据列出跳过的页码和原因。
+
+启用编译与 `project_brief_enabled` 时，已接收资料可生成 `zscope.project-brief.v1` 背景卡。增量编译可调用编译 profile 总结文档，逐项核对引用，离线构建可摘取带出处的原文。人工钉选通过 `ProjectKnowledgeService.save_human_overrides(list[str])` 保存，下次编译写入新卡。卡片随 revision 写入 JSON 和 SQLite，由 lint 核对两份投影、摘要、预算与引用。活动会话固定自己的 revision；Validator 和 Deep 以卡片作为需要源码核对的全局前提。
+
+`search_project_knowledge` 支持查询、类型和模块筛选，可同时返回文档章节与已有约束。`read_knowledge_section` 按 `docref_*` 分页读取固定索引中的章节。两工具只在 active 分析会话开放；文档查询不产生 Validator 代码事实。MCP 使用 `zscope.wiki.read_section` 读取当前工程中可解析的引用。
+
+## L2 约束的适用范围
+
+文档可直接写出 `module:src/net`、`topic:packet-life`、`type:net::Packet`、`config:queue.depth` 或 `project:alpha`。编译器从当前文档及分块的原文提取这些声明，和已有 API、符号一起校验模型提交的主体与引用。托管资料的 `scope_paths` 随引用写入约束的 `scope.path_globs`。读取较早 revision 时，查询从已固定的来源引用恢复其中保存的路径范围。
+
+候选查询先核对工程、适用路径、约束状态和当前 revision 的来源引用，再按符号或结构体、模块目录层级、路径范围和缺陷族给约束排序。同一模块中更具体的目录有更高权重；通用主题可凭相关缺陷族入选。相同分数按约束 ID 排序。选择结果的 `ranking_version` 为 `documented-constraint-rank.v3`，每个候选最多 20 条，和全局背景卡片共用 4096 token 上限。
+
+误报记忆页可将人工审阅的建议写成一份托管 Markdown。原文保留模式 ID、适用主体、核验条件和例外，再由当前工程增量维护。选择全局卡片时，简短约定和来源标记也写入人工钉选。Validator 可循引用查看原文，结论仍由当前源码证据决定。
 
 ## 主数据流
 
@@ -101,9 +138,10 @@ Wiki Compiler chunk 在单个文档内通过 `concurrency.wiki_compiler_workers`
 ## 对应测试与验证命令
 
 ```bash
-python -m pytest -q tests/test_wiki_discovery.py tests/test_wiki_source_index.py
+python -m pytest -q tests/test_wiki_ingestion.py tests/test_wiki_source_index.py
 python -m pytest -q tests/test_wiki_schema_contract.py tests/test_agent_docs.py
 python -m pytest -q tests/test_wiki_control.py tests/test_web_wiki_api.py tests/test_mcp_policy.py
 python -m pytest -q tests/test_wiki_context_replay.py tests/test_wiki_maintenance.py
 python -m pytest -q tests/test_wiki_compiler.py tests/test_wiki_revision_store.py tests/test_wiki_lint.py
+python -m pytest -q tests/test_wiki_constraint_relevance.py tests/test_review_memory_promotion.py
 ```

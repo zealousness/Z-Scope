@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import hashlib
 import re
 from dataclasses import dataclass
@@ -321,6 +322,10 @@ def lint_revision(store: WikiStore, revision_id: Optional[str] = None) -> LintRe
             errors.extend(f"manifest_schema:{item}" for item in exc.errors)
     if revision.get("lint", {}).get("status") == "failed":
         errors.append("revision_marked_failed")
+    try:
+        store.read_project_brief(revision, refs)
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        errors.append(f"project_brief_invalid:{type(exc).__name__}")
     bounded = _bounded_errors(errors)
     return LintResult(
         "passed" if not bounded else "failed",

@@ -74,7 +74,24 @@ def _file_component(path: Optional[Path]) -> Optional[Dict[str, Any]]:
     return component
 
 
-def _source_manifest(source_root: Path) -> Dict[str, Any]:
+def _database_component(path: Optional[Path]) -> Optional[Dict[str, Any]]:
+    component = _file_component(path)
+    if path is None or not component or not component.get("sha256"):
+        return component
+    from ...retrieval.compile_commands_prepare import MANAGED_DIRECTORY
+
+    managed = path.resolve().parent / MANAGED_DIRECTORY
+    marker = managed / "effective" / (component["sha256"] + ".json")
+    if marker.is_file():
+        record = json.loads(marker.read_bytes())
+        original = record["original_digest"]
+        backup = managed / "original" / (original + ".json")
+        if record.get("original_stat") and _sha256_file(backup) == original:
+            return {**component, **record["original_stat"], "sha256": original}
+    return component
+
+
+def _source_manifest(source_root: Path, database: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     digest = hashlib.sha256()
     entries = 0
     capped = False
@@ -97,9 +114,10 @@ def _source_manifest(source_root: Path) -> Dict[str, Any]:
                     rel = full.relative_to(source_root).as_posix()
                 except ValueError:
                     rel = str(full)
-                digest.update(
-                    f"{rel}\0{stat.st_size}\0{stat.st_mtime_ns}\n".encode("utf-8", "replace")
-                )
+                size, mtime = stat.st_size, stat.st_mtime_ns
+                if database and str(full) == database.get("path"):
+                    size, mtime = database["size"], database["mtime_ns"]
+                digest.update(f"{rel}\0{size}\0{mtime}\n".encode("utf-8", "replace"))
                 entries += 1
             if capped:
                 break
@@ -192,6 +210,7 @@ def compute_input_fingerprint(
     if isinstance(joern_command, str) and joern_command.strip():
         tool_paths.append(Path(joern_command.split()[0]))
 
+    database = _database_component(Path(compile_commands) if compile_commands else None)
     components: Dict[str, Any] = {
         "config_file": {
             "path": str(config_file.resolve()),
@@ -204,16 +223,14 @@ def compute_input_fingerprint(
             "language": getattr(project, "language", None),
             "source_root": str(source_root),
         },
-        "compile_commands": _file_component(
-            Path(compile_commands) if isinstance(compile_commands, (str, Path)) else None
-        ),
+        "compile_commands": database,
         "entry_functions_list": _file_component(entry_list_path),
         "project_semantics": _file_component(getattr(project, "semantics_file", None)),
         "user_config_file": _file_component(
             Path(user_config_file) if isinstance(user_config_file, (str, Path)) else None
         ),
         "tools": _tool_components(tool_paths),
-        "source_manifest": _source_manifest(source_root),
+        "source_manifest": _source_manifest(source_root, database),
     }
     canonical = json.dumps(components, sort_keys=True, ensure_ascii=False, default=str)
     fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()

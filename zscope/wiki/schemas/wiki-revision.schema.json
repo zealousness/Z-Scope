@@ -22,6 +22,7 @@
     "schema_version": {
       "const": "zscope.wiki-revision.v1"
     },
+    "project_brief_digest": {"type":"string","pattern":"^sha256:[a-f0-9]{64}$"},
     "revision_id": {
       "type": "string",
       "pattern": "^wikirev_[a-z0-9_:-]+$"

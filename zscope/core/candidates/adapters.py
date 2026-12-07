@@ -27,6 +27,7 @@ def clang_tooling_matcher_candidates_from_evidence(
     *,
     allowed_skills: Optional[List[str]] = None,
     rule_policy: Optional[Any] = None,
+    program_facts: Optional[Mapping[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     ast_dump = tooling_evidence.get("ast_dump") if isinstance(tooling_evidence, dict) else {}
     ast_summary = ast_dump.get("summary") if isinstance(ast_dump, dict) else {}
@@ -40,6 +41,18 @@ def clang_tooling_matcher_candidates_from_evidence(
         if not isinstance(fact, dict):
             continue
         rule_id = str(fact.get("rule_id") or "")
+        if program_facts and rule_id == "clang_ast_format_string_control":
+            callee = str(fact.get("callee") or "")
+            line = int(fact.get("line") or 0)
+            calls = [e for e in program_facts.get("events", ()) if e.get("event_kind") == "call"
+                     and e["location"]["line"] == line and e.get("callee", {}).get("name") == callee]
+            if len(calls) == 1:
+                slot = calls[0]["callee"].get("printf_format_slot")
+                args = calls[0].get("arguments") or []
+                if isinstance(slot, int) and 0 <= slot < len(args):
+                    if closed_literal_forward(program_facts, line, callee, slot, args[slot]):
+                        continue
+                    fact = {**fact, "format_operand": args[slot]}
         if rule_policy is not None:
             effective = getattr(rule_policy, "effective", None)
             state_for = getattr(effective, "state_for", None)
@@ -67,6 +80,33 @@ def clang_tooling_matcher_candidates_from_evidence(
             )
         )
     return issues
+
+
+def closed_literal_forward(
+    program: Mapping[str, Any], line: int, callee: str, slot: int, expression: str,
+) -> bool:
+    bodies = program.get("functions") or []
+    if not program.get("complete") or not program.get("build_context_id") or len(bodies) != 1:
+        return False
+    body = bodies[0]
+    params = {
+        p["usr"] for p in body.get("parameters", ())
+        if p.get("usr") and p.get("all_direct_arguments_literal") is True
+    }
+    if not params or (body.get("incoming_calls") or {}).get("complete") is not True:
+        return False
+    calls = [
+        event for event in body.get("events", ())
+        if event.get("event_kind") == "call" and event["location"]["line"] == line
+        and (event.get("callee") or {}).get("name") == callee
+    ]
+    return bool(calls) and all(
+        0 <= slot < len(call.get("argument_objects", ()))
+        and call["argument_objects"][slot].get("usr") in params
+        and call["arguments"][slot] == expression
+        and call["argument_objects"][slot].get("name") == expression
+        for call in calls
+    )
 
 
 def clang_native_matcher_candidates_from_program_facts(
@@ -230,6 +270,8 @@ def clang_native_matcher_candidates_from_program_facts(
                 for c in contracts
                 if c.role == role and c.carrier.kind == "argument"
             }
+            if role == "format_sink" and system and isinstance(callee.get("printf_format_slot"), int):
+                slots.add(callee["printf_format_slot"])
             if (
                 system
                 and role == "format_sink"
@@ -242,11 +284,16 @@ def clang_native_matcher_candidates_from_program_facts(
                 and name in {"system", "popen", "execl", "execlp", "execle", "execv", "execvp"}
             ):
                 slots.add(0)
-            if any(
-                i is not None and i < len(operands) and operands[i].get("kind") != "StringLiteral"
-                for i in slots
-            ):
-                matcher_facts.append({**base, **descriptor})
+            for i in sorted(slot for slot in slots if slot is not None):
+                if i >= len(operands) or operands[i].get("kind") == "StringLiteral":
+                    continue
+                if role == "format_sink" and i < len(args):
+                    if closed_literal_forward(program_facts, loc["line"], name, i, args[i]):
+                        continue
+                    matcher_facts.append({**base, **descriptor, "format_operand": args[i]})
+                else:
+                    matcher_facts.append({**base, **descriptor})
+                break
     if model and acquires:
         for kind, origin, _ in model.closed_memory_witnesses():
             acquire = acquires.get(
@@ -408,7 +455,8 @@ def clang_matcher_fact_to_candidate(
     callee = str(fact.get("callee") or fact.get("resource_symbol") or rule)
     candidate_id = f"CLANG_AST_MATCHER_{defect_class.upper()}_{func_name}_{line}_{uuid.uuid5(uuid.NAMESPACE_URL, rule + callee).hex[:8]}"
     location = f"{file_path}:{line}" if file_path else f"{func_name}:{line}"
-    source = sink = callee
+    sink = callee
+    source = str(fact.get("format_operand") or callee)
     if rule == "clang_ast_copy_size_relation":
         length = fact.get("copy_length")
         destination = fact.get("copy_destination")

@@ -36,6 +36,8 @@ _PRIVATE_DIRS = {
     ".zscope_snapshots",
     ".zscope_knowledge",
     ".zscope-compile-commands",
+    ".zscope-link-targets",
+    ".zscope_conversations",
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -180,6 +182,17 @@ class ProjectSourceAccess:
             return False
         absolute = self.root.joinpath(*path.parts)
         return not any(absolute == p or p in absolute.parents for p in self.excluded)
+
+    def relative_source(self, value: Any) -> str:
+        """Normalize an index location to an allowed project-relative path."""
+        path = Path(str(value or "").replace("\\", "/"))
+        if path.is_absolute():
+            try:
+                path = path.relative_to(self.root)
+            except ValueError:
+                return ""
+        relative = path.as_posix()
+        return relative if relative != "." and self.allowed(relative) else ""
 
     def _open(self, relative: str, *, directory: bool = False) -> int:
         if relative and not self.allowed(relative):

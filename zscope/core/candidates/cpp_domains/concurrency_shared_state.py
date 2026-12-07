@@ -9,6 +9,7 @@ import re
 from .shared_access import SharedAccessIndex
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .compiled_structure import concurrent_accesses, structure_body, waits_by_line
 from .models import (
     ClangCfgLine,
     CodeLine,
@@ -200,15 +201,10 @@ class RegexConcurrencySharedStateRules:
         return ""
 
     def _rule_condvar_wait(self, lines: List[CodeLine], emit) -> None:
+        waits = waits_by_line(getattr(self, "program_facts", {}))
         for line in lines:
-            if not re.search(
-                self._literal_api_pattern(r"\bpthread_cond_(?:timed)?wait\s*\("), line.text
-            ):
-                continue
-            previous = self._previous_nonempty(lines, line.index, limit=4)
-            if any(re.search(r"\bif\s*\(", item.text) for item in previous) and not any(
-                re.search(r"\bwhile\s*\(", item.text) for item in previous
-            ):
+            wait = waits.get(line.number)
+            if wait and self._semantic_call_allowed(wait["api"]):
                 emit(
                     defect_class="lost_wakeup",
                     rule="cond_wait_guarded_by_if",
@@ -221,7 +217,7 @@ class RegexConcurrencySharedStateRules:
                     confidence=0.83,
                     impact_level="high",
                     positive=[
-                        "nearby branch uses `if` before pthread_cond_wait",
+                        f"compiled if predicate: {wait['predicate']}",
                         f"line {line.number}: condition variable wait",
                     ],
                 )
@@ -2130,6 +2126,57 @@ class ClangConcurrencySharedStateRules:
         lines: Sequence[ClangCfgLine],
         allowed_skills: Optional[Set[str]],
     ) -> None:
+        compiled_anchors: set[tuple[int, str]] = set()
+        if "candidate_structure" in structure_body(self.program_facts):
+            expressions = {(a["location"]["offset"], a["target"]["usr"]): a.get("expression", "")
+                           for a in self.program_facts.get("accesses", ()) if a.get("target", {}).get("usr")}
+            anchors = {line.number: line for line in lines}
+            managed: set[tuple[str, int]] = set()
+            for scope, site, peer in concurrent_accesses(self.program_facts, self.semantics.contracts, managed=managed):
+                anchor = anchors.get(site["location"]["line"])
+                if anchor is None:
+                    continue
+                # The typed, same-build pair supplies the positive evidence for either rule.
+                if site["concurrency_window"].get("no_op") and not site["concurrency_window"]["locks"]:
+                    rule = "clang_cfg_macro_guarded_lock_may_compile_to_noop"
+                else:
+                    rule = "clang_cfg_global_state_written_with_and_without_lock"
+                evidence = [f"object {scope['object_usr']}, {site['access']} at {site['location']}",
+                            f"held locks {site['concurrency_window']['locks']}"]
+                if peer:
+                    evidence.append(f"peer {peer['owner']['usr']} {peer['access']} at {peer['location']}, "
+                                    f"held locks {peer['concurrency_window']['locks']}")
+                if site["concurrency_window"].get("no_op"):
+                    evidence.append(f"compiled no-op {site['concurrency_window']['no_op']}")
+                if rule == "clang_cfg_global_state_written_with_and_without_lock":
+                    expression = expressions.get((site["location"]["offset"], scope["object_usr"]), "")
+                    compiled_anchors.add((anchor.number, re.sub(r"\s+", "", expression)))
+                issue = self._emit_shared_state_candidate(
+                    issues, func_name, file_path, lines, allowed_skills,
+                    rule=rule, line=anchor, defect_class=("unsynchronized_shared_state" if
+                        rule == "clang_cfg_global_state_written_with_and_without_lock" else "race"),
+                    source=anchor.text, sink=f"{anchor.text} [{scope['object_usr']} {scope.get('receiver_usr') or ''}]",
+                    resource=scope["object_usr"],
+                    description=("共享访问之间缺少共同互斥锁。" if peer else
+                                 "共享写位于当前构建的空操作保护区内，仍需核实其他访问者。"),
+                    positive=evidence,
+                )
+                if issue is not None:
+                    witness = {"object_usr": scope["object_usr"], "receiver_usr": scope.get("receiver_usr"),
+                               "access": site["location"], "locks": site["concurrency_window"]["locks"]}
+                    if peer:
+                        witness.update(peer=peer["location"], peer_locks=peer["concurrency_window"]["locks"],
+                                       peer_owner=peer["owner"]["usr"])
+                        if peer.get("peer_build_context_id"):
+                            witness.update(peer_build_context_id=peer["peer_build_context_id"],
+                                           link_target_ids=peer["link_target_ids"])
+                    issue["evidence_pack"]["concurrent_access"] = witness
+            # A lexical fallback must not reinterpret an inherited, wrapped or
+            # unresolved lock window as evidence of an unlocked access.
+            for access in self.program_facts.get("accesses", ()):
+                loc = access["location"]
+                if (access.get("target", {}).get("usr"), loc["offset"]) in managed:
+                    compiled_anchors.add((loc["line"], re.sub(r"\s+", "", access.get("expression", ""))))
         writes: List[Tuple[ClangCfgLine, str, str, bool]] = []
         exact_accesses: Dict[int, List[Tuple[str, str]]] = {}
         if self.program_facts.get("complete"):
@@ -2192,6 +2239,8 @@ class ClangConcurrencySharedStateRules:
             if locked_writes and unlocked_writes and family not in emitted:
                 locked_line, locked_lhs, _ = locked_writes[0]
                 unlocked_line, unlocked_lhs, _ = unlocked_writes[0]
+                if (unlocked_line.number, unlocked_lhs) in compiled_anchors:
+                    continue
                 self._emit_shared_state_candidate(
                     issues,
                     func_name,
@@ -2235,6 +2284,8 @@ class ClangConcurrencySharedStateRules:
                 if read is None:
                     continue
                 read_line, _kind = read
+                if (read_line.number, locked_lhs) in compiled_anchors:
+                    continue
                 write_locks = locks_at_write.get(locked_line.index, ())
                 release_line = next(
                     (
@@ -2385,14 +2436,15 @@ class ClangConcurrencySharedStateRules:
         resource: str,
         description: str,
         positive: List[str],
-    ) -> None:
-        self._emit(
+        defect_class: str = "unsynchronized_shared_state",
+    ) -> Optional[Dict[str, Any]]:
+        issue = self._emit(
             issues,
             func_name,
             file_path,
             lines,
             allowed_skills,
-            defect_class="unsynchronized_shared_state",
+            defect_class=defect_class,
             rule=rule,
             line=line,
             description=description,
@@ -2412,6 +2464,8 @@ class ClangConcurrencySharedStateRules:
                 [line.number],
             ),
         )
+
+        return issue if isinstance(issue, dict) else None
 
     def _maybe_emit_global_dynamic_array_resize_race(
         self,
@@ -2661,6 +2715,8 @@ class ClangConcurrencySharedStateRules:
         allowed_skills: Optional[Set[str]],
         line: ClangCfgLine,
     ) -> None:
+        if "candidate_structure" in structure_body(self.program_facts):
+            return  # The current build's actual operations are checked with the peer access.
         macro_locks = self._macro_guard_names(lines, lock=True)
         macro_unlocks = self._macro_guard_names(lines, lock=False)
         if not macro_locks or not macro_unlocks:
@@ -2845,38 +2901,35 @@ class ClangConcurrencySharedStateRules:
                     ),
                 )
 
-        if re.search(self._literal_api_pattern(r"\bpthread_cond_(?:timed)?wait\s*\("), line.text):
-            previous = lines[max(0, idx - 4) : idx]
-            if any(re.search(r"\bif\s*\(", item.text) for item in previous) and not any(
-                re.search(r"\bwhile\s*\(", item.text) for item in previous
-            ):
-                self._emit(
-                    issues,
-                    func_name,
-                    file_path,
+        wait = waits_by_line(self.program_facts).get(line.number)
+        if wait and self._semantic_call_allowed(wait["api"]):
+            self._emit(
+                issues,
+                func_name,
+                file_path,
+                lines,
+                allowed_skills,
+                defect_class="lost_wakeup",
+                rule="clang_cfg_cond_wait_guarded_by_if",
+                line=line,
+                description="条件变量等待被 `if` 而非谓词循环所保护。",
+                root_cause="虚假唤醒或遗漏的谓词变化可能让执行在谓词为假的情况下继续。",
+                suggested_fix="用 while 循环保护 pthread_cond_wait，以重新检查共享谓词。",
+                source="condition predicate",
+                sink=line.text,
+                confidence=0.86,
+                impact_level="high",
+                positive=[
+                    f"compiled if predicate: {wait['predicate']}",
+                    f"line {line.number}: condition variable wait",
+                ],
+                negative=[],
+                ast_cfg=self._ast_cfg_pack(
                     lines,
-                    allowed_skills,
-                    defect_class="lost_wakeup",
-                    rule="clang_cfg_cond_wait_guarded_by_if",
-                    line=line,
-                    description="条件变量等待被 `if` 而非谓词循环所保护。",
-                    root_cause="虚假唤醒或遗漏的谓词变化可能让执行在谓词为假的情况下继续。",
-                    suggested_fix="用 while 循环保护 pthread_cond_wait，以重新检查共享谓词。",
-                    source="condition predicate",
-                    sink=line.text,
-                    confidence=0.86,
-                    impact_level="high",
-                    positive=[
-                        "nearby branch uses `if` before pthread_cond_wait",
-                        f"line {line.number}: condition variable wait",
-                    ],
-                    negative=[],
-                    ast_cfg=self._ast_cfg_pack(
-                        lines,
-                        [self._event("cond_wait", line, "cond", "pthread_cond_wait", line.text)],
-                        [line.number],
-                    ),
-                )
+                    [self._event("cond_wait", line, "cond", "pthread_cond_wait", line.text)],
+                    [line.number],
+                ),
+            )
 
         self._maybe_emit_borrowed_return_after_unlock(
             issues,
@@ -2887,6 +2940,8 @@ class ClangConcurrencySharedStateRules:
             line,
         )
 
+        if "candidate_structure" in structure_body(self.program_facts):
+            return  # The function-level rule already emitted exact conflicting pairs.
         race = shared_accesses.match(line)
         if not race or self._match_lock(line.text) or self._match_unlock(line.text):
             return

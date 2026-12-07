@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 import re
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Union
 
 from .service import ProjectKnowledgeService, validate_project_knowledge
 from .source_index import SourceIndex
@@ -162,6 +164,8 @@ def wiki_query(
     max_tokens: Optional[int] = None,
     project_id: Optional[str] = None,
     state_dir: str = ".zscope_knowledge/wiki",
+    project_brief_enabled: bool = True,
+    imports_dir: str = ".zscope_knowledge/imports",
     overrides: Optional[Mapping[str, Any]] = None,
     max_file_bytes: int = 10 * 1024 * 1024,
     max_files: int = 10_000,
@@ -173,10 +177,40 @@ def wiki_query(
         candidate_file,
         max_tokens,
     )
+    with open_knowledge_service(project_root, project_id=project_id, state_dir=state_dir, imports_dir=imports_dir,
+                                overrides=overrides, max_file_bytes=max_file_bytes, max_files=max_files,
+                                max_total_bytes=max_total_bytes, project_brief_enabled=project_brief_enabled) as (service, fallback_reason):
+        context = service.resolve_for_candidate(
+            {
+                "project_id": service.source_index.project_id,
+                "subject_ids": subjects,
+                "fact_kind": fact_kind,
+                "candidate_file": candidate_file,
+            },
+            max_tokens=max_tokens,
+            fallback_reason=fallback_reason,
+        )
+        return validate_project_knowledge(context)
+
+
+@contextmanager
+def open_knowledge_service(
+    project_root,
+    *,
+    project_id=None,
+    state_dir=".zscope_knowledge/wiki",
+    imports_dir=".zscope_knowledge/imports",
+    overrides=None,
+    max_file_bytes=10 * 1024 * 1024,
+    max_files=10_000,
+    max_total_bytes=100 * 1024 * 1024,
+    project_brief_enabled=True,
+) -> Iterator[tuple[ProjectKnowledgeService, str]]:
     root = Path(project_root).resolve()
     state = _state_root(root, state_dir)
     manifest = build_source_manifest(
         root,
+        imports_dir=imports_dir,
         project_id=project_id or root.name,
         overrides=overrides,
         max_file_bytes=max_file_bytes,
@@ -188,6 +222,9 @@ def wiki_query(
     index.rebuild(
         root,
         manifest=manifest,
+        max_file_bytes=max_file_bytes,
+        max_total_bytes=max_total_bytes,
+        max_files=max_files,
         overrides=overrides,
         prune_paths=(state.relative_to(root),),
     )
@@ -225,6 +262,7 @@ def wiki_query(
             service = ProjectKnowledgeService(
                 source_index=index,
                 wiki_store=store,
+                project_brief_enabled=project_brief_enabled,
                 source_manifest_digest=manifest.source_manifest_digest,
                 mode="active",
             )
@@ -239,21 +277,8 @@ def wiki_query(
                 source_manifest_digest=manifest.source_manifest_digest,
                 mode="active",
             )
-        context = service.resolve_for_candidate(
-            {
-                "project_id": manifest.project_id,
-                "subject_ids": subjects,
-                "fact_kind": fact_kind,
-                "candidate_file": candidate_file,
-            },
-            max_tokens=max_tokens,
-            fallback_reason=fallback_reason,
-        )
-        return validate_project_knowledge(context)
+        yield service, fallback_reason
     finally:
         if store is not None:
             store.close()
         index.close()
-
-
-__all__ = ["wiki_status", "wiki_query"]

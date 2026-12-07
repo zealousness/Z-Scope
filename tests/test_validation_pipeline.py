@@ -67,7 +67,7 @@ def test_validation_pipeline_applies_stable_baseline_match() -> None:
 
     assert decision is not None
     assert decision.rejection_source == "finding_baseline"
-    assert decision.report_bucket == "observations"
+    assert decision.report_bucket == "suppressed"
     assert issue["validation_status"] == "rejected"
     assert issue["finding_kind"] == "suppressed_baseline"
     assert issue["baseline_match_strategy"] == "stable_fingerprint"
@@ -1129,7 +1129,7 @@ def test_v3_closed_facts_feed_path_and_contract_scores() -> None:
     assert score["validation_confidence"] == 0.85
 
 
-def test_analyzer_keeps_pre_validation_suppression_as_audit_observation() -> None:
+def test_analyzer_keeps_pre_validation_suppression_in_its_own_bucket() -> None:
     user_config = FakeUserConfig()
     user_config.baseline = {"status": "false_positive", "match_strategy": "stable_fingerprint"}
     analyzer = object.__new__(Analyzer)
@@ -1161,8 +1161,9 @@ def test_analyzer_keeps_pre_validation_suppression_as_audit_observation() -> Non
 
     assert state["issues"] == []
     assert state["pending_new_issues"] == []
-    assert len(state["observations"]) == 1
-    observation = state["observations"][0]
+    assert state["observations"] == []
+    assert len(state["suppressed"]) == 1
+    observation = state["suppressed"][0]
     assert observation["validation_status"] == "rejected"
     assert observation["finding_kind"] == "suppressed_baseline"
     assert observation["baseline_match_strategy"] == "stable_fingerprint"

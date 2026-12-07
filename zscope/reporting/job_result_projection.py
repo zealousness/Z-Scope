@@ -131,6 +131,8 @@ def project_job_result(
     *,
     config_path: Optional[Path | str] = None,
     current_report_path: Optional[Path | str] = None,
+    view: str = "with_needs_review",
+    full_report: bool = False,
 ) -> Tuple[int, Dict[str, Any]]:
     """Serve one job's result envelope with the real findings projection.
 
@@ -213,7 +215,7 @@ def project_job_result(
         )
         from ..web.services import ReportFeedbackService
 
-        findings = ReportFeedbackService.project_report(decoded, scope_filename)
+        findings = ReportFeedbackService.project_report(decoded, scope_filename, view=view, full_report=full_report)
         payload["findings"] = findings
         payload["binding"] = mid
         payload["review_scope"] = {

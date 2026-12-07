@@ -177,7 +177,22 @@ def parse_markdown(
     lines = document.text.splitlines()
     if not lines:
         lines = [""]
+    page_at = {}
+    if document.original_filename:
+        # Metadata is searchable separately. Preserve line coordinates for citations.
+        end_header = next((i for i, line in enumerate(lines[1:], 1) if line == "---"), -1)
+        lines[:end_header + 1] = [""] * (end_header + 1)
     headings = _heading_lines(lines)
+    if (document.original_filename or "").lower().endswith(".pdf"):
+        page = None
+        for i, line in enumerate(lines, 1):
+            anchor = re.fullmatch(r"<!-- page: (\d+) -->", line)
+            if anchor:
+                page = int(anchor[1])
+                headings.append((i, 1, f"第 {page} 页"))
+            page_at[i] = page
+        headings.sort()
+
     boundaries: List[Tuple[int, int, str, int]] = []
     if not headings:
         boundaries = [(1, len(lines), "Document", 1)]
@@ -214,6 +229,8 @@ def parse_markdown(
                     heading_level=level,
                     start_line=chunk_start,
                     end_line=max(chunk_start, chunk_end),
+                    page_start=page_at.get(chunk_start),
+                    page_end=page_at.get(chunk_end),
                     text_digest=_digest(raw),
                     excerpt=raw or title,
                     symbols=symbols,

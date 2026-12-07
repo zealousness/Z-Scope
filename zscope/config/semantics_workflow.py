@@ -282,6 +282,18 @@ def workflow_status(
     document: Mapping[str, Any], root: Path, config_path: Path | None = None, *, scan: bool = False
 ) -> dict[str, Any]:
     receipt = document.get("discovery_receipt") or {}
+    from .project_semantics import BUILTIN_ONLY_SKIPPED
+
+    if receipt.get("declaration") == BUILTIN_ONLY_SKIPPED:
+        from ..orchestration.primitive_tasks import PrimitiveTasks
+
+        active = config_path is not None and PrimitiveTasks(config_path).has_active()
+        return {
+            "schema": WORKFLOW_SCHEMA, "stage": "discovering" if active else "ready_builtin_only",
+            "ready": not active, "discovery_current": False, "review_complete": False,
+            "reasons": ["原语任务正在运行"] if active else [], "coverage_gap_count": None,
+            "can_complete": False, "declaration": BUILTIN_ONLY_SKIPPED,
+        }
     declared = bool(receipt.get("declaration")) or any(
         row.get("primitive") for row in document.get("interfaces", [])
     )

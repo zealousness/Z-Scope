@@ -8,6 +8,31 @@ import subprocess
 from ..retrieval.link_targets import record_link
 
 
+def record_command(project_root: Path, compile_commands: Path, command: list[str], directory: Path, cmake_link_file: Path | None = None) -> dict:
+    if cmake_link_file is not None:
+        if command:
+            raise ValueError("--cmake-link-file cannot be combined with an explicit command")
+        try:
+            link_file = cmake_link_file.resolve(strict=True)
+            raw = shlex.split(link_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError("Invalid CMake link file") from exc
+        if not raw or "-o" not in raw:
+            raise ValueError("CMake link file has no direct output")
+        output_index = raw.index("-o") + 1
+        if output_index >= len(raw):
+            raise ValueError("CMake link output is missing")
+        # CMake executes ``CMakeFiles/<target>.dir/link.txt`` from the build
+        # directory, not from the link file's own directory.
+        if link_file.parent.name.endswith(".dir") and link_file.parent.parent.name == "CMakeFiles":
+            directory = link_file.parent.parent.parent
+        else:
+            raise ValueError("Unsupported CMake link file layout")
+
+        command = [arg for arg in raw if arg not in {"-Wall", "-Wextra", "-Werror"}]
+    return record_link(project_root, compile_commands, command, directory=directory)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project-root", type=Path, default=Path.cwd())
@@ -23,40 +48,8 @@ def main() -> int:
     parser.add_argument("command", nargs=argparse.REMAINDER, help="-- clang a.o b.o -o app")
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
-    directory = Path.cwd()
-    if args.cmake_link_file is not None:
-        if command:
-            parser.error("--cmake-link-file cannot be combined with an explicit command")
-        try:
-            link_file = args.cmake_link_file.resolve(strict=True)
-            raw = shlex.split(link_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            parser.exit(1, f"Link not recorded: invalid CMake link file: {exc}\n")
-        if not raw or "-o" not in raw:
-            parser.exit(1, "Link not recorded: CMake link file has no direct output\n")
-        output_index = raw.index("-o") + 1
-        if output_index >= len(raw):
-            parser.exit(1, "Link not recorded: CMake link output is missing\n")
-        # CMake executes ``CMakeFiles/<target>.dir/link.txt`` from the build
-        # directory, not from the link file's own directory.
-        if link_file.parent.name.endswith(".dir") and link_file.parent.parent.name == "CMakeFiles":
-            directory = link_file.parent.parent.parent
-        else:
-            parser.exit(1, "Link not recorded: unsupported CMake link file layout\n")
-
-        def absolute(value: str) -> str:
-            path = Path(value)
-            return str(path if path.is_absolute() else (directory / path).resolve())
-
-        objects = [absolute(value) for value in raw[1:] if value.endswith(".o")]
-        command = [raw[0], *objects, "-o", absolute(raw[output_index])]
     try:
-        result = record_link(
-            args.project_root,
-            args.compile_commands,
-            command,
-            directory=directory,
-        )
+        result = record_command(args.project_root, args.compile_commands, command, Path.cwd(), args.cmake_link_file)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"Link not recorded: {exc}\n")
     print(f"Recorded {result['output']} ({result['target_id']})")

@@ -16,6 +16,17 @@ llms:
 project:
   language: java # 只能是 c_cpp 或 java
   platform: linux_user # 当前仅接受 linux_user；平台专属行为尚未接线
+  # 项目知识库在扫描前增量编译说明文档，并提供带来源的全局背景卡片。
+  wiki:
+    mode: active
+    auto_maintain: true
+    compiler_enabled: true
+    project_brief_enabled: true
+  # 自动抽取人工误报反馈。跨点折叠须由 Validator 用当前构建的源码证据核验。
+  review_memory:
+    mode: active
+    extraction: auto_extract
+    auto_fold_verified_matches: true
   targets:
     # Java 目标没有编译数据库概念：compile_commands 对 Java 是禁止字段。
     - id: main
@@ -23,7 +34,7 @@ project:
 scan:
   preset: fast # Java 当前仅开放 fast；balanced/deep 尚未通过该语言门禁。
   # focus: [memory, resources, async_lifecycle] # 已校验保留；尚未驱动 Skill 领域选择
-  # reproduction: auto # 声明复现意图；不启用内部动态复现实验
+  # reproduction: off # 默认 off；auto 仅作用于 Linux C/C++ 目标，Java 保持关闭
 
 execution:
   # stop_at 控制本轮停止窗口，max_workers 提供并发默认值。

@@ -606,3 +606,75 @@ def test_saved_config_edit_cannot_hide_bound_job_from_cancellation(tmp_path):
     value.tick()
     assert current(value)["status"] == "cancelled"
     assert engine.detail(row["job_id"]).payload["job"]["status"] in {"cancelled", "stopping"}
+
+
+def test_maintenance_runs_in_each_daily_window(tmp_path):
+    value, engine, clock = service(tmp_path)
+    create(
+        value,
+        maintain=True,
+        daily_window={"timezone": "Asia/Taipei", "start": "11:00", "end": "13:00"},
+    )
+    value.tick()
+    engine.jobs["job-a"]["status"] = "completed"
+    value.tick()
+    assert current(value)["next_start_at"] == "2026-10-25T03:00:00+00:00"
+    engine.fingerprint = "new-input"
+    clock[0] += 86400
+    value.tick()
+    assert [name for name, args in engine.calls] == ["start", "start"]
+    assert all(args["maintain"] for _, args in engine.calls)
+    assert engine.calls[1][1]["expected_input_revision"] == "new-input"
+
+
+def test_failed_preflight_refresh_and_retry_only_on_input_change(tmp_path, monkeypatch):
+    from zscope.orchestration.build_preflight import BuildPreflightService
+
+    value, engine, clock = service(tmp_path)
+    value.assistant_preflight = True
+    latest = {}
+    starts = []
+
+    def launch(self, kind, **kwargs):
+        starts.append(kind)
+        latest.update(state="checking", run_id=str(len(starts)), input_revision=engine.fingerprint)
+        return dict(latest)
+
+    monkeypatch.setattr(BuildPreflightService, "launch", launch)
+    monkeypatch.setattr(BuildPreflightService, "_status", lambda *a: dict(latest))
+    monkeypatch.setattr(
+        BuildPreflightService,
+        "quick",
+        lambda self: {"state": "ready" if engine.fingerprint == "fixed" else "needs_attention"},
+    )
+    create(value, start_at="2026-10-24T20:00:00+08:00")
+    latest["state"] = "needs_attention"
+    assert current(value)["preflight"]["state"] == "needs_attention"
+    clock[0] += 8 * 3600
+    value.tick()
+    assert starts == ["deep"] and not engine.calls
+    engine.fingerprint = "still-broken"
+    value.tick()
+    assert current(value)["preflight"]["level"] == "quick"
+    engine.fingerprint = "fixed"
+    value.tick()
+    value.tick()
+    assert starts == ["deep", "deep"] and not engine.calls
+    latest["state"] = "ready"
+    value.tick()
+    assert len(engine.calls) == 1 and engine.calls[0][1]["static_only"]
+
+
+def test_immediate_assistant_schedule_avoids_rounding_into_future(tmp_path, monkeypatch):
+    from zscope.orchestration.build_preflight import BuildPreflightService
+
+    value, engine, clock = service(tmp_path)
+    clock[0] += 0.0000007
+    value.assistant_preflight = True
+    monkeypatch.setattr(
+        BuildPreflightService, "launch", lambda *a, **kw: pytest.fail("unexpected deep launch")
+    )
+    assert "preflight" not in create(value)
+    clock[0] += 0.001  # the coordinator ticks after the persisted microsecond boundary
+    value.tick()
+    assert len(engine.calls) == 1 and engine.calls[0][1]["static_only"]

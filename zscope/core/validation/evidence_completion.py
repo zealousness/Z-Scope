@@ -109,7 +109,9 @@ class EvidenceCompletionQueue:
         fact_timeout_seconds: float = 5.0,
     ) -> None:
         self.enabled = bool(enabled)
-        self.max_workers = max(1, int(max_workers or 2))
+        from ...retrieval.indexing_runtime import local_workers
+        requested = int(max_workers or 2)
+        self.max_workers = local_workers(requested, max(1, requested))
         self.fact_timeout_seconds = max(0.001, float(fact_timeout_seconds))
         self._fact_provider_executor = ThreadPoolExecutor(
             max_workers=self.max_workers,
@@ -120,6 +122,100 @@ class EvidenceCompletionQueue:
         # disabled rollout cannot change prior evidence semantics.
         self.enable_v11_providers = bool(enable_v11_providers)
         self.enable_v12_providers = bool(enable_v12_providers)
+
+    @classmethod
+    def bind_indexed_facts(cls, issue: Dict[str, Any], rows: Sequence[Dict[str, Any]]) -> None:
+        """Register observations by UID. Only a proven conflict discharges the lock/HB gaps."""
+        if not rows:
+            return
+        from .indexed_evidence import indexed_receipt
+
+        facts = []
+        for row in rows:
+            fact = indexed_receipt(row)
+            if fact.get("known_lockset_count"):
+                fact["fact_kind"] = "indexed_access_locksets"
+            if fact.get("closes_race_obligation"):
+                fact["satisfies_fact_kinds"] = ["lockset", "happens_before"]
+            facts.append(fact)
+        cls._apply_fact_delta_to_decision_context(issue, facts, promote_on_resolution=True)
+
+    @staticmethod
+    def balanced_followup_kind(issue: Mapping[str, Any]) -> str:
+        rule = str(issue.get("rule_id") or issue.get("rule") or "").rsplit(".", 1)[-1]
+        return {
+            "global_callback_context_borrowed_under_lock": "caller_contract",
+            "clang_cfg_global_pointer_length_pair_published_without_lock": "caller_contract",
+            "clang_cfg_fd_open_return_without_close": "value_range",
+        }.get(rule, "")
+
+    @staticmethod
+    def balanced_followup_context(
+        issue: Mapping[str, Any], code_index: Any, kind: str
+    ) -> Dict[str, Any]:
+        """Return compiler-backed leads for V3, without asserting a caller contract."""
+        build = issue_build_context_id(issue)
+        if not build or getattr(code_index, "pinned_build_context_id", "") != build:
+            return {}
+        get_facts = getattr(code_index, "get_function_program_facts", None)
+        if not callable(get_facts):
+            return {}
+        function = str(issue.get("function") or "")
+        file_path = str(issue.get("file_path") or issue.get("file") or "")
+        if not function or not file_path:
+            return {}
+        target = _as_mapping(get_facts(function, file_path, build_context_id=build))
+        identity = _as_mapping(target.get("function_identity"))
+        usr = str(identity.get("usr") or "")
+        if not usr or target.get("complete") is not True or target.get("build_context_id") != build:
+            return {}
+        functions = _as_list(target.get("functions"))
+        if not functions or not isinstance(functions[0], Mapping):
+            return {}
+        body = functions[0]
+        context: Dict[str, Any] = {
+            "fact_kind": kind,
+            "build_context_id": build,
+            "function_usr": usr,
+            "callable": body.get("callable"),
+            "definition": body.get("definition_start"),
+            "caller_scope": "observed_direct_calls_in_pinned_translation_unit",
+        }
+        get_callers = getattr(code_index, "get_callers", None)
+        callers = get_callers(usr, limit=8, callee_file=file_path) if callable(get_callers) else []
+        observed = []
+        for row in callers:
+            if not isinstance(row, Mapping) or row.get("build_context_id") != build:
+                continue
+            caller = {
+                key: row[key] for key in ("caller_name", "usr", "filename", "line") if key in row
+            }
+            if row.get("usr") and row.get("filename"):
+                facts = _as_mapping(get_facts(row["usr"], row["filename"], build_context_id=build))
+                if facts.get("complete") is True and facts.get("build_context_id") == build:
+                    caller["call_events"] = [
+                        {
+                            key: event.get(key)
+                            for key in ("callee", "location", "block", "ordinal", "operation")
+                        }
+                        for event in facts.get("events", ())
+                        if _as_mapping(event.get("callee")).get("usr")
+                    ][:20]
+            observed.append(caller)
+        context["observed_direct_callers"] = observed
+        if kind == "value_range":
+            line = issue.get("line") or issue.get("start_line")
+            context["guards_at_finding"] = [
+                {
+                    key: edge.get(key)
+                    for key in ("condition", "condition_location", "branch", "from", "to")
+                }
+                for edge in body.get("cfg_edges", ())
+                if edge.get("branch") in {"true", "false"}
+                and edge.get("condition")
+                and _as_mapping(edge.get("condition_location")).get("line") == line
+            ][:8]
+        return context
 
     def resolve_requested_fact(
         self,
@@ -466,6 +562,7 @@ class EvidenceCompletionQueue:
     def _apply_fact_delta_to_decision_context(
         issue: Dict[str, Any],
         facts: Iterable[Mapping[str, Any]],
+        *, promote_on_resolution: bool = False,
     ) -> None:
         fact_slice = issue.get("decision_fact_slice")
         fact_slice = dict(fact_slice) if isinstance(fact_slice, Mapping) else {}
@@ -506,19 +603,22 @@ class EvidenceCompletionQueue:
             if isinstance(raw_resolves, Sequence) and not isinstance(raw_resolves, str):
                 resolved.update(str(value) for value in raw_resolves if str(value))
         remaining = sorted(missing - resolved)
+        coverage = "complete" if not remaining and fact_uids else "partial"
+        if promote_on_resolution and not (missing & resolved) and not remaining:
+            coverage = str(fact_slice.get("coverage") or "partial")
         fact_slice.update(
             {
                 "fact_uids": sorted(fact_uids),
                 "dependency_code_hashes": sorted(code_hashes),
                 "missing_fact_kinds": remaining,
-                "coverage": "complete" if not remaining and fact_uids else "partial",
+                "coverage": coverage,
                 "facts": fact_payloads,
             }
         )
         issue["decision_fact_slice"] = fact_slice
         issue["missing_fact_kinds"] = remaining
         issue["decision_fact_coverage"] = fact_slice["coverage"]
-        if fact_slice["coverage"] == "complete" and code_hashes:
+        if fact_slice["coverage"] == "complete" and code_hashes and (not promote_on_resolution or missing & resolved):
             issue["candidate_promotion_eligible"] = True
             issue["candidate_promotion_reason"] = "required_local_facts_complete"
 
@@ -1276,6 +1376,12 @@ class EvidenceCompletionQueue:
         validation_evidence: Optional[Mapping[str, Any]],
     ) -> Optional[Dict[str, Any]]:
         ast_cfg, path, events = EvidenceCompletionQueue._ast_pack(issue)
+        if issue.get("rule_id", issue.get("rule")) == "clang_cfg_external_size_allocation_without_limit":
+            # Parameter forwarding alone does not establish an untrusted source.
+            origin = _as_mapping(_as_mapping(issue.get("evidence_pack")).get("size_origin"))
+            if not (origin.get("build_context_id") and origin["build_context_id"] == issue_build_context_id(issue)
+                    and origin.get("network_size_witness") and origin.get("uncapped_direct_flow")):
+                return None
         allocations = [
             event
             for event in events

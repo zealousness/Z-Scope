@@ -26,6 +26,7 @@ from ..orchestration.rollout import rollout_runtime_policy
 from ..reporting.views import (
     DEFAULT_REPORT_VIEW,
     WITH_NEEDS_REVIEW_REPORT_VIEW,
+    SUPPRESSED_REPORT_VIEW,
     findings_for_view,
     group_by_severity,
     report_view_summary,
@@ -74,10 +75,17 @@ DASHBOARD_TEXT_LIMITS = {
 }
 
 DASHBOARD_ISSUE_FIELDS = (
+    "title",
+    "severity",
     "id",
     "candidate_id",
     "candidate_source",
     "finding_kind",
+    "build_context_id",
+    "candidate_disposition",
+    "suppression_metadata",
+    "reopened_after_code_drift",
+    "prior_human_rejection_summary",
     "function",
     "location",
     "category",
@@ -134,6 +142,7 @@ DASHBOARD_ISSUE_FIELDS = (
 )
 
 DASHBOARD_ARRAY_FIELDS = (
+    "wiki_excerpts",
     "positive_evidence",
     "negative_evidence",
     "evidence_refs",
@@ -144,6 +153,7 @@ DASHBOARD_ARRAY_FIELDS = (
 
 DASHBOARD_EVIDENCE_PACK_FIELDS = (
     "checker",
+    "build_context_id",
     "candidate_source",
     "candidate_is_conclusion",
     "validation_required",
@@ -345,6 +355,8 @@ class WikiControlService:
             max_tokens=max_tokens,
             project_id=str(config.project.project_id or root.name),
             state_dir=wiki.state_dir,
+            imports_dir=wiki.imports_dir,
+            project_brief_enabled=wiki.compiler_enabled and wiki.project_brief_enabled,
             overrides={
                 "exclude": list(wiki.document_exclude),
                 "explanatory": list(wiki.explanatory_overrides),
@@ -734,7 +746,7 @@ class ReportFeedbackService:
         if review_config is not None and getattr(review_config, "mode", "off") != "off":
             try:
                 self.review_memory_store = ReviewMemoryStore(
-                    project_config.project_root, review_config.state_dir
+                    project_config.project_root, review_config.state_dir, baseline_store=user_config_store
                 )
             except Exception:
                 self.review_memory_store = None
@@ -871,7 +883,21 @@ class ReportFeedbackService:
             "true",
             "yes",
         }
-        return self.project_report(report, self.report_filename, view=view, full_report=full_report)
+        result = self.project_report(report, self.report_filename, view=view, full_report=full_report)
+        if view == SUPPRESSED_REPORT_VIEW:
+            self.add_origin_rebuttals(result["findings"])
+        return result
+
+    def add_origin_rebuttals(self, findings: list[Dict[str, Any]]) -> None:
+        if self.review_memory_store is not None:
+            for item in findings:
+                metadata = item.get("suppression_metadata") or {}
+                origins = metadata.get("origin_review_ids") or []
+                if isinstance(origins, list):
+                    item["origin_rebuttals"] = [
+                        str(record["user_rebuttal"])[:1600] for rid in origins[:4]
+                        if (record := self.review_memory_store.get_record(rid)) and record.get("user_rebuttal")
+                    ]
 
     @classmethod
     def project_report(
@@ -998,6 +1024,8 @@ class ReportFeedbackService:
         )
 
     def persist_validation_feedback(self, updates: list[Any]) -> Dict[str, Any]:
+        from ..review_memory.quality import evaluate_rebuttal_quality
+
         store = self.user_config_store
         if not store:
             return {
@@ -1019,6 +1047,25 @@ class ReportFeedbackService:
             if not isinstance(issue, dict):
                 continue
             status, reasoning, rebuttal = normalize_validation(issue)
+            quality = evaluate_rebuttal_quality(str(rebuttal or ""), issue) if status == "rejected" else None
+            local_only = quality is not None and quality["tier"] == "low_quality"
+            quality_fields = (
+                {"rebuttal_quality": "local_only" if local_only else "pending_audit",
+                 "quality_warnings": quality["reasons"]}
+                if quality is not None else {}
+            )
+            suppression = issue.get("suppression_metadata") or {}
+            overturn = status in {"validated", "needs_review"} and isinstance(suppression, dict) and suppression.get(
+                "level"
+            ) in {"same_site_baseline", "same_site_code_drift", "verified_pattern"}
+            if overturn and self.review_memory_store is not None:
+                try:
+                    self.review_memory_store.record_overturn(
+                        issue, pattern_id=suppression.get("pattern_id"), new_status=status,
+                        reason=str(rebuttal or reasoning or status),
+                    )
+                except Exception as exc:
+                    result["review_memory_errors"].append(str(exc))
             dedup_key = feedback_dedup_key(issue)
             if dedup_key:
                 baseline_status = {
@@ -1028,7 +1075,10 @@ class ReportFeedbackService:
                     "rejected": "false_positive",
                 }.get(status)
                 if baseline_status:
-                    store.upsert_finding_baseline(dedup_key, baseline_status, issue)
+                    store.upsert_finding_baseline(
+                        dedup_key, baseline_status,
+                        {**issue, **quality_fields, "user_rebuttal": rebuttal, "validation_source": "human"},
+                    )
                     result["baseline_upserts"] += 1
             if status == "rejected" and not issue_build_context_id(issue):
                 store.add_false_positive_suppression(
@@ -1051,6 +1101,7 @@ class ReportFeedbackService:
                                 "project_id": project_id(self.project_config),
                                 "issue_id": finding.get("issue_id") or finding.get("id"),
                                 "dedup_key": dedup_key,
+                                "build_context_id": issue_build_context_id(finding),
                                 "rebuttal": rebuttal or "",
                             },
                         )
@@ -1075,7 +1126,8 @@ class ReportFeedbackService:
                                 "snippet": finding.get("code_snippet", ""),
                             },
                             "evidence_refs": list(finding.get("evidence_refs") or []),
-                            "status": "pending_extraction" if rebuttal else "insufficient",
+                            "status": "local_only" if local_only else "pending_extraction",
+                            **quality_fields,
                             "created_at": utc_now(),
                         }
                         self.review_memory_store.save_record(record)
@@ -1085,7 +1137,7 @@ class ReportFeedbackService:
                             review_config is not None
                             and review_config.mode in {"extract", "active"}
                             and review_config.extraction == "auto_extract"
-                            and rebuttal
+                            and not local_only
                         ):
                             job = self.review_memory_store.create_extraction_job([review_id])
                         else:
@@ -1094,6 +1146,7 @@ class ReportFeedbackService:
                             {
                                 "review_id": review_id,
                                 "extraction_status": record["status"],
+                                **quality_fields,
                                 **(
                                     {"extraction_status": "queued", "job_id": job["job_id"]}
                                     if job
@@ -1103,7 +1156,7 @@ class ReportFeedbackService:
                         )
                     except Exception as exc:
                         result["review_memory_errors"].append(str(exc))
-            elif status == "validated" and self.review_memory_store is not None:
+            elif status == "validated" and not overturn and self.review_memory_store is not None:
                 try:
                     self.review_memory_store.supersede_for_finding(issue, reason="validated")
                 except Exception as exc:
@@ -1116,7 +1169,7 @@ class ReportFeedbackService:
         self, report: Dict[str, Any], updates: list[Any], *, strict_identity: bool = False
     ) -> None:
         update_map = {
-            (issue_identity(issue) if strict_identity else issue_key(issue)): normalize_validation(
+            ((issue_identity(issue), issue_build_context_id(issue)) if strict_identity else issue_key(issue)): normalize_validation(
                 issue
             )
             for issue in updates
@@ -1126,7 +1179,7 @@ class ReportFeedbackService:
         def update_issue(issue: Dict[str, Any]) -> None:
             if not isinstance(issue, dict):
                 return
-            key = issue_identity(issue) if strict_identity else issue_key(issue)
+            key = (issue_identity(issue), issue_build_context_id(issue)) if strict_identity else issue_key(issue)
             if key in update_map:
                 status, reasoning, rebuttal = update_map[key]
                 issue["validation_status"] = status
@@ -1193,7 +1246,7 @@ class ReportFeedbackService:
             }
 
         key_updates = {
-            (issue_identity(issue) if strict_identity else issue_key(issue)): normalize_validation(
+            ((issue_identity(issue), issue_build_context_id(issue)) if strict_identity else issue_key(issue)): normalize_validation(
                 issue
             )
             for issue in updates
@@ -1209,7 +1262,7 @@ class ReportFeedbackService:
             if not isinstance(target, dict):
                 return False
             update = None
-            key = issue_identity(target) if strict_identity else issue_key(target)
+            key = (issue_identity(target), issue_build_context_id(target)) if strict_identity else issue_key(target)
             if key in key_updates:
                 update = key_updates[key]
             elif not strict_identity:
@@ -1285,6 +1338,35 @@ class ReportFeedbackService:
             result["issues_updated"] += changed_count
         return result
 
+    @staticmethod
+    def _feedback_targets(report: Dict[str, Any], requested: set[str]) -> Dict[str, Dict[str, Any]]:
+        default = findings_for_view(report, DEFAULT_REPORT_VIEW)
+        inclusive = findings_for_view(report, WITH_NEEDS_REVIEW_REPORT_VIEW)
+        suppressed = findings_for_view(report, SUPPRESSED_REPORT_VIEW)
+        views = report.get("report_views")
+        if isinstance(views, dict) and isinstance(views.get(WITH_NEEDS_REVIEW_REPORT_VIEW), dict):
+            return {issue_identity(item): item for item in [*default, *inclusive, *suppressed]}
+
+        # Older reports synthesize the inclusive view on read. Its canonical dedup_key
+        # may differ from the one stored in the original finding and its snapshots.
+        from ..common.issue_identity import deduplicate_issues
+
+        observations = (report.get("metadata") or {}).get("audit_observations") or []
+        originals = [*default, *suppressed, *(obs for obs in observations if isinstance(obs, dict))]
+        targets = {issue_identity(item): item for item in originals}
+        missing = (requested - targets.keys()) & {issue_identity(item) for item in inclusive}
+        if missing:
+            for original in originals:
+                canonical = deduplicate_issues([dict(original)])[0]
+                alias = issue_identity(canonical)
+                if alias in missing:
+                    if alias in targets and issue_identity(targets[alias]) != issue_identity(
+                        original
+                    ):
+                        raise ValueError("问题身份有歧义，请重新载入报告")
+                    targets[alias] = original
+        return targets
+
     def save_validation_feedback(
         self,
         updates: list[Any],
@@ -1301,24 +1383,50 @@ class ReportFeedbackService:
             # display fields (especially Validator text) back over the complete finding.
             identified = any(isinstance(item, dict) and item.get("issue_id") for item in updates)
             strict_identity = identified or save_scope == "offline_import"
+            saved_items = []
             if identified:
-                authoritative = {
-                    issue_identity(item): item
-                    for view in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW)
-                    for item in findings_for_view(report, view)
-                }
+                from .review_reports import report_identity
+
+                report_id = report_identity(report, self.report_filename)
+                authoritative = self._feedback_targets(
+                    report,
+                    {
+                        item["issue_id"]
+                        for item in updates
+                        if isinstance(item, dict) and item.get("issue_id")
+                    },
+                )
                 resolved = []
                 for item in updates:
                     if not isinstance(item, dict) or not item.get("issue_id"):
                         resolved.append(item)
                         continue
+                    if "report_id" in item and item["report_id"] != report_id:
+                        raise ValueError("报告已变化，请重新载入")
                     current = authoritative.get(item["issue_id"])
+                    if current is not None and "build_context_id" in item:
+                        build = issue_build_context_id(item)
+                        if issue_build_context_id(current) != build:
+                            current = next((row for name in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW, SUPPRESSED_REPORT_VIEW)
+                                for row in findings_for_view(report, name) if issue_identity(row) == item["issue_id"]
+                                and issue_build_context_id(row) == build), None)
                     if current is None:
                         raise ValueError("issue 不存在，请刷新报告")
                     merged = dict(current)
                     for field in ("validation_status", "user_rebuttal"):
                         if field in item:
                             merged[field] = item[field]
+                    merged["validation_source"] = "human"
+                    saved_items.append(
+                        {
+                            "issue_id": item["issue_id"],
+                            "report_id": report_id,
+                            **({"build_context_id": issue_build_context_id(current)} if "build_context_id" in item else {}),
+                            "validation_status": normalize_validation(merged)[0],
+                            "user_rebuttal": merged.get("user_rebuttal"),
+                            "validation_source": "human",
+                        }
+                    )
                     resolved.append(merged)
                 updates = resolved
             self.apply_validation_updates(report, updates, strict_identity=strict_identity)
@@ -1351,6 +1459,7 @@ class ReportFeedbackService:
             "success": True,
             "save_scope": save_scope,
             "saved_to_report": True,
+            **({"items": saved_items} if identified else {}),
             "db_persisted": bool(feedback_result.get("db_available")),
             "state_db_persisted": bool(feedback_result.get("db_available")),
             "feedback_persistence": feedback_result,
@@ -1377,7 +1486,7 @@ def selected_report_view(path: str) -> str:
     parsed = urlparse(path)
     query = parse_qs(parsed.query)
     view = str((query.get("view") or [DEFAULT_REPORT_VIEW])[0] or DEFAULT_REPORT_VIEW)
-    if view not in {DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW}:
+    if view not in {DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW, SUPPRESSED_REPORT_VIEW}:
         view = DEFAULT_REPORT_VIEW
     return view
 

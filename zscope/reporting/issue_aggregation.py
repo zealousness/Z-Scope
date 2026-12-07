@@ -33,7 +33,7 @@ from ..common.issue_identity import (
 )
 from .finding_roots import _occurrence_uids, _structured_sink_anchor, _unique_strings
 
-ISSUE_AGGREGATION_VERSION = "zscope.issue-aggregation.v3"
+ISSUE_AGGREGATION_VERSION = "zscope.issue-aggregation.v4"
 _AGGREGATION_DISPOSITIONS = frozenset({"confirmed", "needs_review"})
 # Maximum distance from the first sink site in a cluster; mirrors the
 # ±8 same-defect-site tolerance used by issue identity deduplication.
@@ -49,7 +49,7 @@ class AggregationProjection:
 
 
 def project_issue_aggregation(
-    outcomes: Sequence[Mapping[str, Any]],
+    outcomes: Sequence[Mapping[str, Any]], *, cross_exit_only: bool = False,
 ) -> AggregationProjection:
     """Fold same-site outcomes into labeled primaries without losing records."""
 
@@ -59,7 +59,7 @@ def project_issue_aggregation(
     ]
     copied = [item for item in copied if item.get("analysis_scope") != "conditional_source_branch"]
 
-    wrapper_aliases = _fold_wrapper_evidence(copied)
+    wrapper_aliases = 0 if cross_exit_only else _fold_wrapper_evidence(copied)
     buckets: Dict[Tuple[str, ...], List[Dict[str, Any]]] = {}
     passthrough: List[Dict[str, Any]] = []
     for item in copied:
@@ -75,7 +75,7 @@ def project_issue_aggregation(
     projected: List[Dict[str, Any]] = list(passthrough) + conditional
     alias_count = wrapper_aliases
     for key in sorted(buckets):
-        for group in _cluster_by_sink_line(buckets[key]):
+        for group in _cluster_by_sink_line(buckets[key], cross_exit_only=cross_exit_only):
             if len(group) < 2:
                 projected.extend(group)
                 continue
@@ -338,6 +338,8 @@ def _subject_token(expr: Any) -> str:
 class _RepairSite:
     subject: str
     resource: str
+    lifecycle_subject: str
+    function_usr: str
     source_file: str
     source_line: int
     sink_line: int
@@ -401,6 +403,13 @@ def _site_evidence(item: Mapping[str, Any]) -> _RepairSite:
     return _RepairSite(
         token,
         resource_token or token,
+        subject_token if (
+            item.get("obligation_mechanism_family") == "resource_lifecycle"
+            or item.get("defect_family") == "resource_lifecycle"
+        ) and issue_build_context_id(item) and subject_token.lower() not in {
+            "resource", "object", "subject", "unspecified", "allocation"
+        } else "",
+        str(item.get("function_usr") or ""),
         str(source.get("file") or _identity(subject).get("file") or anchor.get("file", "")),
         line,
         anchor.get("line", 0),
@@ -456,18 +465,33 @@ def same_repair_site(
     return distance <= SINK_LINE_TOLERANCE and _aligned(a, b, family=key[0])
 
 
-def _cluster_by_sink_line(items: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]]:
+def _cluster_by_sink_line(
+    items: List[Dict[str, Any]], *, cross_exit_only: bool = False,
+) -> List[List[Dict[str, Any]]]:
     evidence = {id(item): _site_evidence(item) for item in items}
     clusters: List[List[Dict[str, Any]]] = []
     family = (_site_bucket_key(items[0]) or ("",))[0]
+
+    def compatible(a: _RepairSite, b: _RepairSite) -> bool:
+        within_window = abs(a.sink_line - b.sink_line) <= SINK_LINE_TOLERANCE
+        same_acquisition = (
+            bool(a.lifecycle_subject)
+            and a.lifecycle_subject == b.lifecycle_subject
+            and a.function_usr == b.function_usr
+            and a.shares_source(b)
+        )
+        if cross_exit_only:
+            return not within_window and same_acquisition and _aligned(a, b, family=family)
+        return (within_window or same_acquisition) and _aligned(a, b, family=family)
+
     ordered = sorted(items, key=lambda i: (evidence[id(i)].sink_line, _aggregation_sort_key(i)))
     for item in ordered:
         site = evidence[id(item)]
         match = None
         for cluster in reversed(clusters):
-            if site.sink_line - evidence[id(cluster[0])].sink_line > SINK_LINE_TOLERANCE:
+            if not site.lifecycle_subject and site.sink_line - evidence[id(cluster[0])].sink_line > SINK_LINE_TOLERANCE:
                 break
-            if all(_aligned(site, evidence[id(member)], family=family) for member in cluster):
+            if all(compatible(site, evidence[id(member)]) for member in cluster):
                 match = cluster
                 break
         if match is None:
@@ -529,11 +553,16 @@ def _apply_primary_labels(
     primary["aggregation_uid"] = aggregation_uid
     primary["aggregation_alias_uids"] = _unique_strings(
         [
-            str(item.get("candidate_uid") or item.get("validation_cluster_uid") or "")
-            for item in aliases
+            *[str(item.get("candidate_uid") or item.get("validation_cluster_uid") or "") for item in aliases],
+            *[str(uid) for item in members for uid in item.get("aggregation_alias_uids", [])],
         ]
     )
-    primary["aggregation_alias_count"] = len(aliases)
+    primary["aggregation_alias_count"] = len(primary["aggregation_alias_uids"]) or len(aliases)
+    exits = [record for item in members for record in item.get("aggregation_exit_sites", [])]
+    lines = [_sink_anchor(item)["line"] for item in members]
+    if exits or max(lines) - min(lines) > SINK_LINE_TOLERANCE:
+        exits.extend({"candidate_uid": item.get("candidate_uid"), **_sink_anchor(item)} for item in members)
+        primary["aggregation_exit_sites"] = _unique_records(exits)
     primary["occurrence_uids"] = _unique_strings(
         [occurrence for item in members for occurrence in _occurrence_uids(item)]
     )

@@ -37,10 +37,11 @@ class ScanScheduler:
         validator_workers: int,
         investigator_workers: int,
     ) -> None:
+        from ..retrieval.indexing_runtime import local_workers
         self.limits = SchedulerLimits(
-            entry_workers=max(1, int(entry_workers or 1)),
-            validator_workers=max(1, int(validator_workers or 1)),
-            investigator_workers=max(1, int(investigator_workers or 1)),
+            entry_workers=local_workers(entry_workers, max(1, entry_workers), 256),
+            validator_workers=local_workers(validator_workers, max(1, validator_workers), 128),
+            investigator_workers=local_workers(investigator_workers, max(1, investigator_workers), 128),
         )
         self._queues: Dict[str, "queue.PriorityQueue[tuple[Any, ...]]"] = {
             ENTRY_ROLE: queue.PriorityQueue(),

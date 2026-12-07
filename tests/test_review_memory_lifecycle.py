@@ -95,8 +95,8 @@ def test_candidate_semantic_group_matches_different_function():
     assert match_patterns(current, [pattern], project_id="p1")
 
 
-def test_candidate_rule_revision_is_strictly_isolated():
+def test_candidate_rule_revision_is_audited_without_blocking_contract_match():
     finding = {"rule": "R", "rule_revision": "2", "category": "C", "function": "same"}
     pattern = proposal_from_record({**_record(), "finding": finding})
     pattern.update({"status": "advisory", "required_checks": ["recheck"]})
-    assert match_patterns({**finding, "rule_revision": "3"}, [pattern], project_id="p1") == []
+    assert match_patterns({**finding, "rule_revision": "3"}, [pattern], project_id="p1")[0]["match_tier"] == "contract"

@@ -57,6 +57,18 @@ class ValidationObligationBinding:
         }
 
 
+STATUS_EFFECT_REQUIREMENT = (
+    "Identify the output or state consumed after the failure, or the exact captured status "
+    "overwritten before it was checked. Show how that dependency lets the caller report success."
+)
+
+# These conditions carry a source witness when a native flow alone is insufficient.
+RULE_EFFECT_CONDITIONS: Mapping[str, tuple[str, ...]] = {
+    "error_probe_can_return_success": ("fallible_status", "failure_changes_output_or_success_contract"),
+    "clang_cfg_external_size_allocation_without_limit": ("untrusted_size_origin", "size_reaches_allocation_without_cap"),
+}
+
+
 def _profile(
     profile_id: str,
     *,
@@ -525,6 +537,10 @@ def _binding(descriptor: RuleDescriptor) -> Optional[ValidationObligationBinding
         governed = profile_for_defect_class(descriptor.defect_class)
         if governed is not None:
             profile = replace(profile, mechanism_family=governed.mechanism_family)
+    if descriptor.id in RULE_EFFECT_CONDITIONS:
+        profile = replace(profile, positive_conditions=tuple(dict.fromkeys(
+            (*profile.positive_conditions, *RULE_EFFECT_CONDITIONS[descriptor.id])
+        )))
     return _make_binding(descriptor.id, descriptor.revision, profile, "deterministic_rule")
 
 

@@ -141,7 +141,7 @@ from ...wiki.compiler.compiler import WikiCompiler
 from ...wiki.compiler.llm_compiler import LLMWikiCompilerProvider
 from ...wiki.compiler.workset import build_ingest_workset
 from ...wiki.maintenance import WikiWriterLock, compare_manifests
-from ...wiki.store.revision_store import WikiStore, resolve_project_state_root
+from ...wiki.store.revision_store import WikiStore, resolve_project_state_root, resolve_state_child
 from ...reporting.report import FinalReport, Issue, ReportGenerator
 from ...common.issue_identity import (
     canonical_issue_key,
@@ -428,6 +428,7 @@ class Analyzer:
                         llm_cfg, "base_url_max_concurrent_requests", 0
                     ),
                     global_max_concurrent_requests=config.concurrency.llm_max_inflight,
+                    adaptive_start=bool(getattr(config, "adaptive_spec", None)),
                     supports_structured_output=getattr(
                         llm_cfg, "supports_structured_output", False
                     ),
@@ -470,6 +471,7 @@ class Analyzer:
             ),
             snapshot_resolver=self._get_or_build_snapshot,
             candidate_ledger=self.candidate_ledger,
+            project_knowledge_service=self.project_knowledge_service,
         )
         self.workflow_spec = self.spec_registry.get_workflow(config.analysis.workflow_name)
         self.budget_planner = RiskBudgetPlanner(config.analysis)
@@ -837,6 +839,7 @@ class Analyzer:
             }
             manifest = build_source_manifest(
                 root,
+                imports_dir=getattr(wiki, "imports_dir", ".zscope_knowledge/imports"),
                 project_id=str(getattr(config.project, "project_id", "") or root.name),
                 overrides=overrides,
                 max_file_bytes=int(getattr(wiki, "max_file_bytes", 10 * 1024 * 1024)),
@@ -847,11 +850,14 @@ class Analyzer:
                 ),
             )
             source_index = SourceIndex(
-                state_dir / "source-index.db" if state_dir is not None else ":memory:"
+                resolve_state_child(state_dir, "source-index.db") if state_dir is not None else ":memory:"
             )
             source_index.rebuild(
                 root,
                 manifest=manifest,
+                max_file_bytes=int(getattr(wiki, "max_file_bytes", 10 * 1024 * 1024)),
+                max_files=int(getattr(wiki, "max_files", 10_000)),
+                max_total_bytes=int(getattr(wiki, "max_total_bytes", 100 * 1024 * 1024)),
                 overrides=overrides,
                 prune_paths=(
                     (state_dir.relative_to(root.resolve()),) if state_dir is not None else None
@@ -868,7 +874,9 @@ class Analyzer:
                     source_manifest_digest=manifest.source_manifest_digest,
                     mode=mode if mode in {"shadow", "active"} else "shadow",
                 )
-            wiki_store = WikiStore(state_dir)
+            brief_enabled = bool(getattr(wiki, "compiler_enabled", False) and getattr(wiki, "project_brief_enabled", True))
+            wiki_store = WikiStore(state_dir, project_brief_enabled=brief_enabled)
+            wiki_store.source_index = source_index
             active = wiki_store.active_revision()
             had_active_revision = active is not None
             manifest_changed = (
@@ -889,8 +897,19 @@ class Analyzer:
                 compiler_enabled=bool(getattr(wiki, "compiler_enabled", False)),
                 active_compiler_kind=_wiki_revision_compiler_kind(wiki_store, active),
             )
+            pins_only = False
+            if active and brief_enabled and manifest.accepted:
+                revision = wiki_store.revision_metadata(active["revision_id"])
+                row = wiki_store.connection.execute("SELECT brief_json FROM project_briefs WHERE revision_id=?",
+                                                    (active["revision_id"],)).fetchone()
+                if not revision.get("project_brief_digest") or not row:
+                    maintenance_requested = True
+                elif json.loads(row[0]).get("human_overrides") != wiki_store.human_overrides():
+                    pins_only = not maintenance_requested
+                    maintenance_requested = True
             if maintenance_requested and active:
                 compiler_client = llm_clients.get("wiki_compiler") or llm_clients.get("default")
+                wiki_store.brief_client = compiler_client if callable(getattr(compiler_client, "chat_completion", None)) else None
                 previous_manifest = wiki_store.revision_manifest(str(active.get("revision_id")))
                 if previous_manifest is not None:
                     delta = compare_manifests(previous_manifest, manifest)
@@ -907,7 +926,7 @@ class Analyzer:
                     ).fetchone()
                 )
                 accepted_delta_empty = bool(
-                    has_constraints
+                    (has_constraints or pins_only)
                     and delta is not None
                     and not delta.added_source_ids
                     and not delta.changed_source_ids
@@ -963,7 +982,7 @@ class Analyzer:
                         ),
                         max_workers=compiler_workers,
                     )
-                lock_path = state_dir / "locks" / "compiler.lock"
+                lock_path = resolve_state_child(state_dir, "locks", "compiler.lock")
                 with WikiWriterLock(lock_path, timeout_seconds=0.0):
                     wiki_store.compile_and_apply(root, manifest, workset, compiler)
             if mode == "build_only":
@@ -974,6 +993,7 @@ class Analyzer:
             return ProjectKnowledgeService(
                 source_index=source_index,
                 wiki_store=wiki_store,
+                project_brief_enabled=brief_enabled,
                 source_manifest_digest=manifest.source_manifest_digest,
                 mode=mode if mode in {"shadow", "active"} else "shadow",
             )
@@ -3289,8 +3309,9 @@ class Analyzer:
             func_name=function, file_path=file_path, start_line=int(impl.get("start_line") or 0),
             end_line=int(impl.get("end_line") or 0),
         )
-        return native + self._clang_tooling_matcher_candidates_from_evidence(
+        return native + clang_tooling_matcher_candidates_from_evidence(
             function, file_path, debug, allowed_skills=allowed_skills, rule_policy=generator.rule_policy,
+            program_facts=generator.program_facts,
         )
 
     @staticmethod
@@ -5407,6 +5428,9 @@ class Analyzer:
             # the same root cause later in the same scan or a future run.  User
             # false-positive feedback is still handled by explicit suppressions.
             return
+        if issue.get("prior_human_rejection"):
+            # Preserve the human baseline until a reviewer replaces it explicitly.
+            return
         memory_status = {
             "validated": "verified",
             "needs_review": "uncertain",
@@ -6926,6 +6950,7 @@ class Analyzer:
                 self.user_config,
                 snapshot_resolver=snapshot_resolver,
                 candidate_ledger=getattr(self, "candidate_ledger", None),
+                project_knowledge_service=getattr(self, "project_knowledge_service", None),
             ).values()
         )
         if agent_name:

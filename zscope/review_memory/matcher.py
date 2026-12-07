@@ -1,14 +1,43 @@
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, List, Tuple
+import re
+from typing import Any, Dict, Iterable, List, Mapping, Tuple
 
-from .identity import candidate_projection, normalize_candidate_value
+from ..common.issue_identity import issue_build_context_id, semantic_category_family
+from .identity import RULE_AUDIT_FIELDS, candidate_projection, normalize_candidate_value
+
+_SYMBOL_FIELDS = ("function", "canonical_source", "canonical_sink", "source_identity", "sink_identity", "resource_identity", "root_cause_key", "symbol", "api")
+
+
+def search_tokens(*parts: Any) -> set[str]:
+    return set(re.findall(r"[^\W_]{3,}", " ".join(str(part)[:3000] for part in parts).casefold()))
+
+
+def finding_tokens(issue: Mapping[str, Any]) -> set[str]:
+    return search_tokens(*(issue.get(key, "") for key in (*_SYMBOL_FIELDS, "description", "code_snippet")))
+
+
+def pattern_tokens(pattern: Mapping[str, Any]) -> set[str]:
+    fields = (pattern.get("candidate_projection") or {}).get("fields") or pattern.get("candidate_snapshot") or {}
+    symbols = [fields.get(key, "") for key in _SYMBOL_FIELDS]
+    symbols.extend(item.get("value", "") for item in pattern.get("trigger_features", [])
+                   if item.get("kind") in _SYMBOL_FIELDS and item.get("matchable"))
+    return search_tokens(*symbols, pattern.get("false_positive_reason", ""), pattern.get("required_checks", []))
+
+
+def _families(fields: Mapping[str, Any]) -> Tuple[str, str]:
+    return (
+        str(fields.get("category_family") or semantic_category_family(fields.get("category")) or ""),
+        str(fields.get("defect_class") or ""),
+    )
 
 
 def _scope_matches(issue: Dict[str, Any], scope: Dict[str, Any]) -> bool:
     current = candidate_projection(issue)["fields"]
     aliases = {"rule_id": ("rule_id", "rule"), "rule": ("rule", "rule_id")}
     for path, expected in scope.items():
+        if path in RULE_AUDIT_FIELDS or path == "build_context_id":
+            continue
         if expected in (None, "", [], {}):
             continue
         keys = aliases.get(path, (path,))
@@ -64,14 +93,23 @@ def _legacy_matches(issue: Dict[str, Any], pattern: Dict[str, Any]) -> List[str]
     ]
 
 
-def match_patterns(issue: Dict[str, Any], patterns: Iterable[Dict[str, Any]], *, project_id: str, limit: int = 3) -> List[Dict[str, Any]]:
+def match_patterns(issue: Dict[str, Any], patterns: Iterable[Dict[str, Any]], *, project_id: str,
+                   limit: int = 3, recall_scores: Mapping[str, float] | None = None) -> List[Dict[str, Any]]:
     if limit <= 0:
         return []
     results: List[Dict[str, Any]] = []
+    recalled: List[Tuple[float, Dict[str, Any]]] = []
+    tokens = finding_tokens(issue)
+    family, defect = _families(candidate_projection(issue)["fields"])
+    build = issue_build_context_id(issue)
     for pattern in patterns:
         if pattern.get("status") != "advisory" or pattern.get("project_id") != project_id:
             continue
-        if not _scope_matches(issue, pattern.get("scope") or {}):
+        if pattern.get("rebuttal_quality", "actionable") != "actionable":
+            continue
+        scope = pattern.get("scope") or {}
+        pattern_build = str(scope.get("build_context_id") or issue_build_context_id(pattern.get("candidate_snapshot") or {}))
+        if pattern_build != build:
             continue
         contract = pattern.get("match_contract")
         if isinstance(contract, dict) and contract.get("groups"):
@@ -83,14 +121,26 @@ def match_patterns(issue: Dict[str, Any], patterns: Iterable[Dict[str, Any]], *,
             current_source = str(issue.get("source_context_fingerprint") or "")
             if source_fingerprints and (not current_source or current_source not in source_fingerprints):
                 matched = False
-        if not matched:
-            continue
-        results.append({
+        hint = {
             "pattern_id": pattern.get("pattern_id"), "summary": pattern.get("false_positive_reason", ""),
+            "false_positive_reason": pattern.get("false_positive_reason", ""),
             "match_basis": bases, "required_checks": pattern.get("required_checks", []),
             "counter_conditions": pattern.get("counter_conditions", []), "evidence_refs": pattern.get("evidence_refs", []),
             "authority": "advisory", "contract_digest": pattern.get("contract_digest", ""),
-        })
+            "origin_review_ids": pattern.get("origin_review_ids", []),
+        }
+        if matched and _scope_matches(issue, scope):
+            results.append(dict(hint, match_tier="contract"))
+        elif tokens:
+            other_family, other_defect = _families(scope)
+            compatible = family == other_family if family and other_family else bool(defect and defect == other_defect)
+            if not compatible:
+                continue
+            overlap = tokens & pattern_tokens(pattern)
+            score = len(overlap) + (recall_scores or {}).get(str(hint["pattern_id"]), 0.0)
+            if score > 0:
+                recalled.append((score, dict(hint, match_tier="semantic_recall", match_basis=sorted(overlap)[:12])))
         if len(results) >= max(0, limit):
             break
-    return results
+    recalled.sort(key=lambda pair: (-pair[0], str(pair[1]["pattern_id"])))
+    return results + [hint for _, hint in recalled[: max(0, limit - len(results))]]

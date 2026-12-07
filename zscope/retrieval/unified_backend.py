@@ -43,6 +43,7 @@ class UnifiedBackend(CodeBackend):
         svf_parallel_workers: int = 1,
         clang_frontend: str = "auto",
         clang_indexer_path: str = "zscope-clang-indexer",
+        lazy_bitcode: bool = False,
     ):
         self._clang = ClangBackend(
             clangd_path=clangd_path,
@@ -60,6 +61,8 @@ class UnifiedBackend(CodeBackend):
             heap_limit_mb=svf_heap_limit_mb,
             timeout=svf_timeout,
             scope=svf_scope,
+            lazy_bitcode=lazy_bitcode,
+            compile_workers=max_threads,
             entry_depth=svf_entry_depth,
             max_selected_tus=svf_max_selected_tus,
             fallback=svf_fallback,
@@ -91,6 +94,7 @@ class UnifiedBackend(CodeBackend):
         self._project_root = Path(kwargs.get("project_root", source_path))
         self._compile_commands_path = kwargs.get("compile_commands_path")
 
+        self._svf_cfg["compile_flags"] = kwargs.get("compile_flags", {})
         kwargs["compile_preparation_tools"] = dict(
             llvm_link=self._svf_cfg["llvm_link_path"], gclang=self._svf_cfg["gclang_path"]
         )

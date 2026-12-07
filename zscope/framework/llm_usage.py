@@ -186,6 +186,8 @@ class LLMUsageAttribution:
                 stage = "semantic_modeling"
             elif (
                 "active_discovery" in normalized_agent
+                or "hierarchical_discovery" in normalized_agent
+                or "contract_discovery" in normalized_agent
                 or "worker" in normalized_agent
                 or "vulnerability" in normalized_agent
             ):

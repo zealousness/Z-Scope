@@ -18,7 +18,7 @@ import tempfile
 import time
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from ..agents.base import JsonOutputSpec, JsonToolAgent
 from ..framework.base import AgentResponse
@@ -70,6 +70,11 @@ the visible contract/CFG metadata, and fetch only specific original facts needed
 All refs, source_ref and sink_ref must be EXACT FN_<unit id>:<single absolute source line>,
 never file:line, ranges, prose or JSON pointers. Obligation owner/transfer_to are exact member unit IDs,
 not function names (use empty transfer_to unless transferring). Defect classes must match the schema enum.
+Focus hypotheses on deterministic-rule blind spots: cross-function contract violations, protocol or
+business state-machine inconsistencies, custom resource/synchronization lifecycles, and cross-boundary
+error or ownership propagation. Avoid speculative guesses or trivial syntax warnings without a concrete
+source-to-sink witness; leave hypothesis assumptions empty unless an external contract genuinely remains
+unverified. Emit only the highest-confidence concrete witnesses per unit (empty hypotheses when none).
 Return Chinese descriptions. Emit empty hypotheses when there is no supported witness.
 """
 
@@ -466,6 +471,7 @@ class ContractDiscoveryAgent(JsonToolAgent):
         require_current: Callable[[], None],
         timeout: float,
         trace_unit_id: str = "",
+        project_knowledge_service: Any = None,
     ):
         self.trace_unit_id = trace_unit_id
         super().__init__(
@@ -506,12 +512,20 @@ class ContractDiscoveryAgent(JsonToolAgent):
             },
         ]
 
+        from ..tools.project_knowledge import knowledge_tools
+
+        tools = knowledge_tools(project_knowledge_service) if project_knowledge_service else []
+        self.knowledge_tools = {tool.name: tool for tool in tools}
+        self.tools_schema.extend(tool.get_schema() for tool in tools)
+
     def _tool_executor(self, name: str, args: Any) -> dict[str, Any]:
         self.require_current()
         unit_id = str(args.get("unit_id") or "") if isinstance(args, dict) else ""
         if time.monotonic() >= self.expires:
             self.reusable_reads = False
             return {"success": False, "error": "deadline; preserve unknowns and finish"}
+        if name in self.knowledge_tools:
+            return self.knowledge_tools[name].execute(args)
         if (
             name not in {"read_semantic_unit", "read_semantic_evidence"}
             or unit_id not in self.members
@@ -639,20 +653,329 @@ class HierarchicalDiscovery:
         cache_dir: Path,
         require_current: Callable[[], None],
         max_iterations: int = 12,
+        leaf_max_iterations: int | None = None,
         timeout: float = 120,
         model_identity: Any = None,
         cancellation_token: Any = None,
         modeling_client: Any = None,
         enable_cross_build_reuse: bool = True,
         hierarchical_workers: int = 1,
+        project_knowledge_service: Any = None,
+        max_units: int | None = None,
+        max_function_units: int | None = None,
+        max_feature_units: int | None = None,
+        max_module_units: int | None = None,
+        soft_token_budget: int = 0,
+        max_candidates: int = 0,
+        max_candidates_per_unit: int = 0,
+        trivial_function_max_lines: int = 0,
+        static_candidate_counts: Mapping[tuple[str, str], int] | None = None,
     ):
-        self.workers = max(1, hierarchical_workers)
+        from ..retrieval.indexing_runtime import local_workers
+
+        self.workers = local_workers(hierarchical_workers, max(1, hierarchical_workers))
         self.client, self.cache_dir, self.require_current = client, cache_dir, require_current
-        self.max_iterations, self.timeout = max_iterations, timeout
-        self.model_identity = model_identity
+        self.max_iterations = max(1, int(max_iterations))
+        self.leaf_max_iterations = max(
+            1, int(leaf_max_iterations if leaf_max_iterations is not None else self.max_iterations)
+        )
+        self.timeout = timeout
+        self.knowledge = (
+            project_knowledge_service
+            if getattr(project_knowledge_service, "mode", None) == "active"
+            else None
+        )
+        self.brief = self.knowledge.get_project_brief() if self.knowledge else None
+        self.model_identity = (
+            [
+                model_identity,
+                self.knowledge.source_manifest_digest,
+                self.knowledge.revision_id,
+                digest(self.brief),
+            ]
+            if self.knowledge
+            else model_identity
+        )
         self.cancellation_token = cancellation_token
         self.modeling_client = modeling_client or client
         self.enable_cross_build_reuse = enable_cross_build_reuse
+        self.max_units = max(1, int(max_units)) if max_units is not None else None
+        self.max_function_units = (
+            max(1, int(max_function_units)) if max_function_units is not None else None
+        )
+        self.max_feature_units = (
+            max(1, int(max_feature_units)) if max_feature_units is not None else None
+        )
+        self.max_module_units = (
+            max(1, int(max_module_units)) if max_module_units is not None else None
+        )
+        self.soft_token_budget = max(0, int(soft_token_budget or 0))
+        self.max_candidates = max(0, int(max_candidates or 0))
+        self.max_candidates_per_unit = max(0, int(max_candidates_per_unit or 0))
+        self.trivial_function_max_lines = max(0, int(trivial_function_max_lines or 0))
+        # Python-only scheduling hint (count of deterministic static candidates per
+        # (runtime_build_context_id, usr)); never enters LLM prompts or cache keys.
+        self.static_candidate_counts: dict[tuple[str, str], int] = {
+            (str(k[0]), str(k[1])): int(v or 0)
+            for k, v in (static_candidate_counts or {}).items()
+            if isinstance(k, tuple) and len(k) == 2
+        }
+
+    def _unit_max_iterations(self, level: str) -> int:
+        return self.leaf_max_iterations if level == "function" else self.max_iterations
+
+    @staticmethod
+    def _function_event_stats(unit: Mapping[str, Any]) -> tuple[int, int]:
+        owner_usr = str(unit.get("usr") or "")
+        facts = unit.get("facts")
+        if not isinstance(facts, Mapping):
+            return 0, 0
+        total = 0
+        kinds: set[str] = set()
+        for row in facts.get("functions", ()) or ():
+            if not isinstance(row, Mapping):
+                continue
+            if owner_usr and (row.get("owner") or {}).get("usr") not in ("", None, owner_usr):
+                continue
+            for event in row.get("events", ()) or ():
+                if not isinstance(event, Mapping):
+                    continue
+                total += 1
+                kind = str(event.get("event_kind") or event.get("kind") or "").strip().lower()
+                if kind:
+                    kinds.add(kind)
+        return total, len(kinds)
+
+    def _select_bounded_units(
+        self,
+        inventory: Mapping[str, Any],
+        hierarchy: Mapping[str, Any],
+        runtime_inventory: Mapping[str, Any],
+        view: SummaryReuseView,
+        *,
+        compose: bool,
+    ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], list[dict[str, Any]]]:
+        stable = lambda u: view.reverse[u["id"]] if view.available else u["id"]
+        all_funcs = sorted(inventory.values(), key=stable)
+        all_features = (
+            sorted((u for u in hierarchy["units"] if u["level"] == "feature"), key=stable)
+            if compose
+            else []
+        )
+        all_modules = (
+            sorted((u for u in hierarchy["units"] if u["level"] == "module"), key=stable)
+            if compose
+            else []
+        )
+        planned = {
+            "function": len(all_funcs),
+            "feature": len(all_features),
+            "module": len(all_modules),
+            "total": len(all_funcs) + len(all_features) + len(all_modules),
+        }
+        func_cap = self.max_function_units
+        feature_cap = self.max_feature_units
+        module_cap = self.max_module_units
+        total_cap = self.max_units
+        within_all = (
+            (func_cap is None or planned["function"] <= func_cap)
+            and (feature_cap is None or planned["feature"] <= feature_cap)
+            and (module_cap is None or planned["module"] <= module_cap)
+            and (total_cap is None or planned["total"] <= total_cap)
+        )
+        if within_all:
+            selected_map = {
+                "function": all_funcs,
+                "feature": all_features,
+                "module": all_modules,
+            }
+            budget_meta = {
+                "max_units": self.max_units,
+                "max_function_units": self.max_function_units,
+                "max_feature_units": self.max_feature_units,
+                "max_module_units": self.max_module_units,
+                "leaf_max_iterations": self.leaf_max_iterations,
+                "composition_max_iterations": self.max_iterations,
+                "soft_token_budget": self.soft_token_budget,
+                "max_candidates": self.max_candidates,
+                "max_candidates_per_unit": self.max_candidates_per_unit,
+                "planned_units": planned,
+                "selected_units": dict(planned),
+                "executed_units": {"function": 0, "feature": 0, "module": 0, "total": 0},
+                "skipped_trivial_units": 0,
+                "skipped_budget_units": 0,
+                "skipped_soft_token_budget_units": 0,
+                "soft_token_budget_reached": False,
+                "per_unit_candidates_capped": 0,
+            }
+            return selected_map, budget_meta, []
+
+        out_deg: dict[str, int] = {uid: 0 for uid in inventory}
+        in_deg: dict[str, int] = {uid: 0 for uid in inventory}
+        cross_tu: dict[str, int] = {uid: 0 for uid in inventory}
+        for caller, callee in hierarchy.get("edges", ()):
+            if caller in out_deg:
+                out_deg[caller] += 1
+            if callee in in_deg:
+                in_deg[callee] += 1
+            if caller in inventory and callee in inventory:
+                if inventory[caller]["build_context_id"] != inventory[callee]["build_context_id"]:
+                    cross_tu[caller] += 1
+                    cross_tu[callee] += 1
+        gap_callers = {
+            str(g.get("caller") or "")
+            for g in hierarchy.get("gaps", ())
+            if isinstance(g, Mapping) and g.get("caller")
+        }
+        func_scores: dict[str, int] = {}
+        static_counts_by_uid: dict[str, int] = {}
+        non_trivial: list[dict[str, Any]] = []
+        skipped_trivial = 0
+        for unit in all_funcs:
+            uid = unit["id"]
+            runtime_uid = view.reverse[uid] if view.available else uid
+            runtime_unit = runtime_inventory.get(runtime_uid, unit)
+            runtime_key = (
+                str(runtime_unit.get("build_context_id") or ""),
+                str(runtime_unit.get("usr") or ""),
+            )
+            static_count = self.static_candidate_counts.get(runtime_key, 0)
+            static_counts_by_uid[uid] = static_count
+            lines = max(1, int(unit.get("end_line", 0)) - int(unit.get("start_line", 0)) + 1)
+            event_count, distinct_kinds = self._function_event_stats(unit)
+            if (
+                self.trivial_function_max_lines > 0
+                and lines <= self.trivial_function_max_lines
+                and out_deg[uid] == 0
+                and event_count == 0
+                and uid not in gap_callers
+            ):
+                skipped_trivial += 1
+                continue
+            score = (
+                min(lines, 240) // 8
+                + min(out_deg[uid], 8) * 5
+                + min(in_deg[uid], 6) * 2
+                + min(cross_tu[uid], 4) * 8
+                + min(distinct_kinds, 8) * 3
+                + min(event_count, 20)
+                + (8 if uid in gap_callers else 0)
+            )
+            if static_count == 0 and (
+                lines > max(self.trivial_function_max_lines, 10)
+                or out_deg[uid] > 0
+                or event_count >= 2
+            ):
+                score += 12
+            elif static_count >= 3:
+                score -= min(static_count - 2, 6) * 3
+            func_scores[uid] = score
+            non_trivial.append(unit)
+
+        remaining_total = total_cap if total_cap is not None else planned["total"]
+        effective_func_cap = len(non_trivial)
+        if func_cap is not None:
+            effective_func_cap = min(effective_func_cap, func_cap)
+        effective_func_cap = min(effective_func_cap, remaining_total)
+        ranked_funcs = sorted(non_trivial, key=lambda u: (-func_scores[u["id"]], stable(u)))
+        selected_funcs = sorted(ranked_funcs[:effective_func_cap], key=stable)
+        selected_func_ids = {u["id"] for u in selected_funcs}
+        remaining_total = max(0, remaining_total - len(selected_funcs))
+
+        def feature_score(unit: Mapping[str, Any]) -> int:
+            members = list(unit.get("members") or ())
+            overlap = sum(1 for m in members if m in selected_func_ids)
+            builds = len(
+                {inventory[m]["build_context_id"] for m in members if m in inventory}
+            )
+            blind = sum(1 for m in members if static_counts_by_uid.get(m, 0) == 0)
+            avg_member = (
+                sum(func_scores.get(m, 0) for m in members) // max(1, len(members))
+            )
+            return (
+                overlap * 10
+                + (12 if builds > 1 else 0)
+                + min(len(members), 20) * 2
+                + min(blind, 10) * 3
+                + min(avg_member, 40)
+            )
+
+        effective_feature_cap = len(all_features)
+        if feature_cap is not None:
+            effective_feature_cap = min(effective_feature_cap, feature_cap)
+        effective_feature_cap = min(effective_feature_cap, remaining_total)
+        ranked_features = sorted(all_features, key=lambda u: (-feature_score(u), stable(u)))
+        selected_features = sorted(ranked_features[:effective_feature_cap], key=stable)
+        remaining_total = max(0, remaining_total - len(selected_features))
+
+        def module_score(unit: Mapping[str, Any]) -> int:
+            members = list(unit.get("members") or ())
+            overlap = sum(1 for m in members if m in selected_func_ids)
+            builds = len(
+                {inventory[m]["build_context_id"] for m in members if m in inventory}
+            )
+            linked = 0 if str(unit.get("name") or "").startswith("unlinked:") else 1
+            return linked * 15 + overlap * 4 + (10 if builds > 1 else 0) + min(len(members), 20)
+
+        effective_module_cap = len(all_modules)
+        if module_cap is not None:
+            effective_module_cap = min(effective_module_cap, module_cap)
+        effective_module_cap = min(effective_module_cap, remaining_total)
+        ranked_modules = sorted(all_modules, key=lambda u: (-module_score(u), stable(u)))
+        selected_modules = sorted(ranked_modules[:effective_module_cap], key=stable)
+
+        selected_map = {
+            "function": selected_funcs,
+            "feature": selected_features,
+            "module": selected_modules,
+        }
+        selected_counts = {
+            "function": len(selected_funcs),
+            "feature": len(selected_features),
+            "module": len(selected_modules),
+            "total": len(selected_funcs) + len(selected_features) + len(selected_modules),
+        }
+        skipped_by_level = {
+            "function": max(0, len(non_trivial) - len(selected_funcs)),
+            "feature": max(0, len(all_features) - len(selected_features)),
+            "module": max(0, len(all_modules) - len(selected_modules)),
+        }
+        skipped_budget = sum(skipped_by_level.values())
+        budget_gaps: list[dict[str, Any]] = []
+        for level in ("function", "feature", "module"):
+            skipped_lvl = skipped_by_level[level]
+            trivial_lvl = skipped_trivial if level == "function" else 0
+            if skipped_lvl > 0 or trivial_lvl > 0:
+                budget_gaps.append(
+                    {
+                        "level": level,
+                        "reason": "active_discovery_unit_budget_cap",
+                        "planned": planned[level],
+                        "selected": selected_counts[level],
+                        "skipped_budget": skipped_lvl,
+                        "skipped_trivial": trivial_lvl,
+                    }
+                )
+        budget_meta = {
+            "max_units": self.max_units,
+            "max_function_units": self.max_function_units,
+            "max_feature_units": self.max_feature_units,
+            "max_module_units": self.max_module_units,
+            "leaf_max_iterations": self.leaf_max_iterations,
+            "composition_max_iterations": self.max_iterations,
+            "soft_token_budget": self.soft_token_budget,
+            "max_candidates": self.max_candidates,
+            "max_candidates_per_unit": self.max_candidates_per_unit,
+            "planned_units": planned,
+            "selected_units": selected_counts,
+            "executed_units": {"function": 0, "feature": 0, "module": 0, "total": 0},
+            "skipped_trivial_units": skipped_trivial,
+            "skipped_budget_units": skipped_budget,
+            "skipped_soft_token_budget_units": 0,
+            "soft_token_budget_reached": False,
+            "per_unit_candidates_capped": 0,
+        }
+        return selected_map, budget_meta, budget_gaps
 
     def run(
         self,
@@ -717,9 +1040,11 @@ class HierarchicalDiscovery:
             },
         }
         started = time.monotonic()
-        units = list(inventory.values())
-        if compose:
-            units += sorted(hierarchy["units"], key=lambda u: u["level"] != "feature")
+        selected_layers, budget_meta, budget_gaps = self._select_bounded_units(
+            inventory, hierarchy, runtime_inventory, view, compose=compose
+        )
+        result["budget"] = budget_meta
+        result["gaps"].extend(budget_gaps)
         result["ablation"] = {"compose": compose, "propagate": propagate}
         parent_token = self.cancellation_token or current_cancellation_token()
         check_lock = Lock()
@@ -778,6 +1103,7 @@ class HierarchicalDiscovery:
                 g for g in hierarchy["gaps"] if not g.get("caller") or g["caller"] in members
             ]
             child_gaps = [g for g in published_gaps if g.get("unit") in members]
+            unit_max_iterations = self._unit_max_iterations(unit["level"])
             cache_key = digest(
                 [
                     VERSION,
@@ -796,7 +1122,7 @@ class HierarchicalDiscovery:
                         for link in hierarchy.get("link_receipts", [])
                         if member_builds.intersection(link.get("members", []))
                     ],
-                    self.max_iterations,
+                    unit_max_iterations,
                     self.timeout,
                     compose,
                     propagate,
@@ -813,7 +1139,7 @@ class HierarchicalDiscovery:
                     CONTRACT,
                     SUMMARY_SCHEMA,
                     self.model_identity,
-                    self.max_iterations,
+                    unit_max_iterations,
                     self.timeout,
                     compose,
                     propagate,
@@ -878,11 +1204,13 @@ class HierarchicalDiscovery:
                     members,
                     check_current,
                     self.timeout,
+                    project_knowledge_service=self.knowledge,
                     trace_unit_id=view.reverse[unit["id"]] if view.available else unit["id"],
                 )
                 local = [unit["id"]] if unit["level"] == "function" else []
                 inherited = inherited_obligations(children, hierarchy["edges"])
                 request = {
+                    **({"project_brief": self.brief, "knowledge_authority": "Document assumptions require current code evidence."} if self.brief else {}),
                     "unit": unit_view(unit),
                     "children": {
                         key: {
@@ -906,7 +1234,7 @@ class HierarchicalDiscovery:
                     "coverage_gaps": scope_gaps,
                     "child_summary_gaps": child_gaps,
                     "initial_units": local,
-                    "max_iterations": self.max_iterations,
+                    "max_iterations": unit_max_iterations,
                 }
                 token = CancellationToken(
                     parent=parent_token,
@@ -982,7 +1310,18 @@ class HierarchicalDiscovery:
                 {view.reverse[m] if view.available else m for m in members},
             ):
                 raise ValueError("hierarchical summary failed current reference binding")
-            for hypothesis in current_summary["hypotheses"]:
+            hypotheses = list(current_summary["hypotheses"])
+            if self.max_candidates_per_unit > 0 and len(hypotheses) > self.max_candidates_per_unit:
+                hypotheses.sort(
+                    key=lambda h: (
+                        len(h.get("assumptions") or ()),
+                        str(h.get("sink_ref") or ""),
+                        str(h.get("defect_class") or ""),
+                    )
+                )
+                delta["per_unit_candidates_capped"] = len(hypotheses) - self.max_candidates_per_unit
+                hypotheses = hypotheses[: self.max_candidates_per_unit]
+            for hypothesis in hypotheses:
                 candidate = self.candidate(hypothesis, runtime_inventory, current_unit, identity)
                 if view.available:
                     candidate["evidence_pack"]["hierarchical_contract"]["reference_bindings"] = (
@@ -993,31 +1332,49 @@ class HierarchicalDiscovery:
 
         result["ledger_total_tokens"] = 0
         published_gaps = result["gaps"]
+        spent_tokens = 0
+        soft_budget_reached = False
         for level, phase in (
             ("function", "leaf_functions_s"),
             ("feature", "feature_compose_s"),
             ("module", "module_compose_s"),
         ):
-            layer = sorted(
-                (u for u in units if u["level"] == level),
-                key=lambda u: view.reverse[u["id"]] if view.available else u["id"],
-            )
+            layer = selected_layers[level]
+            if not layer:
+                continue
+            if soft_budget_reached:
+                budget_meta["skipped_soft_token_budget_units"] += len(layer)
+                result["gaps"].append(
+                    {
+                        "level": level,
+                        "reason": "active_discovery_soft_token_budget_reached",
+                        "skipped_units": len(layer),
+                        "spent_tokens": spent_tokens,
+                        "soft_token_budget": self.soft_token_budget,
+                    }
+                )
+                continue
             width = self.workers if level != "module" else 1
             with measure(phase):
                 pool = ThreadPoolExecutor(max_workers=width)
                 try:
                     pending: dict[Future[dict[str, Any]], str] = {}
                     completed: dict[str, dict[str, Any]] = {}
+                    submitted_count = 0
                     next_unit = iter(layer)
                     check_current(force=True)
                     while True:
                         while len(pending) < width:
+                            if self.soft_token_budget > 0 and spent_tokens >= self.soft_token_budget:
+                                soft_budget_reached = True
+                                break
                             unit = next(next_unit, None)
                             if unit is None:
                                 break
                             check_current()
                             future = pool.submit(copy_context().run, compute, unit)
                             pending[future] = unit["id"]
+                            submitted_count += 1
                         if not pending:
                             break
                         done, _ = wait(
@@ -1029,7 +1386,14 @@ class HierarchicalDiscovery:
                             parent_token.raise_if_cancelled()
                         for future in done:
                             check_current()
-                            completed[pending.pop(future)] = future.result()
+                            uid_done = pending.pop(future)
+                            delta_done = future.result()
+                            completed[uid_done] = delta_done
+                            spent_tokens += int(
+                                delta_done.get("ledger_total_tokens")
+                                or delta_done.get("tokens")
+                                or 0
+                            )
                 finally:
                     # A blocked provider may only observe cancellation when its I/O returns.
                     # Workers produce private deltas; only this coordinator can publish them.
@@ -1040,11 +1404,31 @@ class HierarchicalDiscovery:
 
                 # Results become visible to dependants only after the whole layer is current.
                 check_current(force=True)
+                skipped_layer = len(layer) - submitted_count
+                if skipped_layer > 0:
+                    soft_budget_reached = True
+                    budget_meta["skipped_soft_token_budget_units"] += skipped_layer
+                    result["gaps"].append(
+                        {
+                            "level": level,
+                            "reason": "active_discovery_soft_token_budget_reached",
+                            "skipped_units": skipped_layer,
+                            "spent_tokens": spent_tokens,
+                            "soft_token_budget": self.soft_token_budget,
+                        }
+                    )
                 for unit in layer:
                     if parent_token is not None:
                         parent_token.raise_if_cancelled()
                     uid = unit["id"]
+                    if uid not in completed:
+                        continue
+                    budget_meta["executed_units"][level] += 1
+                    budget_meta["executed_units"]["total"] += 1
                     delta = completed[uid]
+                    budget_meta["per_unit_candidates_capped"] += int(
+                        delta.get("per_unit_candidates_capped", 0) or 0
+                    )
                     if "write" in delta:
                         try:
                             with measure("cache_io_s"):
@@ -1076,6 +1460,7 @@ class HierarchicalDiscovery:
                                 reasons[reason] = reasons.get(reason, 0) + value
                         else:
                             result["reuse"][key] += count
+        budget_meta["soft_token_budget_reached"] = soft_budget_reached
         check_current(force=True)
         result["completed_unit_tokens"] = result["tokens"]
         if view.available:
@@ -1090,7 +1475,11 @@ class HierarchicalDiscovery:
                 result["incomplete_usage_units"] = [
                     view.reverse[u] for u in result["incomplete_usage_units"]
                 ]
-        result["status"] = "complete_with_gaps" if result["gaps"] else "complete"
+        result["status"] = (
+            "budget_limited"
+            if soft_budget_reached
+            else ("complete_with_gaps" if result["gaps"] else "complete")
+        )
         result["elapsed_seconds"] = round(time.monotonic() - started, 4)
         return result
 
@@ -1115,6 +1504,7 @@ class HierarchicalDiscovery:
             "function_usr": sink["usr"],
             "file": sink["file"],
             "line": sink["line"],
+            "location": f"{sink['file']}:{sink['line']}",
             "source": source,
             "sink": sink,
             "code_snippet": owner["source"],
@@ -1127,6 +1517,9 @@ class HierarchicalDiscovery:
             },
             "candidate_disposition": "needs_review",
             "validation_status": "unvalidated",
+            "discovery_status": "hypothesis",
+            "discovery_unit_id": unit["id"],
+            "discovery_unit_level": unit["level"],
             "security_obligation": {
                 "mechanism_family": profile.mechanism_family,
                 "description": h["violated_condition"],
@@ -1151,6 +1544,238 @@ class HierarchicalDiscovery:
                 ],
             },
         }
+
+
+def _compact_summary_payload(summary: Mapping[str, Any], *, is_parent: bool = False) -> dict[str, Any]:
+    """Bounded unverified projection for Validator auxiliary context."""
+    return {
+        "preconditions": deepcopy(list(summary.get("preconditions") or ())[: (2 if is_parent else 4)]),
+        "postconditions": deepcopy(list(summary.get("postconditions") or ())[: (3 if is_parent else 6)]),
+        "actual_effects": deepcopy(list(summary.get("actual_effects") or ())[: (3 if is_parent else 6)]),
+        "state_transitions": deepcopy(list(summary.get("state_transitions") or ())[: (4 if is_parent else 6)]),
+        "obligations": deepcopy(list(summary.get("obligations") or ())[: (6 if is_parent else 8)]),
+        "unknowns": deepcopy(list(summary.get("unknowns") or ())[: (4 if is_parent else 6)]),
+    }
+
+
+def compact_hierarchical_supplement(
+    summary: Mapping[str, Any],
+    compositions: Sequence[Mapping[str, Any]],
+    *,
+    input_digest: str,
+    reference_bindings: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Keep hierarchical context small so Validator never evicts function source."""
+    ordered = sorted(
+        compositions,
+        key=lambda item: (
+            0 if (item.get("unit") or {}).get("level") == "feature" else 1,
+            str((item.get("unit") or {}).get("id") or ""),
+        ),
+    )[:4]
+    compact_compositions = []
+    for item in ordered:
+        unit = item.get("unit") or {}
+        comp_summary = item.get("summary")
+        if not isinstance(comp_summary, Mapping):
+            continue
+        compact_compositions.append(
+            {
+                "unit": {
+                    k: deepcopy(unit[k])
+                    for k in ("id", "level", "name", "boundary_confirmed", "coverage")
+                    if k in unit
+                },
+                "summary": _compact_summary_payload(comp_summary, is_parent=True),
+            }
+        )
+    supplement: dict[str, Any] = {
+        "summary": _compact_summary_payload(summary, is_parent=False),
+        "input_digest": input_digest,
+        "compositions": compact_compositions,
+        "authority": "unverified_context",
+    }
+    supplement["reference_bindings"] = select_reference_bindings(supplement, reference_bindings)
+    return supplement
+
+
+def _mechanism_family_for_issue(issue: Mapping[str, Any]) -> str:
+    explicit = str(issue.get("hypothesis_mechanism_family") or "").strip().lower()
+    if explicit:
+        return explicit
+    obligation = issue.get("security_obligation")
+    if isinstance(obligation, Mapping):
+        mech = str(obligation.get("mechanism_family") or "").strip().lower()
+        if mech:
+            return mech
+    profile = profile_for_defect_class(
+        str(issue.get("defect_class") or issue.get("category") or "")
+    )
+    return profile.mechanism_family if profile is not None else ""
+
+
+def _subjects_match(left: str, right: str) -> bool:
+    if not left or not right:
+        return False
+    return left == right or left.endswith("." + right) or right.endswith("." + left)
+
+
+def filter_active_discovery_candidates(
+    candidates: Sequence[dict[str, Any]],
+    *,
+    static_anchors: Sequence[Mapping[str, Any]],
+    max_candidates: int = 0,
+) -> dict[str, Any]:
+    """Deduplicate discovery hypotheses across units and against static coverage, then cap."""
+    from ..core.candidates.decision_facts import normalize_subject
+
+    level_rank = {"module": 0, "feature": 1, "function": 2}
+    family_priority = {
+        "temporal_memory": 0,
+        "bounds_range": 1,
+        "concurrency": 2,
+        "taint_sink": 3,
+        "invalid_release": 4,
+        "lock_path": 5,
+        "protocol": 6,
+        "state_transition": 7,
+        "resource_lifecycle": 8,
+        "unchecked_result": 9,
+        "availability": 10,
+    }
+
+    def candidate_meta(cand: Mapping[str, Any]) -> tuple[str, str, str, str, int, int, str, int, str]:
+        build = str(cand.get("build_context_id") or "")
+        usr = str(cand.get("function_usr") or "")
+        func = str(cand.get("function") or "")
+        mech = _mechanism_family_for_issue(cand)
+        sink_line = int(cand.get("line") or 0)
+        raw_source = cand.get("source")
+        source: Mapping[str, Any] = raw_source if isinstance(raw_source, Mapping) else {}
+        source_line = int(source.get("line") or 0)
+        sig = cand.get("resource_signature")
+        raw_obj = sig.get("object") if isinstance(sig, Mapping) else ""
+        subject = normalize_subject(raw_obj)
+        contract = (
+            (cand.get("evidence_pack") or {}).get("hierarchical_contract")
+            if isinstance(cand.get("evidence_pack"), Mapping)
+            else {}
+        )
+        hyp = contract.get("hypothesis") if isinstance(contract, Mapping) else {}
+        assumptions = len(hyp.get("assumptions") or ()) if isinstance(hyp, Mapping) else 0
+        level = str(cand.get("discovery_unit_level") or (contract.get("level") if isinstance(contract, Mapping) else "") or "function")
+        return build, usr, func, mech, sink_line, source_line, subject, assumptions, level
+
+    # Pass 1: cross-unit Active Discovery dedup (prefer higher composition & fewer assumptions).
+    ordered_raw = sorted(
+        candidates,
+        key=lambda c: (
+            level_rank.get(candidate_meta(c)[8], 2),
+            candidate_meta(c)[7],
+            str(c.get("id") or ""),
+        ),
+    )
+    deduped: list[dict[str, Any]] = []
+    kept_index: dict[tuple[str, str, str], list[tuple[int, int, str]]] = {}
+    suppressed_discovery = 0
+    for cand in ordered_raw:
+        build, usr, _func, mech, sink_line, source_line, subject, _assumptions, _level = candidate_meta(cand)
+        bucket = kept_index.setdefault((build, usr, mech), [])
+        duplicate = False
+        for k_sink, k_src, k_subj in bucket:
+            if sink_line > 0 and k_sink > 0 and abs(sink_line - k_sink) <= 3:
+                duplicate = True
+                break
+            if (
+                source_line > 0
+                and k_src > 0
+                and abs(source_line - k_src) <= 3
+                and _subjects_match(subject, k_subj)
+            ):
+                duplicate = True
+                break
+        if duplicate:
+            suppressed_discovery += 1
+            continue
+        bucket.append((sink_line, source_line, subject))
+        deduped.append(cand)
+
+    # Pass 2: suppress hypotheses already covered by deterministic static candidates.
+    static_by_usr: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    static_by_func: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
+    for anchor in static_anchors:
+        build = str(anchor.get("build_context_id") or "")
+        usr = str(anchor.get("function_usr") or "")
+        func = str(anchor.get("function") or "")
+        if usr:
+            static_by_usr.setdefault((build, usr), []).append(anchor)
+        elif func:
+            static_by_func.setdefault((build, func), []).append(anchor)
+
+    novel: list[dict[str, Any]] = []
+    suppressed_static = 0
+    suppressed_static_records: list[dict[str, Any]] = []
+    for cand in deduped:
+        build, usr, func, mech, sink_line, source_line, subject, _assumptions, _level = candidate_meta(cand)
+        pool = list(static_by_usr.get((build, usr), ())) + list(static_by_func.get((build, func), ()))
+        matched_anchor: Mapping[str, Any] | None = None
+        if mech:
+            for anchor in pool:
+                if str(anchor.get("mechanism_family") or "") != mech:
+                    continue
+                a_line = int(anchor.get("line") or 0)
+                a_src = int(anchor.get("source_line") or 0)
+                a_subj = str(anchor.get("subject") or "")
+                line_match = sink_line > 0 and a_line > 0 and abs(sink_line - a_line) <= 5
+                src_match = source_line > 0 and a_src > 0 and abs(source_line - a_src) <= 5
+                subj_match = _subjects_match(subject, a_subj)
+                if line_match or src_match or subj_match:
+                    matched_anchor = anchor
+                    break
+        if matched_anchor is not None:
+            suppressed_static += 1
+            suppressed_static_records.append(
+                {
+                    "candidate_id": str(cand.get("id") or ""),
+                    "matched_static_uid": str(matched_anchor.get("candidate_uid") or ""),
+                    "mechanism_family": mech,
+                    "line": sink_line,
+                }
+            )
+            continue
+        novel.append(cand)
+
+    # Pass 3: deterministic global cap, prioritizing cross-function blind spots.
+    def novel_rank(cand: Mapping[str, Any]) -> tuple[int, int, int, int, str]:
+        _build, usr, _func, mech, _sink_line, _source_line, _subject, assumptions, level = candidate_meta(cand)
+        raw_source = cand.get("source")
+        source: Mapping[str, Any] = raw_source if isinstance(raw_source, Mapping) else {}
+        source_usr = str(source.get("usr") or "")
+        cross_func = 0 if ((source_usr and usr and source_usr != usr) or level in {"feature", "module"}) else 1
+        return (
+            cross_func,
+            0 if assumptions == 0 else 1,
+            family_priority.get(mech, 20),
+            level_rank.get(level, 2),
+            str(cand.get("id") or ""),
+        )
+
+    ranked_novel = sorted(novel, key=novel_rank)
+    if max_candidates > 0 and len(ranked_novel) > max_candidates:
+        submitted = ranked_novel[:max_candidates]
+        suppressed_cap = len(ranked_novel) - max_candidates
+    else:
+        submitted = ranked_novel
+        suppressed_cap = 0
+
+    return {
+        "submitted": submitted,
+        "raw_count": len(candidates),
+        "suppressed_duplicate_discovery": suppressed_discovery,
+        "suppressed_duplicate_static": suppressed_static,
+        "suppressed_budget_cap": suppressed_cap,
+        "suppressed_static_records": suppressed_static_records,
+    }
 
 
 def rule_proposals(
@@ -1252,8 +1877,26 @@ def mode_outcomes(issues: list[dict[str, Any]], discovery: Mapping[str, Any]) ->
         "autonomous_seconds": 0.0,
         "deep_additional_candidates": 0,
         "deep_additional_confirmed": 0,
+        "deep_additional_rejected": 0,
+        "deep_additional_needs_review": 0,
+        "deep_raw_candidates": int(
+            discovery.get("raw_candidate_count", len(discovery.get("candidates", ()))) or 0
+        ),
+        "deep_submitted_candidates": len(discovery.get("candidates", ())),
+        "deep_suppressed_duplicate_static": int(
+            discovery.get("suppressed_duplicate_static", 0) or 0
+        ),
+        "deep_suppressed_duplicate_discovery": int(
+            discovery.get("suppressed_duplicate_discovery", 0) or 0
+        ),
+        "deep_suppressed_budget_cap": int(discovery.get("suppressed_budget_cap", 0) or 0),
         "deep_supplemented_confirmed": 0,
-        "discovery_tokens": discovery.get("tokens", 0),
+        "discovery_tokens": int(
+            discovery.get("ledger_total_tokens") or discovery.get("tokens") or 0
+        ),
+        "discovery_completed_unit_tokens": int(
+            discovery.get("completed_unit_tokens", discovery.get("tokens", 0)) or 0
+        ),
         "discovery_tokens_complete": discovery.get("tokens_complete", True),
     }
     for key, issue in unique.items():
@@ -1264,6 +1907,8 @@ def mode_outcomes(issues: list[dict[str, Any]], discovery: Mapping[str, Any]) ->
         if key in novel:
             result["deep_additional_candidates"] += 1
             result["deep_additional_confirmed"] += int(confirmed)
+            result["deep_additional_rejected"] += int(rejected)
+            result["deep_additional_needs_review"] += int(not confirmed and not rejected)
         else:
             result["static_candidates"] += 1
             investigated = issue.get("validator_v3_entered") is True

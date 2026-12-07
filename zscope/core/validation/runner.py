@@ -15,7 +15,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from threading import Event, Lock
-from typing import Any, Callable, Dict, List, Mapping, Optional, cast
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, cast
 
 from ...agents.validator_agent.agent import ValidatorAgent
 from ...common.cancellation import (
@@ -32,6 +32,7 @@ from .execution_context import (
     ExecutionContext,
     rebound_execution_context,
 )
+from ...config.config import balanced_investigation_budget
 from ...config.function_entry import FunctionEntry
 from ...framework.llm_client import LLMClient
 from ...framework.base import AgentResponse
@@ -67,6 +68,9 @@ def _as_dict(value: Any) -> Dict[str, Any]:
 
 
 from .pipeline import ValidationOutcome, ValidationPipeline
+from .indexed_evidence import (
+    FORMAT_RULES, TARGETED_KINDS, UNLINK_RULES, format_call_site, indexed_facts, indexed_ref, requires_object_scope,
+)
 from .evidence_completion import EvidenceCompletionQueue
 from .explanation import apply_decision_explanations
 from .dynamic_reproduction import (
@@ -103,6 +107,7 @@ class _PreparedValidation:
     evidence_pack: Dict[str, Any]
     allow_v3: bool = False
     v3_max_iterations: int = 0
+    v3_soft_tokens: int = 0
 
 
 @dataclass
@@ -130,13 +135,41 @@ _FAST_MIRRORS = {
     "clang_cfg_unaligned_integer_pointer_cast": "unaligned_integer_pointer_cast",
     "clang_cfg_same_object_released_twice": "clang_ast_same_argument_released_twice",
     "clang_cfg_nonliteral_format_string": "clang_ast_format_string_control",
+    "clang_cfg_registry_unlink_free_after_unlock": "container_unlink_free_after_unlock",
     "clang_cfg_protocol_units_length_reaches_copy_without_packet_bound": "derived_protocol_length_reaches_copy_without_input_bound",
     "clang_cfg_header_length_reaches_copy_without_wire_bound": "header_length_subtraction_reaches_copy",
 }
 _FAST_MIRROR_PRIMARY = {alias: rule for rule, alias in _FAST_MIRRORS.items()}
 
+_FAST_MIRROR_PRIMARY["nonliteral_format_string"] = "clang_cfg_nonliteral_format_string"
 
-def _fast_mirror_partners(prepared: List[_PreparedValidation]) -> Dict[int, _PreparedValidation]:
+
+def _same_validation_site(first: _PreparedValidation, second: _PreparedValidation) -> bool:
+    left, right = first.raw_issue, second.raw_issue
+    rules = {left.get("rule_id") or left.get("rule"), right.get("rule_id") or right.get("rule")}
+    if rules <= FORMAT_RULES and ("format_call_site" in left or "format_call_site" in right):
+        return bool(left.get("format_call_site") and left["format_call_site"] == right.get("format_call_site"))
+    if {left.get("rule_id") or left.get("rule"), right.get("rule_id") or right.get("rule")} == {
+        "container_unlink_free_after_unlock", "clang_cfg_registry_unlink_free_after_unlock"
+    }:
+        def endpoints(issue: Dict[str, Any]) -> tuple[Any, ...]:
+            pack = _as_dict(issue.get("evidence_pack"))
+            path = _as_dict(pack.get("path"))
+            source, sink = path.get("source_line"), path.get("sink_line")
+            for event in _as_dict(pack.get("ast_cfg")).get("events", ()):
+                if event.get("kind") == "registry_unlink":
+                    source = event.get("line")
+                if event.get("kind") == "post_unlock_release":
+                    sink = event.get("line")
+            file = str(issue.get("location") or "").rpartition(":")[0]
+            subject = "".join(str(issue.get("source") or "").split())
+            return (file, subject, source, sink) if file and subject and source and sink else ()
+        key = endpoints(left)
+        return bool(key and key == endpoints(right))
+    return same_repair_site(left, right, mirror=True)
+
+
+def _fast_mirror_partners(prepared: List[_PreparedValidation]) -> Dict[int, List[_PreparedValidation]]:
     buckets: Dict[tuple[str, str, str], List[_PreparedValidation]] = {}
     for item in prepared:
         issue = item.raw_issue
@@ -157,7 +190,7 @@ def _fast_mirror_partners(prepared: List[_PreparedValidation]) -> Dict[int, _Pre
             else (
                 {"clang_native_fact", "clang_ast_matcher"}
                 if rule.startswith("clang_ast_")
-                else {"regex", "regex_local_rule"}
+                else {"graph_rule"} if rule == "container_unlink_free_after_unlock" else {"regex", "regex_local_rule"}
             )
         )
         sources = {
@@ -171,27 +204,29 @@ def _fast_mirror_partners(prepared: List[_PreparedValidation]) -> Dict[int, _Pre
         if sources and sources <= expected:
             key = (primary_rule, build, item.issue_func)
             buckets.setdefault(key, []).append(item)
-    partners: Dict[int, _PreparedValidation] = {}
+    partners: Dict[int, List[_PreparedValidation]] = {}
     for (rule, _, _func), items in buckets.items():
+        def rank(entry: _PreparedValidation) -> tuple[bool, bool, int]:
+            rid = entry.raw_issue.get("rule") or entry.raw_issue.get("rule_id")
+            return rid != rule, rid != _FAST_MIRRORS[rule], entry.index
 
-        def is_primary(entry: _PreparedValidation) -> bool:
-            return str(entry.raw_issue.get("rule") or entry.raw_issue.get("rule_id") or "") == rule
-
-        aliases = [i for i in items if not is_primary(i)]
-        matches = [
-            (p, a)
-            for p in items
-            if is_primary(p)
-            for a in aliases
-            if same_repair_site(p.raw_issue, a.raw_issue, mirror=True)
-        ]
-        frequency: Dict[int, int] = {}
-        for pair in matches:
-            for member in pair:
-                frequency[member.index] = frequency.get(member.index, 0) + 1
-        for primary, alias in matches:
-            if frequency[primary.index] == frequency[alias.index] == 1:
-                partners[primary.index] = alias
+        pending = sorted(items, key=rank)
+        while pending:
+            primary = pending.pop(0)
+            matches = [entry for entry in pending if _same_validation_site(primary, entry)]
+            group = [primary, *matches]
+            ids = [entry.raw_issue.get("rule") or entry.raw_issue.get("rule_id") for entry in group]
+            if len(group) < 2 or len(set(ids)) != len(ids):
+                continue
+            if any(
+                other is not member and other is not primary and (
+                    (other in matches) != _same_validation_site(member, other)
+                )
+                for member in matches for other in items
+            ):
+                continue
+            partners[primary.index] = matches
+            pending = [entry for entry in pending if entry not in matches]
     return partners
 
 
@@ -354,7 +389,7 @@ class ValidationRunner:
     # the cache key.
     # v19 invalidates records whose physical Linux source path may have been
     # case-folded while assembling the Validator evidence context.
-    _VALIDATION_CACHE_PROTOCOL = "zscope.validator-cache.v20"
+    _VALIDATION_CACHE_PROTOCOL = "zscope.validator-cache.v22"
     _VALIDATION_CACHE_RECORD_SCHEMA = "zscope.validator-cache-record.v1"
     _DEFAULT_VALIDATION_CACHE_SIZE = 4096
     _TRANSIENT_VALIDATOR_STOP_REASONS = frozenset(
@@ -515,10 +550,72 @@ class ValidationRunner:
             state["validation_queue_drained"] = True
             return
 
-        fast = (
-            self._is_fast_precision_lane()
-            and getattr(self.config.project, "language", "") != "java"
+        new_issues, prepared = self._prepare_validation_group(
+            state, new_issues, fast=self._fast_group()
         )
+        if prepared is None:
+            state["pending_new_issues"] = []
+            state["validation_queue_drained"] = True
+            return
+        primary, partners = self._plan_validation_group(prepared)
+        self._validate_prepared_batch(state, primary)
+        retries = self._resolve_mirrors(state, primary, partners)
+        if retries:
+            self._validate_prepared_batch(state, retries)
+        self._finish_validation_group(state, new_issues)
+        state["pending_new_issues"] = []
+        state["validation_queue_drained"] = True
+
+    def _fast_group(self) -> bool:
+        return self._is_fast_precision_lane() and getattr(
+            getattr(self.config, "project", None), "language", ""
+        ) != "java"
+
+    def _plan_validation_group(
+        self, prepared: List[_PreparedValidation]
+    ) -> tuple[List[_PreparedValidation], Dict[int, List[_PreparedValidation]]]:
+        prepared = self._assign_v3_investigation_budget(prepared)
+        share = self._fast_group() or (
+            self._scan_depth() in {"balanced", "deep"}
+            and getattr(getattr(self.config, "project", None), "language", "") == "c_cpp"
+        )
+        partners = _fast_mirror_partners(prepared) if share else {}
+        deferred = {alias.index for group in partners.values() for alias in group}
+        for item in prepared:
+            for alias in partners.get(item.index, []):
+                _attach_mirror_evidence(item, alias)
+        return [item for item in prepared if item.index not in deferred], partners
+
+    def _resolve_mirrors(
+        self,
+        state: Dict[str, Any],
+        prepared: List[_PreparedValidation],
+        partners: Dict[int, List[_PreparedValidation]],
+    ) -> List[_PreparedValidation]:
+        retries: List[_PreparedValidation] = []
+        for primary in prepared:
+            for alias in partners.get(primary.index, []):
+                if primary.raw_issue.get("candidate_disposition") == "confirmed":
+                    alias.raw_issue.update(
+                        candidate_disposition="deduplicated_alias",
+                        status="deduplicated_alias",
+                        validation_status="deduplicated_alias",
+                        validation_mirror_primary_uid=primary.raw_issue.get("candidate_uid"),
+                    )
+                    self._update_candidate_ledger(state, alias.raw_issue)
+                    release_issue_dynamic_reproduction_authority(alias.raw_issue)
+                    state["validation_mirror_shared_count"] = (
+                        state.get("validation_mirror_shared_count", 0) + 1
+                    )
+                else:
+                    # A rejection, uncertainty or failed request for one representation must
+                    # not take away the mirror's independent chance to confirm.
+                    retries.append(alias)
+        return retries
+
+    def _prepare_validation_group(
+        self, state: Dict[str, Any], new_issues: List[Dict[str, Any]], *, fast: bool
+    ) -> tuple[List[Dict[str, Any]], Optional[List[_PreparedValidation]]]:
         deduped_issues = new_issues if fast else self._coalesce_validation_groups(new_issues)
         state["validation_group_count"] = int(state.get("validation_group_count", 0) or 0) + len(
             deduped_issues
@@ -536,53 +633,104 @@ class ValidationRunner:
 
         if not self._validator_enabled():
             self._mark_unvalidated(state, new_issues)
-            state["pending_new_issues"] = []
-            state["validation_queue_drained"] = True
-            return
+            return new_issues, None
+        return new_issues, self._prepare_batch(state, new_issues)
 
-        prepared = self._prepare_batch(state, new_issues)
-        partners = _fast_mirror_partners(prepared) if fast else {}
-        deferred = {alias.index for alias in partners.values()}
-        for item in prepared:
-            if item.index in partners:
-                _attach_mirror_evidence(item, partners[item.index])
-        prepared = [i for i in prepared if i.index not in deferred]
-
-        prepared = self._assign_v3_investigation_budget(prepared)
-
-        self._validate_prepared_batch(state, prepared)
-        retries: List[_PreparedValidation] = []
-        for primary in prepared:
-            alias = partners.get(primary.index)
-            if alias is None:
-                continue
-            if primary.raw_issue.get("candidate_disposition") == "confirmed":
-                alias.raw_issue.update(
-                    candidate_disposition="deduplicated_alias",
-                    status="deduplicated_alias",
-                    validation_status="deduplicated_alias",
-                    validation_mirror_primary_uid=primary.raw_issue.get("candidate_uid"),
-                )
-                self._update_candidate_ledger(state, alias.raw_issue)
-                release_issue_dynamic_reproduction_authority(alias.raw_issue)
-                state["validation_mirror_shared_count"] = (
-                    state.get("validation_mirror_shared_count", 0) + 1
-                )
-            else:
-                # A rejection, uncertainty or failed request for one representation must
-                # not take away the mirror's independent chance to confirm.
-                retries.append(alias)
-        if retries:
-            self._validate_prepared_batch(state, retries)
-
+    def _finish_validation_group(
+        self, state: Dict[str, Any], new_issues: List[Dict[str, Any]]
+    ) -> None:
         self._supplement_decision_explanations(state)
         if self._review_facts_enabled() and not state.get("_validating_review_appendix"):
             self._validate_related_candidates(state, new_issues)
         if self._review_enabled():
             for issue in new_issues:
                 self._review_checkpoint(issue, "final_disposition")
+
+    @staticmethod
+    def run_scheduled_scopes(
+        state: Dict[str, Any],
+        scopes: Iterable[tuple[ValidationRunner, List[Dict[str, Any]], Callable[[], None]]],
+        scheduler: ScanScheduler,
+    ) -> None:
+        """Run both waves across scopes. Commit results on the coordinator in scope order."""
+        token = CancellationToken(parent=current_cancellation_token())
+        batches = []
+        tasks: List[tuple[ValidationRunner, _PreparedValidation]] = []
+        for runner, issues, require_current in scopes:
+            token.raise_if_cancelled()
+            require_current()
+            runner._require_current_inputs()
+            with runner._bind_validation_scope():
+                issues, prepared = runner._prepare_validation_group(
+                    state, issues, fast=runner._fast_group()
+                )
+                if prepared is None:
+                    require_current()
+                    continue
+                primary, partners = runner._plan_validation_group(prepared)
+            batches.append((runner, issues, require_current, primary, partners))
+            tasks.extend((runner, item) for item in primary)
+
+        def collect(wave: List[tuple[ValidationRunner, _PreparedValidation]]):
+            return iter(
+                ValidationRunner._collect_validation_results(
+                    wave, token, scheduler=scheduler, longest_first=True
+                )
+            )
+
+        results = collect(tasks)
+        retry_tasks: List[tuple[ValidationRunner, _PreparedValidation]] = []
+        retry_counts = []
+        for runner, issues, require_current, primary, partners in batches:
+            token.raise_if_cancelled()
+            require_current()
+            with runner._bind_validation_scope():
+                for _ in primary:
+                    runner._apply_validation_worker_result(state, next(results))
+                retries = runner._resolve_mirrors(state, primary, partners)
+                retry_tasks.extend((runner, item) for item in retries)
+                retry_counts.append(len(retries))
+
+        results = collect(retry_tasks)
+        for (runner, issues, require_current, _, _), count in zip(batches, retry_counts):
+            token.raise_if_cancelled()
+            require_current()
+            with runner._bind_validation_scope():
+                for _ in range(count):
+                    runner._apply_validation_worker_result(state, next(results))
+                runner._finish_validation_group(state, issues)
+                runner._require_current_inputs()
+            require_current()
         state["pending_new_issues"] = []
         state["validation_queue_drained"] = True
+
+    @staticmethod
+    def _validation_length_rank(item: _PreparedValidation) -> tuple[bool, int, bool, int]:
+        issue = item.raw_issue
+        severity = str(issue.get("impact_level") or issue.get("severity") or "").lower()
+        return (
+            item.allow_v3,
+            {"critical": 4, "high": 3, "medium": 2, "low": 1}.get(severity, 0),
+            bool(issue.get("missing_fact_kinds")),
+            len(item.issue_code),
+        )
+
+    @staticmethod
+    def _queue_score(item: _PreparedValidation, config: Any) -> int:
+        issue = item.raw_issue
+        severity = str(issue.get("impact_level") or issue.get("severity") or "").lower()
+        impact = {"critical": 8, "high": 4, "medium": 2}.get(severity, 1)
+        facts = issue.get("decision_fact_slice") or {}
+        strong = isinstance(facts, dict) and bool(facts.get("facts") or facts.get("program_facts"))
+        source = str(issue.get("candidate_source") or issue.get("engine") or "")
+        strength = 3 if strong else 2 if source in {"clang_ast_cfg", "deterministic_rule", "graph", "project_fact_pass"} else 1
+        relevance = issue.get("diff_relevance_granularity")
+        focus = getattr(getattr(config, "project", None), "entry_diff_focus", None)
+        if not relevance and isinstance(focus, dict) and focus.get("mode") == "diff_impact":
+            from ...orchestration.parallel_analyzer import ParallelAnalyzer
+
+            relevance = ParallelAnalyzer._diff_granularity(issue, focus)
+        return impact * strength * (2 if relevance == "changed_line" else 1)
 
     def _validate_prepared_batch(
         self, state: Dict[str, Any], prepared: List[_PreparedValidation]
@@ -593,7 +741,7 @@ class ValidationRunner:
             parent_token.raise_if_cancelled()
         if validation_workers <= 1 and self.scheduler is None:
             validator_agent = self._build_validator_agent() if prepared else None
-            for item in prepared:
+            for item in sorted(prepared, key=lambda item: self._queue_score(item, self.config), reverse=True):
                 if parent_token is not None:
                     parent_token.raise_if_cancelled()
                 result = self._validate_with_deadline(
@@ -603,94 +751,104 @@ class ValidationRunner:
                 )
                 self._apply_validation_worker_result(state, result)
         elif prepared:
-            logger.info(
-                "Validating %d issue(s) with %d validator worker(s).",
-                len(prepared),
-                validation_workers,
-            )
-            results: Dict[int, _ValidationWorkerResult] = {}
-            executor: Optional[ThreadPoolExecutor] = None
-            hard_cancelled = False
-            future_to_item: Dict[Future[Any], _PreparedValidation] = {}
-            if self.scheduler is None:
-                executor = ThreadPoolExecutor(
-                    max_workers=validation_workers,
-                    thread_name_prefix="zscope-validator",
+            for result in self._collect_validation_results(
+                [(self, item) for item in prepared],
+                parent_token,
+                scheduler=self.scheduler,
+                workers=validation_workers,
+            ):
+                self._apply_validation_worker_result(state, result)
+
+    @staticmethod
+    def _collect_validation_results(
+        tasks: List[tuple[ValidationRunner, _PreparedValidation]],
+        token: Optional[CancellationToken],
+        *,
+        scheduler: Optional[ScanScheduler],
+        workers: int = 1,
+        longest_first: bool = False,
+    ) -> List[_ValidationWorkerResult]:
+        if not tasks:
+            return []
+        order = list(range(len(tasks)))
+        order.sort(
+            key=lambda slot: (
+                ValidationRunner._queue_score(tasks[slot][1], getattr(tasks[slot][0], "config", None)),
+                ValidationRunner._validation_length_rank(tasks[slot][1]) if longest_first else (),
+            ), reverse=True,
+        )
+        results: Dict[int, _ValidationWorkerResult] = {}
+        executor = (
+            ThreadPoolExecutor(max_workers=workers, thread_name_prefix="zscope-validator")
+            if scheduler is None
+            else None
+        )
+        hard_cancelled = False
+        future_to_slot: Dict[Future[Any], int] = {}
+        try:
+            for rank, slot in enumerate(order):
+                if token is not None:
+                    token.raise_if_cancelled()
+                runner, item = tasks[slot]
+                if scheduler is not None:
+                    priority = (
+                        ValidationRunner._queue_score(item, getattr(runner, "config", None))
+                    )
+                    future = scheduler.submit(
+                        VALIDATOR_ROLE,
+                        runner._scoped_validate_with_deadline,
+                        item,
+                        parent_token=token,
+                        priority=priority,
+                    )
+                else:
+                    assert executor is not None
+                    future = executor.submit(
+                        runner._scoped_validate_with_deadline, item, parent_token=token
+                    )
+                future_to_slot[future] = slot
+
+            pending = set(future_to_slot)
+            while pending:
+                if token is not None:
+                    token.raise_if_cancelled()
+                completed, pending = wait(
+                    pending,
+                    timeout=ValidationRunner._cancellation_poll_seconds(token),
+                    return_when=FIRST_COMPLETED,
                 )
-            try:
-                for item in prepared:
-                    if parent_token is not None:
-                        parent_token.raise_if_cancelled()
-                    if self.scheduler is not None:
-                        future = self.scheduler.submit(
-                            VALIDATOR_ROLE,
-                            self._scoped_validate_with_deadline,
-                            item,
-                            parent_token=parent_token,
-                            priority=int(item.raw_issue.get("priority_score") or 0),
+                for future in completed:
+                    slot = future_to_slot[future]
+                    try:
+                        results[slot] = future.result()
+                    except CancellationError:
+                        raise
+                    except Exception as exc:
+                        _, item = tasks[slot]
+                        logger.exception(
+                            "Validation worker crashed for issue %s in function %s.",
+                            item.raw_issue.get("id"),
+                            item.issue_func,
                         )
-                    else:
-                        assert executor is not None
-                        future = executor.submit(
-                            self._scoped_validate_with_deadline,
-                            item,
-                            parent_token=parent_token,
+                        results[slot] = _ValidationWorkerResult(
+                            index=item.index,
+                            raw_issue=item.raw_issue,
+                            issue_func=item.issue_func,
+                            success=False,
+                            error=str(exc),
                         )
-                    future_to_item[future] = item
-
-                pending = set(future_to_item)
-                while pending:
-                    if parent_token is not None and parent_token.is_cancelled():
-                        hard_cancelled = True
-                        self._cancel_validation_futures(pending)
-                        parent_token.raise_if_cancelled()
-
-                    wait_timeout = self._cancellation_poll_seconds(parent_token)
-                    completed, pending = wait(
-                        pending,
-                        timeout=wait_timeout,
-                        return_when=FIRST_COMPLETED,
-                    )
-                    if parent_token is not None and parent_token.is_cancelled():
-                        hard_cancelled = True
-                        self._cancel_validation_futures(pending)
-                        parent_token.raise_if_cancelled()
-
-                    for future in completed:
-                        item = future_to_item[future]
-                        try:
-                            results[item.index] = future.result()
-                        except CancellationError:
-                            hard_cancelled = True
-                            self._cancel_validation_futures(pending)
-                            raise
-                        except Exception as exc:
-                            logger.exception(
-                                "Validation worker crashed for issue %s in function %s.",
-                                item.raw_issue.get("id"),
-                                item.issue_func,
-                            )
-                            results[item.index] = _ValidationWorkerResult(
-                                index=item.index,
-                                raw_issue=item.raw_issue,
-                                issue_func=item.issue_func,
-                                success=False,
-                                error=str(exc),
-                            )
-                if parent_token is not None:
-                    parent_token.raise_if_cancelled()
-            except CancellationError:
-                hard_cancelled = True
-                self._cancel_validation_futures(future_to_item)
-                raise
-            finally:
-                if executor is not None:
-                    executor.shutdown(
-                        wait=not hard_cancelled,
-                        cancel_futures=hard_cancelled,
-                    )
-            for item in prepared:
-                self._apply_validation_worker_result(state, results[item.index])
+            if token is not None:
+                token.raise_if_cancelled()
+        except CancellationError as exc:
+            hard_cancelled = True
+            if longest_first and token is not None:
+                token.cancel(str(exc))
+            ValidationRunner._cancel_validation_futures(future_to_slot)
+            raise
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=not hard_cancelled, cancel_futures=hard_cancelled)
+        return [results[slot] for slot in range(len(tasks))]
 
     def replay_review_candidate(
         self,
@@ -775,7 +933,7 @@ class ValidationRunner:
             data = deepcopy(prior_result)
             if investigate_uncertain and validation_verdict(data) == "uncertain":
                 data = self._run_v3_targeted_investigation(
-                    replace(item, allow_v3=True, v3_max_iterations=50),
+                    self._enable_investigation(item),
                     self._build_validator_agent(),
                     data,
                     metadata,
@@ -1084,12 +1242,37 @@ class ValidationRunner:
         )
 
     def _validation_worker_count(self, issue_count: int) -> int:
-        if issue_count <= 1:
-            return 1
-        return max(
-            1,
-            min(issue_count, int(self.config.concurrency.validator_workers)),
+        from ...retrieval.indexing_runtime import local_workers
+        return local_workers(int(self.config.concurrency.validator_workers), max(1, issue_count))
+
+    def _enable_investigation(
+        self, item: _PreparedValidation, *, disputed: bool = False
+    ) -> _PreparedValidation:
+        ceiling = min(
+            50,
+            max(1, int(getattr(getattr(self.config, "analysis", None), "max_tool_iterations", 50))),
         )
+        soft_tokens = 0
+        if self._scan_depth() in {"balanced", "deep"}:
+            issue = item.raw_issue
+            missing = set(normalize_missing_fact_kinds(issue.get("missing_fact_kinds")))
+            missing.update(
+                normalize_missing_fact_kinds(
+                    _as_dict(issue.get("decision_fact_slice")).get("missing_fact_kinds")
+                )
+            )
+            severities = {str(issue.get(k) or "").lower() for k in ("impact_level", "severity")}
+            severity = next(
+                (level for level in ("critical", "high", "medium", "low") if level in severities),
+                "",
+            )
+            initial = _as_dict(issue.get("cheap_validation"))
+            no_gain = initial.get("verdict") == "uncertain" and initial.get("stop_reason") == "no_evidence_gain"
+            rounds, soft_tokens = balanced_investigation_budget(
+                severity, len(missing), disputed, no_evidence_gain=no_gain
+            )
+            ceiling = min(ceiling, rounds)
+        return replace(item, allow_v3=True, v3_max_iterations=ceiling, v3_soft_tokens=soft_tokens)
 
     def _assign_v3_investigation_budget(
         self,
@@ -1152,15 +1335,8 @@ class ValidationRunner:
             eligible.append(item)
         selected_ids = {id(item) for item in eligible}
         return [
-            replace(
-                item,
-                allow_v3=id(item) in selected_ids,
-                v3_max_iterations=(
-                    min(50, max(1, int(getattr(analysis_cfg, "max_tool_iterations", 50))))
-                    if id(item) in selected_ids
-                    else 0
-                ),
-            )
+            self._enable_investigation(item) if id(item) in selected_ids
+            else replace(item, allow_v3=False, v3_max_iterations=0, v3_soft_tokens=0)
             for item in prepared
         ]
 
@@ -1261,7 +1437,7 @@ class ValidationRunner:
             decision = self.validation_pipeline.apply_pre_validation_feedback(raw_issue, issue_func)
             if decision:
                 if decision.report_bucket:
-                    state[decision.report_bucket].append(raw_issue)
+                    state.setdefault(decision.report_bucket, []).append(raw_issue)
                 self._update_candidate_ledger(state, raw_issue)
                 continue
             self._refresh_protocol_assessment(raw_issue)
@@ -1421,7 +1597,7 @@ class ValidationRunner:
             )
             self._record_prevalidation_decision(state, raw_issue, decision)
             if decision.report_bucket:
-                state[decision.report_bucket].append(raw_issue)
+                state.setdefault(decision.report_bucket, []).append(raw_issue)
             self._update_candidate_ledger(state, raw_issue)
             return None
 
@@ -1430,6 +1606,15 @@ class ValidationRunner:
     def _prepare_evidence(
         self, state: Dict[str, Any], raw_issue: Dict[str, Any], issue_func: str
     ) -> tuple[str, Dict[str, Any]]:
+        if (raw_issue.get("rule_id") or raw_issue.get("rule")) in FORMAT_RULES:
+            raw_issue["format_call_site"] = format_call_site(raw_issue, self.code_index)
+        if requires_object_scope(raw_issue):
+            raw_issue["object_access_evidence"] = [
+                {**row, "candidate_uid": raw_issue.get("candidate_uid")}
+                for row in indexed_facts(raw_issue, self.code_index, "lockset")
+            ]
+            if (raw_issue.get("rule_id") or raw_issue.get("rule")) in UNLINK_RULES:
+                self._evidence_completion_queue.bind_indexed_facts(raw_issue, raw_issue["object_access_evidence"])
         issue_code = self._issue_code(issue_func, state, raw_issue=raw_issue)
         evidence_pack = self._build_evidence_pack(raw_issue, state, issue_code)
         # FP-suppression guards ride on the issue so deterministic proof
@@ -1704,7 +1889,13 @@ class ValidationRunner:
             *(issue.get("evidence_sources") or []),
         ]
         sources = {str(value or "").strip().lower() for value in raw_sources if value}
-        if any("active_discovery" in value or "llm_observation" in value for value in sources):
+        if any(
+            "active_discovery" in value
+            or "hierarchical_discovery" in value
+            or "llm_contract_hypothesis" in value
+            or "llm_observation" in value
+            for value in sources
+        ):
             discovered.add("llm_active_discovery")
         if any(
             "backend_signal" in value or value.startswith(("svf", "saber", "joern"))
@@ -1839,29 +2030,24 @@ class ValidationRunner:
             exhausted_providers = _as_dict(
                 item.raw_issue.get("validator_pre_llm_fact_resolution")
             ).get("statuses")
-            if (
-                eligibility.get("reason") == "awaiting_v1_missing_fact_request"
-                and validation_verdict(val_data) == "uncertain"
-                and (
-                    exhausted_providers
-                    or isinstance(request, Mapping)
-                    and request.get("fact_kind") in VALIDATOR_MISSING_FACT_KINDS
-                )
-            ):
-                eligibility.update(
-                    eligible=True,
-                    reason=(
-                        "v1_missing_fact_request"
-                        if isinstance(request, Mapping)
-                        else "providers_exhausted"
-                    ),
-                )
-                item = replace(item, allow_v3=True, v3_max_iterations=min(50, max(1, int(
-                    getattr(getattr(self.config, "analysis", None), "max_tool_iterations", 50)
-                ))))
+            cheap_verdict = validation_verdict(val_data)
+            needs_review = self._model_result_requires_review(item, val_data)
+            if eligibility.get("reason") == "awaiting_v1_missing_fact_request":
+                reason = ""
+                if self._scan_depth() in {"balanced", "deep"} and cheap_verdict == "rejected" and needs_review:
+                    reason = "v1_local_refutation_incomplete"
+                elif cheap_verdict == "uncertain":
+                    if isinstance(request, Mapping) and request.get("fact_kind") in VALIDATOR_MISSING_FACT_KINDS:
+                        reason = "v1_missing_fact_request"
+                    elif exhausted_providers:
+                        reason = "providers_exhausted"
+                if reason:
+                    eligibility.update(eligible=True, reason=reason)
+                    item = self._enable_investigation(item)
             item.raw_issue["cheap_validation"] = {
-                "verdict": validation_verdict(val_data),
-                "needs_review": self._model_result_requires_review(item, val_data),
+                "verdict": cheap_verdict,
+                "stop_reason": val_data.get("stop_reason"),
+                "needs_review": needs_review,
                 "tokens": int(token_metadata.get("cumulative_total_tokens", 0)),
                 "elapsed_seconds": round(time.monotonic() - cheap_started, 4),
             }
@@ -2294,6 +2480,7 @@ class ValidationRunner:
             "schema_version": knowledge.get("schema_version"),
             "resolution_mode": knowledge.get("resolution_mode"),
             "wiki_revision_id": knowledge.get("wiki_revision_id"),
+            **({"tool_revision_id": pack["project_knowledge_tool_revision_id"]} if pack.get("project_knowledge_tool_revision_id") else {}),
             "source_manifest_digest": knowledge.get("source_manifest_digest"),
             "context_digest": knowledge.get("context_digest"),
             "ranking_version": selection.get("ranking_version"),
@@ -2309,6 +2496,9 @@ class ValidationRunner:
             # candidate-bound. Fast v3 uses the audit-preserving envelope.
             return ""
         issue = item.raw_issue
+        if issue.get("prior_human_rejection") or _as_dict(issue.get("_review_memory_injected")).get("hints"):
+            # A review check is bound to the evidence and hints sent for this decision.
+            return ""
         if issue.get("validation_mirror_source"):
             # A single-candidate cache receipt does not cover the combined evidence.
             return ""
@@ -2716,11 +2906,17 @@ class ValidationRunner:
         raw_issue["policy_disposition"] = str(
             raw_issue.get("candidate_disposition") or outcome.memory_status or "needs_review"
         )
+        if val_data.get("pass") == "evidence_recheck" and not raw_issue.get("validator_v3_entered"):
+            for stage in raw_issue.get("validator_pass_history") or ():
+                if stage.get("pass") == "evidence_recheck":
+                    stage["next_transition"] = "V2->terminal:" + raw_issue["policy_disposition"]
         self._record_validator_policy_audit(raw_issue, val_data)
         self._record_validator_attribution(raw_issue, val_data, outcome)
         self._require_current_inputs()
         if outcome.report_bucket:
-            state[outcome.report_bucket].append(raw_issue)
+            state.setdefault(outcome.report_bucket, []).append(raw_issue)
+        if outcome.report_bucket == "suppressed":
+            self._record_review_memory_match(state, raw_issue)
         if outcome.memory_status:
             self.remember_validation_result(raw_issue, outcome.memory_status)
         self._update_candidate_ledger(state, raw_issue)
@@ -2956,6 +3152,11 @@ class ValidationRunner:
                 "stop_reason": str(val_data.get("stop_reason") or ""),
             }
         )
+        depth = self._scan_depth()
+        if depth in {"balanced", "deep"}:
+            revised = self._balanced_indexed_recheck(item, validator_agent, val_data, token_metadata)
+            if revised is not None:
+                return revised
         pre_llm_resolution = item.raw_issue.get("validator_pre_llm_fact_resolution")
         if (
             item.raw_issue.get("validator_pre_llm_fact_resolution_done") is True
@@ -3088,6 +3289,8 @@ class ValidationRunner:
                 }.get(stop_reason, "事实消解未形成可用的确定性证据。"),
             )
 
+        if depth in {"balanced", "deep", "fast"}:
+            return val_data
         previous_hashes = item.raw_issue.setdefault("validator_evidence_delta_hashes", [])
         if not isinstance(previous_hashes, list):
             previous_hashes = []
@@ -3101,16 +3304,58 @@ class ValidationRunner:
                 reasoning="已消解的事实集合此前已完成评估。",
             )
         previous_hashes.append(batch.evidence_delta_hash)
+        return self._invoke_evidence_recheck(item, validator_agent, val_data, token_metadata,
+                                             batch.evidence_delta, batch.evidence_delta_hash)
 
+    def _balanced_indexed_recheck(
+        self, item: _PreparedValidation, validator_agent: Any, val_data: Dict[str, Any],
+        token_metadata: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        if (not item.allow_v3 or val_data.get("pass", "initial") != "initial"
+                or validation_verdict(val_data) != "uncertain" or item.raw_issue.get("validator_indexed_delta")):
+            return None
+        request = _as_dict(val_data.get("missing_fact_request"))
+        fact_slice = _as_dict(item.raw_issue.get("decision_fact_slice"))
+        missing = item.raw_issue.get("missing_fact_kinds") or fact_slice.get("missing_fact_kinds") or []
+        kinds = [request["fact_kind"]] if request.get("fact_kind") else missing
+        allowed = self._evidence_completion_queue.allowed_missing_fact_kinds(item.raw_issue)
+        catalog = _as_dict(item.raw_issue.get("validator_evidence_ref_catalog"))
+        known = set(catalog) | set(fact_slice.get("fact_uids") or [])
+        for kind in kinds:
+            if kind not in TARGETED_KINDS or kind not in allowed:
+                continue
+            facts = [f for f in indexed_facts(item.raw_issue, self.code_index, kind) if f["fact_uid"] not in known]
+            if facts:
+                break
+        else:
+            return None
+        self._evidence_completion_queue.bind_indexed_facts(item.raw_issue, facts)
+        delta = {"fact_kinds": [kind], "facts": [indexed_ref(f) for f in facts]}
+        item.raw_issue["validator_indexed_delta"] = delta
+        return self._invoke_evidence_recheck(item, validator_agent, val_data, token_metadata, delta,
+                                             hashlib.sha256(json.dumps(delta, sort_keys=True).encode()).hexdigest())
+
+    def _invoke_evidence_recheck(
+        self, item: _PreparedValidation, validator_agent: Any, val_data: Dict[str, Any],
+        token_metadata: Dict[str, Any], delta: Dict[str, Any], delta_hash: str,
+    ) -> Dict[str, Any]:
+        self._require_current_inputs()
+        history = {"pass": "evidence_recheck", "transition": "V1->V2", "evidence_delta_hash": delta_hash,
+                   "fact_kinds": delta.get("fact_kinds", [])}
+        item.raw_issue.setdefault("validator_pass_history", []).append(history)
+        token_metadata["validator_evidence_recheck_count"] = int(
+            token_metadata.get("validator_evidence_recheck_count", 0) or 0
+        ) + 1
         response = validator_agent.run(
             self._validator_input(
                 item.raw_issue,
                 item.issue_code,
                 item.evidence_pack,
                 validation_pass="evidence_recheck",
-                evidence_delta=batch.evidence_delta,
+                evidence_delta=delta,
             )
         )
+        self._require_current_inputs()
         response_metadata = getattr(response, "metadata", {}) or {}
         self._record_validator_protocol_audit(
             item.raw_issue,
@@ -3120,6 +3365,7 @@ class ValidationRunner:
         self._merge_response_metadata(token_metadata, response_metadata)
         if not response.success or not isinstance(response.data, dict):
             item.raw_issue["validator_v2_stop_reason"] = "no_evidence_gain"
+            history.update(verdict="uncertain", stop_reason="no_evidence_gain")
             if response.error:
                 item.raw_issue["validator_v2_error"] = str(response.error)[:500]
             return self._terminal_from_prior_for_v3(
@@ -3130,8 +3376,10 @@ class ValidationRunner:
                 reasoning="V2 证据复检未能产出有效决策。",
             )
         revised = dict(response.data)
-        if str(revised.get("schema_version") or "") != "zscope.validator-result.v3":
+        if (str(revised.get("schema_version") or "") != "zscope.validator-result.v3"
+                or revised.get("pass") != "evidence_recheck"):
             item.raw_issue["validator_v2_stop_reason"] = "malformed_output"
+            history.update(verdict="uncertain", stop_reason="malformed_output")
             return self._terminal_from_prior_for_v3(
                 item,
                 val_data,
@@ -3139,18 +3387,18 @@ class ValidationRunner:
                 stop_reason="malformed_output",
                 reasoning="V2 证据复检返回了非 v3 格式的结果。",
             )
-        item.raw_issue.setdefault("validator_pass_history", []).append(
-            {
-                "pass": "evidence_recheck",
-                "verdict": validation_verdict(revised),
-                "stop_reason": str(revised.get("stop_reason") or ""),
-                "evidence_delta_hash": batch.evidence_delta_hash,
-                "fact_kinds": list(batch.evidence_delta.get("fact_kinds") or []),
-            }
-        )
-        token_metadata["validator_evidence_recheck_count"] = (
-            int(token_metadata.get("validator_evidence_recheck_count", 0) or 0) + 1
-        )
+        history.update(verdict=validation_verdict(revised), stop_reason=str(revised.get("stop_reason") or ""))
+        if self._scan_depth() in {"balanced", "deep"}:
+            from .claims import replay_local_semantic_counter_claim, replay_positive_claim
+
+            if validation_verdict(revised) == "verified" and replay_positive_claim(item.raw_issue, revised).accepted:
+                return revised
+            if validation_verdict(revised) == "rejected" and replay_local_semantic_counter_claim(item.raw_issue, revised).accepted:
+                return revised
+            return self._terminal_uncertain_v3_result(
+                item, revised, validation_pass="evidence_recheck", stop_reason="no_evidence_gain",
+                reasoning="定向补证未闭合当前规则义务，交给完整调查。",
+            )
         return revised
 
     def _terminal_from_prior_for_v3(
@@ -3197,7 +3445,39 @@ class ValidationRunner:
         investigate = getattr(validator_agent, "investigate", None)
         if not callable(investigate):
             return val_data
+        if self._scan_depth() in {"balanced", "deep"}:
+            disputed = (_as_dict(item.raw_issue.get("cheap_validation")).get("verdict") == "rejected"
+                        or validation_verdict(val_data) == "rejected")
+            item = self._enable_investigation(item, disputed=disputed)
         item.raw_issue["validator_v3_entered"] = True
+        for stage in item.raw_issue.get("validator_pass_history") or ():
+            if stage.get("pass") == "evidence_recheck":
+                stage["next_transition"] = "V2->V3"
+        followup = ""
+        if self._scan_depth() in {"balanced", "deep"}:
+            followup = self._evidence_completion_queue.balanced_followup_kind(item.raw_issue)
+        request = _as_dict(val_data.get("missing_fact_request"))
+        if followup and request.get("fact_kind") == followup:
+            self._attach_validator_missing_fact_request(item.raw_issue, val_data)
+        evidence_delta = {
+            "prior_passes": list(item.raw_issue.get("validator_pass_history") or []),
+            "fact_resolution": item.raw_issue.get("validator_fact_resolution") or {},
+        }
+        scope_facts = item.raw_issue.get("object_access_evidence") or []
+        local_facts = (indexed_facts(item.raw_issue, self.code_index, "local_premise")
+                       if requires_object_scope(item.raw_issue) else [])
+        self._evidence_completion_queue.bind_indexed_facts(item.raw_issue, [*scope_facts, *local_facts])
+        delta = item.raw_issue.get("validator_indexed_delta") or {}
+        indexed = [*(delta.get("facts") or []), *scope_facts, *local_facts]
+        refs = {fact["fact_uid"]: indexed_ref(fact) for fact in indexed}
+        if refs:
+            evidence_delta["facts"] = list(refs.values())
+        if followup:
+            context = self._evidence_completion_queue.balanced_followup_context(
+                item.raw_issue, self.code_index, followup
+            )
+            if context:
+                evidence_delta["balanced_followup_context"] = context
         # Rebuild the pass projection so V3 sees any V2 fact delta/proofs but
         # not the model's hidden reasoning history.
         investigation_input = self._validator_input(
@@ -3205,11 +3485,11 @@ class ValidationRunner:
             item.issue_code,
             item.evidence_pack,
             validation_pass="investigation_synthesis",
-            evidence_delta={
-                "prior_passes": list(item.raw_issue.get("validator_pass_history") or []),
-                "fact_resolution": item.raw_issue.get("validator_fact_resolution") or {},
-            },
+            evidence_delta=evidence_delta,
         )
+        investigation_input["v3_soft_token_budget"] = item.v3_soft_tokens
+        if followup:
+            investigation_input["balanced_followup_kind"] = followup
         investigation_input["autonomous_validation"] = self._scan_depth() in {"balanced", "deep"}
         investigation_input["candidate_build_context_id"] = issue_build_context_id(item.raw_issue)
         investigation_input["candidate_subject_uid"] = str(
@@ -3283,6 +3563,8 @@ class ValidationRunner:
                 stop_reason="malformed_output",
                 reasoning="V3 定向排查返回了非 v3 格式的结果。",
             )
+        if followup and _as_dict(revised.get("missing_fact_request")).get("fact_kind") == followup:
+            self._attach_validator_missing_fact_request(item.raw_issue, revised)
         self._apply_v3_investigation_facts(
             item.raw_issue,
             revised,
@@ -3572,7 +3854,7 @@ class ValidationRunner:
     ) -> None:
         """Bind cited, tool-backed V3 claims into the promotion evidence slice."""
 
-        from ...tools.read_code import current_tool_build
+        from ...tools.read_code import current_read_line, current_tool_build
 
         raw_facts = metadata.get("validator_investigation_facts")
         facts = [dict(value) for value in raw_facts or [] if isinstance(value, dict)]
@@ -3586,6 +3868,7 @@ class ValidationRunner:
             if isinstance(raw_tool_catalog, dict)
             else {}
         )
+        check = _as_dict(val_data.get("review_memory_check"))
         cited = {
             str(value)
             for value in val_data.get("evidence_refs") or []
@@ -3598,6 +3881,11 @@ class ValidationRunner:
         rejection_reasons = []
         accepted = []
         admitted = []
+        followup_kind = (
+            EvidenceCompletionQueue.balanced_followup_kind(issue)
+            if issue.get("validation_mode") in {"balanced", "deep"}
+            else ""
+        )
         for fact in facts:
             fact_uid = str(fact.get("fact_uid") or "")
             backing_refs = fact.get("evidence_refs")
@@ -3637,6 +3925,21 @@ class ValidationRunner:
                 if ref in tool_catalog
             ):
                 reasons.append("build_context_mismatch")
+            if followup_kind and fact.get("fact_kind") == followup_kind and not (
+                build
+                and fact.get("build_context_id") == build
+                and any(
+                    build in (tool_catalog.get(ref, initial_refs.get(ref, {})).get("build_context_ids") or [])
+                    or current_read_line(
+                        str(tool_catalog.get(ref, {}).get("read_receipt") or ""),
+                        build,
+                        str(tool_catalog.get(ref, {}).get("source_revision") or ""),
+                        "",
+                    )
+                    for ref in backing_refs
+                )
+            ):
+                reasons.append("followup_fact_missing_current_build_witness")
             if reasons:
                 rejection_reasons.append({"fact_uid": fact_uid, "reasons": reasons})
                 continue
@@ -3726,11 +4029,13 @@ class ValidationRunner:
         # claim checker can replay the citations it just validated above.
         replay_catalog = _as_dict(issue.get("validator_evidence_ref_catalog"))
         replay_catalog = deepcopy(replay_catalog)
+        code_tools = {"read_code", "query_validation_facts", "get_function_info", "get_function_source"}
         for ref, record in direct.items():
             replay_catalog[ref] = {
                 "kind": "evidence_delta_fact",
                 "summary": str(record.get("summary") or record["tool_name"]),
                 "dependency_code_hash": record["dependency_code_hash"],
+                **({"build_context_id": build} if record.get("tool_name") in code_tools else {}),
             }
         for fact in accepted:
             uid = str(fact.get("fact_uid") or "")
@@ -3753,16 +4058,28 @@ class ValidationRunner:
                     ),
                     "dependency_code_hash": str(tool_record.get("dependency_code_hash") or ""),
                 }
+        if validation_verdict(val_data) == "rejected":
+            for ref in check.get("supporting_refs") or []:
+                review_fact = current_tools.get(ref)
+                if review_fact and review_fact.get("tool_name") in code_tools:
+                    replay_catalog.setdefault(ref, {
+                        "kind": "review_code_fact", "build_context_id": build,
+                        "summary": str(review_fact.get("summary") or review_fact["tool_name"]),
+                        "dependency_code_hash": review_fact["dependency_code_hash"],
+                    })
         issue["validator_evidence_ref_catalog"] = replay_catalog
 
         fact_slice = issue.get("decision_fact_slice")
         fact_slice = dict(fact_slice) if isinstance(fact_slice, dict) else {}
-        raw_missing = issue.get("missing_fact_kinds") or fact_slice.get("missing_fact_kinds") or []
-        missing = set(normalize_missing_fact_kinds(raw_missing))
+        missing = set(normalize_missing_fact_kinds(issue.get("missing_fact_kinds")))
+        missing.update(normalize_missing_fact_kinds(fact_slice.get("missing_fact_kinds")))
         resolved = {
             kind for fact in accepted if conflicts.isdisjoint(fact.get("condition_ids") or ())
             for kind in fact["satisfies_fact_kinds"]
         }
+        outstanding_request = _as_dict(val_data.get("missing_fact_request")).get("fact_kind")
+        if isinstance(outstanding_request, str):
+            resolved.discard(outstanding_request)
         remaining = sorted(missing - resolved)
         fact_uids = {str(value) for value in fact_slice.get("fact_uids") or [] if str(value)}
         fact_payloads = [
@@ -3811,6 +4128,8 @@ class ValidationRunner:
         )
         issue["decision_fact_slice"] = fact_slice
         issue["missing_fact_kinds"] = remaining
+        if _as_dict(issue.get("validator_missing_fact_request")).get("fact_kind") in resolved:
+            issue.pop("validator_missing_fact_request", None)
         issue["decision_fact_coverage"] = fact_slice["coverage"]
         complete = bool(
             not remaining
@@ -3935,6 +4254,8 @@ class ValidationRunner:
             "evidence_slice_token_count",
             "validator_turn_count",
             "validator_length_retry_count",
+            "validator_json_retry_count",
+            "validator_json_retry_error",
             "validator_protocol_exhausted",
             "validator_fact_resolution_count",
             "validator_fact_resolution_proof_count",
@@ -3959,6 +4280,9 @@ class ValidationRunner:
             trail = []
             issue["validator_audit_trail"] = trail
         event = {"pass": validation_pass, **deepcopy(dict(audit))}
+        if metadata.get("validator_json_retry_count"):
+            event["json_retry_count"] = metadata["validator_json_retry_count"]
+            event["json_retry_error"] = metadata.get("validator_json_retry_error")
         length_retry_count = int(metadata.get("validator_length_retry_count", 0) or 0)
         protocol_retry_count = int(metadata.get("validator_repair_attempted", 0) or 0)
         if length_retry_count:
@@ -4085,6 +4409,7 @@ class ValidationRunner:
             ("multi_turn_outlier_count", "multi_turn_outlier_count"),
             ("evidence_slice_token_count", "evidence_slice_token_count"),
             ("validator_length_retry_count", "validator_length_retry_count"),
+            ("validator_json_retry_count", "validator_json_retry_count"),
             ("validator_protocol_exhausted", "validator_protocol_exhausted_count"),
             ("validator_fact_resolution_count", "validator_fact_resolution_count"),
             (
@@ -4397,6 +4722,25 @@ class ValidationRunner:
                             state["wiki_telemetry"] = telemetry_fn()
                     else:
                         evidence_pack["project_knowledge"] = validated_knowledge
+                        # Keep the exact scan-time excerpts for the report, including PDF anchors.
+                        # Looking them up in a later Web revision could display a different premise.
+                        excerpts = list(validated_knowledge.get("source_excerpts") or [])
+                        lookup = getattr(getattr(service, "source_index", None), "knowledge_section", None)
+                        if not excerpts and callable(lookup):
+                            refs = validated_knowledge.get("selection", {}).get("selected_source_ref_ids", [])
+                            excerpts = [section for ref in refs[:8] if (section := lookup(ref))]
+                        if excerpts:
+                            raw_issue["wiki_excerpts"] = [
+                                {**{k: v for k, v in item.items() if k in {
+                                    "ref_id", "original_filename", "source_name", "relative_path",
+                                    "heading_path", "page_range", "page_start", "page_end", "start_line", "end_line"
+                                }}, "text": str(item.get("text") or "")[:800]}
+                                for item in excerpts[:8]
+                            ]
+                        # A V3 lookup may read a constraint outside the automatic selection.
+                        tool_revision = getattr(service, "revision_id", None)
+                        if tool_revision:
+                            evidence_pack["project_knowledge_tool_revision_id"] = tool_revision
                 except Exception as exc:
                     logger.warning(
                         "Project knowledge contract rejected; preserving base evidence: %s", exc
@@ -4517,7 +4861,12 @@ class ValidationRunner:
                     if isinstance(r, dict) and r.get("fact_kind")
                 }
                 allowed_missing_fact_kinds = tuple(
-                    kind for kind in allowed_missing_fact_kinds if kind not in attempted
+                    kind for kind in allowed_missing_fact_kinds
+                    if kind not in attempted or (
+                        self._scan_depth() in {"balanced", "deep"} and kind in TARGETED_KINDS
+                        and bool(issue_build_context_id(raw_issue))
+                        and issue_build_context_id(raw_issue) == getattr(self.code_index, "pinned_build_context_id", None)
+                    )
                 )
             if validation_pass == "initial" and self._is_fast_precision_lane():
                 # Initial V1 is invoked only after the deterministic provider
@@ -4534,6 +4883,14 @@ class ValidationRunner:
                 evidence_delta=evidence_delta,
                 allowed_missing_fact_kinds=allowed_missing_fact_kinds,
             )
+            if validation_pass in {"initial", "evidence_recheck"} and self._scan_depth() in {"balanced", "deep"}:
+                from .claims import local_counterfact_ref, local_obligation_counterfact
+
+                witness = local_obligation_counterfact(raw_issue, self.code_index)
+                if witness:
+                    evidence_slice["evidence_ref_catalog"][local_counterfact_ref(witness)] = {
+                        "kind": "local_rule_counterfact", "summary": witness,
+                    }
             if validation_pass == "initial" and prior_providers.get("statuses"):
                 evidence_slice["completed_local_provider_requests"] = prior_providers["statuses"]
 
@@ -4572,6 +4929,7 @@ class ValidationRunner:
                 )
             self._attach_review_memory_hint(evidence_slice, raw_issue)
             evidence_slice = self._fit_validator_slice(evidence_slice, max_tokens=12_000)
+            raw_issue["_review_memory_injected"] = deepcopy(_as_dict(evidence_slice.get("review_memory")))
             critical_omissions = list(
                 dict.fromkeys(
                     str(value)
@@ -4622,6 +4980,7 @@ class ValidationRunner:
                 "finding_uid": finding_uid,
                 "validation_cluster_uid": validation_cluster_uid,
                 "validation_pass": validation_pass,
+                "scan_depth": self._scan_depth(),
                 "evidence_slice": evidence_slice,
                 "evidence_slice_token_count": int(estimated_tokens),
             }
@@ -4677,27 +5036,70 @@ class ValidationRunner:
         """Attach bounded historical review hints without changing verdict authority."""
         project = getattr(self.config, "project", None)
         settings = getattr(project, "review_memory", None)
-        if project is None or settings is None or getattr(settings, "mode", "off") != "active":
-            return
+        active = project is not None and getattr(settings, "mode", "off") == "active"
+        issue["_auto_fold_review_memory"] = active and getattr(settings, "auto_fold_verified_matches", True) is True
+        prior = deepcopy(_as_dict(issue.get("prior_human_rejection")))
+        hints: List[Dict[str, Any]] = []
         try:
             from ...review_memory.matcher import match_patterns
-            from ...review_memory.projector import project_hints
             from ...review_memory.store import ReviewMemoryStore
 
-            project_key = str(getattr(project, "project_id", "") or project.project_root)
-            store = ReviewMemoryStore(project.project_root, settings.state_dir)
-            hints = match_patterns(
-                issue,
-                store.list_proposals(project_id=project_key),
-                project_id=project_key,
-                limit=max(0, int(getattr(settings, "max_patterns_per_finding", 3))),
-            )
-            if hints:
-                evidence_slice["review_memory"] = project_hints(
-                    hints, token_budget=int(getattr(settings, "max_context_tokens", 1200))
+            if active and project is not None and settings is not None:
+                project_key = str(getattr(project, "project_id", "") or project.project_root)
+                store = ReviewMemoryStore(project.project_root, settings.state_dir)
+                hints = match_patterns(
+                    issue, store.list_proposals(project_id=project_key, status="advisory"),
+                    project_id=project_key, recall_scores=store.recall_scores(issue, project_key),
+                    limit=max(0, int(getattr(settings, "max_patterns_per_finding", 3))),
                 )
+                if prior:
+                    for hint in hints:
+                        origins = [store.get_record(review_id) for review_id in hint["origin_review_ids"][:12]]
+                        if not any(origin and store._finding_matches(origin["finding"], issue)
+                                   for origin in origins):
+                            continue
+                        for field in ("required_checks", "counter_conditions"):
+                            prior[field] = list(dict.fromkeys(prior[field] + hint[field]))[:4]
         except Exception as exc:
             logger.debug("Review Memory hint lookup failed: %s", exc)
+        if hints or prior:
+            from ...review_memory.projector import project_hints
+
+            evidence_slice["review_memory"] = project_hints(
+                hints, token_budget=int(getattr(settings, "max_context_tokens", 1200)),
+                prior_human_rejection=prior,
+            )
+
+    def _record_review_memory_match(self, state: Dict[str, Any], issue: Dict[str, Any]) -> None:
+        from ...review_memory.identity import project_id, stable_id
+        from ...review_memory.store import ReviewMemoryStore
+
+        metadata = _as_dict(issue.get("suppression_metadata"))
+        pattern_id = metadata.get("verified_match_id")
+        if not pattern_id:
+            return
+        project = self.config.project
+        settings = project.review_memory
+        records = _as_dict(issue.get("_review_memory_injected")).get("hints") or []
+        hint: Dict[str, Any] = next((item for item in records if item["pattern_id"] == pattern_id), {})
+        identity = {key: issue[key] for key in ("issue_id", "id", "candidate_uid", "candidate_id", "dedup_key", "stable_fingerprint") if issue.get(key)}
+        identity["build_context_id"] = issue_build_context_id(issue)
+        if not state.get("review_memory_scan_id"):
+            from uuid import uuid4
+
+            state["review_memory_scan_id"] = stable_id("scan", {"run_id": state.get("run_id") or uuid4().hex})
+        try:
+            ReviewMemoryStore(project.project_root, settings.state_dir).save_match({
+                "schema_version": "zscope.review-pattern-match.v1", "pattern_id": pattern_id,
+                "scan_id": state["review_memory_scan_id"], "project_id": project_id(project),
+                "issue_identity": identity, "injected": True, "validator_status": "rejected",
+                "match_basis": hint.get("match_basis", ["prior_human_rejection"]),
+                "match_tier": hint.get("match_tier"),
+                "supporting_refs": metadata.get("supporting_refs", []), "overturned": False,
+            })
+            metadata["scan_id"] = state["review_memory_scan_id"]
+        except Exception as exc:
+            logger.warning("Review Memory match receipt could not be saved: %s", exc)
 
     def _review_flag(self, name: str) -> bool:
         return getattr(getattr(self.config, "analysis", None), name, False) is True

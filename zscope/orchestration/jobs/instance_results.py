@@ -345,6 +345,8 @@ _AUTHORITY_VALUES = frozenset(
         "rejected",
         "rejected_with_proof",
         "rejected_with_evidence",
+        "suppressed_by_human_baseline",
+        "suppressed_by_review_memory",
         "suppressed",
         "user_suppression",
     }

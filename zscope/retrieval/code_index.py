@@ -351,6 +351,7 @@ class CodeIndex:
                 str(self.source_root),
                 project_root=self.project_root,
                 compile_commands_path=cc_path,
+                compile_flags=getattr(cfg, "compile_flags", {}),
                 wait=wait_for_cpg,
                 include_paths=self.include_paths,
                 exclude_paths=self.exclude_paths,
@@ -378,6 +379,7 @@ class CodeIndex:
                 svf_timeout=cfg.svf_timeout if cfg else 1800,
                 svf_groups_config=cfg.svf_groups_config if cfg else "",
                 svf_scope=cfg.svf_scope if cfg else "auto",
+                lazy_bitcode=getattr(cfg, "lazy_bitcode", False),
                 svf_entry_depth=cfg.svf_entry_depth if cfg else 4,
                 svf_max_selected_tus=cfg.svf_max_selected_tus if cfg else 200,
                 svf_fallback=cfg.svf_fallback if cfg else "full",
@@ -390,6 +392,7 @@ class CodeIndex:
             cc_path = str(self.compile_commands_path) if self.compile_commands_path else None
             ok = ub.initialize(
                 str(self.source_root),
+                compile_flags=getattr(cfg, "compile_flags", {}),
                 project_root=self.project_root,
                 compile_commands_path=cc_path,
                 wait=wait_for_cpg,

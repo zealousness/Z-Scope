@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from itertools import chain
+from .ingestion.registry import DEFAULT_IMPORTS_DIR, ImportRegistry
 from .models import DiscoveredFile, DiscoveryIssue
 
 
@@ -179,6 +181,7 @@ def _iter_entries(
 def discover_markdown(
     project_root: Union[Path, str, object],
     *,
+    imports_dir: str = DEFAULT_IMPORTS_DIR,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_files: int = DEFAULT_MAX_FILES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
@@ -204,7 +207,17 @@ def discover_markdown(
     unsupported_paths: List[Tuple[str, str]] = []
     total_bytes = 0
 
-    for path, entry in _iter_entries(root, prune_paths=normalized_prune_paths):
+    registry = ImportRegistry(root, imports_dir)
+    managed_root = registry.path()
+    normalized_prune_paths += (managed_root.relative_to(root).parts,)
+    managed = {}
+    for row in registry.records().values():
+        if row.get("enabled") is True and row.get("conversion_status") in {"ok", "partial_scanned_skipped"}:
+            path = registry.path(row["normalized_relpath"])
+            managed[path] = row
+
+    ordinary = (path for path, _ in _iter_entries(root, prune_paths=normalized_prune_paths))
+    for path in chain(ordinary, sorted(managed)):
         try:
             relative = _posix_relative(path, root)
         except ValueError:
@@ -227,10 +240,16 @@ def discover_markdown(
         except (OSError, RuntimeError):
             issues.append(DiscoveryIssue(relative, "symlink_target_unavailable" if is_symlink else "file_unavailable"))
             continue
+        if resolved.is_relative_to(managed_root) and path not in managed:
+            issues.append(DiscoveryIssue(relative, "unregistered_import", "sensitive_rejected"))
+            continue
         if not _is_within(resolved, root):
             issues.append(DiscoveryIssue(relative, "symlink_outside_project_root", "sensitive_rejected"))
             continue
         try:
+            if not resolved.is_file():
+                issues.append(DiscoveryIssue(relative, "not_regular_file"))
+                continue
             size = int(resolved.stat().st_size)
         except OSError:
             issues.append(DiscoveryIssue(relative, "stat_failed"))
@@ -242,7 +261,8 @@ def discover_markdown(
             issues.append(DiscoveryIssue(relative, "max_total_bytes_exceeded"))
             continue
         try:
-            raw = resolved.read_bytes()
+            with resolved.open("rb") as stream:
+                raw = stream.read(max_file_bytes + 1)
             if len(raw) > max_file_bytes:
                 issues.append(DiscoveryIssue(relative, "max_file_bytes_exceeded"))
                 continue
@@ -254,6 +274,16 @@ def discover_markdown(
             issues.append(DiscoveryIssue(relative, "read_failed"))
             continue
         digest = _digest(raw)
+        if path in managed:
+            from .classification import parse_frontmatter
+            row = managed[path]
+            metadata = parse_frontmatter(text)
+            if any(metadata.get(key) != row[key] for key in ("original_filename", "scope_paths", "doc_kind")):
+                issues.append(DiscoveryIssue(relative, "managed_metadata_mismatch", "sensitive_rejected"))
+                continue
+        if path in managed and digest != "sha256:" + str(managed[path].get("normalized_sha256")):
+            issues.append(DiscoveryIssue(relative, "managed_digest_mismatch", "sensitive_rejected"))
+            continue
         files.append(
             DiscoveredFile(
                 relative_path=relative,
@@ -262,6 +292,7 @@ def discover_markdown(
                 content_digest=digest,
                 text=text,
                 is_symlink=is_symlink,
+                original_filename=managed.get(path, {}).get("original_filename"),
             )
         )
         total_bytes += size

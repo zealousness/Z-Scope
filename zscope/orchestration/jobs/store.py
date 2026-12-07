@@ -346,6 +346,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     resolved_stop_time TEXT,
     stop_at_epoch REAL,
     scan_depth TEXT,
+    scan_options_json TEXT NOT NULL DEFAULT '{}',
     config_path TEXT NOT NULL,
     config_sha256 TEXT NOT NULL,
     project_root TEXT NOT NULL,
@@ -435,6 +436,7 @@ _JOB_COLUMNS = (
     "resolved_stop_time",
     "stop_at_epoch",
     "scan_depth",
+    "scan_options_json",
     "config_path",
     "config_sha256",
     "project_root",
@@ -464,8 +466,17 @@ _JOB_COLUMNS = (
 def _row_to_job(row: sqlite3.Row) -> Dict[str, Any]:
     job: Dict[str, Any] = {}
     for column in _JOB_COLUMNS:
-        job[column] = row[column]
-    for key in ("progress_json", "coverage_json", "report_json", "input_components_json"):
+        # A detached owner can outlive the service version that created this database.
+        job[column] = (
+            "{}" if column == "scan_options_json" and column not in row.keys() else row[column]
+        )
+    for key in (
+        "scan_options_json",
+        "progress_json",
+        "coverage_json",
+        "report_json",
+        "input_components_json",
+    ):
         try:
             job[key] = json.loads(job[key] or "{}")
         except (TypeError, ValueError):
@@ -797,7 +808,15 @@ class JobStore:
                 # multi-second stall) instead of a served job row.
                 return
             with self._write() as connection:
-                connection.executescript(_SCHEMA)
+                for statement in _SCHEMA.split(";"):
+                    if statement.strip():
+                        connection.execute(statement)
+                if "scan_options_json" not in {
+                    r[1] for r in connection.execute("PRAGMA table_info(jobs)")
+                }:
+                    connection.execute(
+                        "ALTER TABLE jobs ADD COLUMN scan_options_json TEXT NOT NULL DEFAULT '{}'"
+                    )
                 connection.execute(
                     "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                     ("schema_id", SCHEMA_ID),
@@ -831,6 +850,10 @@ class JobStore:
                     "SELECT value FROM meta WHERE key = 'schema_version'"
                 ).fetchone()
                 if row is None or str(row["value"]) != str(SCHEMA_VERSION):
+                    return False
+                if "scan_options_json" not in {
+                    r[1] for r in connection.execute("PRAGMA table_info(jobs)")
+                }:
                     return False
                 names = {
                     str(name)
@@ -870,6 +893,7 @@ class JobStore:
             ("coverage_json", {}),
             ("report_json", {}),
             ("input_components_json", {}),
+            ("scan_options_json", {}),
             ("questions_json", []),
             ("artifacts_json", []),
         ):
@@ -1871,6 +1895,7 @@ class JobStore:
             ("coverage_json", {}),
             ("report_json", {}),
             ("input_components_json", {}),
+            ("scan_options_json", {}),
             ("questions_json", []),
             ("artifacts_json", []),
         ):

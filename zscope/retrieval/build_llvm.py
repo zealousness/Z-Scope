@@ -68,6 +68,8 @@ class BitcodeBuilder:
         get_bc_path: str = "get-bc",
         llvm_link_path: str = "llvm-link",
         timeout: Optional[float] = 1800.0,
+        compile_flags: Optional[Dict[str, Any]] = None,
+        max_compile_workers: Optional[int] = None,
     ):
         self.source_root = Path(source_root).resolve()
         self.compile_commands_path = Path(compile_commands_path).resolve()
@@ -87,6 +89,8 @@ class BitcodeBuilder:
         self.get_bc = get_bc_path
         self.llvm_link = llvm_link_path
         self.timeout = timeout
+        self.compile_flags = compile_flags or {}
+        self.max_compile_workers = max_compile_workers
         # Map of generated .bc Path -> original c_src_path
         self._bc_to_src: Dict[Path, Path] = {}
         self._bc_compile_index: Dict[Path, int] = {}
@@ -171,7 +175,14 @@ class BitcodeBuilder:
         only_sources: 惰性构建的 scope 计划（源文件集合）。仅编译计划内的 TU；
             None 表示全量编译。选择与链接仍发生在实际编译出的 .bc 上。
         """
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+        from .compile_commands_prepare import _lock
+
+        with _lock(self.output_dir):
+            return self._build_locked(groups, scope_config, entry_functions, knowledge_db,
+                                      project_root, auto_entry_clusters, saber_groups, saber_full_group, only_sources)
+
+    def _build_locked(self, groups, scope_config, entry_functions, knowledge_db, project_root,
+                      auto_entry_clusters, saber_groups, saber_full_group, only_sources) -> Dict[str, Path]:
         self._manifest = self._load_manifest()
         self._recover_tu_checkpoints()
         self._manifest_dirty = False
@@ -234,12 +245,13 @@ class BitcodeBuilder:
             }
             for row in all_commands
         }
+        self._manifest["link_errors"] = {}
         self._manifest["analysis_tasks"] = []
         self._manifest_dirty = True
         self._save_manifest()
 
         # 逐 TU 编译
-        workers = self._build_worker_count(len(commands))
+        workers = self._build_worker_count(len(commands), self.max_compile_workers)
         logger.info("Building bitcode with %d gclang worker(s)", workers)
         if not workers:
             for cmd in commands:
@@ -323,7 +335,13 @@ class BitcodeBuilder:
 
         results: Dict[str, Path] = {}
         # 为每组过滤并合并 bc 文件
-        for group_name, exclude_list in groups.items():
+        target_parts = self._observed_groups(project_root_path)
+        group_specs = [
+            (name if not target else (target if name == "default" else f"{name}__{target}"), excludes, members)
+            for name, excludes in groups.items()
+            for target, members in target_parts.items()
+        ]
+        for group_name, exclude_list, members in group_specs:
             logger.info(
                 "Preparing bitcode group '%s' (excluding %d pattern(s))",
                 group_name,
@@ -341,7 +359,7 @@ class BitcodeBuilder:
             )
             for bc_path, src_path in bc_items:
                 src_name = src_path.name
-                if any(ex in src_name for ex in exclude_list):
+                if (members is not None and bc_path not in members) or any(ex in src_name for ex in exclude_list):
                     continue
                 group_bcs.append(bc_path)
 
@@ -555,6 +573,18 @@ class BitcodeBuilder:
                 for attempt in self._manifest["attempts"].values():
                     if attempt.get("bitcode") == str(path):
                         attempt.update(status="failed", reason="dependency_changed_before_analysis")
+        from .link_targets import receipt_status
+
+        for target in self._manifest.get("observed_link_groups", []):
+            try:
+                current = json.loads(Path(target["basis"]).read_bytes())
+                valid = current["target_id"] == target["target_id"] and receipt_status(current) == "current"
+            except (KeyError, TypeError, OSError, ValueError):
+                valid = False
+            if not valid:
+                self.failed_links.append("changed_link_receipt:" + target["group"])
+                results.clear()
+        self._manifest["duplicate_external_symbols"] = self._link_duplicate_symbols
         self._manifest["failed_links"] = self.failed_links
         self._manifest_dirty = True
         self._save_manifest()
@@ -565,6 +595,89 @@ class BitcodeBuilder:
             inventory(self.compile_commands_path, self.output_dir, self._manifest),
         )
         return results
+
+    def _diagnostic_context(self, bitcode: Path, link_target: dict[str, Any] | None = None) -> dict[str, Any]:
+        from .build_context import BuildContext
+
+        entry = self._bitcode_entry(bitcode)
+        command = entry.get("command")
+        if not command:
+            return {"build_context_id": None}
+        context = BuildContext.create(command, tool=self._tool_identity(), dependencies=entry.get("dependencies", {}),
+                                      dependencies_complete=entry.get("dependencies_complete", False), link_target=link_target)
+        return {"build_context_id": context.context_id, "effective_command_id": context.command_id,
+                "directory": command["directory"], "arguments": command["arguments"]}
+
+    def _observed_groups(self, root: Path) -> dict[str, set[Path] | None]:
+        from .link_targets import DIRECTORY, receipt_status
+
+        evidence = []
+        providers: dict[str, dict[str, dict[str, Any]]] = {}
+        matched: dict[str, set[Path] | None] = {}
+        remaining = set(self._bc_to_src)
+        records = sorted((root / DIRECTORY).glob("*.json"))
+        if records:
+            by_command = {
+                digest_json(self._bitcode_entry(bc).get("command")): bc for bc in remaining
+            }
+            # A prepared TU may have a different driver spelling from the one
+            # used to generate the real ELF. Bind the original row by receipt ordinal.
+            prep = self._compile_preparation
+            if prep is not None:
+                backup = Path(prep.real_path).parent / ".zscope-compile-commands" / "original" / (prep.original_digest + ".json")
+                original = json.loads(backup.read_bytes())
+                effective = json.loads(Path(prep.real_path).read_bytes())
+                for old, new in zip(original, effective, strict=True):
+                    base = self.compile_commands_path.parent
+                    bc = by_command.get(digest_json(command_identity(new, base)))
+                    if bc is not None:
+                        by_command[digest_json(command_identity(old, base))] = bc
+            for path in records:
+                try:
+                    record = json.loads(path.read_bytes())
+                    if not isinstance(record, dict) or receipt_status(record) != "current":
+                        continue
+                except (ValueError, OSError, TypeError):
+                    continue
+                commands = {member["command_id"] for member in record["members"]}
+                members = {by_command[key] for key in commands if key in by_command}
+                if not members:
+                    continue
+                target = self._safe_group_suffix(Path(record["output"]).name) + "_" + record["target_id"][:12]
+                for member in record["members"]:
+                    if member["command_id"] not in by_command:
+                        continue
+                    context = self._diagnostic_context(by_command[member["command_id"]])
+                    for symbol, kind in member["symbols"].items():
+                        if kind not in {"T", "D", "B", "R", "S", "G"}:
+                            continue
+                        row = providers.setdefault(symbol, {}).setdefault(member["command_id"], {
+                            "source": member["command"]["source"], "command_id": member["command_id"],
+                            **context, "targets": [], "basis": [],
+                        })
+                        row["targets"].append(record["output"])
+                        row["basis"].append(str(path))
+                matched[target] = members
+                remaining -= members
+                evidence.append({"group": target, "target_id": record["target_id"],
+                                 "output": record["output"], "basis": str(path),
+                                 "recorded_commands": sorted(commands), "selected_members": len(members),
+                                 "effective_commands": sorted(digest_json(self._bitcode_entry(bc)["command"]) for bc in members),
+                                 "sources": sorted(str(self._bc_to_src[bc]) for bc in members)})
+        self._manifest["resolved_link_conflicts"] = [
+            {"symbol": symbol, "providers": list(rows.values()), "resolved": True,
+             "coverage": {"before": len(rows), "after_separate_targets": len(rows),
+                          "after_excluding_one": len(rows) - 1}}
+            for symbol, rows in providers.items() if len(rows) > 1 and
+            len({target for row in rows.values() for target in row["targets"]}) ==
+            sum(len(row["targets"]) for row in rows.values())
+        ]
+        self._manifest["observed_link_groups"] = evidence
+        if not matched:
+            return {"": None}
+        if remaining:
+            matched["unattributed"] = remaining
+        return matched
 
     def _filter_commands_for_scope_plan(
         self,
@@ -1282,7 +1395,9 @@ class BitcodeBuilder:
                     "symbol": symbol,
                     "providers": [
                         {
+                            **self._diagnostic_context(provider),
                             "bc": self._format_path(provider),
+                            "command_id": digest_json(self._bitcode_entry(provider)["command"]) if self._bitcode_entry(provider).get("command") else None,
                             "source": self._format_path(self._bc_to_src.get(provider)),
                             "exclusive_pool": (pool_by_bc or {}).get(provider, ""),
                             "shared_pools": list((shared_pools_by_bc or {}).get(provider, [])),
@@ -1567,6 +1682,8 @@ class BitcodeBuilder:
             self._compile_preparation = prepare_compile_commands(
                 self.compile_commands_path,
                 discover_tools(llvm_link=self.llvm_link, gclang=self.gclang),
+                compile_flags=self.compile_flags,
+                workers=self.max_compile_workers or 4,
             )
         elif self._compile_preparation is not None:
             self._compile_preparation.validate()
@@ -1658,11 +1775,12 @@ class BitcodeBuilder:
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
     @staticmethod
-    def _build_worker_count(command_count: int) -> int:
+    def _build_worker_count(command_count: int, cap: Optional[int] = None) -> int:
         if command_count <= 0:
             return 1
+        requested = int(os.environ.get("Z_SCOPE_BITCODE_WORKERS", cap or 4))
         return admitted_workers(
-            int(os.environ.get("Z_SCOPE_BITCODE_WORKERS", "4")),
+            min(requested, cap) if cap is not None else requested,
             command_count,
             max(256, int(os.environ.get("Z_SCOPE_BITCODE_MEMORY_MB", "4096"))),
         )
@@ -1763,6 +1881,7 @@ class BitcodeBuilder:
             return merged
         except (OSError, RuntimeError) as exc:
             self.failed_links.append(group_name)
+            self._manifest.setdefault("link_errors", {})[group_name] = {"metrics": metrics, "stderr": str(exc)[-2000:]}
             logger.error("llvm-link failed for %s: %s", group_name, exc)
             return None
 

@@ -1,18 +1,18 @@
 {
-  "captured_at": "2026-10-27T04:57:41.037Z",
+  "captured_at": "2026-12-07T09:29:32.982Z",
   "sources": {
-    "index.html": "2d41b30ec98fab07c7fc03a9c3ea00f26b3fcb93091e2c85c2528a5266af67d4",
+    "index.html": "8cc867dc639b1da021cef86d4be93534d5e89de2fff66b5b218852fa90be08e8",
     "dashboard_semantics.js": "522f7fe46ab5e74edfa9cfc273960e4e29d00a6bebf1c0b6a943929039ab88ab",
-    "dashboard_semantics.css": "37dacca2e241c78b1273cbe34525ace799fe320fb2f89cfcf91a8f234cf47056",
-    "dashboard_navigation.js": "6dff748a5972c459b7453e2bc093e9b03d27e50f7a1a15ba3833ba0f6ea81c62"
+    "dashboard_semantics.css": "59bfceb6dd84353c069b9772fd8d4bfd8ea466abb3c81bcc6afa950136ef12e0",
+    "dashboard_navigation.js": "6b3b04fb06eca4910cb41689ab56bdcebc08e2042577a93e683351fb0c077a8a"
   },
   "images": {
-    "first-primitives-1440.png": "f48c9efba2137ff108b899b54b9b9ac630605d0cc2941b119a14ad6a71b3edfc",
-    "first-primitives-390.png": "f0295e65488614f69c73f0916bf40a2c855a5b195ee6470fea162be6f1ed041a",
-    "discover-review-1440.png": "e27f4ca46e42b323f8918e223bbaf98e8dc7931969765a3b72b73658e32ca56a",
-    "discover-review-390.png": "d8db1d504ca8ec623b76e6d2dc1071d1d670ab4c67d39480209c2d5494f0d144",
-    "interface-update-1440.png": "16062924461f98034d21e07db2229e0844cb5fc2f91f59c5a345ee0bd0637843",
-    "interface-update-390.png": "4c3129172734a9b1bc3f80936698363cb97fdd10c386034c0aee2b49fd753b8f"
+    "first-primitives-1440.png": "2efb4ca41524310ee11a8a0f4d86c9f1a3492db8768ad099464d575ac85aed73",
+    "first-primitives-390.png": "54dec8f7d472f29659f9bc19369d4de358f3fced32b8eaadb819546c0803af7d",
+    "discover-review-1440.png": "27d918ba6c12515425ea2fc7745b480d41af97ab05a5881309a3a8cd30687f84",
+    "discover-review-390.png": "245f17bf228c076ca3aa994bf9cd6aec5cca0ac540b6a4c225c2fd9aa51dd254",
+    "interface-update-1440.png": "3dc639bbb2fe08d8d82ee7006cbc1b9c4d0e05c4c653abbf357cec444cea13b0",
+    "interface-update-390.png": "cd101285adca2a3a0803d1254e9b822ea72a1d86579283202da9bc3d0ea0ffcc"
   },
   "scope": "Real HTML/CSS/JS and HTTP; synthetic 95-candidate evidence; no scanner or model",
   "widths": [

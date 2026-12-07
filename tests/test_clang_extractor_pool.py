@@ -121,6 +121,9 @@ class FakeShard:
 
 @pytest.fixture()
 def fake_shards(monkeypatch):
+    from zscope.retrieval import indexing_runtime
+    monkeypatch.setattr(indexing_runtime, "resource_limits", lambda: {
+        "cpu_count": 8, "task_memory_budget_bytes": 8 << 30})
     FakeShard.instances = []
     monkeypatch.setattr(pool_module, "ClangExtractor", FakeShard)
     return FakeShard
@@ -160,7 +163,7 @@ def test_pool_lifecycle_broadcasts(tmp_path: Path, fake_shards) -> None:
     )
     assert len(pool._shards) == 3
     # per-shard clangd worker budget keeps total concurrency bounded
-    assert all(shard.max_threads == 3 for shard in pool._shards)
+    assert [shard.max_threads for shard in pool._shards] == [3, 3, 2]
 
     assert pool.start() is True
     assert all(shard.started for shard in pool._shards)

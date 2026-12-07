@@ -1,9 +1,9 @@
 {
   "scope": "Actual shipped pages and real HTTP/SQLite over synthetic projects; no scanner/model execution",
   "browser": "151.0.7922.34",
-  "captured_at": "2026-10-27T04:57:50.304Z",
-  "project_id": "885f16aff2587264a0ebd6d2",
-  "schedule_id": "schedule_d6f48ef0ba9d434fbc09cdb055ee1bb5",
+  "captured_at": "2026-12-05T08:49:00.380Z",
+  "project_id": "16c88b8ee5e568d2febb8d5d",
+  "schedule_id": "schedule_0d9c1060c49342f59df0141ab26e2351",
   "captures": [
     "picker-1440.png",
     "picker-390.png",

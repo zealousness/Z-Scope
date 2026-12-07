@@ -36,6 +36,10 @@ FIRST_PARTY = (
     "dashboard_schedules.js",
     "dashboard_semantics.js",
     "dashboard_semantics.css",
+    "dashboard_wiki.js",
+    "dashboard_wiki.css",
+    "dashboard_review_memory.js",
+    "dashboard_review_memory.css",
 )
 SOURCES = {
     "tailwind-cli": (

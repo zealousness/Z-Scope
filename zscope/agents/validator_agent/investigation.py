@@ -7,9 +7,12 @@ import hashlib
 import os
 import json
 import re
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping
 
-from ...common.cancellation import current_cancellation_token
+from ...common.cancellation import CancellationError, current_cancellation_token
 from ...common.validator_protocol import (
     VALIDATOR_MISSING_FACT_KINDS,
     bind_validator_decision,
@@ -17,7 +20,32 @@ from ...common.validator_protocol import (
     validator_decision_error,
 )
 from ...framework.base import validate_function_arguments
+from ...framework.llm_client import LLMClient
+from ...retrieval.instance_index import ScopedCodeIndex
+from ...tools.read_code import ReadCodeTool
+from ...tools.source_access import ProjectSourceAccess
+from ...tools.symbols import SymbolCatalog
 from .output import DecisionOutput
+
+_COMPACTION_TRIGGER_TOKENS = 48_000
+_MAX_RECORDED_FACTS = 8
+_PREFETCH_MAX_DEFINITIONS = 6
+_PREFETCH_MAX_LINES = 120
+_PREFETCH_MAX_DEFINITION_LINES = 25
+_PREFETCH_HEADER_SUFFIXES = frozenset({".h", ".hh", ".hpp", ".hxx", ".ph", ".inc"})
+_C_CPP_KEYWORDS = frozenset(
+    """
+    alignas alignof asm auto bool break case char char8_t char16_t char32_t class const
+    consteval constexpr constinit const_cast continue decltype default delete do double
+    else enum explicit export extern false float for friend goto if inline int long
+    mutable namespace new noexcept nullptr operator private protected public register
+    requires restrict return short signed sizeof static static_assert static_cast struct
+    switch template this thread_local throw true try typedef typeid typename union
+    unsigned using virtual void volatile wchar_t while
+    _Alignas _Alignof _Atomic _Bool _Complex _Generic _Imaginary _Noreturn
+    _Static_assert _Thread_local
+    """.split()
+)
 
 # 复核工具中，只有下面三种会返回与代码有关的材料。其他工具的回执只说明操作已执行。
 _REVIEW_EVIDENCE_TOOLS = {
@@ -160,6 +188,9 @@ class InvestigationSession:
         self.fact_ids: set[str] = set()
         obligation = self.evidence_slice.get("obligation")
         obligation = obligation if isinstance(obligation, dict) else {}
+        from ...rules.validation_obligations import RULE_EFFECT_CONDITIONS
+
+        self.rule_conditions = RULE_EFFECT_CONDITIONS.get(str(obligation.get("rule_id") or ""), ())
         self.candidate_uid = str(
             self.input_data.get("finding_uid") or obligation.get("candidate_uid") or ""
         )
@@ -208,9 +239,9 @@ class InvestigationSession:
         self.review_tools = {schema["function"]["name"]: schema for schema in self.review_schemas}
         self.accepted_review: Dict[str, Any] = {}
         self.terminal_output: DecisionOutput | None = None
-        self.terminal_schema: Dict[str, Any] | None = None
         self.accepted_result: Dict[str, Any] | None = None
         self.tool_call_signatures: set[str] = set()
+        self.repeat_query_receipts: Dict[str, Dict[str, Any]] = {}
         self.evidence_atoms: set[str] = set()
         self.tool_fact_catalog: Dict[str, Dict[str, Any]] = {}
         hypothesis = (self.evidence_slice.get("hierarchical_contract") or {}).get("hypothesis") or {}
@@ -219,12 +250,16 @@ class InvestigationSession:
         self.investigation_facts: List[Dict[str, Any]] = []
         self.fact_progress: set[tuple[str, ...]] = set()
         self.observed_queries: List[Dict[str, Any]] = []
+        self._locally_prefetched_queries: List[Dict[str, Any]] = []
         self.query_reuse = self.query_plans.metrics()
+        self.local_prefetch_queries = 0
+        self._local_context_prefetched = False
         self.consecutive_no_evidence_fact_iterations = 0
         self.last_started_iteration = 0
         self.evidence_facts_at_iteration_start = 0
         self.no_new_evidence_fact_stop = False
         self.completed_lookup = False
+        self._compacted_up_to_index: int = 0
         self.conditions = None
         if (
             condition_tasks.ENABLED
@@ -237,6 +272,21 @@ class InvestigationSession:
             if table.rows:
                 self.conditions = table
         self.fact_tool_schema = self._make_fact_schema()
+
+    @property
+    def inline_facts_enabled(self) -> bool:
+        return self.pass_kind == "investigation_synthesis" and not self.review_enabled
+
+    def recorded_facts_schema(self) -> Dict[str, Any]:
+        return {
+            "type": "array",
+            "maxItems": _MAX_RECORDED_FACTS,
+            "items": deepcopy(self.fact_tool_schema["function"]["parameters"]),
+            "description": (
+                "Record facts backed by current TOOLFACT or input facts in this final call. "
+                "The runtime adds their FACT_V3 references to evidence_refs."
+            ),
+        }
 
     def _make_fact_schema(self) -> Dict[str, Any]:
         properties: Dict[str, Any] = {
@@ -280,9 +330,19 @@ class InvestigationSession:
                 "type": "string", "enum": self.assumptions,
                 "description": "Identify the exact assumption established by this source-backed fact.",
             }
+        if self.rule_conditions:
+            properties["rule_condition"] = {
+                "type": "string", "enum": list(self.rule_conditions),
+                "description": "For a positive rule witness, also quote its complete source_line.",
+            }
+        if self.assumptions or self.rule_conditions:
             properties["source_line"] = {
-                "type": "string", "minLength": 1,
-                "description": "Quote the complete source line establishing the named assumption.",
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Quote a current read_code excerpt to discharge an assumption, or a complete "
+                    "line for a positive rule witness. Optional for ordinary or refuting facts."
+                ),
             }
         if self.conditions is not None:
             properties["condition_ids"] = {
@@ -314,7 +374,7 @@ class InvestigationSession:
             },
         }
 
-    def prompt(self, iteration_limit: int) -> str:
+    def prompt(self, iteration_limit: int, *, evidence_slice: Dict[str, Any] | None = None) -> str:
         if self.pass_kind == "v2b_adjudication":
             session_directive = (
                 "Adversarially audit this prior rejection, which lacks deterministic proof. "
@@ -332,6 +392,21 @@ class InvestigationSession:
                 "or protection claims also need cleanup_coverage or lockset/happens_before "
                 "facts for that scope. Keep unrelated root causes as investigation leads.\n"
             )
+        if self.input_data.get("balanced_followup_kind") == "caller_contract":
+            session_directive += (
+                "Resolve the caller contract for the same object. Use the compiler's observed "
+                "callers as leads and read the applicable caller or lifecycle paths. Identify "
+                "the feasible order or concrete overlap and any ordering, locks or restrictions. "
+                "An exported symbol alone gives no call-order or concurrency guarantee. Record "
+                "and cite a caller_contract fact when current evidence settles the condition.\n"
+            )
+        if self.input_data.get("balanced_followup_kind") == "value_range":
+            session_directive += (
+                "Resolve the descriptor's reachable range using its current acquisition, value "
+                "flow and cleanup branches. A cleanup comparison is a guard, not a bound on "
+                "the acquired value. Record and cite a value_range fact when current evidence "
+                "settles whether a live descriptor can take the bypass branch.\n"
+            )
         if self.review_enabled:
             session_directive += (
                 "Review the prior_rejection and construct a separate defect_case. A supported "
@@ -342,6 +417,23 @@ class InvestigationSession:
                 "decision.evidence_refs. "
                 "A related-candidate proposal returns an audit receipt and supplies no evidence. "
                 "The final tool carries decision, prior_rejection and defect_case.\n"
+            )
+        decision_facts = (self.evidence_slice.get("decision_facts") or {}).get("facts") or []
+        if any(f.get("fact_kind") == "indexed_local_premise" for f in decision_facts if isinstance(f, dict)):
+            session_directive += (
+                "Check the indexed local premise against the source. If it disproves the reported "
+                "event or order, cite its UID and the source read when recording the candidate_premise "
+                "counterexample. This refutes only that local premise.\n"
+            )
+        if any(
+            isinstance(fact, dict) and fact.get("fact_kind") in {"indexed_lockset", "indexed_access_locksets"}
+            for fact in decision_facts
+        ):
+            session_directive += (
+                "The indexed object sites identify readers, writers, locksets and callback registrations. "
+                "Cite the fact UIDs and check whether the conflicting accesses can overlap. A missing "
+                "lockset is unknown. For a universal refutation, check protection at every site within "
+                "complete access coverage for the same object.\n"
             )
         if self.input_data.get("review_positive_case") is True:
             session_directive += (
@@ -367,6 +459,14 @@ class InvestigationSession:
                 )
                 + "\n"
             )
+        if self.rule_conditions:
+            session_directive += (
+                "For confirmation record each required rule_condition with its source_line from "
+                "a current read_code receipt and cite the resulting facts in the final tool. "
+                "Show the concrete failing path and its observable effect, or the untrusted "
+                "size origin and the feasible uncapped allocation path. Cite distinct complete lines for both conditions: "
+                + ", ".join(self.rule_conditions) + ".\n"
+            )
         if self.assumptions:
             session_directive += (
                 "To discharge an assumption, set discharge_assumption to its exact text and "
@@ -374,14 +474,15 @@ class InvestigationSession:
                 f"Pending assumptions: {json.dumps(self.assumptions, ensure_ascii=False)}\n"
             )
         registration = (
-            "For an unchanged condition, check the current observations and cite its CONDITION_R* "
-            "confirmation_ref in the final tool to register a fresh FACT_V3 in the same turn. "
-            f"For new or changed conditions, use {self.fact_tool_name} with current TOOLFACT refs. "
-            "The final tool also accepts registered FACT_V3 refs and input-catalog refs. "
-            if self.conditions is not None
-            else f"Record each resolved condition through {self.fact_tool_name} with its TOOLFACT "
-            "refs. Final decisions may cite current TOOLFACT, registered FACT_V3 and input-catalog refs. "
+            "Final decisions may cite current TOOLFACT, registered FACT_V3 and input-catalog refs. "
         )
+        if self.conditions is not None:
+            registration += (
+                "For an unchanged condition, check the current observations and cite its CONDITION_R* "
+                "confirmation_ref in the final tool to register a fresh FACT_V3 in the same turn. "
+            )
+        if not self.inline_facts_enabled:
+            registration += f"Record newly resolved conditions through {self.fact_tool_name}. "
         session_directive += (
             f"Use the supplied read-only tools within {iteration_limit} model iterations; "
             "there is no independent tool-query quota. Read for a specific candidate condition. "
@@ -392,11 +493,24 @@ class InvestigationSession:
             "rebundling existing support is not progress. After two completed rounds without "
             "new evidence or condition support, finish with what is established. Query further "
             "only for a remaining condition or contradiction; stop when the decision is supported "
-            "or the missing condition cannot be resolved. Independent fact records may be "
-            "submitted together; submit the final tool alone on the following turn.\n\n"
+            "or the missing condition cannot be resolved. "
         )
-        return session_directive + json.dumps(
-            self.evidence_slice, ensure_ascii=False, separators=(",", ":")
+        if self.inline_facts_enabled:
+            session_directive += (
+                "When ready to conclude, call emit_validator_result_v3 alone with supported or "
+                "refuted facts in recorded_facts. Their FACT_V3 references are added automatically. "
+                f"Use {self.fact_tool_name} during investigation when an intermediate record is needed. "
+                "If more facts than the final tool can carry are needed, record the rest before concluding."
+            )
+        else:
+            session_directive += (
+                "Independent fact records may be submitted together; submit the final tool alone "
+                "on the following turn."
+            )
+        return session_directive + "\n\n" + json.dumps(
+            self.evidence_slice if evidence_slice is None else evidence_slice,
+            ensure_ascii=False,
+            separators=(",", ":"),
         )
 
     @staticmethod
@@ -444,6 +558,9 @@ class InvestigationSession:
         if not start and isinstance(source, dict) and source.get("code") and arguments.get("file_path"):
             # A direct file read without a range starts at the beginning of the file.
             start = arguments.get("start_line", 1)
+        end = location.get("end_line")
+        if not end and isinstance(start, int) and isinstance(source, dict) and isinstance(source.get("code"), str):
+            end = start + max(0, len(source["code"].splitlines()) - 1)
         return {
             "file": str(location.get("file") or location.get("file_path") or ""),
             "function": str(
@@ -455,7 +572,7 @@ class InvestigationSession:
                 or ""
             ),
             "start_line": start,
-            "end_line": location.get("end_line") or location.get("line"),
+            "end_line": end or location.get("line"),
         }
 
     def record_fact(self, args: Any) -> Dict[str, Any]:
@@ -472,6 +589,27 @@ class InvestigationSession:
         if self.conditions is not None:
             prepared["remaining_validation_tasks"] = self.conditions.remaining()
         return prepared
+
+    def _source_witness(
+        self, refs: list[str], source_line: str, *, exact_line: bool
+    ) -> dict[str, str] | None:
+        from ...tools.read_code import current_read_line
+
+        quote = re.sub(r"(?m)^[ \t]*\d+[ \t]*\| ?", "", source_line).strip()
+        if not quote:
+            return None
+        line_hash = hashlib.sha256(quote.encode("utf-8")).hexdigest()
+        for ref in refs:
+            read = self.tool_fact_catalog.get(ref)
+            if read and read.get("tool_name") == "read_code" and current_read_line(
+                read.get("read_receipt") or "",
+                self.build_context_id,
+                read.get("source_revision") or "",
+                line_hash,
+                "" if exact_line else quote,
+            ):
+                return {"source_line_hash": line_hash, "source_quote": quote, "source_ref": ref}
+        return None
 
     def _prepare_fact(self, args: Any) -> Dict[str, Any]:
         """先核对这条说法及其来源。核对通过后，调用方才会把它记入调查记录。"""
@@ -523,46 +661,34 @@ class InvestigationSession:
             "build_context_id": self.build_context_id,
         }
         condition_ids = sorted(set(args.get("condition_ids") or []))
+        outcome = args.get("condition_outcome")
         assumption = args.get("discharge_assumption")
-        if assumption or args.get("source_line"):
-            quote = re.sub(
-                r"(?m)^[ \t]*\d+[ \t]*\| ?", "", str(args.get("source_line") or "")
-            ).strip()
-            line_hash = hashlib.sha256(quote.encode("utf-8")).hexdigest()
-            from ...tools.read_code import current_read_line
-
-            witnesses = [
-                ref
-                for ref in refs
-                if ref in self.tool_fact_catalog
-                and self.tool_fact_catalog[ref].get("source_revision")
-                and current_read_line(
-                    self.tool_fact_catalog[ref].get("read_receipt") or "",
-                    self.build_context_id,
-                    self.tool_fact_catalog[ref]["source_revision"],
-                    line_hash,
-                    quote,
-                )
-            ]
-            if (
-                assumption not in self.assumptions
-                or not witnesses
-                or not quote
-                or args.get("condition_outcome") == "refuted"
-            ):
+        rule_condition = args.get("rule_condition")
+        if assumption:
+            if outcome == "refuted":
+                return {"success": False, "error": "discharge_assumption requires supporting evidence"}
+            witness = self._source_witness(refs, args.get("source_line", ""), exact_line=False)
+            if not witness:
                 return {
                     "success": False,
-                    "error": "assumption requires a current build-bound source line",
+                    "error": "discharge_assumption requires a current build-bound read_code "
+                    "source_line matching an excerpt in the cited evidence_refs",
                 }
-            fact["assumption_witness"] = {
-                "assumption": assumption,
-                "source_line_hash": line_hash,
-                "source_quote": quote,
-                "source_ref": witnesses[0],
-            }
+            fact["assumption_witness"] = {**witness, "assumption": assumption}
+        if rule_condition and outcome != "refuted":
+            witness = self._source_witness(refs, args.get("source_line", ""), exact_line=True)
+            if not witness:
+                return {
+                    "success": False,
+                    "error": "rule_condition requires a current build-bound read_code source_line "
+                    "matching one complete line in the cited evidence_refs",
+                }
+            fact["rule_witness"] = {**witness, "condition": rule_condition}
         if condition_ids:
             fact["condition_ids"] = condition_ids
-            fact["condition_outcome"] = args.get("condition_outcome") or "supported"
+        # Support is implicit for an unlabelled fact. Preserve its existing identity.
+        if condition_ids or outcome == "refuted":
+            fact["condition_outcome"] = outcome or "supported"
         dependencies = sorted({value["dependency_code_hash"] for value in backing})
         locations = [
             value["location"]
@@ -640,20 +766,39 @@ class InvestigationSession:
             prepared.append((result["fact"], fact_args))
         return {"success": True, "facts": prepared}
 
-    def __call__(self, name: str, args: Any) -> Dict[str, Any]:
+    def __call__(self, name: str, args: Any, *, local_prefetch: bool = False) -> Dict[str, Any]:
         token = current_cancellation_token()
         if token is not None:
             token.raise_if_cancelled()
         if name == self.fact_tool_name:
             return self.record_fact(args)
-        signature = _digest([name, args])
-        if signature in self.tool_call_signatures:
-            return {"success": False, "error": "validator_v3_duplicate_tool_query"}
         if self.no_new_evidence_fact_stop:
             return {
                 "success": False,
                 "error": "validator_v3_no_new_evidence_fact_stop; emit the final result",
             }
+        from ...tools.policy import KNOWLEDGE_READ_TOOLS
+
+        request = args
+        if (
+            name == "read_code"
+            and self.build_context_id
+            and isinstance(args, dict)
+            and args.get("build_context_id") is None
+        ):
+            request = {**args, "build_context_id": self.build_context_id}
+        signature = _digest([name, args])
+        repeat_key = ""
+        if name in {
+            "read_code",
+            "search_code",
+            "query_code_graph",
+        }:
+            repeat_key = _digest([self.build_context_id, name, request])
+            if repeat_key in self.repeat_query_receipts:
+                return self.repeat_query_receipts[repeat_key]
+        if signature in self.tool_call_signatures:
+            return {"success": False, "error": "validator_v3_duplicate_tool_query"}
         if self.review_session is not None and name in self.review_tools:
             error = validate_function_arguments(self.review_tools[name], args)
             if error:
@@ -668,21 +813,17 @@ class InvestigationSession:
                 }
             tool_result = self.review_session.execute(name, args)
         else:
-            request = args
-            if (
-                name == "read_code"
-                and self.build_context_id
-                and isinstance(args, dict)
-                and args.get("build_context_id") is None
-            ):
-                request = {**args, "build_context_id": self.build_context_id}
             tool_result = self.execute_tool(name, request)
         if token is not None:
             token.raise_if_cancelled()
+        if name in KNOWLEDGE_READ_TOOLS:
+            return {**tool_result, "validator_new_evidence": False,
+                    "instruction": "Project documentation is background. Check current source code."}
         succeeded = self.query_plans.query_succeeded(tool_result)
         if succeeded:
             self.tool_call_signatures.add(signature)
-        self.query_plans.remember_query(self.observed_queries, name, args, tool_result)
+        observations = self._locally_prefetched_queries if local_prefetch else self.observed_queries
+        self.query_plans.remember_query(observations, name, args, tool_result)
         qid = ""
         if self.conditions is not None:
             qid = self.conditions.observe(
@@ -700,6 +841,18 @@ class InvestigationSession:
             )
         else:
             result.update(self._admit_observation(name, args, tool_result, qid, succeeded))
+        if repeat_key and succeeded and result.get("evidence_ref") in self.tool_fact_catalog:
+            self.repeat_query_receipts[repeat_key] = {
+                **{
+                    key: result[key]
+                    for key in ("success", "status", "coverage", "page")
+                    if key in result
+                },
+                "evidence_ref": result["evidence_ref"],
+                "reused_from_tool_fact": result["evidence_ref"],
+                "validator_new_evidence": False,
+                "instruction": "Identical observation. Cite the original evidence reference above.",
+            }
         if self.review_session is not None:
             self.review_session.record_result(name, args, result)
         return result
@@ -795,8 +948,15 @@ class InvestigationSession:
             instruction = (
                 "Use this CURRENT evidence to check the condition tasks. Evidence-ready recipes "
                 "can be reconfirmed by citing their confirmation_ref directly in the final tool. "
-                f"Record only newly resolved or changed conditions through {self.fact_tool_name}."
             )
+        if self.inline_facts_enabled:
+            instruction = (
+                (instruction if self.conditions is not None else "")
+                + "Cite this observation for newly resolved or changed conditions. When ready "
+                "to conclude, include those facts in recorded_facts in the final tool."
+            )
+        elif self.conditions is not None:
+            instruction += f"Record only newly resolved or changed conditions through {self.fact_tool_name}."
         else:
             instruction = (
                 f"If this resolves a required condition, call {self.fact_tool_name} now, citing {ref}. "
@@ -811,18 +971,80 @@ class InvestigationSession:
         """Only register observations backed by already collected evidence."""
         return self.fact_tool_name if self.tool_fact_catalog else ""
 
+    def project_investigation_messages(
+        self, messages: List[Dict[str, Any]], *, spent_tokens: int, final_iteration: bool = False
+    ) -> None:
+        """Shorten the wire copy only. Keep the transcript and the replay catalog intact."""
+        if (
+            self.pass_kind != "investigation_synthesis"
+            or self.input_data.get("scan_depth") not in {"balanced", "deep"}
+        ):
+            return
+        def fold(start: int, end: int) -> None:
+            for message in messages[start:end]:
+                content = message.get("content")
+                if (
+                    message.get("role") != "tool"
+                    or not isinstance(content, str)
+                    or len(content) <= 2500
+                ):
+                    continue
+                try:
+                    result = json.loads(content)
+                except ValueError:
+                    continue
+                ref = result.get("evidence_ref") if isinstance(result, dict) else None
+                record = self.tool_fact_catalog.get(ref) if isinstance(ref, str) else None
+                if (
+                    record is None
+                    or not record["location"].get("file")
+                    or not record["location"].get("start_line")
+                ):
+                    continue
+                data = result.get("data") or {}
+                source = data.get("source") or data if isinstance(data, dict) else {}
+                summary = source.get("code") if isinstance(source, dict) else None
+                summary = str(summary or json.dumps(data, ensure_ascii=False))[:480]
+                message["content"] = json.dumps(
+                    {
+                        "evidence_ref": ref,
+                        "tool": record["tool_name"],
+                        "location": record["location"],
+                        "result_hash": record["result_hash"],
+                        "summary_excerpt": summary,
+                    },
+                    ensure_ascii=False,
+                )
+
+        # Measure the already folded view. Raw transcript length never falls, so
+        # measuring it would keep moving the anchor on every subsequent turn.
+        anchor = self._compacted_up_to_index
+        fold(0, anchor)
+        if LLMClient.estimate_tokens(messages) > _COMPACTION_TRIGGER_TOKENS:
+            assistant_turns = [
+                i for i, message in enumerate(messages) if message.get("role") == "assistant"
+            ]
+            if len(assistant_turns) > 3 and assistant_turns[-3] > anchor:
+                self._compacted_up_to_index = assistant_turns[-3]
+                fold(anchor, self._compacted_up_to_index)
+        soft_limit = self.input_data.get("v3_soft_token_budget", 0)
+        if soft_limit and spent_tokens >= soft_limit and not final_iteration:
+            notice = (
+                "The advisory token budget has been reached. Prefer submitting the final tool "
+                "with the registered FACT_V3 and TOOLFACT references. If a decisive fact is "
+                "still missing, you may check it or submit an uncertain decision."
+            )
+            messages.append({"role": "user", "content": notice})
+        # Budget, final-turn and truncation instructions can follow a pending user prompt.
+        # Keep them in one text turn on the wire, without editing the recorded messages.
+        while len(messages) >= 2 and messages[-1].get("role") == messages[-2].get("role") == "user":
+            previous, current = messages[-2:]
+            if not isinstance(previous.get("content"), str) or not isinstance(current.get("content"), str):
+                break
+            messages[-2:] = [{**previous, "content": previous["content"] + "\n\n" + current["content"]}]
+
     def _zscope_start_iteration(self, iteration: int) -> bool:
         """连续三轮无调查进展后，用已获得的证据收尾。"""
-        if self.terminal_schema is not None:
-            refs = self.allowed_refs | {
-                value["confirmation_ref"]
-                for value in (self.conditions.ready.values() if self.conditions else [])
-            }
-            schema = self.terminal_schema["function"]["parameters"]["properties"]["evidence_refs"]
-            schema["items"] = (
-                {"type": "string", "enum": sorted(refs)} if refs else {"type": "string"}
-            )
-            schema["maxItems"] = 32 if refs else 0
         normalized = max(1, int(iteration or 1))
         if normalized <= self.last_started_iteration:
             return self.no_new_evidence_fact_stop
@@ -841,7 +1063,7 @@ class InvestigationSession:
         self.no_new_evidence_fact_stop = self.consecutive_no_evidence_fact_iterations >= 3
         return self.no_new_evidence_fact_stop
 
-    def replay_queries(self, messages: List[Dict[str, Any]]) -> None:
+    def replay_queries(self, messages: List[Dict[str, Any]], *, read_tool: Any = None) -> List[Dict[str, Any]]:
         # 提问前用上次的查法重读当前代码。旧答案和旧证明可能已经过时。
         prefetched = []
         available_tools = {schema["function"]["name"] for schema in self.tools_schema}
@@ -852,6 +1074,16 @@ class InvestigationSession:
             if step["name"] not in available_tools:
                 continue
             current = self(step["name"], step["arguments"])
+            if (
+                step["name"] == "read_code" and self.inline_facts_enabled
+                and isinstance(read_tool, ReadCodeTool) and isinstance(read_tool.code_index, ScopedCodeIndex)
+            ):
+                data = current.get("data") or {}
+                source = data.get("source") or {}
+                if "read_receipt" in source:
+                    current = {**current, "data": {**data, "source": {
+                        k: v for k, v in source.items() if k != "read_receipt"
+                    }}}
             self.query_reuse["replayed_queries"] += 1
             observation = next(
                 (
@@ -890,7 +1122,7 @@ class InvestigationSession:
                         "not prior verdicts or proofs. Reassess the current candidate, new counterevidence and "
                         "remaining obligations; query further whenever needed. Empty, paged or truncated results "
                         "do not establish universal absence. Use the condition continuation instructions below "
-                        "when provided; otherwise record supported facts through the normal fact tool.\n"
+                        "when provided. Record supported facts using the session instructions.\n"
                         + json.dumps(prefetched, ensure_ascii=False, separators=(",", ":"))
                     ),
                 }
@@ -942,6 +1174,384 @@ class InvestigationSession:
                 }
             )
 
+        return prefetched
+
+    def prefetch_local_context(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        read_tool: Any,
+        replayed: Iterable[Dict[str, Any]] = (),
+    ) -> Dict[str, Any] | None:
+        """Add current source reads and published symbol IDs to the first turn."""
+        if (
+            not self.inline_facts_enabled
+            or self._local_context_prefetched
+            or not isinstance(read_tool, ReadCodeTool)
+            or not isinstance(read_tool.catalog, SymbolCatalog)
+            or read_tool.source_access is None
+            or not any(s["function"]["name"] == "read_code" for s in self.tools_schema)
+        ):
+            return None
+        self._local_context_prefetched = True
+        catalog, access = read_tool.catalog, read_tool.source_access
+        index = read_tool.code_index
+        scoped = index if isinstance(index, ScopedCodeIndex) else None
+        if scoped and self.build_context_id and self.build_context_id != scoped.scope.build_context_id:
+            return None
+        records: Iterable[Dict[str, Any]]
+        try:
+            records = () if scoped else catalog.snapshot().by_id.values()
+        except CancellationError:
+            raise
+        except (RuntimeError, OSError, ValueError):
+            # Catalog construction can fail independently of file-range reads.
+            records = ()
+
+        obligation = self.evidence_slice.get("obligation")
+        obligation = obligation if isinstance(obligation, dict) else {}
+        code = self.evidence_slice.get("code")
+        code = code if isinstance(code, dict) else {}
+        location = obligation.get("location")
+        if isinstance(location, str):
+            match = re.fullmatch(r"(.+?):([1-9]\d*)(?::[1-9]\d*)?", location.strip())
+            if match:
+                location = {"file": match[1], "line": int(match[2])}
+            else:
+                location = {"line": int(location)} if location.isascii() and location.isdecimal() else {}
+        location = location if isinstance(location, dict) else {}
+        snippet = code.get("location_snippet")
+        snippet_file = snippet.get("file") if isinstance(snippet, dict) else ""
+        file = access.relative_source(
+            location.get("file") or location.get("file_path") or obligation.get("file") or snippet_file
+        )
+        line = location.get("line") or location.get("start_line") or 0
+        line = line if type(line) is int and line > 0 else 0
+
+        def hint(row: Any) -> tuple[str, Any, Any]:
+            row = {"name": row} if isinstance(row, str) else row
+            if not isinstance(row, dict):
+                return "", "", ""
+            name = (
+                row.get("name") or row.get("function") or row.get("caller_name") or row.get("callee_name")
+            )
+            path = row.get("file") or row.get("filename") or row.get("file_path")
+            return name if isinstance(name, str) else "", path, row.get("usr")
+
+        related = {}
+        for key, limit in (("callers", 8), ("callees", 12)):
+            rows = code.get(key)
+            related[key] = rows[:limit] if isinstance(rows, list) else []
+        candidate_hint = hint(obligation.get("function"))
+        names = {candidate_hint[0], *(hint(row)[0] for rows in related.values() for row in rows)}
+        named: dict[str, list[Dict[str, Any]]] = {}
+        for record in records:
+            if record["kind"] in {"function", "method"}:
+                for name in names.intersection((record["name"], record["qualified_name"], record["index_name"])):
+                    named.setdefault(name, []).append(record)
+
+        def symbol(
+            locator: tuple[str, Any, Any],
+            file_hint: str = "",
+            containing_line: int = 0,
+            *,
+            neighbor: bool = False,
+            linked: bool = False,
+        ) -> Dict[str, Any] | None:
+            name, path, usr = locator
+            if path:
+                hint_path = access.relative_source(path)
+                if not hint_path or (scoped and file_hint and file_hint != hint_path):
+                    return None
+                file_hint = hint_path
+            if scoped:
+                span = scoped.prefetch_function_span(
+                    name, access, usr=usr or "", file_hint=file_hint, linked_neighbor=linked,
+                )
+                if span and (not containing_line or span["start_line"] <= containing_line <= span["end_line"]):
+                    return span
+                return None
+            definitions = [
+                record for record in named.get(name, ())
+                if (not containing_line or record["start_line"] <= containing_line <= record["end_line"])
+                and access.allowed(record["file"])
+                and catalog.resolve(record["symbol_id"]) is not None
+            ]
+            matches = [record for record in definitions if not file_hint or record["file"] == file_hint]
+            if not matches and neighbor:
+                # Cross-TU edges may name the declaration rather than the definition.
+                matches = definitions
+            if usr:
+                matching_usr = [record for record in matches if record["raw"].get("usr") == usr]
+                if matching_usr:
+                    matches = matching_usr
+            return matches[0] if len(matches) == 1 else None
+
+        candidate = symbol(candidate_hint, file, line) if file else None
+
+        def definition_key(record: Dict[str, Any]) -> Any:
+            return record.get("symbol_id") or (
+                record["file"], record["start_line"], record["end_line"], record["name"]
+            )
+
+        neighbors: Dict[str, list[Dict[str, Any]]] = {}
+        short_defs: dict[Any, Dict[str, Any]] = {}
+        for key, rows in related.items():
+            unique = {}
+            for row in rows:
+                call_type = row.get("call_type") if isinstance(row, dict) else None
+                direct = call_type in (None, "", "direct")
+                neighbor = symbol(hint(row), neighbor=True, linked=(key == "callers" or direct))
+                if neighbor is not None:
+                    identity = definition_key(neighbor)
+                    unique[identity] = neighbor
+                    if key == "callees" and direct:
+                        short_defs[identity] = neighbor
+            neighbors[key] = list(unique.values())
+
+        replayed_reads: list[Dict[str, Any]] = [
+            entry["current_result"] for entry in replayed if entry["tool"] == "read_code"
+        ]
+        reads = []
+
+        def read(args: Dict[str, Any], path: str, start: int, end: int, build: str = "") -> Dict[str, Any]:
+            for result in replayed_reads:
+                source = (result.get("data") or {}).get("source") or {}
+                fact = self.tool_fact_catalog.get(result.get("evidence_ref") or "")
+                if (
+                    fact
+                    and (not build or (source.get("build_context_id") == build and fact.get("read_receipt")))
+                    and source.get("file") == path
+                    and source.get("start_line", 0) <= start <= end <= source.get("end_line", 0)
+                ):
+                    return result  # Its source is already in the replay block.
+            if scoped and not self.build_context_id:
+                args = {**args, "build_context_id": scoped.scope.build_context_id}
+            if scoped and build and build != scoped.scope.build_context_id:
+                with read_tool.linked_prefetch_range(scoped.scope.build_context_id, build, path, start, end):
+                    result = self("read_code", args, local_prefetch=True)
+            else:
+                result = self("read_code", args, local_prefetch=True)
+            if "reused_from_tool_fact" not in result:
+                self.local_prefetch_queries += 1
+            source = (result.get("data") or {}).get("source") or {}
+            if build and (source.get("build_context_id") != build or not source.get("read_receipt")):
+                return {}
+            ref = result.get("evidence_ref")
+            if ref in self.tool_fact_catalog and source.get("code"):
+                reads.append(
+                    {
+                        "evidence_ref": ref,
+                        **({"symbol_id": args["symbol_id"]} if "symbol_id" in args else {}),
+                        "file_path": source["file"],
+                        "start_line": source["start_line"],
+                        "end_line": source["end_line"],
+                        "code": source["code"],
+                        "truncated": source.get("truncated", False),
+                        "next_start_line": source.get("next_start_line"),
+                        "dependency_code_hash": self.tool_fact_catalog[ref]["dependency_code_hash"],
+                    }
+                )
+            return result
+
+        def read_definition(record: Dict[str, Any]) -> Dict[str, Any]:
+            path, start, end = record["file"], record["start_line"], record["end_line"]
+            if scoped:
+                args = {"file_path": path, "start_line": start, "end_line": end}
+                if end - start + 1 > 200:
+                    args["max_lines"] = min(end - start + 1, 500)
+                return read(args, path, start, end, record["build_context_id"])
+            return read({"symbol_id": record["symbol_id"]}, path, start, end)
+
+        projected = None
+        candidate_ref: str = ""
+        fallback_location: Dict[str, Any] = {"file": file, "line": line}
+        if candidate is not None:
+            start, end = candidate["start_line"], candidate["end_line"]
+            short_defs.pop(definition_key(candidate), None)
+            result = read_definition(candidate)
+            candidate_ref = result.get("evidence_ref") or ""
+            source = (result.get("data") or {}).get("source") or {}
+            record = self.tool_fact_catalog.get(candidate_ref) or {}
+            if (
+                record
+                and source.get("file") == candidate["file"]
+                and source.get("start_line", 0) <= start <= end <= source.get("end_line", 0)
+                and source.get("code")
+            ):
+                source_lines = source["code"].splitlines()
+                offset = start - source["start_line"]
+                candidate_code = "\n".join(source_lines[offset : offset + end - start + 1])
+                short_defs.update(
+                    (definition_key(macro), macro)
+                    for macro in self._prefetch_macros(read_tool, access, records, candidate, candidate_code)
+                )
+                if not self.build_context_id or record.get("read_receipt"):
+                    projected = self._prefetch_evidence_slice(code, source, candidate_ref, access)
+        elif file and line:
+            start, end = max(1, line - 12), line + 12
+            result = read(
+                {"file_path": file, "start_line": start, "end_line": end},
+                file, start, end, scoped.scope.build_context_id if scoped else "",
+            )
+            candidate_ref = result.get("evidence_ref") or ""
+
+            if scoped and candidate_ref:
+                window = result["data"]["source"]
+                fallback_location = {
+                    "name": candidate_hint[0], "kind": "source_range", "file": file,
+                    "start_line": window["start_line"], "end_line": window["end_line"],
+                }
+
+        definitions = lines = 0
+
+        def read_order(record: Dict[str, Any]) -> tuple[int, str, int, str]:
+            rank = 0
+            if record["kind"] == "macro":
+                rank = 1 if record["macro"]["form"] == "function_like" else 2
+            return rank, record["file"], record["start_line"], record.get("symbol_id") or record["name"]
+
+        for record in sorted(short_defs.values(), key=read_order):
+            start, end = record["start_line"], record["end_line"]
+            size = end - start + 1
+            if not (0 < start <= end and size <= _PREFETCH_MAX_DEFINITION_LINES):
+                continue
+            if definitions >= _PREFETCH_MAX_DEFINITIONS or lines + size > _PREFETCH_MAX_LINES:
+                continue
+            before = self.local_prefetch_queries
+            read_definition(record)
+            if self.local_prefetch_queries > before:
+                definitions += 1
+                lines += size
+
+        def entry(record: Dict[str, Any]) -> Dict[str, Any]:
+            return {
+                key: record[key]
+                for key in ("name", "symbol_id", "kind", "file", "start_line", "end_line")
+                if key in record
+            }
+
+        if candidate or file or reads or any(neighbors.values()):
+            has_symbol_ids = any(
+                str(row.get("symbol_id") or "").startswith("zs1:")
+                for row in [candidate or {}, *neighbors["callers"], *neighbors["callees"]]
+            )
+            guidance = (
+                "Use these zs1: symbol IDs unchanged with query_code_graph or read_code. "
+                "For a read_code file range, use a project-relative file_path. "
+                if has_symbol_ids else
+                'Use build-scoped line ranges. Call read_code with project-relative file_path, start_line '
+                'and end_line, and search_code with scope="text". Do not guess a symbol_id for query_code_graph. '
+            )
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Current local source prefetch. " + guidance +
+                    "FUNC_* IDs, Clang USRs and absolute paths are invalid tool locators. "
+                    "Cite the supplied TOOLFACT references for source already read.\n"
+                    + json.dumps({
+                        "candidate": {
+                            **(entry(candidate) if candidate else fallback_location),
+                            "evidence_ref": candidate_ref,
+                        },
+                        **{key: [entry(record) for record in values] for key, values in neighbors.items()},
+                        "reads": reads,
+                    }, ensure_ascii=False, separators=(",", ":"))
+                ),
+            })
+        return projected
+
+    def _prefetch_macros(
+        self,
+        read_tool: ReadCodeTool,
+        access: ProjectSourceAccess,
+        records: Iterable[Dict[str, Any]],
+        candidate: Dict[str, Any],
+        candidate_code: str,
+    ) -> Iterable[Dict[str, Any]]:
+        from ...retrieval.code_index import CodeIndex
+
+        if isinstance(read_tool.code_index, ScopedCodeIndex):
+            candidate_code = re.sub(r"(?m)^[ \t]*\d+[ \t]*\| ?", "", candidate_code)
+        masked = CodeIndex._mask_c_comments_and_literals(candidate_code)
+        identifiers = set(re.findall(r"\b[A-Za-z_]\w*\b", masked)) - _C_CPP_KEYWORDS
+        invoked = set(re.findall(r"\b([A-Za-z_]\w*)\s*\(", masked))
+        candidate_file = candidate["file"]
+        if isinstance(read_tool.code_index, ScopedCodeIndex):
+            return read_tool.code_index.prefetch_macro_spans(
+                candidate["usr"], candidate_file, identifiers, invoked, access,
+            )
+
+        getter = getattr(read_tool.code_index, "get_build_context", None)
+        context = getter(self.build_context_id) if self.build_context_id and callable(getter) else None
+        dependencies = context.get("dependencies") if isinstance(context, Mapping) else None
+        dependency_paths = None
+        if isinstance(dependencies, Mapping) and dependencies:
+            dependency_paths = {access.relative_source(path) for path in dependencies} - {""}
+
+        matches: dict[str, list[Dict[str, Any]]] = {}
+        for record in records:
+            if record["kind"] != "macro":
+                continue
+            form = (record.get("macro") or {}).get("form")
+            names = invoked if form == "function_like" else identifiers
+            if record["name"] not in names:
+                continue
+            file = record["file"]
+            if dependency_paths is not None:
+                if file not in dependency_paths:
+                    continue
+            elif file != candidate_file:
+                path = Path(file)
+                if path.suffix.lower() not in _PREFETCH_HEADER_SUFFIXES or "CMakeFiles" in path.parts:
+                    continue
+            if read_tool.catalog.resolve(record["symbol_id"]) is not None:
+                matches.setdefault(record["name"], []).append(record)
+        return (items[0] for items in matches.values() if len(items) == 1)
+
+    def reusable_queries(self) -> List[Dict[str, Any]]:
+        """Save local prefetches as replays only when a condition used them."""
+        if self.conditions is None or not self._locally_prefetched_queries:
+            return self.observed_queries
+        from ...core.validation.condition_tasks import query_id
+
+        condition_queries = {
+            qid for row in self.conditions.rows.values()
+            if row["status"] in {"supported", "refuted"}
+            for qid in row["query_ids"]
+        }
+        used_prefetches = [
+            step for step in self._locally_prefetched_queries
+            if query_id(step["name"], step["arguments"]) in condition_queries
+        ]
+        return [*self.observed_queries, *used_prefetches][: self.query_plans.MAX_PREFETCH_QUERIES]
+
+    def _prefetch_evidence_slice(
+        self, code: Dict[str, Any], source: Dict[str, Any], ref: str, access: ProjectSourceAccess
+    ) -> Dict[str, Any]:
+        projected = dict(code)
+        for key in ("function_context", "function_code"):
+            if projected.get(key):
+                projected[key] = {"evidence_ref": ref}
+        snippet = projected.get("location_snippet")
+        if isinstance(snippet, dict) and access.relative_source(snippet.get("file")) == source["file"]:
+            start, end = snippet.get("start_line"), snippet.get("end_line")
+            if isinstance(start, int) and isinstance(end, int):
+                if source["start_line"] <= start <= end <= source["end_line"]:
+                    projected["location_snippet"] = {"evidence_ref": ref}
+                else:
+                    body = snippet.get("code") or snippet.get("content") or snippet.get("text") or ""
+                    outside = [
+                        line for number, line in enumerate(body.splitlines(keepends=True), start)
+                        if not source["start_line"] <= number <= source["end_line"]
+                    ]
+                    projected["location_snippet"] = {
+                        "evidence_ref": ref, "surrounding_code": "".join(outside)
+                    }
+        elif isinstance(snippet, str) and snippet and snippet in source["code"]:
+            projected["location_snippet"] = {"evidence_ref": ref}
+        return {**self.evidence_slice, "code": projected}
+
     def accept_result(self, payload: Any) -> Dict[str, Any]:
         # 先清掉上次结论，免得这次回答失败时还显示上次的成功结果。
         self.accepted_result = None
@@ -966,12 +1576,35 @@ class InvestigationSession:
             recipe["confirmation_ref"]: recipe
             for recipe in (self.conditions.ready.values() if self.conditions else [])
         }
+        inline: list[tuple[dict[str, Any], Any]] = []
+        allowed_refs = self.allowed_refs | set(confirmations)
+        if self.inline_facts_enabled and "recorded_facts" in decision:
+            decision = dict(decision)
+            records = decision.pop("recorded_facts")
+            if not isinstance(records, list) or len(records) > _MAX_RECORDED_FACTS:
+                return {
+                    "valid": False,
+                    "error": f"recorded_facts: expected an array of at most {_MAX_RECORDED_FACTS} facts",
+                }
+            for idx, item in enumerate(records):
+                prepared = self._prepare_fact(item)
+                if not prepared["success"]:
+                    return {"valid": False, "error": f"recorded_facts[{idx}]: {prepared['error']}"}
+                inline.append((prepared["fact"], item))
+            refs = decision.get("evidence_refs")
+            if inline and isinstance(refs, list) and all(isinstance(ref, str) for ref in refs):
+                inline_refs = [fact["fact_uid"] for fact, _ in inline]
+                merged = list(dict.fromkeys([*refs, *inline_refs]))
+                if len(merged) > 32:
+                    return {"valid": False, "error": "evidence_refs: at most 32 references allowed"}
+                decision["evidence_refs"] = merged
+                allowed_refs.update(inline_refs)
         parsed = bind_validator_decision(
             decision,
             candidate_uid=self.candidate_uid,
             validation_cluster_uid=self.cluster_uid,
             expected_pass=self.pass_kind,
-            allowed_evidence_refs=sorted(self.allowed_refs | set(confirmations)),
+            allowed_evidence_refs=allowed_refs,
             allowed_missing_fact_kinds=self.allowed_fact_kinds,
             subject_uid=self.subject_uid,
             function_uid=self.function_uid,
@@ -985,12 +1618,12 @@ class InvestigationSession:
                         "candidate_uid": self.candidate_uid,
                         "validation_cluster_uid": self.cluster_uid,
                         "expected_pass": self.pass_kind,
-                        "allowed_evidence_refs": self.allowed_refs | set(confirmations),
+                        "allowed_evidence_refs": allowed_refs,
                     },
                 ),
             }
         # 如果本轮证据推翻了问题成立的必要条件，这次就不能接受“已确认”。
-        if self.conditions and self.conditions.contradicts_verdict(
+        if self.conditions and not inline and self.conditions.contradicts_verdict(
             parsed, self.investigation_facts
         ):
             return {"valid": False, "error": "Verified contradicts refuted required conditions."}
@@ -1024,17 +1657,32 @@ class InvestigationSession:
             selected = {
                 ref: confirmations[ref] for ref in parsed.evidence_refs if ref in confirmations
             }
-            bound = {}
+            confirmed: list[tuple[dict[str, Any], Any]] = []
             if self.conditions is not None and selected:
                 prepared = self._prepare_confirmations(list(selected.values()))
                 if not prepared["success"]:
                     return {"valid": False, "error": prepared["error"]}
-                for ref, (fact, args) in zip(selected, prepared["facts"]):
-                    self._register_fact(fact, args)
+                confirmed = prepared["facts"]
+            bound = {ref: fact["fact_uid"] for ref, (fact, _) in zip(selected, confirmed)}
+            refs = [bound.get(ref, ref) for ref in parsed.evidence_refs]
+            if inline:
+                refs = list(dict.fromkeys(refs))
+                if self.conditions is not None:
+                    new_facts = {
+                        fact["fact_uid"]: fact
+                        for fact, _ in [*confirmed, *inline]
+                        if fact["fact_uid"] not in self.fact_ids
+                    }
+                    if self.conditions.contradicts_verdict(
+                        replace(parsed, evidence_refs=tuple(refs)),
+                        [*self.investigation_facts, *new_facts.values()],
+                    ):
+                        return {"valid": False, "error": "Verified contradicts refuted required conditions."}
+            for fact, args in confirmed:
+                self._register_fact(fact, args)
+                if self.conditions is not None:
                     self.conditions.counts["reconfirmed_conditions"] += len(fact["condition_ids"])
-                    bound[ref] = fact["fact_uid"]
-            self.accepted_result = {
-                **parsed.to_dict(),
-                "evidence_refs": [bound.get(ref, ref) for ref in parsed.evidence_refs],
-            }
+            for fact, args in inline:
+                self._register_fact(fact, args)
+            self.accepted_result = {**parsed.to_dict(), "evidence_refs": refs}
         return {"valid": True, "payload": self.accepted_result}

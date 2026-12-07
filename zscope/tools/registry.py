@@ -1,4 +1,4 @@
-"""Construction helpers for the six evidence-oriented analysis tools."""
+"""Build session-scoped code and documentation tools."""
 
 from __future__ import annotations
 
@@ -30,10 +30,11 @@ def build_tool_registry(
     *,
     snapshot_resolver: Optional[SnapshotResolver] = None,
     candidate_ledger: Any = None,
+    project_knowledge_service: Any = None,
     include_advanced: bool = True,
     access_profile: str = "default",
 ) -> Dict[str, BaseTool]:
-    """Build the atomic six-tool public registry for one analysis context.
+    """Build the public registry for one analysis context.
 
     ``include_advanced`` remains accepted for Python caller compatibility. Backend
     differences are now expressed by result coverage, never by changing vocabulary.
@@ -61,6 +62,9 @@ def build_tool_registry(
         TraceDataFlowTool(code_index, catalog),
         QueryStaticFindingsTool(code_index, catalog, candidate_ledger),
     ]
+    if getattr(project_knowledge_service, "mode", None) == "active" and access_profile != "candidate_blind":
+        from .project_knowledge import knowledge_tools
+        tools.extend(knowledge_tools(project_knowledge_service))
     registry: Dict[str, BaseTool] = {}
     for tool in tools:
         if tool.name in registry:

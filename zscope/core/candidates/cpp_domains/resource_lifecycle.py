@@ -11,6 +11,7 @@ from dataclasses import replace
 from ....semantics.object_flow import ObjectFlow
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
+from .compiled_structure import compiled_close_handled, lifecycle_findings, structure_body
 from .models import (
     ClangCfgLine,
     CodeLine,
@@ -2665,6 +2666,36 @@ class ClangResourceLifecycleRules:
         member is returned, stored in another owner, or released locally.
         """
 
+        body = structure_body(self.program_facts)
+        checked_detaches: set = set()
+        if "candidate_structure" in body:
+            anchors = {line.number: line for line in lines}
+            for category, witness in lifecycle_findings(body, self.semantics.contracts, checked_detaches=checked_detaches):
+                if witness["kind"] == "close":
+                    rule = "clang_cfg_fd_closed_without_owner_invalidation"
+                elif witness["kind"] == "detach":
+                    rule = "clang_cfg_container_unlink_without_release"
+                else:
+                    rule = "zscope.c_cpp.cpp_clang_cfg.typed_resource_leak"
+                line = anchors.get(witness["location"]["line"])
+                if line is None:
+                    continue
+                message = {
+                    "close": "关闭持久描述符的路径可退出，同一槽位仍有 I/O 使用方。",
+                    "detach": "堆节点从容器摘除后存在未释放或移交的退出路径。",
+                    "release_sync_parent": "释放父对象的路径缺少对已初始化同步成员的配对销毁。",
+                }[witness["kind"]]
+                issue = self._emit(
+                    issues, func_name, file_path, lines, allowed_skills, rule=rule, defect_class=category,
+                    line=line, description=message, root_cause=message,
+                    suggested_fix="在该路径完成相应的失效、所有权移交或成员销毁。",
+                    source=witness["slot"], sink=f"[{witness['slot']}] {line.text}", confidence=0.83, impact_level="high",
+                    positive=[message], negative=[], ast_cfg=self._ast_cfg_pack(lines, [
+                        self._event(witness["kind"], line, witness["slot"], "", line.text)
+                    ], [line.number]),
+                )
+                if issue is not None:
+                    issue["evidence_pack"]["lifecycle_operation"] = witness
         for line in lines:
             unlink = re.search(
                 r"^\s*(?P<link>[A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*)\s*=\s*"
@@ -2674,6 +2705,8 @@ class ClangResourceLifecycleRules:
             if not unlink:
                 continue
             obj = unlink.group("object")
+            if (line.number, unlink.group("link"), obj) in checked_detaches:
+                continue
             tail = "\n".join(item.text for item in lines[line.index + 1 :])
             # A link-to-link assignment is ordinary intrusive-list mutation
             # unless the detached node's own link is subsequently cleared.
@@ -3353,6 +3386,11 @@ class ClangResourceLifecycleRules:
         if not match:
             return
         fd = match.group("fd")
+        # A matching compiled close has already been checked, including safe
+        # invalidation, exclusive branches and parent disposal. Other closes
+        # still use the existing watcher/owner detector.
+        if compiled_close_handled(structure_body(self.program_facts), line.number, fd, self.semantics.contracts):
+            return
         if not fd.startswith("g_") and self._release_followed_by_failure_return(lines, line):
             return
         if not fd.startswith("g_") and not self._fd_has_shared_owner_or_later_use(lines, line, fd):

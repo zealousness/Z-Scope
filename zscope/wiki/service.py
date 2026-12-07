@@ -6,10 +6,12 @@ import hashlib
 import json
 import fnmatch
 import threading
+from copy import deepcopy
 from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from ..common.issue_identity import semantic_category_family
 from .context.direct_documents import DirectDocumentResolver
 from .context.obligation import ConstraintObligation
 from .identity import digest_json
@@ -25,6 +27,43 @@ RUNTIME_PROJECTION_MAX_MARKDOWN_CHARS = 2 * 1024 * 1024
 DEFAULT_PROJECT_KNOWLEDGE_MAX_TOKENS = 4096
 MAX_WIKI_CONSTRAINTS = 20
 MAX_SOURCE_EXCERPTS = 20
+
+# Wiki obligation kinds and finding categories use different vocabularies.
+_KIND_FAMILIES = {
+    "input_range": "bounds", "size_contract": "bounds",
+    "input_format": "input_validation", "sanitizer_or_guard": "input_validation",
+    "requires_lock": "concurrency", "protects_state": "concurrency",
+    "lock_order": "concurrency", "threading_contract": "concurrency",
+    "ownership_acquire": "ownership", "ownership_release": "ownership",
+    "ownership_transfer": "ownership", "resource_lifecycle": "ownership",
+    "nullability": "nullability", "null_dereference": "nullability",
+    "null_pointer_dereference": "nullability",
+    "memory_release": "ownership", "memory_leak": "ownership",
+    "race": "concurrency", "lock": "concurrency",
+}
+
+
+def _family(value: str) -> str:
+    canonical = semantic_category_family(value)
+    return _KIND_FAMILIES.get(value, _KIND_FAMILIES.get(canonical, canonical))
+
+
+def _subject_name(value: str) -> str:
+    prefix, separator, name = value.partition(":")
+    if separator and prefix in {
+        "api",
+        "symbol",
+        "module",
+        "project",
+        "type",
+        "topic",
+        "config",
+        "resource",
+        "lock",
+        "path",
+    }:
+        return name
+    return value
 
 
 def validate_project_knowledge(value: Mapping[str, Any]) -> Dict[str, Any]:
@@ -77,6 +116,7 @@ class ProjectKnowledgeService:
         source_manifest_digest: Optional[str] = None,
         mode: str = "shadow",
         compiler_available: Optional[bool] = None,
+        project_brief_enabled: bool = True,
     ) -> None:
         if mode not in {"shadow", "active"}:
             raise ValueError("Wiki context mode must be shadow or active")
@@ -90,6 +130,10 @@ class ProjectKnowledgeService:
         self._pinned_constraints: Tuple[Dict[str, Any], ...] = ()
         self._pinned_refs: Dict[str, Dict[str, Any]] = {}
         self._pinned_compiler_kind: Optional[str] = None
+        self._brief = None
+        self._brief_enabled = project_brief_enabled
+        if isinstance(source_index, SourceIndex):
+            source_index.pin_sections()
         self._pin_active_revision()
         self._telemetry: Dict[str, Any] = {
             "resolution_count": 0,
@@ -170,10 +214,86 @@ class ProjectKnowledgeService:
         except (AttributeError, OSError, ValueError):
             pass
 
+        if self._brief_enabled:
+            self._brief = self.wiki_store.read_project_brief(self.wiki_store.revision_metadata(revision_id), refs)
+        if self._brief:
+            from .compiler.project_brief import validate_brief
+            validate_brief(self._brief, revision_id, self.source_manifest_digest, {
+                ref: data for ref, data in refs.items() if self.source_index.knowledge_section(ref)
+            })
         self._pinned_revision_id = revision_id
         self._pinned_constraints = tuple(constraints)
         self._pinned_refs = refs
         self._pinned_compiler_kind = compiler_kind
+
+    def search_sections(self, query, *, doc_kind=None, module_hint=None, include_constraints=True):
+        def matches(item):
+            if doc_kind and doc_kind != item["doc_kind"]:
+                return False
+            if not module_hint:
+                return True
+            return module_hint in item["relative_path"] or any(
+                isinstance(scope, str)
+                and (
+                    fnmatch.fnmatchcase(module_hint, scope)
+                    or module_hint.rstrip("/") == scope.rstrip("/*")
+                    or module_hint.startswith(scope.rstrip("/") + "/")
+                )
+                for scope in item["scope_paths"]
+            )
+
+        def projection(item, snippet, reasons, kind):
+            return {
+                **{k: v for k, v in item.items() if k != "text"},
+                "snippet": snippet[:420],
+                "match_reasons": reasons,
+                "item_type": kind,
+            }
+
+        results = [
+            projection(item, item["text"], reasons, "section")
+            for item, reasons in self.source_index.search_sections(query)
+            if matches(item)
+        ]
+        if include_constraints:
+            terms = query.casefold().split()
+            for c in self._pinned_constraints:
+                statement = str(c.get("statement", ""))
+                if c.get("status") not in {"active", "conflicted"} or not any(
+                    t in statement.casefold() for t in terms
+                ):
+                    continue
+                if any(
+                    not self._pinned_refs.get(ref, {}).get("resolvable")
+                    for ref in c.get("source_refs", ())
+                ):
+                    continue
+                for ref in c.get("source_refs", ()):
+                    item = self.source_index.knowledge_section(ref)
+                    if item and matches(item):
+                        results.append(
+                            {
+                                **projection(item, statement, ["constraint"], "constraint"),
+                                "constraint_id": c["constraint_id"],
+                            }
+                        )
+                        break
+        return results
+
+    @property
+    def revision_id(self):
+        return self._pinned_revision_id
+
+    def constraints_for_review(self):
+        return deepcopy(list(self._pinned_constraints))
+
+    def get_project_brief(self):
+        return deepcopy(self._brief)
+
+    def save_human_overrides(self, items):
+        if self.wiki_store is None:
+            raise ValueError("Wiki store is unavailable")
+        self.wiki_store.save_human_overrides(items)
 
     def _record_context(self, context: Mapping[str, Any]) -> Dict[str, Any]:
         with self._telemetry_lock:
@@ -224,6 +344,9 @@ class ProjectKnowledgeService:
         merged: Dict[str, Any] = dict(candidate)
         if isinstance(evidence.get("obligation"), Mapping):
             merged.update(evidence["obligation"])
+        for key in ("defect_class", "defect_family", "category_family", "struct_name", "type_name"):
+            if key in evidence:
+                merged.setdefault(key, evidence[key])
         if "target" not in merged:
             merged["target"] = dict(merged)
         return ConstraintObligation.from_mapping(merged)
@@ -231,44 +354,135 @@ class ProjectKnowledgeService:
     def _active_projection(self) -> Tuple[Optional[str], Tuple[Dict[str, Any], ...], Mapping[str, Dict[str, Any]]]:
         return self._pinned_revision_id, self._pinned_constraints, self._pinned_refs
 
-    @staticmethod
-    def _constraint_matches(item: Mapping[str, Any], obligation: ConstraintObligation) -> bool:
-        if item.get("status") not in {"active", "conflicted"} or item.get("authority") != "documented_contract":
-            return False
-        kind = str(item.get("kind", ""))
-        if obligation.obligation_kind not in {"", "unknown"} and kind != obligation.obligation_kind:
-            return False
-        subject_value = item.get("subject")
-        subject: Mapping[str, Any] = (
-            subject_value if isinstance(subject_value, Mapping) else {}
+    def _constraint_matches(self, item: Mapping[str, Any], obligation: ConstraintObligation) -> int:
+        if (
+            item.get("status") not in {"active", "conflicted"}
+            or item.get("authority") != "documented_contract"
+        ):
+            return 0
+        scope = item.get("scope") or {}
+        project = getattr(self.source_index, "project_id", None) or scope.get("project_id")
+        if project and obligation.project_id and obligation.project_id != project:
+            return 0
+        project = project or obligation.project_id
+        if scope.get("project_id") and project and scope["project_id"] != project:
+            return 0
+        subject = item.get("subject") or {}
+        canonical = str(subject.get("canonical_id", ""))
+        name = _subject_name(canonical)
+        kind = subject.get("kind")
+        if kind == "project" and name != project:
+            return 0
+
+        path = obligation.candidate_file
+        path_subject = canonical.startswith("path:")
+        if path_subject and not (path == name or path.startswith(name.rstrip("/") + "/")):
+            return 0
+        globs = scope.get("path_globs") or ()
+        if globs and (
+            not path
+            or not any(
+                fnmatch.fnmatchcase(path, glob) or path.startswith(glob.rstrip("/") + "/")
+                for glob in globs
+            )
+        ):
+            return 0
+        paths = [path, *(_subject_name(module) for module in obligation.module_ids)]
+        modules = (
+            [name] if kind == "module" else [_subject_name(m) for m in scope.get("module_ids", ())]
         )
-        canonical = str(subject.get("canonical_id", "")).casefold()
-        targets = {str(value).casefold() for value in (obligation.subject_ids + ((obligation.function_id,) if obligation.function_id else ()))}
-        if targets and canonical and not any(target == canonical or target.rsplit(":", 1)[-1] == canonical.rsplit(":", 1)[-1] for target in targets):
-            return False
-        scope_value = item.get("scope")
-        scope: Mapping[str, Any] = scope_value if isinstance(scope_value, Mapping) else {}
-        scoped_modules = {str(value) for value in scope.get("module_ids", ())}
-        if obligation.module_ids and scoped_modules and not scoped_modules.intersection(obligation.module_ids):
-            return False
-        globs = [str(value) for value in scope.get("path_globs", ())]
-        if globs and obligation.candidate_file and not any(fnmatch.fnmatch(obligation.candidate_file, pattern) for pattern in globs):
-            return False
-        return True
+        depth = max(
+            (
+                module.count("/") + 1
+                for module in modules
+                if module
+                and any(
+                    candidate == module or candidate.startswith(module.rstrip("/") + "/")
+                    for candidate in paths
+                )
+            ),
+            default=0,
+        )
+        if modules and not depth:
+            # A logical module (e.g. module:parser) need not be a filesystem directory.
+            # Use it as a hard boundary when the query supplies a module or it names a path.
+            if (
+                kind == "module"
+                or obligation.module_ids
+                or any("/" in module for module in modules)
+            ):
+                return 0
+
+        symbols = (
+            *obligation.subject_ids,
+            obligation.function_id or "",
+            obligation.entry_function or "",
+            *obligation.lock_ids,
+            *obligation.resource_ids,
+            *obligation.type_names,
+            *obligation.extra_terms,
+        )
+        symbol_hit = kind not in {"module", "project"} and any(
+            s
+            and (
+                canonical == s
+                or name == s
+                or (":" not in canonical and _subject_name(s) == name)
+                or (
+                    kind in {"api", "symbol"}
+                    and _subject_name(s) == name
+                    and s.startswith(("api:", "symbol:"))
+                )
+            )
+            for s in symbols
+        )
+        exact_kind = item.get("kind") == obligation.obligation_kind
+        family = _family(str(item.get("kind", "")))
+        related = family and any(
+            _family(k) == family for k in (obligation.obligation_kind, *obligation.defect_families)
+        )
+        # Named APIs/types need a local anchor when only the defect family agrees.
+        # Generic topics can be relevant on the strength of the family alone.
+        if not (
+            symbol_hit
+            or path_subject
+            or depth
+            or globs
+            or kind == "project"
+            or ((not any(symbols) or kind == "topic") and (exact_kind or related))
+        ):
+            return 0
+        return (
+            64 * int(symbol_hit)
+            + (16 + min(depth, 12) if depth else 0)
+            + 16 * bool(globs or path_subject)
+            + 8 * exact_kind
+            + 4 * bool(related)
+            + int(kind == "project")
+        )
 
     def _wiki_constraints(self, obligation: ConstraintObligation) -> Tuple[Dict[str, Any], ...]:
         rid, constraints, refs = self._active_projection()
         if rid is None:
             return ()
-        selected = []
+        ranked = []
         for item in constraints:
-            source_refs = [str(ref) for ref in item.get("source_refs", ())]
-            if not source_refs or any(ref not in refs or not bool(refs[ref].get("resolvable")) for ref in source_refs):
+            source_refs = item.get("source_refs") or ()
+            if not source_refs or any(
+                not refs.get(ref, {}).get("resolvable") for ref in source_refs
+            ):
                 continue
-            if self._constraint_matches(item, obligation):
-                selected.append(dict(item))
-        selected.sort(key=lambda item: (str(item.get("kind", "")), str(item.get("subject", {}).get("canonical_id", "")), str(item.get("constraint_id", ""))))
-        return tuple(selected)
+            # Older revisions stored managed scopes only on the cited document refs.
+            scope = item.get("scope") or {}
+            if not scope.get("path_globs"):
+                paths = sorted({path for ref in source_refs for path in refs[ref].get("scope_paths", ())})
+                if paths:
+                    item = {**item, "scope": {**scope, "path_globs": paths}}
+            score = self._constraint_matches(item, obligation)
+            if score:
+                ranked.append((score, item))
+        ranked.sort(key=lambda hit: (-hit[0], str(hit[1].get("constraint_id", ""))))
+        return tuple(item for _, item in ranked)
 
     def resolve_for_candidate(
         self,
@@ -301,7 +515,11 @@ class ProjectKnowledgeService:
             target["entry_function"] = obligation.entry_function
         matched_constraints = self._wiki_constraints(obligation)
         constraints: List[Dict[str, Any]] = []
-        used_tokens = 0
+        brief = self.get_project_brief()
+        if brief and brief["estimated_tokens"] > max_tokens:
+            brief = None
+        brief_cost = brief["estimated_tokens"] if brief else 0
+        used_tokens = brief_cost
         for item in matched_constraints:
             if len(constraints) >= MAX_WIKI_CONSTRAINTS:
                 break
@@ -411,11 +629,12 @@ class ProjectKnowledgeService:
                 "source_manifest_digest": self.source_manifest_digest,
                 "context_digest": ZERO_DIGEST,
                 "target": target,
+                **({"project_brief": brief} if brief else {}),
                 "constraints": constraint_items,
                 "source_excerpts": [],
                 "conflicts": conflicts,
                 "unknowns": [],
-                "selection": {"max_tokens": max_tokens, "estimated_tokens": sum(_tokens(str(item["statement"])) for item in constraint_items), "selected_constraint_ids": [item["constraint_id"] for item in constraint_items], "omitted_constraint_count": omitted_constraint_count, "omitted_source_excerpt_count": 0, "selected_source_ref_ids": selected_source_refs, "ranking_version": "documented-constraint-rank.v2", "fallback_reason": None},
+                "selection": {"max_tokens": max_tokens, "estimated_tokens": used_tokens, "selected_constraint_ids": [item["constraint_id"] for item in constraint_items], "omitted_constraint_count": omitted_constraint_count, "omitted_source_excerpt_count": 0, "selected_source_ref_ids": selected_source_refs, "ranking_version": "documented-constraint-rank.v3", "fallback_reason": None},
             }
             context["context_digest"] = digest_json({key: value for key, value in context.items() if key != "context_digest"})
             return self._record_context(context)
@@ -431,7 +650,7 @@ class ProjectKnowledgeService:
         )
         matched_excerpts = [item.to_dict() for item in resolution.source_excerpts]
         excerpts: List[Dict[str, Any]] = []
-        used_tokens = 0
+        used_tokens = brief_cost
         for item in matched_excerpts:
             if len(excerpts) >= MAX_SOURCE_EXCERPTS:
                 break
@@ -444,17 +663,18 @@ class ProjectKnowledgeService:
         # Preserve source_fallback when matches existed but the shared token
         # budget left no excerpt room; the omission counter explains why the
         # selected projection is empty.
-        mode = "source_fallback" if matched_excerpts else "none"
+        mode = "source_fallback" if matched_excerpts else ("wiki" if brief else "none")
         context = {
             "schema_version": "zscope.validator-project-knowledge.v1",
             "resolution_mode": mode,
             "project_id": obligation.project_id or getattr(self.source_index, "project_id", "project"),
-            "wiki_revision_id": None,
+            "wiki_revision_id": self._pinned_revision_id if mode == "wiki" else None,
             "source_manifest_digest": self.source_manifest_digest,
             "context_digest": ZERO_DIGEST,
             "target": target,
             "constraints": [],
             "source_excerpts": excerpts,
+            **({"project_brief": brief} if brief else {}),
             "conflicts": [],
             "unknowns": [],
             "selection": {"max_tokens": max_tokens, "estimated_tokens": used_tokens, "selected_constraint_ids": [], "omitted_constraint_count": 0, "omitted_source_excerpt_count": omitted_source_excerpt_count, "selected_source_ref_ids": [item["ref_id"] for item in excerpts], "ranking_version": "source-index.v1", "fallback_reason": resolution.fallback_reason},

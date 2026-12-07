@@ -28,6 +28,7 @@ from typing import (
     Tuple,
 )
 from dataclasses import dataclass, field, replace
+from functools import partial
 
 if TYPE_CHECKING:
     from .instance_semantics_context import InstanceSemanticsContext
@@ -45,6 +46,7 @@ from ..config.user_config_store import UserConfigStore
 from ..core.candidates.evidence import SemanticOverlayCompiler
 from ..core.candidates.decision_facts import DecisionFactGraphCache
 from ..core.candidates.function_facts import (
+    LinkedAccessScopes,
     FunctionFactSummary,
     StatusCalleeFacts,
     function_source_fragment,
@@ -59,7 +61,7 @@ from ..core.candidates.adapters import (
     merge_unified_evidence_candidates,
 )
 from ..core.analysis.analyzer import Analyzer, DEFAULT_SCAN_STEP_IDS
-from ..core.validation.runner import ValidationResultCache
+from ..core.validation.runner import ValidationResultCache, ValidationRunner
 from ..rules.validation_obligations import builtin_obligation_coverage
 from ..framework.llm_client import LLMClient
 from ..framework.llm_usage import (
@@ -118,6 +120,8 @@ from ..common.cancellation import (
 )
 from ..reporting.views import (
     build_report_views,
+    findings_for_view,
+    SUPPRESSED_DISPOSITIONS,
     coalesce_review_observations,
     report_view_summary,
 )
@@ -645,6 +649,7 @@ class ParallelAnalysisResult:
     entry_signature: str = ""
     issues: List[Dict[str, Any]] = field(default_factory=list)
     audit_observations: List[Dict[str, Any]] = field(default_factory=list)
+    suppressed: List[Dict[str, Any]] = field(default_factory=list)
     candidate_terminal_states: List[Dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
     duration_seconds: float = 0.0
@@ -2842,22 +2847,43 @@ class ParallelAnalyzer:
         )
         if groups:
             # One adjudication per obligation, in its own exact build scope.
+            def require_current(
+                scope: InstanceScope,
+                snapshot: "InstanceSemanticsSnapshot",
+                analyzer: Analyzer,
+            ) -> None:
+                self._require_validation_snapshot_current(scope, snapshot)
+                analyzer._require_instance_semantics_current()
+
+            def scoped_groups() -> (
+                Iterable[tuple[ValidationRunner, List[Dict[str, Any]], Callable[[], None]]]
+            ):
+                for index, (scope, issues) in enumerate(groups):
+                    group_helper = helper if index == 0 else self._instance_validation_helper(scope)
+                    assert group_helper is not None
+                    group_snapshot = group_helper._instance_semantics_snapshot
+                    assert group_snapshot is not None
+
+                    yield (
+                        group_helper.validation_runner,
+                        issues,
+                        partial(require_current, scope, group_snapshot, group_helper),
+                    )
+
             all_groups_drained = True
-            for index, (scope, issues) in enumerate(groups):
-                group_helper = helper if index == 0 else self._instance_validation_helper(scope)
-                assert group_helper is not None
-                group_snapshot = group_helper._instance_semantics_snapshot
-                assert group_snapshot is not None
-                self._require_validation_snapshot_current(scope, group_snapshot)
-                state["pending_new_issues"] = list(issues)
-                state["validation_queue_drained"] = False
-                group_helper._require_instance_semantics_current()
-                group_helper.validation_runner.run(state)
-                group_helper._require_instance_semantics_current()
-                self._require_validation_snapshot_current(scope, group_snapshot)
-                all_groups_drained = (
-                    all_groups_drained and state.get("validation_queue_drained") is True
-                )
+            if self._scheduler is not None:
+                ValidationRunner.run_scheduled_scopes(state, scoped_groups(), self._scheduler)
+                all_groups_drained = state["validation_queue_drained"] is True
+            else:
+                for runner, issues, check_scope in scoped_groups():
+                    check_scope()
+                    state["pending_new_issues"] = list(issues)
+                    state["validation_queue_drained"] = False
+                    runner.run(state)
+                    check_scope()
+                    all_groups_drained = (
+                        all_groups_drained and state.get("validation_queue_drained") is True
+                    )
             for issue in ungrouped:
                 state["observations"].append(issue)
                 issue["validation_status"] = "needs_review"
@@ -2923,95 +2949,298 @@ class ParallelAnalyzer:
             return
         if getattr(self, "_hierarchical_discovery_done", False):
             return
-        from .hierarchical_discovery import HierarchicalDiscovery, build_hierarchy, make_function
-        from .hierarchical_reuse import select_reference_bindings
+        from ..core.candidates.decision_facts import normalize_subject
+        from ..rules.validation_obligations import binding_for_issue, profile_for_defect_class
+        from .hierarchical_discovery import (
+            HierarchicalDiscovery,
+            build_hierarchy,
+            compact_hierarchical_supplement,
+            filter_active_discovery_candidates,
+            make_function,
+            write_json,
+        )
 
         inputs = getattr(self, "_hierarchical_static_inputs", None)
         if not inputs or not self._fast_static_scan_state.get("activated"):
-            self._active_discovery_state = {"enabled": True, "status": "unavailable",
-                "reason": "current_static_inventory_unavailable", "profile": "deep"}
+            self._active_discovery_state = {
+                "enabled": True,
+                "status": "unavailable",
+                "reason": "current_static_inventory_unavailable",
+                "profile": "deep",
+            }
             return
         runtime, links = inputs
         functions, owners = [], {}
+        func_name_to_usr: Dict[Tuple[str, str], str] = {}
         for build, data in runtime.items():
             for scope, impl, _context, _unit_id, facts in data["function_work"]:
                 row = make_function(scope, impl, facts)
                 functions.append(row)
                 owners[(build, scope.usr)] = (scope, data)
+                func_name_to_usr.setdefault((build, str(row.get("function") or "")), scope.usr)
         context = self._instance_semantics_context
         document = json.loads(bytes(context.effective_project_document)) if context else {}
         lifecycle = document.get("lifecycle", {"boundaries": [], "lifetimes": []})
-        hierarchy = build_hierarchy(functions, links, lifecycle,
-            max_members=self.base_config.analysis.max_premodel_callees)
+        hierarchy = build_hierarchy(
+            functions,
+            links,
+            lifecycle,
+            max_members=self.base_config.analysis.max_premodel_callees,
+        )
         for gap_key in ("planning_gaps", "failures"):
             hierarchy["gaps"].extend(deepcopy(self._fast_static_scan_state.get(gap_key, [])))
         client = self._scan_role_llm_client("analysis")
         if client is None:
-            self._active_discovery_state = {"enabled": True, "status": "unavailable",
-                "reason": "analysis_client_unavailable", "profile": "deep"}
+            self._active_discovery_state = {
+                "enabled": True,
+                "status": "unavailable",
+                "reason": "analysis_client_unavailable",
+                "profile": "deep",
+            }
             return
+
+        # Build static candidate coverage index (Python-side scheduling & post-discovery dedup only;
+        # never placed into any LLM prompt or summary cache key).
+        static_counts_by_func: Dict[Tuple[str, str], int] = {}
+        static_anchors: List[Dict[str, Any]] = []
+        static_clusters: set[str] = set()
+        for record in self._candidate_ledger.records():
+            static_clusters.add(record.validation_cluster_uid)
+            if record.record_role != "validation_obligation":
+                continue
+            evidence = record.ticket.evidence if isinstance(record.ticket.evidence, dict) else {}
+            payload = evidence.get("candidate_payload")
+            payload = payload if isinstance(payload, dict) else {}
+            build = str(payload.get("build_context_id") or evidence.get("build_context_id") or "")
+            raw_sink = payload.get("sink")
+            sink: Dict[str, Any] = raw_sink if isinstance(raw_sink, dict) else {}
+            raw_source = payload.get("source")
+            source: Dict[str, Any] = raw_source if isinstance(raw_source, dict) else {}
+            func_name = str(payload.get("function") or sink.get("function") or "")
+            func_usr = str(payload.get("function_usr") or sink.get("usr") or "")
+            if not func_usr:
+                exact_scope = str(payload.get("validation_scope_identity") or "")
+                for scope in getattr(self, "_instance_scopes_by_build", {}).get(build, []):
+                    if scope.identity == exact_scope:
+                        func_usr = scope.usr
+                        break
+            if not func_usr and build and func_name:
+                func_usr = func_name_to_usr.get((build, func_name), "")
+            if build and func_usr:
+                static_counts_by_func[(build, func_usr)] = (
+                    static_counts_by_func.get((build, func_usr), 0) + 1
+                )
+            binding = binding_for_issue(payload)
+            if binding is not None:
+                mech = binding.profile.mechanism_family
+            else:
+                prof = profile_for_defect_class(
+                    str(payload.get("defect_class") or payload.get("category") or record.defect_class or "")
+                )
+                mech = prof.mechanism_family if prof is not None else ""
+            raw_subject = (
+                payload.get("resource_signature")
+                or payload.get("resource_identity")
+                or payload.get("resource")
+                or evidence.get("resource")
+                or ""
+            )
+            static_anchors.append(
+                {
+                    "build_context_id": build,
+                    "function_usr": func_usr,
+                    "function": func_name,
+                    "line": int(payload.get("line") or sink.get("line") or record.ticket.line or 0),
+                    "source_line": int(source.get("line") or payload.get("source_line") or 0),
+                    "mechanism_family": mech,
+                    "subject": normalize_subject(raw_subject),
+                    "candidate_uid": record.candidate_uid,
+                    "validation_cluster_uid": record.validation_cluster_uid,
+                }
+            )
+
         def current() -> None:
             self._cancellation_token.raise_if_cancelled()
             self.require_current_instance_inputs()
+
         modeling_client = self._scan_role_llm_client("modeling") or client
-        discovery = HierarchicalDiscovery(client=client,
-            cache_dir=Path(self.base_config.analysis.snapshot_dir) / "hierarchical_contracts",
+        analysis_cfg = self.base_config.analysis
+        planned_features = sum(1 for u in hierarchy["units"] if u["level"] == "feature")
+        planned_modules = sum(1 for u in hierarchy["units"] if u["level"] == "module")
+        logger.info(
+            "[active-discovery] start functions=%d features=%d modules=%d max_units=%d "
+            "(fn=%d feat=%d mod=%d) iters=(leaf=%d comp=%d) soft_token_budget=%d "
+            "max_candidates=%d workers=%d",
+            len(functions),
+            planned_features,
+            planned_modules,
+            analysis_cfg.active_discovery_max_units,
+            analysis_cfg.active_discovery_max_function_units,
+            analysis_cfg.active_discovery_max_feature_units,
+            analysis_cfg.active_discovery_max_module_units,
+            analysis_cfg.active_discovery_leaf_max_iterations,
+            analysis_cfg.active_discovery_max_iterations,
+            analysis_cfg.active_discovery_soft_token_budget,
+            analysis_cfg.active_discovery_max_candidates,
+            self.base_config.concurrency.effective_hierarchical_workers,
+        )
+        discovery = HierarchicalDiscovery(
+            client=client,
+            project_knowledge_service=getattr(self, "project_knowledge_service", None),
+            cache_dir=Path(analysis_cfg.snapshot_dir) / "hierarchical_contracts",
             require_current=current,
             hierarchical_workers=self.base_config.concurrency.effective_hierarchical_workers,
-            max_iterations=self.base_config.analysis.max_tool_iterations,
-            timeout=self.base_config.analysis.active_investigation_timeout_seconds,
-            model_identity={"analysis": self._summary_model_identity(client),
-                            "modeling": self._summary_model_identity(modeling_client)},
+            max_iterations=analysis_cfg.active_discovery_max_iterations,
+            leaf_max_iterations=analysis_cfg.active_discovery_leaf_max_iterations,
+            timeout=analysis_cfg.active_investigation_timeout_seconds,
+            model_identity={
+                "analysis": self._summary_model_identity(client),
+                "modeling": self._summary_model_identity(modeling_client),
+            },
             enable_cross_build_reuse=getattr(self, "_artifact_reuse_enabled", True),
-            cancellation_token=self._cancellation_token, modeling_client=modeling_client)
+            cancellation_token=self._cancellation_token,
+            modeling_client=modeling_client,
+            max_units=analysis_cfg.active_discovery_max_units,
+            max_function_units=analysis_cfg.active_discovery_max_function_units,
+            max_feature_units=analysis_cfg.active_discovery_max_feature_units,
+            max_module_units=analysis_cfg.active_discovery_max_module_units,
+            soft_token_budget=analysis_cfg.active_discovery_soft_token_budget,
+            max_candidates=analysis_cfg.active_discovery_max_candidates,
+            max_candidates_per_unit=analysis_cfg.active_discovery_max_candidates_per_unit,
+            trivial_function_max_lines=analysis_cfg.trivial_function_max_lines,
+            static_candidate_counts=static_counts_by_func,
+        )
         result = discovery.run(hierarchy, lifecycle)
         current()
-        # Preserve supplements as unverified context. The Validator must read
-        # and bind them itself; they cannot close a required native fact kind.
+        # Preserve supplements as compact unverified context so Validator never
+        # truncates function source to fit auxiliary summaries.
         self._hierarchical_supplements = {}
         for row in functions:
             summary = result["summaries"].get(row["id"])
             if summary:
-                self._hierarchical_supplements[(row["build_context_id"], row["usr"])] = {
-                    "summary": summary, "input_digest": result["input_digest"],
-                    "compositions": [{"unit": unit, "summary": result["summaries"].get(unit["id"])}
-                        for unit in hierarchy["units"] if row["id"] in unit["members"]
-                        and unit["id"] in result["summaries"]],
-                    "authority": "unverified_context"}
-                supplement = self._hierarchical_supplements[(row["build_context_id"], row["usr"])]
-                supplement["reference_bindings"] = select_reference_bindings(
-                    supplement, result["reference_bindings"]
+                compositions = [
+                    {"unit": unit, "summary": result["summaries"].get(unit["id"])}
+                    for unit in hierarchy["units"]
+                    if row["id"] in unit["members"] and unit["id"] in result["summaries"]
+                ]
+                self._hierarchical_supplements[(row["build_context_id"], row["usr"])] = (
+                    compact_hierarchical_supplement(
+                        summary,
+                        compositions,
+                        input_digest=result["input_digest"],
+                        reference_bindings=result["reference_bindings"],
+                    )
                 )
-        static_clusters = {record.validation_cluster_uid for record in self._candidate_ledger.records()}
-        for candidate in result["candidates"]:
-            scope, data = owners[(candidate["build_context_id"], candidate["function_usr"])]
+
+        filtered = filter_active_discovery_candidates(
+            list(result["candidates"]),
+            static_anchors=static_anchors,
+            max_candidates=analysis_cfg.active_discovery_max_candidates,
+        )
+        admitted_candidates: List[Dict[str, Any]] = []
+        for candidate in filtered["submitted"]:
+            owner_key = (candidate["build_context_id"], candidate["function_usr"])
+            if owner_key not in owners:
+                continue
+            scope, data = owners[owner_key]
+            for forbidden in ("confirmed", "is_confirmed", "status", "verdict", "terminal_disposition"):
+                candidate.pop(forbidden, None)
+            candidate["candidate_disposition"] = "needs_review"
+            candidate["validation_status"] = "unvalidated"
+            candidate["discovery_status"] = "hypothesis"
             candidate["validation_scope_identity"] = scope.identity
             helper = self._instance_validation_helper(scope)
-            helper._register_candidate_issues({"candidate_ledger": self._candidate_ledger,
-                "entry_identity": data["representative_identity"], "run_id": self.run_id},
-                [candidate], source="hierarchical_discovery")
+            helper._register_candidate_issues(
+                {
+                    "candidate_ledger": self._candidate_ledger,
+                    "entry_identity": data["representative_identity"],
+                    "run_id": self.run_id,
+                },
+                [candidate],
+                source="hierarchical_discovery",
+            )
             candidate["deep_contribution"] = (
-                "existing_candidate_evidence" if candidate.get("validation_cluster_uid") in static_clusters
-                else "additional_candidate")
-        self._hierarchical_discovery_result = result
-        from .hierarchical_discovery import write_json
+                "existing_candidate_evidence"
+                if candidate.get("validation_cluster_uid") in static_clusters
+                else "additional_candidate"
+            )
+            admitted_candidates.append(candidate)
 
-        contract_path = Path(self.base_config.analysis.snapshot_dir) / "hierarchical_contracts.json"
-        write_json(contract_path, {"schema_version": result["schema_version"],
-            "input_digest": result["input_digest"], "units": hierarchy["units"],
-            "functions": [{k: f[k] for k in ("id", "usr", "build_context_id", "function", "file")}
-                          for f in functions], "edges": hierarchy["edges"],
-            "summaries": result["summaries"], "gaps": result["gaps"],
-            "reference_bindings": result["reference_bindings"],
-            "authority": "unverified_context"})
+        result["raw_candidate_count"] = filtered["raw_count"]
+        result["suppressed_duplicate_discovery"] = filtered["suppressed_duplicate_discovery"]
+        result["suppressed_duplicate_static"] = filtered["suppressed_duplicate_static"]
+        result["suppressed_budget_cap"] = filtered["suppressed_budget_cap"]
+        result["suppressed_static_records"] = filtered["suppressed_static_records"]
+        result["candidates"] = admitted_candidates
+        if isinstance(result.get("budget"), dict):
+            result["budget"].update(
+                {
+                    "raw_candidates_emitted": filtered["raw_count"],
+                    "suppressed_duplicate_discovery": filtered["suppressed_duplicate_discovery"],
+                    "suppressed_duplicate_static": filtered["suppressed_duplicate_static"],
+                    "global_candidates_capped": filtered["suppressed_budget_cap"],
+                    "submitted_candidates": len(admitted_candidates),
+                }
+            )
+        self._hierarchical_discovery_result = result
+
+        contract_path = Path(analysis_cfg.snapshot_dir) / "hierarchical_contracts.json"
+        write_json(
+            contract_path,
+            {
+                "schema_version": result["schema_version"],
+                "input_digest": result["input_digest"],
+                "units": hierarchy["units"],
+                "functions": [
+                    {k: f[k] for k in ("id", "usr", "build_context_id", "function", "file")}
+                    for f in functions
+                ],
+                "edges": hierarchy["edges"],
+                "summaries": result["summaries"],
+                "gaps": result["gaps"],
+                "budget": result.get("budget", {}),
+                "reference_bindings": result["reference_bindings"],
+                "authority": "unverified_context",
+            },
+        )
         self._hierarchical_discovery_done = True
         self._hierarchical_static_inputs = None
-        self._active_discovery_state = {k: v for k, v in result.items()
-            if k not in {"summaries", "candidates", "reference_bindings"}}
-        self._active_discovery_state.update({"enabled": True, "profile": "deep",
-            "path": "hierarchical_contracts", "candidate_count": len(result["candidates"]),
-            "summary_count": len(result["summaries"]), "duration_seconds": result["elapsed_seconds"]})
+        self._active_discovery_state = {
+            k: v
+            for k, v in result.items()
+            if k not in {"summaries", "candidates", "reference_bindings"}
+        }
+        self._active_discovery_state.update(
+            {
+                "enabled": True,
+                "profile": "deep",
+                "path": "hierarchical_contracts",
+                "raw_candidate_count": filtered["raw_count"],
+                "candidate_count": len(admitted_candidates),
+                "summary_count": len(result["summaries"]),
+                "duration_seconds": result["elapsed_seconds"],
+            }
+        )
         self._active_discovery_state["contracts_path"] = str(contract_path)
+        budget_info = result.get("budget") or {}
+        logger.info(
+            "[active-discovery] end status=%s selected=%d executed=%d model_calls=%d "
+            "cache_hits=%d tokens=%d raw_candidates=%d submitted=%d dup_static=%d "
+            "dup_discovery=%d capped=%d budget_reached=%s duration=%.2fs",
+            result["status"],
+            int((budget_info.get("selected_units") or {}).get("total", 0)),
+            int((budget_info.get("executed_units") or {}).get("total", 0)),
+            int(result.get("model_calls", 0)),
+            int(result.get("cache_hits", 0)),
+            int(result.get("ledger_total_tokens") or result.get("tokens") or 0),
+            filtered["raw_count"],
+            len(admitted_candidates),
+            filtered["suppressed_duplicate_static"],
+            filtered["suppressed_duplicate_discovery"],
+            filtered["suppressed_budget_cap"],
+            bool(budget_info.get("soft_token_budget_reached", False)),
+            float(result.get("elapsed_seconds", 0.0)),
+        )
 
     @staticmethod
     def _summary_model_identity(client: Any) -> Dict[str, Any]:
@@ -3083,7 +3312,12 @@ class ParallelAnalyzer:
             shared_local_pattern_semantics=LocalPatternSemantics(),
             shared_semantic_overlay={},
             llm_clients=self._shared_llm_clients,
-            validation_result_cache=self._validation_result_cache,
+            validation_result_cache=(
+                None
+                if self._scheduler is not None
+                and resolve_scan_depth(self.base_config) in {"balanced", "deep"}
+                else self._validation_result_cache
+            ),
             cancellation_token=self._cancellation_token,
             scheduler=self._scheduler,
             candidate_ir_persistence_lock=self._candidate_ir_persistence_lock,
@@ -4603,6 +4837,15 @@ class ParallelAnalyzer:
         for gap in state["planning_gaps"]:
             if gap.get("build_context_id") and gap.get("usr"):
                 gap_usrs_by_build.setdefault(gap["build_context_id"], set()).add(gap["usr"])
+        from ..core.candidates.cpp_domains.compiled_structure import bind_window_effects
+
+        lock_registries = {build: runtime["semantics"].contracts for build, runtime in build_runtime.items()}
+        access_peers = LinkedAccessScopes(
+            (row[4] for runtime in build_runtime.values() for row in runtime["function_work"]),
+            getattr(linked, "targets", ()) if not state["link_coverage"].get("diagnostic")
+            and all(row.get("status") == "current" for row in getattr(linked, "diagnostics", ())) else (),
+            set(build_runtime),
+        )
         exact_callees = StatusCalleeFacts(
             (row[4] for runtime in build_runtime.values() for row in runtime["function_work"]),
             link_targets=(
@@ -4658,6 +4901,19 @@ class ParallelAnalyzer:
                     function = str(
                         (function_scope.function_names or (representative_entry.function_name,))[0]
                     )
+                    linked_scopes, access_target_ids = access_peers.for_function(fact_summary)
+                    effects, lock_target_ids = bind_window_effects(
+                        fact_summary.program_facts, linked_scopes, exact_callees, lock_registries
+                    )
+                    access_context: dict[str, Any] = {}
+                    if linked_scopes:
+                        access_context["linked_access_scopes"] = linked_scopes
+                    if effects:
+                        access_context["window_effects"] = effects
+                    if access_context:
+                        _wrapper_context = {**_wrapper_context, "program_facts": {
+                            **fact_summary.program_facts, **access_context}}
+                    consumed_targets.update(access_target_ids | lock_target_ids)
                     consumed_targets.update(exact_callees.used_target_ids(fact_summary))
                     cache_key = self._fast_static_cache_identity(
                         callee_digests=exact_callees.dependencies(fact_summary),
@@ -4708,7 +4964,9 @@ class ParallelAnalyzer:
                                     str(impl.get("file") or function_scope.source),
                                 }
                             ):
-                                return fact_summary.facts_copy()
+                                current = fact_summary.facts_copy()
+                                current.update(access_context)
+                                return current
                             summary = summaries_by_usr.get(name)
                             if summary is None:
                                 by_name = [
@@ -6166,6 +6424,7 @@ class ParallelAnalyzer:
                     llm_cfg, "base_url_max_concurrent_requests", 0
                 ),
                 global_max_concurrent_requests=config.concurrency.llm_max_inflight,
+                adaptive_start=bool(getattr(config, "adaptive_spec", None)),
                 supports_structured_output=getattr(llm_cfg, "supports_structured_output", False),
                 token_usage_ledger=token_usage_ledger,
                 llm_ref=name,
@@ -6593,6 +6852,7 @@ class ParallelAnalyzer:
                 entry_signature=FunctionEntry.normalize_signature(entry.signature),
                 issues=report_dict.get("issues", []),
                 audit_observations=report_metadata.get("audit_observations", []),
+                suppressed=findings_for_view(report_dict, "suppressed"),
                 candidate_terminal_states=report_dict.get("candidate_terminal_states", []),
                 error=(str(report_dict.get("error")) if report_dict.get("error") else None),
                 duration_seconds=duration,
@@ -7228,6 +7488,11 @@ class ParallelAnalyzer:
             unique_issues,
             unique_observations,
             canonical_projection=canonical_projection,
+            suppressed=(
+                [item for item in canonical_outcomes or [] if item.get("candidate_disposition") in SUPPRESSED_DISPOSITIONS]
+                if canonical_projection else list(getattr(self, "_global_validation_state", {}).get("suppressed", []))
+                + [item for result in results.values() for item in result.suppressed]
+            ),
         )
         view_summary = report_view_summary({"report_views": report_views})
         with_review_view = report_views.get("with_needs_review", {})
@@ -7309,6 +7574,7 @@ class ParallelAnalyzer:
             "claim_replay_counter_count": 0,
             "provider_payload_normalized_count": 0,
             "length_retry_count": 0,
+            "json_retry_count": 0,
             "repair_thinking_disabled_count": 0,
             "protocol_exhausted_count": 0,
             "score_role": "ranking_only",
@@ -7331,6 +7597,7 @@ class ParallelAnalyzer:
                     validator_telemetry["protocol_anomaly_count"] += 1
                 if audit.get("provider_payload_normalized") is True:
                     validator_telemetry["provider_payload_normalized_count"] += 1
+                validator_telemetry["json_retry_count"] += int(audit.get("json_retry_count", 0) or 0)
                 validator_telemetry["length_retry_count"] += int(
                     audit.get("length_retry_count", 0) or 0
                 )

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import Lock
 import secrets
 import hashlib
 import os
 import re
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 from .contracts import (
     ContractTool,
@@ -173,6 +175,20 @@ class ReadCodeTool(ContractTool):
         self.code_index = code_index
         self.catalog = catalog
         self.source_access = source_access or ProjectSourceAccess.for_index(code_index)
+        self._linked_prefetch: ContextVar[tuple[tuple[str, str, int, int], str] | None] = ContextVar(
+            "linked_prefetch", default=None
+        )
+
+    @contextmanager
+    def linked_prefetch_range(
+        self, origin: str, definition: str, file: str, start: int, end: int
+    ) -> Iterator[None]:
+        """Bind this one internal range read to the build selected by native link resolution."""
+        token = self._linked_prefetch.set(((origin, file, start, end), definition))
+        try:
+            yield
+        finally:
+            self._linked_prefetch.reset(token)
 
     def cache_identity(self, arguments: Dict[str, Any]) -> Any:
         if arguments.get("build_context_id"):
@@ -244,7 +260,14 @@ class ReadCodeTool(ContractTool):
             from ..retrieval.build_context import context_input_status
 
             context = getter(requested)
-            if (
+            linked = self._linked_prefetch.get()
+            locator = (requested, source["file"], arguments.get("start_line"), arguments.get("end_line"))
+            if linked and locator == linked[0]:
+                context = (
+                    self.code_index.coverage_index().get_build_context(linked[1])
+                    if context and context_input_status(context) == "current" else None
+                )
+            elif (
                 context
                 and context.get("build_context_id") == requested
                 and context_input_status(context) == "current"

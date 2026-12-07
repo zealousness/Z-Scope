@@ -278,6 +278,11 @@ def deterministic_decision_proof(
     expected = str(outcome or "").lower()
     if issue.get("analysis_scope") == "conditional_source_branch":
         return None
+    from .indexed_evidence import UNLINK_RULES, current_scope, requires_object_scope
+
+    if (issue.get("rule_id") or issue.get("rule")) in UNLINK_RULES and expected == "confirm":
+        # This local sequence does not prove another accessor retained the node.
+        return None
     if expected == "confirm" and issue.get("native_memory_confirmation"):
         from .review_checks import checked_receipt
 
@@ -349,6 +354,11 @@ def deterministic_decision_proof(
                 # compiler/data-flow certificates. Keep them as evidence but
                 # require Validator claim replay before promotion.
                 continue
+        if expected == "reject" and requires_object_scope(issue) and kind in {
+            "source_lockset_dominates_access", "lock_dominates_access", "single_shared_access_not_race",
+            "caller_lock_context_dominates",
+        } and not any(f.get("same_lock_covers_all_accesses") for f in current_scope(issue)):
+            continue
         required = requirements.get(kind)
         if not required:
             continue

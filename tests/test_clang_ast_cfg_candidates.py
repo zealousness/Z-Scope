@@ -1,3 +1,7 @@
+from typing import cast
+
+from zscope.config.user_config_store import UserConfigStore
+from zscope.retrieval.code_index import CodeIndex
 from semantic_fixtures import configured_test_semantics
 from zscope.core.analysis.analyzer import Analyzer
 from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
@@ -441,7 +445,7 @@ def test_clang_ast_cfg_global_spelling_is_not_ownership_proof() -> None:
     assert any(issue["rule"] == "clang_cfg_acquire_without_release_on_exit" for issue in issues)
 
 
-def test_clang_ast_cfg_suppresses_varargs_format_forwarding_wrappers() -> None:
+def test_clang_ast_cfg_keeps_varargs_wrapper_without_closed_call_graph() -> None:
     wrapper = """
 20 | void log_wrapper(const char *fmt, ...) {
 21 |     va_list args;
@@ -464,7 +468,7 @@ def test_clang_ast_cfg_suppresses_varargs_format_forwarding_wrappers() -> None:
     }
     direct_rules = {issue["rule"] for issue in _rules(direct_sink)}
 
-    assert "clang_cfg_nonliteral_format_string" not in wrapper_rules
+    assert "clang_cfg_nonliteral_format_string" in wrapper_rules
     assert "clang_cfg_nonliteral_format_string" in direct_rules
 
 
@@ -847,7 +851,7 @@ def test_clang_ast_cfg_detects_concurrency_and_low_level_c_patterns() -> None:
     rules = {issue["rule"] for issue in issues}
 
     assert "clang_cfg_object_published_before_initialization" not in rules
-    assert "clang_cfg_cond_wait_guarded_by_if" in rules
+    assert "clang_cfg_cond_wait_guarded_by_if" not in rules  # This input has no compiler receipt.
     assert "clang_cfg_unaligned_integer_pointer_cast" in rules
 
 
@@ -1307,8 +1311,7 @@ def test_clang_ast_cfg_macro_lock_race_uses_generic_macro_guard_shape() -> None:
 
     semantics = configured_test_semantics()
     for name, role in (("PROJECT_FAST_LOCK", "lock"), ("PROJECT_FAST_UNLOCK", "unlock")):
-        semantics.contracts.add(
-            ApiContract.from_row(
+        contract = ApiContract.from_row(
                 {
                     "symbol_name": name,
                     "symbol_type": "macro",
@@ -1317,7 +1320,8 @@ def test_clang_ast_cfg_macro_lock_race_uses_generic_macro_guard_shape() -> None:
                     "contract": {"carrier": {"kind": "global", "global_name": "g_guard"}},
                 }
             )
-        )
+        assert contract is not None
+        semantics.contracts.add(contract)
         semantics.add_api(role, name, "test:user_config")
     overlay = {"api_contracts": [c.to_dict() for c in semantics.contracts.contracts]}
     issues = _rules(code, semantics=semantics, overlay=overlay)
@@ -1697,8 +1701,8 @@ def test_analyzer_runs_clang_ast_cfg_checker_only_for_clang_like_backends() -> N
             return None
 
     analyzer = object.__new__(Analyzer)
-    analyzer.code_index = FakeIndex()
-    analyzer.user_config = object()
+    analyzer.code_index = cast(CodeIndex, FakeIndex())
+    analyzer.user_config = cast(UserConfigStore, object())
     analyzer._local_pattern_semantics = LocalPatternSemantics()
     analyzer._semantic_overlay = {
         "resource_models": [],
@@ -1757,8 +1761,8 @@ def test_analyzer_lifts_internal_clang_sink_to_entry_call_path() -> None:
             return None
 
     analyzer = object.__new__(Analyzer)
-    analyzer.code_index = FakeIndex()
-    analyzer.user_config = object()
+    analyzer.code_index = cast(CodeIndex, FakeIndex())
+    analyzer.user_config = cast(UserConfigStore, object())
     analyzer._local_pattern_semantics = LocalPatternSemantics()
     analyzer._semantic_overlay = {
         "resource_models": [],
@@ -1848,7 +1852,7 @@ def test_clang_ast_cfg_emits_heap_overflow_for_narrowed_allocation_then_original
     )
 
 
-def test_clang_ast_cfg_suppresses_bounded_short_lived_unbounded_allocation_candidate() -> None:
+def test_source_only_narrowing_keeps_candidate_until_the_bound_is_replayed() -> None:
     code = """
 400 | int demo(Header header) {
 401 |     size_t alloc_len = (uint16_t)header.fragment_len;
@@ -1861,7 +1865,7 @@ def test_clang_ast_cfg_suppresses_bounded_short_lived_unbounded_allocation_candi
 
     issues = _rules(code)
 
-    assert not any(
+    assert any(
         issue["defect_class"] == "resource_allocation_without_limits" for issue in issues
     )
 

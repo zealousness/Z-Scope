@@ -50,6 +50,7 @@ from .conversation_recorder import (
     get_conversation_recorder,
 )
 from .cancellable_http import CancellableHTTPAdapter
+from .llm_capacity import ModelWindow
 from .chat_protocol import (
     ChatChunkDecoder,
     ChatProtocolError,
@@ -68,9 +69,29 @@ from .llm_usage import (
     LLMUsageAttribution,
     ScanTokenUsageLedger,
     TokenUsageReservation,
+    ensure_scan_token_usage_ledger,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _without_image_urls(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Create a trace/counting projection without modifying the wire request."""
+    safe = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, list):
+            parts = [
+                (
+                    {"type": "image_url", "image_url": "[image]"}
+                    if isinstance(part, dict) and part.get("type") == "image_url"
+                    else part
+                )
+                for part in content
+            ]
+            message = {**message, "content": parts}
+        safe.append(message)
+    return safe
 
 
 @dataclass
@@ -91,6 +112,7 @@ class _EndpointCapacityState:
     success_streak: int = 0
     overload_events: int = 0
     adaptive_limit: int = 0
+    model_windows: Dict[tuple[str, str], ModelWindow] = field(default_factory=dict)
     owners: Any = field(default_factory=WeakKeyDictionary)
 
 
@@ -178,6 +200,8 @@ class LLMClient:
         llm_ref: str = "",
         context_window: int = DEFAULT_CONTEXT_WINDOW,
         model_context_windows: Optional[Mapping[str, int]] = None,
+        adaptive_start: bool = False,
+        quota_identity: Optional[str] = None,
     ):
         """
         Initialize LLM client.
@@ -200,6 +224,8 @@ class LLMClient:
         self._owned_in_flight = 0
         self._request_threads: Dict[int, int] = {}
         self.api_key = api_key
+        self.adaptive_start = adaptive_start
+        self._quota_identity = hashlib.sha256((quota_identity or api_key).encode()).hexdigest()
         self.base_urls = self._normalize_base_urls(base_url)
         self.base_url = self.base_urls[0]
         self.models = models
@@ -302,7 +328,7 @@ class LLMClient:
             return {
                 url: {
                     "hard_max_concurrent_requests": state.hard_max_concurrent_requests,
-                    "max_concurrent_requests": state.max_concurrent_requests,
+                    "max_concurrent_requests": min(state.max_concurrent_requests, self._window(state, self.models[0]).limit) if self.adaptive_start and self.models else state.max_concurrent_requests,
                     "in_flight": state.in_flight,
                     "rate_limit_per_minute": state.rate_limit_per_minute,
                     "recent_requests": len(state.requests_started),
@@ -379,7 +405,7 @@ class LLMClient:
 
         # Include complete wire messages: tool-call IDs/names and structured
         # content also consume context, not just text and argument strings.
-        rendered_messages = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+        rendered_messages = json.dumps(_without_image_urls(messages), ensure_ascii=False, separators=(",", ":"))
         estimate = cls.estimate_tokens([{"content": rendered_messages}])
         protocol_payload: Dict[str, Any] = {}
         if tools:
@@ -605,6 +631,30 @@ class LLMClient:
             self._sessions.add(session)
         return session
 
+    @classmethod
+    def from_profile(cls, config: Any, profile: str) -> "LLMClient":
+        """Construct a metered client for a declared project profile."""
+        llm_cfg = config.llms.get(profile)
+        if llm_cfg is None:
+            raise ValueError(f"undeclared LLM profile: {profile}")
+        return cls(
+            api_key=llm_cfg.api_key,
+            base_url=getattr(llm_cfg, "base_urls", None) or llm_cfg.base_url,
+            models=llm_cfg.models,
+            timeout=llm_cfg.timeout,
+            max_retries=llm_cfg.max_retries,
+            retry_until_available=getattr(llm_cfg, "retry_until_available", False),
+            max_tokens=llm_cfg.max_tokens,
+            context_window=llm_cfg.context_window,
+            model_context_windows=llm_cfg.model_context_windows,
+            global_max_concurrent_requests=config.concurrency.llm_max_inflight,
+            supports_structured_output=getattr(llm_cfg, "supports_structured_output", False),
+            token_usage_ledger=ensure_scan_token_usage_ledger(config),
+            llm_ref=profile,
+            base_url_rate_limit_per_minute=llm_cfg.base_url_rate_limit_per_minute,
+            base_url_max_concurrent_requests=llm_cfg.base_url_max_concurrent_requests,
+        )
+
     def _session_for_thread(self) -> requests.Session:
         with self._base_url_condition:
             if self._closed and not self._request_threads.get(threading.get_ident()):
@@ -703,7 +753,32 @@ class LLMClient:
         finally:
             ledger.record_wait(kind, time.monotonic() - started)
 
-    def _select_base_url(self) -> _BaseUrlState:
+    def _window(self, endpoint: _EndpointCapacityState, model: str) -> ModelWindow:
+        key = (model, self._quota_identity)
+        if key not in endpoint.model_windows:
+            endpoint.model_windows[key] = ModelWindow(endpoint.url, model, self._quota_identity,
+                                                     endpoint.hard_max_concurrent_requests)
+        return endpoint.model_windows[key]
+
+    def _endpoint_weight(self, url: str, model: str) -> float:
+        state = self._endpoint_capacity_states[url]
+        rate = self._window(state, model).rate
+        if not rate and not state.requests_started and not state.in_flight:
+            return 0.0
+        speed = rate or 1.0
+        quota = state.rate_limit_per_minute
+        remaining = (quota - len(state.requests_started)) / quota if quota else 1.0
+        return (1 + state.in_flight + len(state.requests_started)) / max(1e-9, speed * remaining)
+
+    def _model_capacity_available(self, endpoint: _EndpointCapacityState, model: str) -> bool:
+        if not self._has_concurrent_capacity(endpoint):
+            return False
+        if not self.adaptive_start:
+            return True
+        window = self._window(endpoint, model)
+        return window.in_flight < window.limit
+
+    def _select_base_url(self, model: str = "") -> _BaseUrlState:
         while True:
             token = current_cancellation_token()
             if token is not None:
@@ -727,13 +802,14 @@ class LLMClient:
                         has_global_capacity
                         and state.cooldown_until <= now
                         and self._has_minute_capacity(self._endpoint_capacity_states[state.url])
-                        and self._has_concurrent_capacity(self._endpoint_capacity_states[state.url])
+                        and self._model_capacity_available(self._endpoint_capacity_states[state.url], model)
                     )
                 ]
                 if candidates:
                     selected = min(
                         candidates,
                         key=lambda state: (
+                            self._endpoint_weight(state.url, model) if self.adaptive_start else 0,
                             len(self._endpoint_capacity_states[state.url].requests_started),
                             self._endpoint_capacity_states[state.url].in_flight,
                             len(state.requests_started),
@@ -742,6 +818,8 @@ class LLMClient:
                     selected.requests_started.append(now)
                     endpoint = self._endpoint_capacity_states[selected.url]
                     endpoint.requests_started.append(now)
+                    if self.adaptive_start:
+                        self._window(endpoint, model).in_flight += 1
                     endpoint.in_flight += 1
                     self._global_capacity_state.in_flight += 1
                     self._owned_in_flight += 1
@@ -759,11 +837,11 @@ class LLMClient:
                 ) or any(
                     state.cooldown_until <= now
                     and self._has_minute_capacity(self._endpoint_capacity_states[state.url])
-                    and not self._has_concurrent_capacity(self._endpoint_capacity_states[state.url])
+                    and not self._model_capacity_available(self._endpoint_capacity_states[state.url], model)
                     for state in self._base_url_states
                 )
                 wait_until = min(
-                    self._next_available_at(state, now) for state in self._base_url_states
+                    self._next_available_at(state, now, model) for state in self._base_url_states
                 )
 
                 wait_time = max(0.05, min(wait_until - now, 10.0))
@@ -777,10 +855,13 @@ class LLMClient:
                 ):
                     self._base_url_condition.wait(timeout=wait_time)
 
-    def _release_base_url(self, state: _BaseUrlState) -> None:
+    def _release_base_url(self, state: _BaseUrlState, model: str = "") -> None:
         with self._base_url_condition:
             endpoint = self._endpoint_capacity_states.get(state.url)
             if endpoint is not None:
+                if self.adaptive_start:
+                    window = self._window(endpoint, model)
+                    window.in_flight = max(0, window.in_flight - 1)
                 endpoint.in_flight = max(0, endpoint.in_flight - 1)
             self._global_capacity_state.in_flight = max(
                 0,
@@ -867,7 +948,7 @@ class LLMClient:
             return True
         return self._global_capacity_state.in_flight < hard_limit
 
-    def _next_available_at(self, state: _BaseUrlState, now: float) -> float:
+    def _next_available_at(self, state: _BaseUrlState, now: float, model: str = "") -> float:
         endpoint = self._endpoint_capacity_states[state.url]
         available_at = max(state.cooldown_until, now)
         if (
@@ -875,16 +956,24 @@ class LLMClient:
             and len(endpoint.requests_started) >= endpoint.rate_limit_per_minute
         ):
             available_at = max(available_at, endpoint.requests_started[0] + 60.0)
-        if not self._has_concurrent_capacity(endpoint):
+        if not self._model_capacity_available(endpoint, model):
             available_at = max(available_at, now + 0.5)
         if not self._has_global_concurrent_capacity():
             available_at = max(available_at, now + 0.5)
         return available_at
 
-    def _record_endpoint_success(self, state: _BaseUrlState) -> None:
+    def _record_endpoint_success(self, state: _BaseUrlState, duration: float = 0, model: str = "") -> None:
         endpoint = self._endpoint_capacity_states[state.url]
         with self._base_url_condition:
             hard_limit = endpoint.hard_max_concurrent_requests
+            if self.adaptive_start:
+                window = self._window(endpoint, model)
+                previous = window.limit
+                window.success(duration, window.in_flight, hard_limit, self.AIMD_SUCCESS_THRESHOLD)
+                if window.limit < previous:
+                    endpoint.overload_events += 1
+                self._base_url_condition.notify_all()
+                return
             if hard_limit <= 0 or endpoint.max_concurrent_requests >= hard_limit:
                 endpoint.success_streak = 0
                 return
@@ -914,9 +1003,15 @@ class LLMClient:
         state: _BaseUrlState,
         *,
         reason: str,
+        model: str = "",
     ) -> None:
         endpoint = self._endpoint_capacity_states[state.url]
         with self._base_url_condition:
+            if self.adaptive_start:
+                self._window(endpoint, model).overload(endpoint.hard_max_concurrent_requests)
+                endpoint.overload_events += 1
+                self._base_url_condition.notify_all()
+                return
             current_limit = (
                 endpoint.max_concurrent_requests or endpoint.hard_max_concurrent_requests
             )
@@ -1226,8 +1321,10 @@ class LLMClient:
         recorder.record_exchange(
             trace_session,
             iteration,
-            messages,
-            assembled_message,
+            _without_image_urls(messages),
+            ({"role": "assistant", "content": "[vision response]"} if any(
+                isinstance(m.get("content"), list) for m in messages
+            ) else assembled_message),
             finish_reason,
             model,
             prompt_tokens,
@@ -1445,6 +1542,11 @@ class LLMClient:
         last_parameter_error: Optional[ProviderParameterError] = None
         last_context_error: Optional[ContextWindowExceeded] = None
         original_messages = messages
+        has_images = any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for message in messages if isinstance(message.get("content"), list)
+            for part in message["content"]
+        )
         recorder = get_conversation_recorder()
         created_trace_session = False
         if recorder and trace_session is None:
@@ -1555,7 +1657,7 @@ class LLMClient:
                 token = current_cancellation_token()
                 if token is not None:
                     token.raise_if_cancelled()
-                endpoint = self._select_base_url()
+                endpoint = self._select_base_url(model) if self.adaptive_start else self._select_base_url()
                 post_attempt_delay = 0.0
                 response: Optional[requests.Response] = None
                 usage_reservation: Optional[TokenUsageReservation] = None
@@ -1662,7 +1764,7 @@ class LLMClient:
                             usage_event=usage_event,
                             usage_attribution=usage_attribution,
                         )
-                        self._record_endpoint_success(endpoint)
+                        self._record_endpoint_success(endpoint, duration_seconds, model)
                         return {
                             "choices": [
                                 {
@@ -1764,7 +1866,7 @@ class LLMClient:
                             usage_attribution=usage_attribution,
                         )
 
-                        self._record_endpoint_success(endpoint)
+                        self._record_endpoint_success(endpoint, duration_seconds, model)
                         return {
                             "choices": [
                                 {"message": assembled_message, "finish_reason": finish_reason}
@@ -1838,7 +1940,7 @@ class LLMClient:
                         if response.status_code in {429, 502, 503, 504}:
                             self._record_endpoint_overload(
                                 endpoint,
-                                reason=f"http_{response.status_code}",
+                                reason=f"http_{response.status_code}", model=model,
                             )
                         retry_after = self._retry_after_seconds(response)
                         wait_time = retry_after or min(
@@ -1948,7 +2050,11 @@ class LLMClient:
                         )
                         last_error = str(last_context_error)
                         break
-                    exception_text = str(e)
+                    diagnostic = (
+                        type(e).__name__ if has_images and not isinstance(e, ProviderParameterError)
+                        else str(e)
+                    )
+                    exception_text = diagnostic
                     if (
                         exception_text.startswith("HTTP 400:")
                         and strict_tools_active
@@ -2026,18 +2132,18 @@ class LLMClient:
                         base_url=endpoint.url,
                         attempt=attempt,
                         outcome=self._attempt_failure_outcome(e),
-                        error=str(e),
+                        error=diagnostic,
                         delay_ms=int(wait_time * 1000),
                     )
                     if overload_reason is not None:
                         self._record_endpoint_overload(
                             endpoint,
-                            reason=overload_reason,
+                            reason=overload_reason, model=model,
                         )
                         self._mark_base_url_cooldown(endpoint, wait_time)
                     if local_fd_exhausted:
                         wait_time = max(wait_time, self.LOCAL_FD_EXHAUSTION_COOLDOWN_SECONDS)
-                        self._recover_from_local_fd_exhaustion(e, wait_time)
+                        self._recover_from_local_fd_exhaustion(RuntimeError(diagnostic) if has_images else e, wait_time)
                     is_last = attempt >= total_attempts and not (
                         self.retry_until_available and retry_transient
                     )
@@ -2049,7 +2155,7 @@ class LLMClient:
                             endpoint.url,
                             attempt,
                             total_attempts,
-                            e,
+                            diagnostic,
                         )
                     else:
                         logger.warning(
@@ -2068,9 +2174,9 @@ class LLMClient:
                                 else str(total_attempts)
                             ),
                             wait_time,
-                            e,
+                            diagnostic,
                         )
-                    last_error = str(e)
+                    last_error = diagnostic
                     continue
                 finally:
                     if request_started is not None and http_profile:
@@ -2105,7 +2211,10 @@ class LLMClient:
                         close_response = getattr(response, "close", None)
                         if callable(close_response):
                             close_response()
-                    self._release_base_url(endpoint)
+                    if self.adaptive_start:
+                        self._release_base_url(endpoint, model)
+                    else:
+                        self._release_base_url(endpoint)
                     if post_attempt_delay > 0:
                         token = current_cancellation_token()
                         with self._measure_wait("backoff_sleep"):
@@ -2491,8 +2600,10 @@ class LLMClient:
         """
         cjk_chars = 0
         other_chars = 0
-        for msg in conversation:
+        for msg in _without_image_urls(conversation):
             content = msg.get("content") or ""
+            if isinstance(content, list):
+                content = json.dumps(content, ensure_ascii=False)
             if isinstance(content, str):
                 cjk_chars += len(cls._CJK_CHAR_RE.findall(content))
                 other_chars += len(content)
@@ -2625,6 +2736,8 @@ class LLMClient:
         max_tokens: Optional[int] = None,
         temperature: Optional[float] = None,
         terminal_tool_json_decoder: Optional[Callable[[str], Any]] = None,
+        on_terminal_length_retry: Optional[Callable[[], None]] = None,
+        on_terminal_json_retry: Optional[Callable[[str], None]] = None,
     ) -> Dict[str, Any]:
         """
         Run a conversation loop with tool calling support.
@@ -2689,6 +2802,8 @@ class LLMClient:
         # A final bookkeeping call may bind evidence already read by a validator.
         # It earns one submission-only reply, never another code or network query.
         submission_only = False
+        terminal_repair = ""
+        terminal_retry_error = ""
         while iterations < max_iterations:
             token = current_cancellation_token()
             if token is not None:
@@ -2733,12 +2848,8 @@ class LLMClient:
                     final_instruction += (
                         f" You may first bind existing evidence using {final_fact_tool}."
                     )
-                conversation.append(
-                    {
-                        "role": "user",
-                        "content": final_instruction,
-                    }
-                )
+                if not terminal_repair:
+                    conversation.append({"role": "user", "content": final_instruction})
                 self._record_control_event(
                     trace_session,
                     iterations,
@@ -2776,9 +2887,20 @@ class LLMClient:
 
             model_conversation = self._project_messages_for_model(
                 conversation,
-                preserve_reasoning_metadata=preserve_reasoning_metadata,
-                preserve_latest_reasoning_metadata=last_finish_reason == "length",
+                preserve_reasoning_metadata=(
+                    preserve_reasoning_metadata and not terminal_repair
+                ),
+                preserve_latest_reasoning_metadata=(
+                    last_finish_reason == "length" and not terminal_repair
+                ),
             )
+            project_investigation = getattr(tool_executor, "project_investigation_messages", None)
+            if callable(project_investigation):
+                project_investigation(
+                    model_conversation,
+                    spent_tokens=cumulative_prompt_tokens + cumulative_completion_tokens,
+                    final_iteration=final_iteration,
+                )
             ctx_tokens = self.estimate_tokens(model_conversation)
             raw_ctx_tokens = self.estimate_tokens(conversation)
             logger.info(
@@ -2824,6 +2946,12 @@ class LLMClient:
                 completion_kwargs["max_tokens"] = max_tokens
             if temperature is not None:
                 completion_kwargs["temperature"] = temperature
+            if terminal_repair:
+                completion_kwargs.update(
+                    thinking={"type": "disabled"},
+                    tool_choice="required",
+                    trace_label=f"{trace_label or ''}; {terminal_repair}_retry=1; repair=true",
+                )
             try:
                 response = self.chat_completion(model_conversation, **completion_kwargs)
             except ContextWindowExceeded as exc:
@@ -2831,6 +2959,15 @@ class LLMClient:
                 # this is an incomplete investigation, never a terminal verdict.
                 last_finish_reason = "context_window_exceeded"
                 context_window_error = str(exc)
+                break
+            except CancellationError:
+                raise
+            except Exception as exc:
+                if not terminal_repair:
+                    raise
+                # Retain the successful investigation turns and their usage.
+                last_finish_reason = "error"
+                terminal_retry_error = type(exc).__name__
                 break
 
             # Extract assistant message
@@ -2855,6 +2992,12 @@ class LLMClient:
             # Add assistant message to conversation
             conversation.append(message)
             assistant_message_index = len(conversation)
+
+            if terminal_repair and (
+                finish_reason == "length" or not message.get("tool_calls")
+            ):
+                # This turn is submission-only. Never extract a decision from prose.
+                break
 
             # Some compatible providers return finish_reason=stop even when
             # the message carries tool_calls or XML-style invoke tags.
@@ -2936,6 +3079,26 @@ class LLMClient:
                 return result_payload
 
             if finish_reason == "length":
+                if (
+                    terminal_tool_name
+                    and on_terminal_length_retry is not None
+                    and (final_iteration or message.get("tool_calls"))
+                ):
+                    # Keep completed tool exchanges. A partial assistant call has no
+                    # paired tool result and must never be sent to the provider.
+                    conversation.pop()
+                    retry_instruction = (
+                        f"The last output was truncated. Call {terminal_tool_name} once "
+                        "with a concise decision using the evidence already collected. "
+                        "If it is insufficient, return uncertain."
+                    )
+                    conversation.append({"role": "user", "content": retry_instruction})
+                    on_terminal_length_retry()
+                    self._record_control_event(trace_session, iterations, "terminal_length_retry")
+                    terminal_repair = "length"
+                    submission_only = True
+                    max_iterations = iterations + 1
+                    continue
                 if message.get("tool_calls"):
                     # A truncated call is neither executable nor a valid
                     # assistant/tool exchange to replay to a strict provider.
@@ -3130,6 +3293,7 @@ class LLMClient:
                     terminal_id = terminal_call.get("id")
                     terminal_function = terminal_call.get("function", {})
                     raw_terminal_args = terminal_function.get("arguments", "{}")
+                    syntax_error = ""
                     try:
                         terminal_args = (
                             terminal_tool_json_decoder(raw_terminal_args)
@@ -3151,6 +3315,8 @@ class LLMClient:
                         terminal_args = {}
                         terminal_function["arguments"] = json.dumps(terminal_args)
                         exc_text = str(exc)
+                        if isinstance(exc, json.JSONDecodeError):
+                            syntax_error = str(exc)
                     else:
                         exc_text = ""
 
@@ -3255,6 +3421,21 @@ class LLMClient:
                             tool_call_id=terminal_id,
                         )
                     terminal_invalid_call_count += 1
+                    if (syntax_error and max_iteration_final and not terminal_repair
+                            and not mixed_calls and not duplicate_calls and on_terminal_json_retry):
+                        # The invalid call and its tool reply have already been audited.
+                        # Keep paired evidence exchanges and spend the single submission reserve.
+                        del conversation[assistant_message_index - 1:]
+                        conversation.append({"role": "user", "content": (
+                            f"JSON parse error: {syntax_error}. Submit valid {terminal_tool_name} "
+                            "arguments using only evidence already collected."
+                        )})
+                        on_terminal_json_retry(syntax_error)
+                        self._record_control_event(trace_session, iterations, "terminal_json_retry")
+                        terminal_repair = "json"
+                        submission_only = True
+                        max_iterations = iterations + 1
+                        break
                     failure_signature = self._terminal_failure_signature(
                         terminal_tool_name,
                         terminal_args,
@@ -3637,6 +3818,9 @@ class LLMClient:
         }
         if context_window_error is not None:
             result_payload["context_window_error"] = context_window_error
+        if terminal_retry_error:
+            result_payload["provider_error_type"] = terminal_retry_error
+            result_payload["iterations_completed"] = iterations - 1
         if loop_guard_recovery:
             result_payload.update(
                 {

@@ -851,11 +851,11 @@ rules:
   cwe: CWE-366
   skill: shared_state_race
   default_severity: high
-  revision: 8
+  revision: 9
   status: experimental
   default_enabled: false
   title: Cond Wait Guarded By If
-  summary: Built-in cpp_regex detector for lost wakeup.
+  summary: A condition wait in an if branch lacks a loop rechecking its predicate in the compiled AST.
   required_capabilities:
   - source_text
   aliases: []
@@ -942,10 +942,10 @@ rules:
   cwe: CWE-252
   skill: null_and_failure
   default_severity: high
-  revision: 11
+  revision: 14
   status: stable
   title: Error Probe Can Return Success
-  summary: Built-in cpp_regex detector for unchecked return.
+  summary: A fallible operation loses its status through an unchecked overwrite or a dependent use of its output or persistent state.
   required_capabilities:
   - source_text
   aliases: []
@@ -1123,7 +1123,7 @@ rules:
   cwe: CWE-134
   skill: string_and_format
   default_severity: high
-  revision: 8
+  revision: 9
   status: stable
   title: Nonliteral Format String
   summary: Built-in cpp_regex detector for format string.
@@ -1440,7 +1440,7 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 10
+  revision: 13
   status: experimental
   default_enabled: false
   title: Unsynchronized Shared Flag Or Counter
@@ -1585,11 +1585,11 @@ rules:
   cwe: CWE-366
   skill: shared_state_race
   default_severity: high
-  revision: 8
+  revision: 9
   status: experimental
   default_enabled: false
   title: Cond Wait Guarded By If
-  summary: Built-in cpp_clang_cfg detector for lost wakeup.
+  summary: A condition wait in an if branch lacks a loop rechecking its predicate in the compiled AST.
   required_capabilities:
   - source_text
   - clang_structure
@@ -1602,10 +1602,10 @@ rules:
   cwe: CWE-401
   skill: resource_lifecycle
   default_severity: high
-  revision: 10
+  revision: 12
   status: stable
   title: Container Unlink Without Release
-  summary: Built-in cpp_clang_cfg detector for memory leak.
+  summary: A heap node detached from a persistent slot can reach an exit without release or ownership transfer.
   required_capabilities:
   - source_text
   - clang_structure
@@ -1650,10 +1650,10 @@ rules:
   cwe: CWE-770
   skill: resource_lifecycle
   default_severity: high
-  revision: 13
+  revision: 18
   status: stable
   title: External Size Allocation Without Limit
-  summary: Built-in cpp_clang_cfg detector for resource allocation without limits.
+  summary: An external size reaches an unbounded allocation outside a compiler-verified standard allocator forwarder.
   required_capabilities:
   - source_text
   - clang_structure
@@ -1666,10 +1666,10 @@ rules:
   cwe: CWE-672
   skill: resource_lifecycle
   default_severity: high
-  revision: 9
+  revision: 11
   status: stable
   title: Fd Closed Without Owner Invalidation
-  summary: Built-in cpp_clang_cfg detector for stale fd.
+  summary: A closed persistent descriptor can reach another I/O use without invalidation or parent release.
   required_capabilities:
   - source_text
   - clang_structure
@@ -1826,7 +1826,7 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Global Pointer Length Pair Published Without Lock
   summary: Built-in cpp_clang_cfg detector for unsynchronized shared state.
@@ -1858,10 +1858,10 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 8
+  revision: 11
   status: stable
   title: Global State Written With And Without Lock
-  summary: Built-in cpp_clang_cfg detector for unsynchronized shared state.
+  summary: Conflicting non-atomic accesses to the same object in overlapping entries have no common effective mutex.
   required_capabilities:
   - source_text
   - clang_structure
@@ -1938,10 +1938,10 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 8
+  revision: 11
   status: stable
   title: Macro Guarded Lock May Compile To Noop
-  summary: Built-in cpp_clang_cfg detector for race.
+  summary: A compiled no-op macro or inline call precedes an access conflicting with another entry in the same build.
   required_capabilities:
   - source_text
   - clang_structure
@@ -2002,7 +2002,7 @@ rules:
   cwe: CWE-134
   skill: string_and_format
   default_severity: high
-  revision: 8
+  revision: 9
   status: stable
   title: Nonliteral Format String
   summary: Built-in cpp_clang_cfg detector for format string.
@@ -2261,7 +2261,7 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Registry Unlink Free After Unlock
   summary: Built-in cpp_clang_cfg detector for race.
@@ -2598,7 +2598,7 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 10
+  revision: 12
   status: experimental
   default_enabled: false
   title: Unsynchronized Shared Flag Or Counter
@@ -2774,7 +2774,7 @@ rules:
   cwe: CWE-134
   skill: string_and_format
   default_severity: high
-  revision: 3
+  revision: 4
   status: stable
   title: Format String Control
   summary: Built-in cpp_clang_matcher detector for format string.
@@ -3009,7 +3009,7 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 8
+  revision: 9
   status: stable
   title: Container Unlink Free After Unlock
   summary: Built-in cpp_graph detector for race.
@@ -3683,11 +3683,11 @@ rules:
   cwe: CWE-772
   skill: resource_lifecycle
   default_severity: high
-  revision: 12
+  revision: 15
   status: stable
   default_enabled: true
   title: Typed Resource Leak
-  summary: Typed resource ownership and matching release candidate; path and ownership validation required.
+  summary: Typed ownership and release paths include initialized POSIX synchronization members when their parent is freed.
   required_capabilities:
   - source_text
   - clang_structure

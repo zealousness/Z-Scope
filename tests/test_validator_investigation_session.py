@@ -38,6 +38,84 @@ def _fact(session):
     }
 
 
+@pytest.mark.parametrize(
+    "kind,outcome,named_rule,condition_ids",
+    [
+        ("type_layout", None, False, []),
+        ("guard_dominance", "supported", False, []),
+        ("guard_dominance", "supported", False, ["fallible_status"]),
+        ("type_layout", "refuted", False, []),
+        ("counterexample", "refuted", False, ["fallible_status"]),
+        ("counterexample", "refuted", True, []),
+        ("counterexample", "refuted", True, ["fallible_status"]),
+    ],
+)
+def test_optional_source_line_records_facts_without_a_positive_witness(
+    kind, outcome, named_rule, condition_ids
+):
+    session = _session(
+        autonomous_validation=True,
+        evidence_slice={"obligation": {
+            "rule_id": "error_probe_can_return_success", "positive_conditions": ["fallible_status"],
+        }},
+    )
+    args = {**_fact(session), "fact_kind": kind, "source_line": "12 | if (n < 8)"}
+    if outcome:
+        args["condition_outcome"] = outcome
+    if condition_ids:
+        args["condition_ids"] = condition_ids
+    if named_rule:
+        args["rule_condition"] = "fallible_status"
+    if kind == "counterexample":
+        args.update(subject_uid="OBJECT_1", claim_scope="candidate_premise")
+
+    result = session(session.fact_tool_name, args)
+    assert result["success"], result
+    fact = result["fact"]
+    assert fact["fact_uid"] in session.allowed_refs
+    assert fact.get("condition_outcome", "supported") == (outcome or "supported")
+    assert "rule_witness" not in fact and "assumption_witness" not in fact
+    assert fact["satisfies_fact_kinds"] == ([] if outcome == "refuted" else [kind])
+    if condition_ids:
+        assert session.conditions.rows["fallible_status"]["status"] == outcome
+    args.pop("source_line")
+    if outcome == "supported":
+        args.pop("condition_outcome")
+    assert session.record_fact(args) == result
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("rule_condition", "fallible_status"), ("discharge_assumption", "caller checks the bound")],
+)
+def test_positive_source_witness_error_identifies_the_requested_proof(field, value):
+    session = _session(evidence_slice={
+        "obligation": {"rule_id": "error_probe_can_return_success"},
+        "hierarchical_contract": {"hypothesis": {"assumptions": ["caller checks the bound"]}},
+    })
+    # This test tool supplies code but has no build-bound read_code receipt.
+    args = {**_fact(session), field: value, "source_line": "n < 8"}
+    result = session.record_fact(args)
+    assert not result["success"]
+    assert result["error"].startswith(f"{field} requires a current build-bound read_code source_line")
+    assert not session.investigation_facts
+
+
+def test_soft_budget_joins_trailing_user_instruction_only_on_investigation_turns():
+    session = _session(scan_depth="balanced", v3_soft_token_budget=10)
+    original = {"role": "user", "content": "One investigative turn remains."}
+    messages = [original]
+    session.project_investigation_messages(messages, spent_tokens=10)
+    assert len(messages) == 1 and messages[0]["role"] == "user"
+    assert messages[0]["content"].startswith(original["content"] + "\n\n")
+    assert "advisory token budget" in messages[0]["content"]
+    assert original["content"] == "One investigative turn remains."
+
+    messages = [original]
+    session.project_investigation_messages(messages, spent_tokens=10, final_iteration=True)
+    assert messages == [original]
+
+
 def test_fact_registration_deduplicates_and_does_not_cross_sessions():
     first, second = _session(), _session(candidate_build_context_id="BUILD_2")
     args = _fact(first)
@@ -853,7 +931,8 @@ def test_read_code_explicit_null_build(compiled_read_tool):
     assert record["build_context_ids"] == [build] and record["read_receipt"]
 
 
-def test_source_bound_input_fact_and_tool_read_survive_runner_replay(compiled_read_tool):
+@pytest.mark.parametrize("inline", [False, True])
+def test_source_bound_input_fact_and_tool_read_survive_runner_replay(compiled_read_tool, inline):
     from zscope.core.validation.claims import replay_positive_claim
     from zscope.core.validation.runner import ValidationRunner
 
@@ -893,7 +972,14 @@ def test_source_bound_input_fact_and_tool_read_survive_runner_replay(compiled_re
     args.update(discharge_assumption=assumption, source_line="unobserved line")
     assert not session.record_fact(args)["success"]
     args["source_line"] = "5 |     if (n >= 8) return;"
-    fact = session.record_fact(args)["fact"]
+    if inline:
+        submitted = session.accept_result({**_decision(), "recorded_facts": [args, args]})
+        assert submitted["valid"]
+        (fact,) = session.investigation_facts
+        assert submitted["payload"]["evidence_refs"] == [fact["fact_uid"]]
+        assert "recorded_facts" not in submitted["payload"]
+    else:
+        fact = session.record_fact(args)["fact"]
     raw = {
         "candidate_uid": "candidate",
         "validation_cluster_uid": "cluster",
@@ -1213,3 +1299,439 @@ def test_final_turn_registers_existing_source_and_then_only_submits(compiled_rea
     assert offered == [{session.fact_tool_name, terminal}, {terminal}]
     assert len(session.fact_ids) == 1 and result["terminal_tool_valid"]
     assert session.accepted_result["evidence_refs"] == sorted(session.fact_ids)
+
+
+@pytest.mark.parametrize("depth,size,warm", [("balanced", 3, False), ("deep", 25, True)])
+def test_local_prefetch_reads_current_symbols_and_completes_in_one_model_turn(tmp_path, depth, size, warm):
+    import json
+    from copy import deepcopy
+
+    from cpp_memory_tools import compiler
+    from test_single_slot_pool import native_index
+    from test_validator_v3_wire import loopback_gateway
+    from zscope.agents.validator_agent.agent import ValidatorAgent
+    from zscope.core.validation.investigation_reuse import PROTOCOL
+    from zscope.tools.code_graph_query import QueryCodeGraphTool
+    from zscope.tools.read_code import ReadCodeTool
+    from zscope.tools.symbols import SymbolCatalog, valid_symbol_id
+
+    source = tmp_path / "prefetch.c"
+    helpers = "".join(
+        f"static int helper_{i}(int n) {{\n" + "    n += 1;\n" * (size - 3) + "    return n;\n}\n"
+        for i in range(8)
+    )
+    call_chain = " + ".join(f"helper_{i}(value)" for i in range(8))
+    body = f"int candidate(int value) {{ /* ONLY_COMMENT */\n    return KEEP(value) + {call_chain};\n}}\n"
+    source.write_text(
+        "#define KEEP(n) (n)\n#define ONLY_COMMENT 17\n" + helpers + body
+        + "int entry(int value) { return candidate(value); }\n",
+        encoding="utf-8",
+    )
+    database = tmp_path / "compile_commands.json"
+    database.write_text(json.dumps([{
+        "file": str(source), "directory": str(tmp_path), "arguments": [compiler(), "-c", str(source)],
+    }]))
+    backend, index = native_index(tmp_path, source, database)
+    try:
+        catalog = SymbolCatalog(index)
+
+        class ReadRecorder(ReadCodeTool):
+            requests: list[dict] = []
+
+            def execute(self, arguments):
+                self.requests.append(arguments)
+                return super().execute(arguments)
+
+        reader = ReadRecorder(index, catalog)
+        graph = QueryCodeGraphTool(index, catalog)
+        (candidate,) = catalog.search("candidate", ["function"], "exact", None)
+        sid = candidate["symbol_id"]
+        build = index.get_function_program_facts("candidate", str(source))["build_context_id"]
+        start, end = candidate["start_line"], candidate["end_line"]
+        evidence = {
+            "obligation": {"function": "candidate", "location": f"{source}:{start + 1}:3"},
+            "allowed_missing_fact_kinds": ["value_range"],
+            "code": {
+                "function_context": body,
+                "function_code": body,
+                "location_snippet": index.get_file_snippet(source.name, start, end + 1),
+                "callers": index.get_callers("candidate", limit=8),
+                "callees": index.get_callees("candidate", limit=12),
+            },
+        }
+        original = deepcopy(evidence)
+        data = {
+            "scan_depth": depth, "finding_uid": "C", "validation_cluster_uid": "V",
+            "candidate_build_context_id": build, "evidence_slice": evidence,
+        }
+        if warm:
+            # Replay locates the same source using a file range instead of the symbol.
+            args = {"file_path": source.name, "start_line": start, "end_line": end}
+            observation = reader.execute({**args, "build_context_id": build})
+            reader.requests.clear()
+            data["_investigation_query_plan"] = {
+                "schema_version": PROTOCOL,
+                "queries": [{"name": "read_code", "arguments": args, "observation": observation}],
+            }
+        else:
+            evidence["obligation"]["positive_conditions"] = ["returned_value"]
+            original = deepcopy(evidence)
+
+        requests = []
+        prefix = "Current local source prefetch."
+
+        def submit(payload):
+            messages = [msg["content"] for msg in payload["messages"] if msg["role"] == "user"]
+            wire = messages[0]
+            block, _ = json.JSONDecoder().raw_decode(wire.split(prefix, 1)[1].split("\n", 1)[1])
+            requests.append((messages, block))
+            args = {
+                **_decision(),
+                "recorded_facts": [{
+                    "fact_kind": "value_range", "summary": "Current source was read.",
+                    "evidence_refs": [block["candidate"]["evidence_ref"]],
+                    **({"condition_ids": ["returned_value"]} if not warm else {}),
+                }],
+            }
+            return 200, {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "", "tool_calls": [{
+                    "id": "terminal", "type": "function",
+                    "function": {"name": "emit_validator_result_v3", "arguments": json.dumps(args)},
+                }],
+            }}]}
+
+        sessions = []
+
+        class TrackingAgent(ValidatorAgent):
+            def _run_tool_conversation(self, *args, **kwargs):
+                sessions.append(kwargs["tool_executor"])
+                return super()._run_tool_conversation(*args, **kwargs)
+
+        with loopback_gateway(submit) as client:
+            agent = TrackingAgent(client, [reader, graph])
+            response = agent.investigate(data)
+        assert response.success, response.error
+        ((messages, block),) = requests
+        (wire,) = messages
+        assert wire.count("return KEEP(value)") == 1
+        wire_slice, _ = json.JSONDecoder().raw_decode(wire.split("\n\n", 1)[1])
+        ref = block["candidate"]["evidence_ref"]
+        assert ref.startswith("TOOLFACT_")
+        for key in ("function_context", "function_code", "location_snippet"):
+            assert wire_slice["code"][key]["evidence_ref"] == ref
+        assert "int entry(" in wire_slice["code"]["location_snippet"]["surrounding_code"]
+        assert evidence == original
+        assert block["candidate"]["symbol_id"] == sid
+        assert block["candidate"]["file"] == source.name
+        assert {entry["name"] for entry in block["callers"]} == {"entry"}
+        assert {entry["name"] for entry in block["callees"]} == {f"helper_{i}" for i in range(8)}
+        for entry in [block["candidate"], *block["callers"], *block["callees"]]:
+            assert valid_symbol_id(entry["symbol_id"]) and catalog.resolve(entry["symbol_id"])
+            assert not graph.validate_arguments({"symbol_id": entry["symbol_id"], "relation": "call"})
+            assert not reader.validate_arguments({"file_path": entry["file"], "start_line": entry["start_line"]})
+        assert graph.execute({"symbol_id": sid, "relation": "call"})["success"]
+
+        (session,) = sessions
+        receipts = session.tool_fact_catalog
+        assert receipts[ref]["read_receipt"] and receipts[ref]["dependency_code_hash"]
+        assert session.evidence_facts_at_iteration_start == len(receipts)
+        assert session.last_started_iteration == 1
+        assert response.metadata["validator_query_reuse"]["replayed_queries"] == int(warm)
+        (saved_query,) = response.metadata["validator_observed_queries"]
+        if warm:
+            assert saved_query["arguments"]["file_path"] == source.name
+        else:
+            assert saved_query["arguments"] == {"symbol_id": sid}
+            assert response.metadata["validator_condition_plan"]["recipes"]
+        assert response.metadata["tool_call_count"] == len(reader.requests)
+        assert sum(args.get("symbol_id") == sid for args in reader.requests) == int(not warm)
+        assert sum(args.get("file_path") == source.name for args in reader.requests) == int(warm)
+        short = [row for row in block["reads"] if row["evidence_ref"] != ref]
+        assert len(short) == (5 if warm else 6)
+        assert sum(row["end_line"] - row["start_line"] + 1 for row in short) <= 120
+        # Short callees fill all six slots. The longer ones leave room for KEEP.
+        assert any("#define KEEP" in row["code"] for row in short) is warm
+        assert all("#define ONLY_COMMENT" not in row["code"] for row in short)
+        assert all("read_receipt" not in row for row in block["reads"])
+        assert all(
+            receipts[row["evidence_ref"]]["read_receipt"]
+            and receipts[row["evidence_ref"]]["dependency_code_hash"]
+            for row in short
+        )
+        (fact,) = response.metadata["validator_investigation_facts"]
+        assert response.data["evidence_refs"] == [fact["fact_uid"]]
+        assert fact["evidence_refs"] == [ref] and "recorded_facts" not in response.data
+        extra = []
+        session.prefetch_local_context(extra, read_tool=reader)
+        assert not extra and len(reader.requests) == response.metadata["tool_call_count"]
+        assert not any(session._zscope_start_iteration(i) for i in range(2, 5))
+        assert session._zscope_start_iteration(5)
+
+        fallback_input = deepcopy(data)
+        fallback_input.pop("_investigation_query_plan", None)
+        fallback_input["evidence_slice"]["obligation"]["function"] = "not_indexed"
+        fallback_input["evidence_slice"]["code"]["callees"] = []
+        fallback = InvestigationSession(
+            fallback_input, execute_tool=agent._tool_executor,
+            tools_schema=[reader.get_schema()], pass_kind="investigation_synthesis",
+        )
+        fallback_context = []
+        assert fallback.prefetch_local_context(fallback_context, read_tool=reader) is None
+        last_request = reader.requests[-1]
+        assert last_request["file_path"] == source.name and "symbol_id" not in last_request
+        assert fallback_context and next(iter(fallback.tool_fact_catalog.values()))["read_receipt"]
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("use_build", [True, False])
+def test_local_prefetch_resolves_header_declarations_and_limits_macros_to_scope(tmp_path, use_build):
+    import json
+
+    from cpp_memory_tools import compiler
+    from test_single_slot_pool import native_index
+    from zscope.tools.read_code import ReadCodeTool, current_read_line
+    from zscope.tools.symbols import SymbolCatalog
+
+    (tmp_path / "common.h").write_text(
+        "int helper(int);\n#define static static\n#define ACTIVE(n) (n)\n"
+        "#define BARE(n) (n)\n#define IN_TEXT(n) (n)\n#define VALUE 9\n"
+    )
+    (tmp_path / "orphan.h").write_text("#define SPARE_HEADER 1\n")
+    cmake = tmp_path / "build" / "CMakeFiles"
+    cmake.mkdir(parents=True)
+    (cmake / "probe.h").write_text("#define GENERATED 1\n")
+    unrelated = cmake / "CMakeCCompilerId.c"
+    unrelated.write_text(
+        '#include "../../orphan.h"\n#include "probe.h"\n'
+        "# define const\n#define FOREIGN 1\nint unrelated(void) { return FOREIGN; }\n"
+    )
+    helper = tmp_path / "helper.c"
+    helper.write_text(
+        '#include "common.h"\nint helper(int n) { return n; }\n'
+        "int outside_hint(int n) { return n; }\n"
+    )
+    source = tmp_path / "candidate.c"
+    source.write_text(
+        '#include "common.h"\n#define OWN 7\n'
+        "static int candidate(const int value) {\n"
+        '    const char *text = "IN_TEXT(";\n'
+        "    int BARE = 0, FOREIGN = 0, SPARE_HEADER = 0, GENERATED = 0;\n"
+        "    return helper(value) + ACTIVE   (value) + VALUE + OWN\n"
+        "        + BARE + FOREIGN + SPARE_HEADER + GENERATED + (text == 0);\n"
+        "}\nint entry(int value) { return candidate(value); }\n"
+    )
+    database = tmp_path / "compile_commands.json"
+    database.write_text(json.dumps([
+        {"file": str(tu), "directory": str(tmp_path), "arguments": [compiler(), "-c", str(tu)]}
+        for tu in (source, helper, unrelated)
+    ]))
+    backend, index = native_index(tmp_path, source, database)
+    try:
+        catalog = SymbolCatalog(index)
+        reader = ReadCodeTool(index, catalog)
+        (definition,) = catalog.search("helper", ["function"], "exact", None)
+        assert definition["file"] == "helper.c"
+        assert catalog.search("outside_hint", ["function"], "exact", None)
+        # Ensure excluded macros are present in the real index.
+        for macro in ("const", "static", "BARE", "IN_TEXT", "FOREIGN", "SPARE_HEADER", "GENERATED"):
+            assert catalog.search(macro, ["macro"], "exact", None), macro
+        build = index.get_function_program_facts("candidate", str(source))["build_context_id"]
+        dependencies = index.get_build_context(build)["dependencies"]
+        assert str(tmp_path / "common.h") in dependencies and str(tmp_path / "orphan.h") not in dependencies
+
+        def execute(name, args):
+            assert name == "read_code" and not reader.validate_arguments(args)
+            return reader.execute(args)
+
+        evidence = {
+            "obligation": {"function": "candidate", "location": f"{source}:6"},
+            "code": {
+                "callees": [
+                    {"name": "helper", "filename": "common.h", "call_type": "direct"},
+                    {"name": "outside_hint", "filename": "/usr/include/system.h", "call_type": "direct"},
+                ],
+            },
+        }
+        session = InvestigationSession(
+            {
+                "evidence_slice": evidence,
+                "candidate_build_context_id": build if use_build else "",
+            },
+            execute_tool=execute,
+            tools_schema=[reader.get_schema()],
+            pass_kind="investigation_synthesis",
+        )
+        messages = []
+        session.prefetch_local_context(messages, read_tool=reader)
+        (message,) = messages
+        block = json.loads(message["content"].split("\n", 1)[1])
+        assert [row["symbol_id"] for row in block["callees"]] == [definition["symbol_id"]]
+        reads = block["reads"]
+        names = [catalog.resolve(row["symbol_id"])["name"] for row in reads]
+        expected = ["candidate", "helper", "ACTIVE", "OWN", "VALUE"]
+        assert names == expected + ([] if use_build else ["SPARE_HEADER"])
+        assert all("read_receipt" not in row for row in reads)
+        if use_build:
+            for row in reads:
+                record = session.tool_fact_catalog[row["evidence_ref"]]
+                assert current_read_line(record["read_receipt"], build, record["source_revision"], "")
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("link", ["observed", "missing", "ambiguous"])
+def test_scoped_prefetch_uses_current_native_ranges_and_observed_links(tmp_path, link):
+    import json
+    from copy import deepcopy
+
+    from test_link_targets import build_project
+    from test_single_slot_pool import native_index
+    from zscope.core.validation.investigation_reuse import PROTOCOL
+    from zscope.retrieval.instance_index import InstanceScope, ScopedCodeIndex
+    from zscope.retrieval.link_targets import record_link
+    from zscope.tools.read_code import current_read_line
+    from zscope.tools.registry import build_tool_registry
+
+    (tmp_path / "common.h").write_text(
+        "int helper(int);\n#define VALUE 7\n#define SAFE_FREE(p) \\\n    ((p) = 0)\n"
+        "#define BARE(n) (n)\n#if 0\n#define VALUE 99\n#endif\n"
+    )
+    (tmp_path / "orphan.h").write_text("#define ORPHAN 12\n")
+    cmake = tmp_path / "build" / "CMakeFiles"
+    cmake.mkdir(parents=True)
+    (cmake / "CMakeCCompilerId.c").write_text("# define const\n")
+    body = (
+        "int candidate(const int n) {\n    int p = n, BARE = 1, ORPHAN = 2;\n"
+        + "    p += n;\n" * 26
+        + "    SAFE_FREE\n        (p);\n    return helper(p) + VALUE + local(n) + ORPHAN + BARE;\n}\n"
+    )
+    source = tmp_path / "candidate.c"
+    database, command, _ = build_project(tmp_path, {
+        "candidate.c": '#include "common.h"\nstatic int local(int n) {return n;}\n'
+                       + body + "int main(void) {return candidate(0);}\n",
+        "helper.c": '#include "common.h"\nint helper(int v) {return v;}\n',
+    })
+    if link == "missing":
+        (receipt,) = (tmp_path / ".zscope-link-targets").glob("*.json")
+        receipt.unlink()
+    else:
+        # Same source and USR, two distinct native builds. Only actual object
+        # membership distinguishes the first build until a second target links the other.
+        rows = json.loads(database.read_text())
+        variant = deepcopy(rows[1])
+        variant["arguments"].insert(1, "-DALTERNATE=1")
+        variant["arguments"][-1] = str(tmp_path / "alternate.o")
+        database.write_text(json.dumps([*rows, variant]))
+        if link == "ambiguous":
+            record_link(tmp_path, database, [
+                command[0], command[1], variant["arguments"][-1], "-o", str(tmp_path / "other-app"),
+            ], directory=tmp_path)
+
+    backend, index = native_index(tmp_path, source, database)
+    try:
+        facts = index.get_function_program_facts("candidate", str(source))
+        build = facts["build_context_id"]
+        usr = facts["function_identity"]["usr"]
+        scoped = ScopedCodeIndex(index, InstanceScope(build, usr, f"{build}:{usr}", str(source), ("candidate",)))
+        registry = build_tool_registry(scoped, None)
+        reader = registry["read_code"]
+        assert reader.catalog.snapshot().records == ()
+        callees = scoped.get_callees("candidate")
+        helper = next(r for r in callees if r["name"] == "helper")
+        assert helper["filename"].endswith("common.h")
+        resolved = index.linked_targets().resolve(build, helper["usr"])
+        if link == "observed":
+            assert resolved["complete"] and resolved["link_target"]["target_id"]
+            assert len(index.get_build_contexts(str(tmp_path / "helper.c"))) == 2
+        elif link == "missing":
+            assert resolved["link_resolution"] == "unique_project_usr_fallback"
+        else:
+            assert not resolved["complete"]
+        start, end = 3, 2 + len(body.splitlines())
+        evidence = {
+            "obligation": {"function": "candidate", "location": f"{source}:{start + 2}"},
+            "code": {
+                "function_context": body, "function_code": body,
+                "location_snippet": index.get_file_snippet(source.name, end - 1, end + 1),
+                "callees": [*callees, {"name": "main", "usr": "c:@F@main", "filename": "/usr/include/common.h"}],
+                "callers": scoped.get_callers("candidate"),
+            },
+        }
+        data = {"candidate_build_context_id": build, "evidence_slice": evidence}
+        if link == "missing":
+            args = {"file_path": source.name, "start_line": start, "end_line": end}
+            data["_investigation_query_plan"] = {"schema_version": PROTOCOL, "queries": [{
+                "name": "read_code", "arguments": args,
+                "observation": reader.execute({**args, "build_context_id": build}),
+            }]}
+        session = InvestigationSession(
+            data,
+            execute_tool=lambda name, args: registry[name].execute(args),
+            tools_schema=[reader.get_schema()], pass_kind="investigation_synthesis",
+        )
+        messages = []
+        replayed = session.replay_queries(messages, read_tool=reader)
+        projected = session.prefetch_local_context(messages, read_tool=reader, replayed=replayed)
+        assert all("read_receipt" not in msg["content"] for msg in messages)
+        prompt, payload = messages[-1]["content"].split("\n", 1)
+        assert 'scope="text"' in prompt and "project-relative file_path" in prompt
+        assert "Do not guess" in prompt and "zs1:" not in prompt
+        assert "read_receipt" not in payload and "symbol_id" not in payload
+        block = json.loads(payload)
+        ref = block["candidate"]["evidence_ref"]
+        assert block["candidate"] == {
+            "file": source.name, "name": "candidate", "kind": "function",
+            "start_line": start, "end_line": end, "evidence_ref": ref,
+        }
+        assert [r["name"] for r in block["callers"]] == ["main"]
+        assert {r["name"] for r in block["callees"]} == (
+            {"local", "helper"} if link == "observed" else {"local"}
+        )
+        assert projected["code"]["function_context"] == projected["code"]["function_code"] == {"evidence_ref": ref}
+        assert "int main" in projected["code"]["location_snippet"]["surrounding_code"]
+        assert evidence["code"]["function_context"] == body
+        expected = [(source.name, start, end), (source.name, 2, 2)]
+        if link == "missing":
+            expected.pop(0)
+            assert replayed[0]["current_result"]["evidence_ref"] == ref
+            assert session.tool_fact_catalog[ref]["read_receipt"]
+        if link == "observed":
+            expected.append(("helper.c", 2, 2))
+        expected.extend([("common.h", 3, 4), ("common.h", 2, 2)])
+        assert [(r["file_path"], r["start_line"], r["end_line"]) for r in block["reads"]] == expected
+        for row in block["reads"]:
+            assert row["evidence_ref"].startswith("TOOLFACT_") and not row["truncated"]
+            record = session.tool_fact_catalog[row["evidence_ref"]]
+            assert row["dependency_code_hash"] == record["source_revision"]
+            assert record["build_context_ids"] == [
+                resolved["build_context_id"] if row["file_path"] == "helper.c" else build
+            ]
+            assert current_read_line(record["read_receipt"], build, row["dependency_code_hash"], "")
+        if link == "observed":
+            # The name is real, but line 2 belongs to local(), outside candidate().
+            fallback = InvestigationSession(
+                {"candidate_build_context_id": build, "evidence_slice": {
+                    "obligation": {"function": "candidate", "location": f"{source}:2"},
+                    "code": {"function_context": body},
+                }},
+                execute_tool=lambda name, args: registry[name].execute(args),
+                tools_schema=[reader.get_schema()], pass_kind="investigation_synthesis",
+            )
+            messages = []
+            assert fallback.prefetch_local_context(messages, read_tool=reader) is None
+            window = json.loads(messages[0]["content"].split("\n", 1)[1])
+            assert window["candidate"] == {
+                "name": "candidate", "kind": "source_range", "file": source.name,
+                "start_line": 1, "end_line": 14, "evidence_ref": window["reads"][0]["evidence_ref"],
+            }
+    finally:
+        backend.close()
+
+
+def test_local_prefetch_is_a_noop_without_a_catalog():
+    session = _session()
+    messages = [{"role": "user", "content": "original"}]
+    assert session.prefetch_local_context(messages, read_tool=SimpleNamespace()) is None
+    assert messages == [{"role": "user", "content": "original"}]
+    assert not session.tool_fact_catalog and session.local_prefetch_queries == 0

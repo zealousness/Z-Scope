@@ -16,6 +16,8 @@ from ..framework.base import validate_function_arguments
 Hook = Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]
 
 
+KNOWLEDGE_READ_TOOLS = frozenset({"search_project_knowledge", "read_knowledge_section"})
+
 SENSITIVE_ARG_PARTS = (
     "api_key",
     "apikey",

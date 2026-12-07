@@ -10,12 +10,11 @@ import click
 
 from ..config.config import ConfigLoader
 from ..reporting.json_io import read_report
-from ..review_memory.extractor import extract_with_llm, proposal_from_record
+from ..review_memory.extractor import audited_record, extract_with_llm, proposal_from_record
 from ..review_memory.lifecycle import qualify_and_activate
 from ..review_memory.identity import review_subject_id, utc_now
 from ..review_memory.store import ReviewMemoryStore
 from ..framework.llm_client import LLMClient
-from ..framework.llm_usage import ensure_scan_token_usage_ledger
 from ..framework.conversation_recorder import enable_conversation_recording
 
 
@@ -31,7 +30,7 @@ def _config_and_store(config_path: Path):
 
 
 def _filter_extraction_records(records: list[Dict[str, Any]], *, retry_failed: bool, retry_all: bool) -> list[Dict[str, Any]]:
-    records = [record for record in records if record.get("status") != "superseded"]
+    records = [record for record in records if record.get("status") not in {"superseded", "local_only"}]
     if retry_failed:
         return [record for record in records if record.get("status") == "proposal_failed"]
     if retry_all:
@@ -40,24 +39,7 @@ def _filter_extraction_records(records: list[Dict[str, Any]], *, retry_failed: b
 
 
 def _llm_client(config: Any) -> LLMClient:
-    llm_cfg = config.llms.get("default")
-    if llm_cfg is None:
-        raise click.ClickException("default LLM profile is required for extraction")
-    return LLMClient(
-        api_key=llm_cfg.api_key,
-        base_url=getattr(llm_cfg, "base_urls", None) or llm_cfg.base_url,
-        models=llm_cfg.models,
-        timeout=llm_cfg.timeout,
-        max_retries=llm_cfg.max_retries,
-        retry_until_available=getattr(llm_cfg, "retry_until_available", False),
-        max_tokens=llm_cfg.max_tokens,
-        context_window=llm_cfg.context_window,
-        model_context_windows=llm_cfg.model_context_windows,
-        global_max_concurrent_requests=config.concurrency.llm_max_inflight,
-        supports_structured_output=getattr(llm_cfg, "supports_structured_output", False),
-        token_usage_ledger=ensure_scan_token_usage_ledger(config),
-        llm_ref="default",
-    )
+    return LLMClient.from_profile(config, "default")
 
 
 @click.group()
@@ -123,7 +105,11 @@ def extract(ctx: click.Context, review_id: Optional[str], retry_failed: bool, re
         if getattr(config.project.review_memory, "llm_enabled", True):
             client = _llm_client(config)
         for record in records:
+            if record["status"] in {"local_only", "superseded"}:
+                continue
             try:
+                if client is None and record.get("rebuttal_quality") == "pending_audit":
+                    raise ValueError("LLM quality audit unavailable")
                 proposal = extract_with_llm(record, client) if client is not None and record.get("user_rebuttal") else proposal_from_record(record)
                 if proposal.get("status") == "proposed":
                     try:
@@ -131,8 +117,8 @@ def extract(ctx: click.Context, review_id: Optional[str], retry_failed: bool, re
                     except ValueError:
                         pass
                 proposal["review_subject_id"] = str(record.get("review_subject_id") or review_subject_id(record))
-                proposals.append(store.save_proposal(proposal))
-                store.update_record(dict(record, status="extracted", extraction_error=""))
+                proposals.append(store.save_proposal(proposal, preserve_disabled=True))
+                store.update_record(audited_record(record, proposal))
             except Exception as exc:
                 failed = dict(record, status="proposal_failed", extraction_error=str(exc), extraction_attempted_at=utc_now())
                 store.update_record(failed)
@@ -183,15 +169,16 @@ def show(ctx: click.Context, review_id: str) -> None:
 @click.pass_context
 def enable(ctx: click.Context, pattern_id: str) -> None:
     store = ctx.obj["store"]
-    matches = [item for item in store.list_proposals() if item.get("pattern_id") == pattern_id]
-    if not matches:
+    stored = store.get_proposal(pattern_id)
+    if stored is None:
         raise click.ClickException("pattern not found")
+    candidate = dict(stored, status="proposed") if stored["status"] == "disabled" else stored
     try:
-        pattern = qualify_and_activate(matches[0])
+        pattern = qualify_and_activate(candidate)
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     pattern["updated_at"] = utc_now()
-    store.save_proposal(pattern)
+    pattern = store.save_proposal(pattern)
     click.echo(json.dumps(pattern, ensure_ascii=False, indent=2))
 
 

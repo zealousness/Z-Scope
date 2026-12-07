@@ -30,6 +30,7 @@ window.ZScopeDashboardReports = {
       // Full text is authoritative. Keep an existing local review draft across issue switches.
       if (!finding._validation_dirty) {
         finding.validation_status = data.review.validation_status;
+        if (finding.validation_status === 'rejected') this.$nextTick(() => this.checkRebuttal?.(finding));
         finding.user_rebuttal = data.review.user_rebuttal;
         this.resetFindingValidationBaseline(finding, {snapshotPending: finding._snapshot_sync_pending});
       }

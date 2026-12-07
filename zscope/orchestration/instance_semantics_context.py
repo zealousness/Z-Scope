@@ -124,6 +124,9 @@ def freeze_project_semantics(
     before = path.read_bytes()
     store = ProjectSemanticsStore(path)
     document = store.read(allow_unbound_primitive_proposals=allow_unbound_primitive_proposals)
+    from ..config.project_semantics import runtime_semantics
+
+    document = runtime_semantics(document)
     after = path.read_bytes()
     if before != after:
         raise ValueError("instance_semantics_project_file_changed_during_freeze")

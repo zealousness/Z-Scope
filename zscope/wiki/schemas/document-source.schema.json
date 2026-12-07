@@ -52,6 +52,7 @@
     "classification_reason": {
       "type": "string",
       "enum": [
+        "managed_import",
         "explicit_project_readme",
         "explicit_document_contract",
         "explanatory_path_contract",

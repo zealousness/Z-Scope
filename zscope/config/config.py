@@ -9,7 +9,7 @@ import math
 import re
 import uuid
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional, Dict, Any, List, TYPE_CHECKING
 import logging
 
@@ -242,6 +242,7 @@ class LLMConfig:
     supports_structured_output: bool = False
     context_window: int = DEFAULT_CONTEXT_WINDOW
     model_context_windows: Dict[str, int] = field(default_factory=dict)
+    supports_vision: bool = False
 
     def __post_init__(self) -> None:
         self.model_context_windows = validate_context_windows(
@@ -306,6 +307,11 @@ class WikiConfig:
     max_wall_seconds: Optional[int] = None
     max_constraints: Optional[int] = None
 
+    imports_dir: str = ".zscope_knowledge/imports"
+    project_brief_enabled: bool = True
+    vision_llm_ref: Optional[str] = None
+    vision_max_pages_per_doc: int = 50
+
     def __post_init__(self) -> None:
         self.mode = str(self.mode or "off").strip().lower().replace("-", "_")
         if self.mode not in {"off", "build_only", "shadow", "active"}:
@@ -317,6 +323,23 @@ class WikiConfig:
             or ".." in Path(self.state_dir).parts
         ):
             raise ValueError("project.wiki.state_dir must be project-root relative")
+        if not isinstance(self.imports_dir, str):
+            raise ValueError("project.wiki.imports_dir must be project-root relative")
+        self.imports_dir = self.imports_dir.strip()
+        imports_path = Path(self.imports_dir)
+        if (
+            not imports_path.parts
+            or PureWindowsPath(self.imports_dir).anchor
+            or "\\" in self.imports_dir
+            or ".." in imports_path.parts
+        ):
+            raise ValueError("project.wiki.imports_dir must be project-root relative")
+        if (
+            isinstance(self.vision_max_pages_per_doc, bool)
+            or not isinstance(self.vision_max_pages_per_doc, int)
+            or self.vision_max_pages_per_doc <= 0
+        ):
+            raise ValueError("project.wiki.vision_max_pages_per_doc must be a positive integer")
         self.max_file_bytes = int(self.max_file_bytes)
         self.max_files = int(self.max_files)
         self.max_total_bytes = int(self.max_total_bytes)
@@ -338,6 +361,7 @@ class ReviewMemoryConfig:
     max_context_tokens: int = 1200
     stale_on_source_drift: bool = True
     allow_direct_suppression: bool = False
+    auto_fold_verified_matches: bool = True
 
     def __post_init__(self) -> None:
         self.mode = str(self.mode or "off").strip().lower()
@@ -505,6 +529,8 @@ class IndexingConfig:
     java_structure_db_path: str = ""
     java_signal_backends: List[str] = field(default_factory=lambda: ["sootup", "wala", "joern"])
     java_signal_provider_commands: Dict[str, List[str]] = field(default_factory=dict)
+    lazy_bitcode: bool = False
+    compile_flags: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.backend = str(self.backend or "regex").strip().lower().replace("-", "_")
@@ -536,6 +562,22 @@ def _normalized_name_list(values: Any) -> List[str]:
         if name and name not in result:
             result.append(name)
     return result
+
+
+def balanced_investigation_budget(
+    severity: str, missing_count: int, disputed: bool, *, no_evidence_gain: bool = False
+) -> tuple[int, int]:
+    """Return the round ceiling and advisory cumulative token budget for one V3 session."""
+    if disputed:
+        # A local rejection can target the wrong exit or miss a caller contract.
+        return 30, 900_000
+    if severity == "critical":
+        return 24, 700_000
+    # With no named gap, a stalled V1 has no targeted next lookup.
+    extended = missing_count >= 2 or (missing_count == 0 and no_evidence_gain)
+    if severity not in {"medium", "low"}:
+        return (24, 700_000) if extended else (20, 600_000)
+    return (22, 600_000) if extended else (14, 350_000)
 
 
 @dataclass
@@ -570,6 +612,16 @@ class AnalysisConfig:
     workflow_name: str = "default"
     enable_subagent_workers: bool = False
     active_investigation_timeout_seconds: float = 120.0
+    # Bounded Active Discovery controls (deep preset only; fast/balanced ignore these).
+    active_discovery_max_units: int = 96
+    active_discovery_max_function_units: int = 64
+    active_discovery_max_feature_units: int = 24
+    active_discovery_max_module_units: int = 8
+    active_discovery_max_iterations: int = 8
+    active_discovery_leaf_max_iterations: int = 4
+    active_discovery_soft_token_budget: int = 15_000_000
+    active_discovery_max_candidates: int = 60
+    active_discovery_max_candidates_per_unit: int = 3
     semantic_snapshot_candidate_mode: str = "off"
     semantic_model_demand_mode: str = "off"
     # V01 controlled dynamic reproduction (ASAN/TSAN harness execution).  Internal
@@ -649,6 +701,25 @@ class AnalysisConfig:
         ):
             raise ValueError("active_investigation_timeout_seconds must be finite and positive")
         self.active_investigation_timeout_seconds = float(self.active_investigation_timeout_seconds)
+        for name in (
+            "active_discovery_max_units",
+            "active_discovery_max_function_units",
+            "active_discovery_max_feature_units",
+            "active_discovery_max_module_units",
+            "active_discovery_max_iterations",
+            "active_discovery_leaf_max_iterations",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        for name in (
+            "active_discovery_soft_token_budget",
+            "active_discovery_max_candidates",
+            "active_discovery_max_candidates_per_unit",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer")
         for name in ("semantic_snapshot_candidate_mode", "semantic_model_demand_mode"):
             mode = getattr(self, name)
             if not isinstance(mode, str) or mode not in {"off", "shadow"}:
@@ -872,6 +943,7 @@ class ZScopeConfig:
     # at the effective-config boundary.
     scan_token_usage_ledger: Any = field(default=None, repr=False, compare=False)
     config_path: Optional[Path] = field(default=None, repr=False, compare=False)
+    adaptive_spec: Dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass
@@ -906,7 +978,11 @@ class ConfigLoader:
         from ..orchestration.rollout import apply_persisted_rollout_policy
         from ..rules.extensions import preflight_rules
 
-        config = compose_effective_config(parse_user_config_v3(config_path))
+        model = parse_user_config_v3(config_path)
+        if os.environ.get("ZSCOPE_STATIC_JOB") == "1" and model.scan.reproduction != "off":
+            from dataclasses import replace
+            model = replace(model, scan=replace(model.scan, reproduction="off"))
+        config = compose_effective_config(model)
         apply_scan_overrides(
             config,
             scan_depth=scan_depth,

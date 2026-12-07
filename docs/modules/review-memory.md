@@ -9,6 +9,8 @@ sources:
   - zscope/review_memory/identity.py
   - zscope/review_memory/store.py
   - zscope/review_memory/extractor.py
+  - zscope/review_memory/quality.py
+  - zscope/review_memory/worker.py
   - zscope/review_memory/lifecycle.py
   - zscope/review_memory/matcher.py
   - zscope/review_memory/projector.py
@@ -18,6 +20,16 @@ sources:
   - zscope/core/validation/runner.py
   - zscope/config/config.py
   - zscope/config/support.py
+  - zscope/web/review_memory_service.py
+  - zscope/web/semantics_service.py
+  - zscope/web/wiki_service.py
+  - zscope/web/static/dashboard_review_memory.js
+  - zscope/agents/review_memory/AGENT.md
+  - zscope/agents/review_memory/agent.py
+  - zscope/review_memory/schemas/false-positive-pattern-proposal.schema.json
+  - zscope/core/validation/pipeline.py
+  - zscope/common/validator_protocol.py
+  - zscope/reporting/views.py
 tests:
   - tests/test_review_memory_acceptance_gaps.py
   - tests/test_review_memory_extractor_boundaries.py
@@ -29,6 +41,11 @@ tests:
   - tests/test_web_user_config_workbook_api.py
   - tests/test_config_options.py
   - tests/test_agent_docs.py
+  - tests/test_review_memory_quality.py
+  - tests/test_review_memory_suppression_levels.py
+  - tests/test_report_suppressed_view.py
+  - tests/test_review_memory_promotion.py
+  - tests/test_web_review_memory_api.py
 ---
 
 # Validator Review Memory
@@ -45,7 +62,7 @@ tests:
 | `zscope/memory/review_memory.py` | 既有 baseline/suppression 反馈门面 | `UserConfigStore`；归属[配置、语义与状态](configuration-state.md) |
 | `zscope/wiki/` | 项目说明文档与约束上下文，不承载误报模式 | Wiki revision；归属[LLM Wiki](wiki.md) |
 
-本模块不生成候选、不替代源码索引、不改变 Validator verdict、不生成 deterministic rejection proof，也不向 `finding_suppressions` 写入模式。精确人工 rejected 仍按原反馈流程保存 baseline/suppression；这不是误报模式的自动抑制权限。
+本模块维护人工误报反馈及跨点复检线索。源码裁决归 Validator 和证据校验器，历史模式作为检查项提供给 Validator。Validator 用当前源码核验后，报告可以按策略折叠该 finding。
 
 ## 主入口和数据流
 
@@ -62,7 +79,7 @@ Web save_validation_feedback
 ```
 
 - `ReportFeedbackService` 在 `project.review_memory.mode != off` 时尝试创建 Store。当前归档位于既有 user-config 反馈持久化分支内，没有 `user_config_store` 时会提前返回。
-- 只有 rejected 更新生成 ReviewRecord；有 `user_rebuttal` 时状态为 `pending_extraction`，无说明时为 `insufficient`。Web 请求不调用抽取 LLM。
+- 只有 rejected 更新生成 ReviewRecord。空白、纯结论、过短或缺少锚点的理由保存为 `local_only`，同时写同点基线。合格理由保存为 `pending_extraction`，后台执行抽取。质检返回中文提示和缺陷模板，草稿整理可标出待用户补充的位置。
 - 归档分支异常进入 `review_memory.errors`，不回滚已执行的 baseline/suppression 写入。Store 初始化异常当前只使 Store 不可用，未逐条回传初始化错误。
 - `extraction=auto_extract` 时，`extract/active` 保存反馈后自动创建并消费后台任务；`async_cli` 保留手动 CLI 抽取。
 - Validation runner 仅在 `mode=active` 时查询模式；查询异常记 debug 日志，继续原验证路径。
@@ -127,26 +144,34 @@ Web save_validation_feedback
 
 当前 qualification 要求：项目非空、状态为 `proposed/advisory`、至少一个非空 matchable feature、非空 evidence refs，以及 required checks 或 counter conditions 至少一项非空。它尚不核验引用是否可解析、规则版本或特征真实性；不要把它等同于完整设计门禁。
 
-- 单条记录抽取成功后变为 `extracted`，失败变为 `proposal_failed` 并保存错误；默认跳过失败和已抽取记录。`--retry-failed` 仅重试 `proposal_failed`，`--retry-all` 强制重新抽取所有选中的最新记录；两者不能同时使用。`superseded` 记录始终排除，不会被任何抽取模式重新处理。
-- 无 rebuttal 的记录不调用 LLM 抽取，CLI 会生成程序型 proposal；模式不会因归档本身获得 advisory 权限。
+- 后台保存 `rebuttal_quality`、追问、带来源的冲突告警和可选的升级草案。只有 `actionable` 且通过 qualification 的提议可成为 `advisory`。追问保存为 `needs_clarification`，源码冲突保存为 `conflict_warning`，提取失败保存为 `proposal_failed`。
+- `--retry-failed` 重试失败记录，`--retry-all` 重新处理符合条件的记录。所有抽取入口排除 `local_only` 和 `superseded`。
 - Pattern schema 接受 `pending_extraction`、`proposal_failed`、`proposed`、`semantic_only`、`advisory`、`stale`、`disabled`、`deprecated`，但 Store 尚非严格的状态迁移图。
-- `enable` 调用 qualification；目前 `disabled/stale` 不在 qualification 允许状态内，不能把 `enable` 当作通用恢复开关。
+- `enable` 会重新检查模式能否成为 advisory。Web 管理页允许审阅后重新启用 `disabled` 或 `stale` 模式，资格检查通过后才恢复为 advisory。后台和 CLI 抽取会保留停用状态。
 - `stale` 显式修改一个模式；`refresh-stale --fingerprint` 将源指纹与给定全集无交集的 advisory 模式标为 stale。不要只传单个 finding 的指纹冒充项目当前完整集合。
 - jobs 使用 `pending/running/completed/failed`。当前没有 worker lease、并发领取和崩溃自动恢复；不要并行执行同一 job。客户端初始化失败和尝试次数回写等路径仍需更完整的治理。
 
 ## Validator 匹配、预算与缓存
 
-runner 从 Store 读取当前项目 proposal，再由 `match_patterns()` 筛选 advisory。新 contract 严格比较 project、rule、rule revision、category/defect class 和 Candidate schema scope；所有 required predicates 必须满足，groups 之间取 OR。函数名既可作为精确条件，也可与语义字段组合。新 contract 不把 source context fingerprint 作为跨函数必需条件；它仍用于兼容性/stale 管理。历史无 contract proposal 保留原 source fingerprint 兼容行为。
+runner 读取同项目、同构建的 advisory 模式，先匹配规则、类别和 contract。组间取 OR，组内取 AND。规则目录版本及摘要、规则 revision 和 Candidate Schema 版本用于审计。同类候选还可按 FTS5 和符号重叠召回，缺少 FTS5 时使用 Python 词条重叠。
 
-matcher 只比较 Candidate 已存在且注册的规范化字段，不在扫描时计算新的 AST/CFG，也不采用自然语言相似度。每个 finding 默认最多 3 个 hint，projector 继续执行 token budget，命中永远标记 `authority=advisory`。
+每个 finding 默认最多 3 条模式，按 `match_tier` 标记为 `contract` 或 `semantic_recall`。projector 保留检查项、反例和来源 review IDs，受独立预算限制。
 
 `project_hints()` 输出 `zscope.validator-review-memory.v1`，含 `authority: advisory`、`hints` 与候选/选中/省略数量、token budget。当前固定最多 3 条，按 JSON 字符数除以 4 估算单条成本；超预算停止选择。该估算不是模型 tokenizer 计数，也未包含完整封套开销。
 
-runner 在整体 evidence slice 拟合前附加 hints；默认 hint budget 1200，整体 slice 上限 12000。当前未动态强制“最多 10%”，提高配置预算可能突破该比例。`max_patterns_per_finding=0` 的 matcher 早退也尚未完善，不能依赖它独立关闭注入；关闭功能应使用 `mode=off`。
+runner 在整体证据拟合后记录本次实际注入列表。默认 hint 预算 1200，`max_patterns_per_finding=0` 关闭模式召回。
 
-cache identity 包括 Review Memory schema、project ID、active revision/digest 和 active pattern IDs；目前不是单 finding 的 selected pattern 集合，也没有独立 source-compatibility digest。查询与 cache 读取不是同一原子快照。
+命中模式和同点漂移复检均使用当次请求的证据和核验结果。
 
-必须保持的语义边界：历史模式只能提示重新检查；当前源码证据优先，不能仅凭命中模式拒绝 finding、生成 proof、跳过 Validator 或写 suppression。`validator_agent/AGENT.md` 中的 Review Memory 规则属于产品运行时契约。
+同点、同构建、未漂移的基线进入 `suppressed_by_human_baseline`。内容或依赖哈希发生漂移时，Validator 会收到 `prior_human_rejection`，原前提失效或结论不确定时重新浮出。只有本次注入的模式或历史基线通过 Validator 核验、反例未触发且引用当前构建的源码事实时，才会进入 `suppressed_by_review_memory`。
+
+报告通过 `report_views.suppressed` 展示这两类折叠记录。人工推翻时，Store 清理同点误报基线、更新匹配回执并记审计。同一模式累计被推翻两次后自动停用，推翻可发生在不同位置。
+
+## 人工升级知识
+
+在「误报记忆 → 知识升级建议」审阅草稿及反例后，可将可用模式的 `actionable` 建议写入当前工程。Wiki 目标写入有 `promoted_from_review_memory:<pattern_id>` 标记的托管文档并启动增量维护，也可将简短条目钉选到全局背景卡片。C/C++ 的原语目标在项目语义 YAML 中追加 `pending` 接口，后续绑定、审阅和生效沿用项目原语流程。Java 工程拒绝原语目标。
+
+服务按模式和用途保存升级收据，重复点击返回原收据。模式建议变化后，已有目标由审阅者在目标页面维护。抽取 worker 只产出建议，人工点击升级才会跨库写入。审计事件为 `review_pattern_promoted`。
 
 ## 配置与 CLI
 
@@ -162,6 +187,7 @@ project:
     llm_enabled: true
     max_patterns_per_finding: 3
     max_context_tokens: 1200
+    auto_fold_verified_matches: true
     stale_on_source_drift: true
     allow_direct_suppression: false
 ```
@@ -200,7 +226,7 @@ zscope-review-memory -c zscope.yaml export --output review-memory.json
 ## 常见变更应落到哪里
 
 - 数据契约与身份：`models.py`、`schemas/`、`schema.py`、`identity.py`。
-- 持久化、任务、发布与审计：`store.py`；不要写入 Wiki 或既有 baseline 数据库。
+- 模式、任务、升级收据和审计归 `store.py`。显式升级由 Web 服务调用所选知识库或项目原语的写入入口。
 - LLM 语义抽取与激活门禁：`extractor.py`、`lifecycle.py`。
 - 模式选择与上下文预算：`matcher.py`、`projector.py`；接入点在 validation runner。
 - 反馈 API：`web/services.py`；CLI 命令：`cli/review_memory.py`。

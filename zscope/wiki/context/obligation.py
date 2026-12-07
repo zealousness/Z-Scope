@@ -84,6 +84,8 @@ class ConstraintObligation:
     resource_ids: Tuple[str, ...] = ()
     lock_ids: Tuple[str, ...] = ()
     extra_terms: Tuple[str, ...] = ()
+    defect_families: Tuple[str, ...] = ()
+    type_names: Tuple[str, ...] = ()
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "ConstraintObligation":
@@ -112,6 +114,20 @@ class ConstraintObligation:
         module_values = target.get("module_ids")
         if module_values is None:
             module_values = target.get("module_id") or target.get("module")
+        types = [
+            name
+            for key in ("type_name", "struct_name", "struct_type", "type_names", "struct_types")
+            for name in _clean_items(target.get(key) or value.get(key))
+        ]
+        for key in ("code_snippet", "signature"):
+            snippet = target.get(key) or value.get(key)
+            if isinstance(snippet, str):
+                types.extend(
+                    re.findall(
+                        r"\b(?:struct|class|union)\s+([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)",
+                        snippet[:4096],
+                    )
+                )
         return cls(
             project_id=project_id,
             module_ids=_clean_items(module_values),
@@ -119,7 +135,13 @@ class ConstraintObligation:
             obligation_kind=obligation_kind,
             candidate_file=candidate_file,
             function_id=(
-                str(target.get("function_id") or target.get("function") or "").strip() or None
+                str(
+                    target.get("function_id")
+                    or target.get("function")
+                    or value.get("function")
+                    or ""
+                ).strip()
+                or None
             ),
             entry_function=(
                 str(target.get("entry_function") or target.get("entry") or "").strip() or None
@@ -127,6 +149,12 @@ class ConstraintObligation:
             resource_ids=_clean_items(target.get("resource_ids")),
             lock_ids=_clean_items(target.get("lock_ids")),
             extra_terms=_clean_items(target.get("terms") or value.get("terms")),
+            defect_families=tuple(
+                str(target.get(key) or value.get(key))
+                for key in ("category_family", "category", "defect_family", "defect_class")
+                if target.get(key) or value.get(key)
+            ),
+            type_names=_clean_items(types),
         )
 
     def query_terms(self) -> Tuple[str, ...]:

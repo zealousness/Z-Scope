@@ -150,12 +150,15 @@ def test_paths_rejected(tmp_path, path):
         "AGENTS.md",
         "docs/handoffs/task.md",
         ".zscope_snapshots/f.json",
+        ".zscope-link-targets/abc.json",
+        ".zscope_conversations/run.jsonl",
         "credentials",
         "a.pem",
     ],
 )
 def test_search_and_read_share_corpus_exclusions(tmp_path, path):
     write(tmp_path, path, "NEVER_EXPOSE_THIS")
+    assert not ProjectSourceAccess(tmp_path).allowed(path)
     rt = runtime(tmp_path)
     for scope in ("files", "text"):
         result = rt.execute_tool("search_code", {"query": "E", "scope": scope})

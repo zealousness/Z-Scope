@@ -35,8 +35,10 @@ class McpJobsAdapter:
         config_path: Optional[Path | str] = None,
         *,
         service: Optional[Any] = None,
+        static_only: bool = False,
     ) -> None:
         self.config_path = Path(config_path) if config_path is not None else None
+        self._static_only = static_only
         self._service = service
 
     def _engine(self) -> Optional[Any]:
@@ -49,7 +51,7 @@ class McpJobsAdapter:
                 return None
             from ..orchestration.jobs.service import ScanJobService
 
-            self._service = ScanJobService(self.config_path)
+            self._service = ScanJobService(self.config_path, static_only=self._static_only)
         return self._service
 
     # ------------------------------------------------------------------ boundary
@@ -138,18 +140,44 @@ class McpJobsAdapter:
         error = self._check(
             arguments,
             required=("request_id",),
-            allowed=("request_id", "scan_depth", "stop_at"),
+            allowed=(
+                "request_id",
+                "scan_depth",
+                "stop_at",
+                "diff_base",
+                "diff_head",
+                "diff_paths",
+                "maintain",
+            ),
             strings=(("request_id", REQUEST_ID_MAX_CHARS), ("stop_at", STOP_AT_MAX_CHARS)),
             enums=(("scan_depth", SCAN_DEPTH_CHOICES),),
         )
         if error is not None:
             return error
         assert isinstance(arguments, dict)
+        for key in ("diff_base", "diff_head", "diff_paths", "maintain"):
+            if key in arguments and arguments[key] is None:
+                return self._invalid(f"{key} cannot be null")
+        from ..orchestration.jobs.models import JobError
+        from ..orchestration.jobs.runner import scan_options
+
+        options = {
+            k: arguments[k]
+            for k in ("diff_base", "diff_head", "diff_paths", "maintain")
+            if k in arguments
+        }
+        try:
+            options = scan_options(
+                self.config_path.resolve().parent if self.config_path else Path.cwd(), **options
+            )
+        except JobError as exc:
+            return self._invalid(str(exc))
         return self._call(
             "start",
             scan_depth=arguments.get("scan_depth"),
             stop_at=arguments.get("stop_at"),
             request_id=arguments["request_id"],
+            **options,
         )
 
     def status(self, arguments: Any) -> Dict[str, Any]:

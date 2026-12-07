@@ -3,7 +3,7 @@ window.ZScopeConfigEditor = {
   configRequest: 0, configEditRevision: 0, configLoading: false, configSaving: false,
   configError: '', configExecutionError: '', v3Form: null, v3InitialForm: null,
   modelNumberFields: ['max_tokens', 'timeout', 'max_retries', 'base_url_rate_limit_per_minute', 'base_url_max_concurrent_requests'],
-  modelBooleanFields: ['retry_until_available', 'supports_structured_output'],
+  modelBooleanFields: ['retry_until_available', 'supports_structured_output', 'supports_vision'],
   cloneConfig(value) { return JSON.parse(JSON.stringify(value)); },
   configLines(value) { return Array.isArray(value) ? value.join('\n') : String(value ?? ''); },
   parseConfigLines(value) { return String(value).split(/\r?\n/).map(item => item.trim()).filter(Boolean); },
@@ -70,6 +70,10 @@ window.ZScopeConfigEditor = {
     const project = cfg.project || {}, scan = cfg.scan || {}, execution = cfg.execution || {};
     this.v3Form = {
       project: {language: project.language, platform: project.platform ?? 'linux_user', semantics_file: project.semantics_file || ''},
+      wiki: {mode: project.wiki?.mode ?? 'off', vision_llm_ref: project.wiki?.vision_llm_ref ?? '',
+        vision_max_pages_per_doc: String(project.wiki?.vision_max_pages_per_doc ?? 50)},
+      review_memory: {mode: project.review_memory?.mode ?? 'off',
+        auto_fold_verified_matches: String(project.review_memory?.auto_fold_verified_matches ?? true)},
       targets: (project.targets || []).map(target => ({...target, _key: this.workbenchId()})),
       scan: {preset: scan.preset ?? 'fast', focus: this.configLines(scan.focus ?? ['memory', 'resources', 'async_lifecycle']), reproduction: scan.reproduction ?? 'off'},
       execution: {timezone: execution.timezone ?? '', stop_at: execution.stop_at ?? '', max_workers: String(execution.max_workers ?? '')},
@@ -107,6 +111,16 @@ window.ZScopeConfigEditor = {
     if (form.project.language === 'java') delete cfg.project.semantics_file;
     else if (initial.project.language === 'java') cfg.project.semantics_file = form.project.semantics_file || 'zscope.semantics.yaml';
     else patch('project', 'semantics_file', form.project.semantics_file, initial.project.semantics_file, value => value || 'zscope.semantics.yaml');
+    for (const section of ['wiki','review_memory']) {
+      for (const [name,value] of Object.entries(form[section])) {
+        if (value === initial[section][name]) continue;
+        const target = cfg.project[section] ||= {};
+        if (name === 'vision_llm_ref' && !value) delete target[name];
+        else if (name === 'vision_max_pages_per_doc') target[name] = this.configNumber(value);
+        else if (name === 'auto_fold_verified_matches') target[name] = value === 'true';
+        else target[name] = value;
+      }
+    }
     cfg.project.targets = form.targets.map(target => {
       const {_key, ...raw} = target;
       if (form.project.language === 'java' && raw.compile_commands !== null) delete raw.compile_commands;
@@ -167,6 +181,9 @@ window.ZScopeConfigEditor = {
           }
         }
         this.configDirty = true; this.structuredConfigStatus = '已保存提交版本，后续修改仍未保存';
+      }
+      if (this.projectPickerEnabled) {
+        void Promise.allSettled([this.loadWikiBadges?.(), this.loadMemoryOverview?.()]);
       }
     } catch (error) {
       if (request === this.configRequest) {

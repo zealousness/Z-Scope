@@ -1,5 +1,5 @@
 /* URL state is a locator only. Existing report/job loaders retain authority. */
-const ZSCOPE_ROUTE_TABS = ['overview','prepare','jobs','findings','acceptance','coverage','project','rules','config','stats','warnings','semantics'];
+const ZSCOPE_ROUTE_TABS = ['overview','prepare','jobs','findings','acceptance','coverage','project','rules','config','stats','warnings','semantics','wiki','review_memory'];
 // Show the linked page while project/semantic bootstrap is still loading; the
 // data binding itself is restored later by restoreNavigationRoute().
 function zscopeInitialTab() {
@@ -207,6 +207,7 @@ const ZSCOPE_UI_LABELS = {
   building: '构建中',
   error: '出错',
   unknown: '未知',
+  supports_vision: '支持图像输入',
   max_tokens: '最大输出长度（token）',
   timeout: '超时时间（秒）',
   max_retries: '最多重试次数',
@@ -243,7 +244,7 @@ window.ZScopeNavigation = {
   findingAcceptanceFilter: 'active', findingFileFilter: '', findingBuildFilter: '',
   navigationRestoring: false, navigationSequence: 0,
   showFindingFilters: false, showShortcutHelp: false, activeReportSection: '', inferredRootCache: null, _buildTagSource: null, _buildTagKeys: new Set(),
-  pageTitle() { return ({semantics:'项目原语',overview:'项目概览',prepare:'扫描任务',jobs:'扫描任务',findings:'问题工作台',acceptance:'问题工作台',coverage:'覆盖与诊断',project:'项目设置',rules:'项目设置',config:'项目设置',warnings:'覆盖与诊断',stats:'覆盖与诊断'})[this.activeTab] || '项目概览'; },
+  pageTitle() { return ({wiki:'项目知识库',review_memory:'误报记忆',semantics:'项目原语',overview:'项目概览',prepare:'扫描任务',jobs:'扫描任务',findings:'问题工作台',acceptance:'问题工作台',coverage:'覆盖与诊断',project:'项目设置',rules:'项目设置',config:'项目设置',warnings:'覆盖与诊断',stats:'覆盖与诊断'})[this.activeTab] || '项目概览'; },
   pageSubtitle() { return ({prepare:'新建扫描',jobs:'运行与历史',acceptance:'验收视图',coverage:'扫描覆盖',warnings:'工具与配置告警',stats:'统计',project:'工程与模型',rules:'规则目录',config:'业务模型'})[this.activeTab] || ''; },
   projectName() { const root = this.preparation?.project?.root || this.configForm?.project?.root || ''; return root.split(/[\\/]/).filter(Boolean).pop() || '当前工程'; },
   navigationGroup() { return ({prepare:'jobs',acceptance:'findings',config:'project',rules:'project',warnings:'coverage',stats:'coverage'})[this.activeTab] || this.activeTab; },
@@ -439,6 +440,8 @@ window.ZScopeNavigation = {
     if (!ZSCOPE_ROUTE_TABS.includes(tab)) tab = 'overview';
     if (tab === 'config' && this.semStatus?.applicable) tab = 'semantics';
     this.activeTab = tab; this.mobileNavigationOpen = false; this.routeError = '';
+    if (tab === 'wiki') this.loadWiki();
+    if (tab === 'review_memory') this.loadMemory();
     if (tab === 'semantics') { this.loadSemantics(); this.semLoadQueue(); }
     if (tab === 'jobs') this.loadJobs();
     if (tab === 'rules') this.loadRules();
@@ -486,6 +489,8 @@ window.ZScopeNavigation = {
     try {
       this.activeTab = ZSCOPE_ROUTE_TABS.includes(tab) ? tab : 'overview';
       if (tab === 'rules') this.loadRules();
+      if (tab === 'wiki') await this.loadWiki();
+      if (tab === 'review_memory') await this.loadMemory();
       if (tab === 'semantics') await this.semRestoreRoute(params);
       if (tab === 'config' && this.semStatus?.applicable) { this.activeTab='semantics'; await this.semRestoreRoute(params); }
       this.filterQuery = params.get('q') || '';
@@ -510,7 +515,7 @@ window.ZScopeNavigation = {
       }
       if (sequence !== this.navigationSequence) return;
       if (tab === 'findings' && params.has('report')) {
-        const view = ['default','with_needs_review'].includes(params.get('view')) ? params.get('view') : (this.reportView || 'with_needs_review');
+        const view = ['default','with_needs_review','suppressed'].includes(params.get('view')) ? params.get('view') : (this.reportView || 'with_needs_review');
         if (view !== this.reportView && this.dirtyValidationFindings?.().length) throw new Error('当前视图有未保存复核草稿。请保存后再打开另一视图。');
         if ((!this.currentReportId || view !== this.reportView) && this.fetchFindingsForView) await this.fetchFindingsForView(view);
         if (sequence !== this.navigationSequence) return;

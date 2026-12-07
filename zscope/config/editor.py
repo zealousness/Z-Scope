@@ -31,7 +31,8 @@ from typing import Any, Dict, Iterator, Mapping
 
 import yaml
 
-from .support import ENV_PATTERN, load_yaml_unique
+from .support import ENV_PATTERN, load_yaml_unique, _expand_env
+from .project_env import project_environment
 from .v3 import parse_user_config_v3, parse_user_config_v3_document
 
 STRUCTURED_DOCUMENT_HEADER = (
@@ -66,7 +67,7 @@ def read_structured_document(config_path: Path | str) -> Dict[str, Any]:
     }
 
 
-def _available_environment(document: Any) -> tuple[Any, Dict[str, list[str]]]:
+def _available_environment(document: Any, environment: Mapping[str, str] = os.environ) -> tuple[Any, Dict[str, list[str]]]:
     """Resolve available variables for validation, retaining missing references."""
     unresolved: Dict[str, list[str]] = {}
 
@@ -82,8 +83,8 @@ def _available_environment(document: Any) -> tuple[Any, Dict[str, list[str]]]:
 
         def replace(match: Any) -> str:
             name = match.group(1) or match.group(2)
-            if name in os.environ:
-                return os.environ[name]
+            if name in environment:
+                return environment[name]
             unresolved.setdefault(path, []).append(name)
             return str(match.group(0))
 
@@ -92,12 +93,15 @@ def _available_environment(document: Any) -> tuple[Any, Dict[str, list[str]]]:
     return expand(document, ""), unresolved
 
 
-def validate_document_file(path: Path, *, expand_environment: bool = True) -> None:
+def validate_document_file(path: Path, *, expand_environment: bool = True, environment_path: Path | None = None) -> None:
     """Validate the only public schema, including every declared target."""
     if expand_environment:
-        parse_user_config_v3(str(path))
+        if environment_path is None:
+            parse_user_config_v3(str(path))
+        else:
+            parse_user_config_v3_document(path, _expand_env(load_yaml_unique(path), environment=project_environment(environment_path)))
         return
-    available, unresolved = _available_environment(load_yaml_unique(path))
+    available, unresolved = _available_environment(load_yaml_unique(path), project_environment(environment_path or path))
     try:
         parse_user_config_v3_document(Path(path), available)
     except ValueError as error:
@@ -140,7 +144,7 @@ def save_document_text(
 
     with project_activity(path.parent, wait_seconds=0.5), _candidate_file(path.parent, name=path.name) as temporary:
         _write_text(temporary, text)
-        validate_document_file(temporary, expand_environment=expand_environment)
+        validate_document_file(temporary, expand_environment=expand_environment, environment_path=path)
         os.replace(temporary, path)
     return {"success": True, "path": str(path)}
 

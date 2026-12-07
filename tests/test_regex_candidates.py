@@ -93,7 +93,7 @@ def _status_memory_facts(events, discarded):
         "returns": [{"block": 1, "location": {"line": 12, "offset": 119}, "value": {"kind": "CallExpr"}}]}
 
 
-def test_regex_detects_exact_nonvoid_status_masked_by_later_return() -> None:
+def test_regex_separate_nonvoid_calls_require_a_compiled_dependency() -> None:
     code = """
 10 | int demo(int value) {
 11 |     update_state(value);
@@ -118,9 +118,7 @@ def test_regex_detects_exact_nonvoid_status_masked_by_later_return() -> None:
         program_facts_provider=lambda *_args: facts,
     ).generate_issues("demo", code, "demo.c")
 
-    issue = next(item for item in issues if item["rule"] == "error_probe_can_return_success")
-    assert issue["defect_class"] == "unchecked_return"
-    assert "int (int)" in issue["positive_evidence"][0]
+    assert not any(i["rule"] == "error_probe_can_return_success" for i in issues)
 
 
 @pytest.mark.parametrize(
@@ -347,7 +345,6 @@ int entry(const char* key, plugin_callback_t cb, int fd, size_t field_count) {
         "refcount_race",
         "held_lock_callback",
         "stack_escape",
-        "lost_wakeup",
         "signed_unsigned",
         "off_by_one",
         "uninitialized_read",
@@ -828,7 +825,7 @@ void *entry(size_t count) {
         ("_lifecycle_update_counter_slot", "unsigned int (unsigned int)", "unsigned int"),
     ],
 )
-def test_error_probe_uses_signed_type_instead_of_helper_name(
+def test_status_type_alone_cannot_establish_a_dependency(
     callee: str,
     signature: str,
     ret_type: str,
@@ -873,9 +870,7 @@ def test_error_probe_uses_signed_type_instead_of_helper_name(
         program_facts_provider=lambda *_args: facts,
     ).generate_issues("demo", code, "demo.c")
 
-    assert any(item.get("rule") == "error_probe_can_return_success" for item in issues) == (
-        ret_type == "int"
-    )
+    assert not any(item.get("rule") == "error_probe_can_return_success" for item in issues)
 
 
 def test_pointer_return_after_unlock_still_reports_borrowed_pointer() -> None:

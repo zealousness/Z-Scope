@@ -43,6 +43,7 @@ class DirectDocumentResolver:
                 text=row["text"],
                 match_reasons=tuple(row["match_reasons"]),
                 score=float(row["score"]),
+                source_metadata={key: row[key] for key in ("original_filename", "doc_kind", "scope_paths", "page_start", "page_end") if key in row},
             )
             for row in rows
         )

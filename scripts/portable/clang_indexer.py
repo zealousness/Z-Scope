@@ -45,6 +45,8 @@ def build(source, work, arch, jobs):
                 "ArgumentCheck.h",
                 "FunctionOwnership.h",
                 "ProgramEvents.h",
+                "CandidateStructure.h",
+                "MemoryBoundsFacts.h",
                 "PthreadCleanup.h",
             )
         },

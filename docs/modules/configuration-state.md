@@ -7,6 +7,7 @@ covers:
   - zscope/memory
   - zscope/common
 sources:
+  - zscope/config/project_env.py
   - zscope/config/config.py
   - zscope/config/preparation.py
   - zscope/config/support.py
@@ -47,7 +48,12 @@ sources:
   - zscope/review_memory/store.py
   - zscope/common/issue_identity.py
   - zscope/common/portable.py
+  - zscope/web/projects.py
+  - zscope/web/semantics_service.py
+  - zscope/wiki/ingestion/registry.py
+  - zscope/framework/llm_client.py
 tests:
+  - tests/test_assistant_server.py
   - tests/test_semantics_workflow.py
   - tests/test_portable_runtime.py
   - tests/test_config_options.py
@@ -100,6 +106,11 @@ tests:
   - tests/test_review_memory_acceptance_gaps.py
   - tests/test_review_memory_replay.py
   - tests/test_issue_dedup.py
+  - tests/test_wiki_ingestion_multiformat.py
+  - tests/test_wiki_project_brief.py
+  - tests/test_web_wiki_management_api.py
+  - tests/test_web_review_memory_api.py
+  - tests/test_review_memory_promotion.py
 ---
 
 # 配置、语义与状态
@@ -147,6 +158,14 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 人工 baseline 的精确键匹配和源码窗口/稳定指纹回退均要求相同构建身份；缺少身份不是通配符。Web 对已知构建的误报反馈只写入该构建的 baseline，不再额外生成按位置匹配的宽泛 suppression。旧位置 suppression 仅适用于未知构建的候选，不能覆盖已绑定编译实例的发现。不同构建的事实、缓存、去重和人工反馈隔离由 `tests/test_candidate_build_identity.py` 共同验证。
 
 只读 MCP 使用 ConfigLoader 的内部 read_only 加载路径，保留严格 Config v3 校验并跳过 rollout 持久态、扩展 provider 预检及 usage 注册。只读快照打开不创建目录或迁移表；checkpoint 后 SQLite 用 immutable/query_only 读取，活动 WAL 明确不可用。旧快照缺完整输入身份时返回 unverifiable，源码摘要匹配不代表头文件、构建或契约仍有效。正常扫描加载与默认刷新不变，详见 [只读 MCP](../guides/mcp-read-only.md)。
+
+## Wiki、误报记忆与视觉模型配置
+
+`llms.<profile>.supports_vision` 显式声明图像能力。配置 `project.wiki.vision_llm_ref` 时，加载器核对该 profile 已声明且具备视觉能力。每份 PDF 的调用上限由 `vision_max_pages_per_doc` 控制。`imports_dir` 和状态目录都以 YAML 父目录为根。`project_brief_enabled` 控制随 revision 编译和投影的项目背景。已有 YAML 省略 Wiki 和 Review Memory 时均关闭，初始化器显式开启两者。`project.review_memory.auto_fold_verified_matches` 控制 Validator 用当前构建源码复核后的自动折叠，默认 `true`。`allow_direct_suppression` 固定为 `false`。
+
+已有 YAML 省略字段时，`supports_vision` 为 `false`，`vision_llm_ref` 为 `null`，`vision_max_pages_per_doc` 为 `50`，`imports_dir` 为 `.zscope_knowledge/imports`。`project_brief_enabled` 默认为 `true`，卡片还要求启用 Wiki 编译器。新项目向导与 CLI 初始化器均显式启用自动维护与编译。
+
+知识升级复用上述目录和当前项目的 `semantics_file`。升级收据归误报记忆的 SQLite，文档归 Wiki 托管台账，原语候选归项目语义 YAML。C/C++ 候选初始状态为 `pending`，只有经过既有原语审阅和构建绑定流程才能进入有效契约。
 
 ## 职责与非职责
 
@@ -356,3 +375,11 @@ coverage 对 cond_wait 单独标识 `caller_matched_wait_predicate_recheck` 和�
 focus/reproduction/platform 暂未接实际消费者。配置 execution.stop_at 已接 CLI 共享令牌预算与新建持久作业窗口；显式作业 stop_at 优先，同 request_id 重放保留原窗口，resume 不重新套用配置窗口。Web `/api/jobs` 与 MCP `zscope.scan.run` 创建作业时解析配置窗口，已过期的窗口以 `stop_window_closed`（400）拒绝，不写作业行、不启动 owner。owner 启动的 CLI 核对当前 job/run/owner/input 与运行目录绑定后，以持久 SQL 窗口为唯一预算来源，包括合法空窗口；部分环境或失效绑定不回退配置。独立 CLI 继续使用配置窗口。prepare 仍仅核对配置、路径和工具存在，不表示扫描已完成或模型已连接。单 target 配置可使用保存的 preset 启动作业；初始化器、模板与 CLI 配置命令已迁移，其余执行消费端仍待逐项确认。
 
 C/C++ 的 `concurrency.hierarchical_workers` 可单独设置分层发现并发度，省略时取 `min(validator_workers, 8)`。执行入口、验证、证据准备、全局 LLM 和各模型端点的生效上限见启动日志与报告 `metadata.effective_concurrency`。
+
+## 工程环境和显式跳过原语发现
+
+工程配置路径决定用户级 env 文件的身份。模型配置先验证完整 v3 文档，再发布变量引用和 Linux 用户私有的 env 文件。CLI、后台 owner 和预约执行器通过同一配置加载器解析变量。进程变量优先，`ZSCOPE_DISABLE_PROJECT_ENV=1` 可隔离项目凭据。
+
+新建 C/C++ 语义文件从 `undeclared` 起步。只有用户明确拒绝发现时才调用 `semantics.skip`，保存 `builtin_only_skipped`。共享工作流允许按内置目录与自动推导运行，保留项目契约草稿以便恢复审阅。
+
+Assistant 配置 LLM 时，本次上传的 env 优先于该工程先前保存的变量和服务进程环境。按 profile 补写字段会保留其他可选值。探针对每个端点和模型组合默认等待 60 秒，排队较久时可通过 `timeout_seconds` 调整总超时，范围为 3～600 秒。当前配置的探针结果中，同一 profile 的可达组合均确认支持结构化输出时，执行规划器可自动启用该能力，显式配置优先。

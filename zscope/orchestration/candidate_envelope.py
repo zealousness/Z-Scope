@@ -35,6 +35,8 @@ CANDIDATE_DISPOSITIONS = {
     "confirmed",
     "rejected_with_proof",
     "rejected_with_evidence",
+    "suppressed_by_human_baseline",
+    "suppressed_by_review_memory",
     "needs_review",
     "deferred_budget",
     "engine_failed",

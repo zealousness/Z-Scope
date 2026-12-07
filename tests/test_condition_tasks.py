@@ -18,9 +18,11 @@ from test_validator_v3_protocol import _result
 class ConditionTransport:
     def __init__(self):
         self.calls = 0
+        self.schemas = []
 
     def __call__(self, url, payload):
         self.calls += 1
+        self.schemas.append(json.dumps(payload["tools"], separators=(",", ":")).encode())
         current, recorded, progress = None, None, {}
         names = {}
         evidence = None
@@ -93,10 +95,29 @@ def condition_request(build="build-a"):
 def test_condition_reconfirmation_saves_model_turns_and_binds_current_facts(tmp_path, monkeypatch):
     tool, transport = CurrentCallers(), ConditionTransport()
     runner, agent, client = setup_runner(tmp_path, tool, transport)
+    run = agent._run_tool_conversation
+    portable = []
+
+    def capture(*args, **kwargs):
+        portable.extend(kwargs["additional_tools_schema"])
+        return run(*args, **kwargs)
+
+    monkeypatch.setattr(agent, "_run_tool_conversation", capture)
     try:
         item, view = condition_request()
         cold = runner._investigate_with_query_reuse(item, agent, view)
         assert transport.calls == 3
+        # The cold conversation adds a TOOLFACT, then a FACT_V3, between requests.
+        assert len(set(transport.schemas)) == 1
+        tools = {row["function"]["name"]: row["function"]["parameters"] for row in json.loads(transport.schemas[0])}
+        terminal_schema = tools["emit_validator_result_v3"]
+        props = terminal_schema["properties"]
+        assert props["evidence_refs"]["items"] == {"type": "string"}
+        assert props["evidence_refs"]["maxItems"] == 32
+        assert props["recorded_facts"]["items"] == tools["record_validator_investigation_fact"]
+        assert props["recorded_facts"]["maxItems"] == 8
+        assert "null" in props["recorded_facts"]["type"]
+        assert "recorded_facts" not in portable[-1]["function"]["parameters"]["required"]
         before = transport.calls
         item, view = condition_request("build-b")
         warm = runner._investigate_with_query_reuse(item, agent, deepcopy(view))
@@ -352,14 +373,15 @@ def test_current_contradiction_replaces_a_ready_condition_and_its_terminal_ref()
         }
     )
     assert not current.conditions.ready
-    current.terminal_schema = {"function": {"parameters": {"properties": {"evidence_refs": {}}}}}
     current._zscope_start_iteration(1)
-    refs = current.terminal_schema["function"]["parameters"]["properties"]["evidence_refs"][
-        "items"
-    ]["enum"]
-    assert "CONDITION_R1" not in refs
-    assert current.investigation_facts[-1]["fact_uid"] in refs
-    assert ref in refs
+    raw = terminal(current, ["CONDITION_R1"])
+    raw.update(verdict="rejected", blocking_negative_evidence=True)
+    assert current.accept_result(raw) == {
+        "valid": False,
+        "error": "evidence_refs: unknown reference CONDITION_R1",
+    }
+    raw["evidence_refs"] = [current.investigation_facts[-1]["fact_uid"], ref]
+    assert current.accept_result(raw)["valid"]
 
 
 def ready_batch(*, stale_second_build=False):
@@ -409,6 +431,45 @@ def test_terminal_confirmation_preflights_the_whole_batch_before_registering():
     assert result == {"valid": False, "error": "fact evidence belongs to a different build"}
     assert current.accepted_result is None
     assert fact_state(current) == before
+
+
+@pytest.mark.parametrize("failure", ["fact", "decision", "ref", "limit", "condition", "confirmation"])
+def test_inline_terminal_rejects_whole_batch_before_registering(failure):
+    current = ready_batch(stale_second_build=failure == "confirmation")
+    ref = next(iter(current.tool_fact_catalog))
+    current.allowed_refs.update(f"input-{i}" for i in range(32))
+    refs = ["CONDITION_R2"] if failure == "confirmation" else [ref]
+    decision = terminal(current, refs)
+    fact = {
+        "fact_kind": "ownership_transfer",
+        "summary": "当前必要条件的证据结论。",
+        "evidence_refs": [ref],
+        "condition_ids": ["first"],
+    }
+    decision["recorded_facts"] = [fact]
+    if failure == "fact":
+        decision["recorded_facts"].append({**fact, "evidence_refs": ["unissued"]})
+        error = "recorded_facts[1]:"
+    elif failure == "decision":
+        decision["reasoning"] = ""
+        error = "reasoning:"
+    elif failure == "ref":
+        decision["evidence_refs"].append("unissued")
+        error = "unknown reference unissued"
+    elif failure == "limit":
+        decision["evidence_refs"] = [f"input-{i}" for i in range(32)]
+        error = "at most 32"
+    elif failure == "condition":
+        fact["condition_outcome"] = "refuted"
+        # A still-ready suggestion must not mask the terminal's own refutation.
+        decision["evidence_refs"].append("CONDITION_R1")
+        error = "contradicts refuted"
+    else:
+        error = "different build"
+    before = fact_state(current)
+    result = current.accept_result(decision)
+    assert not result["valid"] and error in result["error"]
+    assert current.accepted_result is None and fact_state(current) == before
 
 
 def test_terminal_confirmation_preserves_citation_order_and_repeated_references():

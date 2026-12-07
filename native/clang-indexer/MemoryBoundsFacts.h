@@ -6,8 +6,40 @@ class MemoryBoundsFacts {
   const FunctionDecl *function;
   llvm::DenseMap<const Stmt *, unsigned> blocks;
   Object layouts, arrays, locals;
+  Array scalarEffects, statusUses;
   Array sizes, arithmetic, casts, derefs, offsets, calls, comparisons, assignments, returns, nullExits;
 
+  // Exact same-TU C wrapper. The call site can then own an allocation whose
+  // size comes from its actual argument even without a configured API name.
+  int forwardedExtent(const FunctionDecl *decl) const {
+    if (!decl || state.context->getLangOpts().CPlusPlus || decl->hasAttrs() ||
+        !decl->getReturnType()->isPointerType()) return -1;
+    auto *definition = decl->getDefinition();
+    if (!definition || definition->hasExternalFormalLinkage() || definition->hasAttrs()) return -1;
+    auto *body = dyn_cast_or_null<CompoundStmt>(definition->getBody());
+    if (!body || body->size() != 1) return -1;
+    auto *ret = dyn_cast<ReturnStmt>(body->body_front());
+    if (!ret || !ret->getRetValue()) return -1;
+    auto *call = dyn_cast<CallExpr>(pointerIdentity(ret->getRetValue()));
+    if (!call || !call->getDirectCallee()) return -1;
+    auto *primitive = call->getDirectCallee();
+    if (!state.sm->isInSystemHeader(primitive->getLocation()) || primitive->hasBody()) return -1;
+    const Expr *actual = nullptr;
+    if (primitive->getNameAsString() == "malloc" && call->getNumArgs() == 1) {
+      actual = call->getArg(0);
+    } else if (primitive->getNameAsString() == "calloc" && call->getNumArgs() == 2) {
+      for (unsigned i = 0; i < 2; ++i) {
+        auto count = call->getArg(i)->getIntegerConstantExpr(*state.context);
+        if (count && *count == 1) actual = call->getArg(1 - i);
+      }
+    }
+    if (!actual) return -1;
+    auto *ref = dyn_cast<DeclRefExpr>(actual->IgnoreParenImpCasts());
+    if (!ref || !state.context->hasSameUnqualifiedType(actual->getType(), ref->getType())) return -1;
+    for (unsigned i = 0; i < definition->getNumParams(); ++i)
+      if (definition->getParamDecl(i) == ref->getDecl()) return static_cast<int>(i);
+    return -1;
+  }
   Object typeFacts(QualType type) const {
     Object out{{"type", type.getCanonicalType().getAsString()}, {"is_pointer", type->isPointerType()},
                {"is_unsigned", type->isUnsignedIntegerType()}};
@@ -173,6 +205,18 @@ class MemoryBoundsFacts {
     if (auto *ref = dyn_cast<DeclRefExpr>(stmt)) {
       if (auto *var = dyn_cast<VarDecl>(ref->getDecl())) {
         array(var);
+        if (var->hasLocalStorage() && var->getType()->isSignedIntegerType() && access != "write") {
+          Object use(site);
+          use["usr"] = state.usr(var);
+          use["access"] = access.str();
+          statusUses.push_back(std::move(use));
+        }
+        if (access == "address_taken" || access == "read_write") {
+          Object effect(site);
+          effect["usr"] = state.usr(var);
+          effect["kind"] = access.str();
+          scalarEffects.push_back(std::move(effect));
+        }
         if (auto *local = locals.getObject(state.usr(var))) {
           site["kind"] = access.str();
           local->getArray("accesses")->push_back(std::move(site));
@@ -212,7 +256,18 @@ class MemoryBoundsFacts {
     if (auto *call = dyn_cast<CallExpr>(stmt)) {
       const auto *callee = call->getDirectCallee();
       site["callee_usr"] = state.usr(callee);
+      int extent = forwardedExtent(callee);
+      if (extent >= 0) site["forwarded_allocation_extent"] = extent;
       site["callee"] = callee ? callee->getNameAsString() : "";
+      if (callee && state.sm->isInSystemHeader(callee->getLocation())) {
+        auto name = callee->getNameAsString();
+        if (name == "close" || name == "free" || name == "fclose" || name == "closedir" ||
+            name == "pthread_mutex_unlock" || name == "pthread_rwlock_unlock")
+          site["release_argument"] = 0;
+        if (name == "memcpy" || name == "memmove" || name == "memset" || name == "strcpy")
+          site["output_argument"] = 0;
+        if (name == "read" || name == "recv" || name == "pread") site["output_argument"] = 1;
+      }
       site["result"] = typeFacts(call->getType());
       auto parents = state.context->getParents(*call);
       site["discarded_statement"] = parents.size() == 1 && parents[0].get<CompoundStmt>();
@@ -320,6 +375,7 @@ public:
     for (auto *param : function->parameters()) layout(param->getType());
     walk(function->getBody(), -1);
     return Object{{"schema", "zscope.memory-bounds-facts.v1"}, {"layouts", std::move(layouts)},
+      {"scalar_effects", std::move(scalarEffects)}, {"status_uses", std::move(statusUses)},
       {"array_decls", std::move(arrays)}, {"sizeof", std::move(sizes)}, {"arith_ops", std::move(arithmetic)},
       {"casts", std::move(casts)}, {"derefs", std::move(derefs)}, {"pointer_offsets", std::move(offsets)},
       {"uninit_decls", std::move(locals)}, {"calls", std::move(calls)}, {"returns", std::move(returns)}, {"null_exits", std::move(nullExits)},

@@ -88,6 +88,7 @@ def test_v3_reattempt_switch_gates_investigation_budget() -> None:
     assert all(item.v3_max_iterations == 0 for item in result)
 
     analysis.validation_v3_reattempt = True
+    runner._enable_investigation.side_effect = lambda item: ValidationRunner._enable_investigation(runner, item)
     # The autospec instance shadows class methods; drive eligibility through
     # the instance mocks directly.
     runner._is_shadow_only_candidate.return_value = False
@@ -98,7 +99,7 @@ def test_v3_reattempt_switch_gates_investigation_budget() -> None:
     runner._v3_risk_score.return_value = 1.0
     result = ValidationRunner._assign_v3_investigation_budget(runner, [_item()])
     assert result and result[0].allow_v3 is True
-    assert result[0].v3_max_iterations == 50
+    assert result[0].v3_max_iterations == 20
 
 
 def test_runtime_spec_rung_flags_default_off() -> None:
@@ -235,9 +236,6 @@ def test_uncertain_verdict_below_threshold_stays_needs_review() -> None:
 
 
 def _usage_event(call_kind: str, *, escalation_rung: str | None = None) -> dict:
-    kwargs = {}
-    if escalation_rung is not None:
-        kwargs["escalation_rung"] = escalation_rung
     return LLMUsageEvent(
         sequence=1,
         reservation_id="call-1",
@@ -260,7 +258,7 @@ def _usage_event(call_kind: str, *, escalation_rung: str | None = None) -> dict:
         budget_stage="validation",
         model="unit-model",
         finish_reason="stop",
-        **kwargs,
+        escalation_rung=escalation_rung or "",
     ).to_dict()
 
 

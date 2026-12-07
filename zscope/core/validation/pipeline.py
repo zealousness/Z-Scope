@@ -340,14 +340,19 @@ class ValidationPipeline:
         issue_func: str,
     ) -> Optional[PreValidationDecision]:
         """Mutate and return a decision when user feedback suppresses an issue."""
+        for key in ("prior_human_rejection", "_review_memory_injected", "_auto_fold_review_memory",
+                    "suppression_metadata", "reopened_after_code_drift", "prior_human_rejection_summary",
+                    "baseline_refresh_suggested"):
+            issue.pop(key, None)
         static_decision = self._apply_static_validation_gate(issue)
         if static_decision:
             return static_decision
 
         category = self.suppression_category(issue)
+        baseline = self.find_baseline(issue)
         # Positional suppressions carry no compilation receipt. Scoped manual
         # decisions are resolved through the build-bound baseline below.
-        if not issue_build_context_id(issue) and self.review_memory.is_false_positive(
+        if not baseline and not issue_build_context_id(issue) and self.review_memory.is_false_positive(
             str(issue_func),
             str(issue.get("location") or ""),
             category,
@@ -361,14 +366,29 @@ class ValidationPipeline:
                 rejection_source="user_config",
             )
 
-        baseline = self.find_baseline(issue)
         if (
             baseline
             and str(baseline.get("status") or "").lower() in FALSE_POSITIVE_BASELINE_STATUSES
         ):
+            if baseline.get("drift_detected"):
+                baseline_id = str(baseline.get("baseline_id") or baseline.get("id") or "")
+                issue["prior_human_rejection"] = {
+                    "baseline_id": baseline_id, "match_id": f"baseline_{baseline_id}",
+                    "user_rebuttal": str(baseline.get("user_rebuttal") or "")[:1600],
+                    "build_context_id": issue_build_context_id(issue), "code_drifted": True,
+                    "required_checks": ["用当前源码核对人工理由中的原前提。"],
+                    "counter_conditions": ["当前源码使原前提失效，或证据无法覆盖相关路径。"],
+                }
+                return None
             issue["validation_status"] = "rejected"
+            issue["candidate_disposition"] = "suppressed_by_human_baseline"
             issue["finding_kind"] = "suppressed_baseline"
             issue["rejection_source"] = "finding_baseline"
+            issue["suppression_metadata"] = {
+                "level": "same_site_baseline", "baseline_id": baseline.get("id"),
+                "build_context_id": issue_build_context_id(issue),
+                "user_rebuttal": baseline.get("user_rebuttal", ""),
+            }
             match_strategy = baseline.get("match_strategy")
             if match_strategy:
                 issue["baseline_match_strategy"] = match_strategy
@@ -376,6 +396,7 @@ class ValidationPipeline:
                 action="suppress",
                 finding_kind="suppressed_baseline",
                 rejection_source="finding_baseline",
+                report_bucket="suppressed",
                 baseline=baseline,
             )
         return None
@@ -392,7 +413,7 @@ class ValidationPipeline:
         shared validation queue.
         """
 
-        if not self.enable_deterministic_proof_routing:
+        if not self.enable_deterministic_proof_routing or issue.get("prior_human_rejection"):
             return None
         confirmation_proof = deterministic_decision_proof(issue, outcome="confirm")
         rejection_proof = deterministic_decision_proof(issue, outcome="reject")
@@ -551,7 +572,7 @@ class ValidationPipeline:
             baseline = self.find_baseline(issue)
         except Exception:
             baseline = None
-        if not baseline:
+        if not baseline or baseline.get("drift_detected"):
             return 0.5
         status = str(baseline.get("status") or "").lower()
         if status in TRUE_POSITIVE_BASELINE_STATUSES:
@@ -656,6 +677,10 @@ class ValidationPipeline:
         final_score = self._final_score(score_data)
         issue["final_score"] = final_score
         issue["validator_verdict"] = verdict
+        prior = _as_dict(issue.get("prior_human_rejection"))
+        if prior and verdict in {"verified", "uncertain"}:
+            issue["reopened_after_code_drift"] = True
+            issue["prior_human_rejection_summary"] = prior.get("user_rebuttal", "")
         if isinstance(val_data.get("blocking_negative_evidence"), bool):
             issue["blocking_negative_evidence"] = val_data["blocking_negative_evidence"]
 
@@ -962,15 +987,24 @@ class ValidationPipeline:
         issue["needs_review_sub_state"] = needs_review_sub_state(issue)
         from .claims import replay_local_semantic_counter_claim, replay_semantic_counter_claim
 
+        injected = _as_dict(issue.get("_review_memory_injected"))
+        review_memory_rejection = bool(
+            prior or injected.get("prior_human_rejection") or val_data.get("review_memory_check")
+        )
+        if review_memory_rejection:
+            folded = self._fold_review_memory(issue, val_data, injected, final_score)
+            if folded is not None:
+                return folded
+
         if (
-            issue.get("validation_mode") == "fast"
-            and str(val_data.get("pass") or "") == "initial"
+            issue.get("validation_mode") in {"fast", "balanced", "deep"}
+            and str(val_data.get("pass") or "") in {"initial", "evidence_recheck"}
         ):
             semantic_replay = replay_local_semantic_counter_claim(issue, val_data)
         else:
             semantic_replay = replay_semantic_counter_claim(issue, val_data)
         issue["validator_semantic_counter_claim_replay"] = semantic_replay.to_dict()
-        if semantic_replay.accepted:
+        if semantic_replay.accepted and not review_memory_rejection:
             issue.pop("needs_review_sub_state", None)
             issue.update({
                 "validation_status": "rejected",
@@ -1000,6 +1034,67 @@ class ValidationPipeline:
             verdict="needs_review",
             final_score=final_score,
         )
+
+    @staticmethod
+    def _fold_review_memory(
+        issue: Dict[str, Any], val_data: Dict[str, Any], injected: Dict[str, Any], final_score: float
+    ) -> Optional[ValidationOutcome]:
+        check = _as_dict(val_data.get("review_memory_check"))
+        if (issue.get("_auto_fold_review_memory") is not True
+                or val_data.get("schema_version") != "zscope.validator-result.v3"
+                or check.get("checks_verified") is not True
+                or check.get("counter_conditions_triggered") is not False):
+            return None
+        pattern_id = check.get("matched_pattern_id")
+        if not isinstance(pattern_id, str) or not pattern_id:
+            return None
+        prior = _as_dict(injected.get("prior_human_rejection"))
+        is_drift = bool(prior) and pattern_id == prior.get("match_id")
+        hint: Dict[str, Any] = next((item for item in injected.get("hints") or [] if item["pattern_id"] == pattern_id), {})
+        if not is_drift and not hint:
+            return None
+        build = issue_build_context_id(issue)
+        if not build or issue.get("validation_context_incomplete") or (
+            issue.get("scoped_build_context_id") not in (None, "", build)
+        ) or (is_drift and prior.get("build_context_id") != build):
+            return None
+        catalog = _as_dict(issue.get("validator_evidence_ref_catalog"))
+        refs = list(dict.fromkeys(
+            value for key in ("supporting_refs", "evidence_refs")
+            for value in ((check if key == "supporting_refs" else val_data).get(key) or ())
+            if isinstance(value, str)
+        ))
+        code_refs = []
+        for ref in refs:
+            record = _as_dict(catalog.get(ref))
+            if (record.get("kind") in {"decision_fact", "decision_edge", "path_edge", "evidence_delta_fact", "review_code_fact"}
+                    and record.get("build_context_id") == build
+                    and record.get("summary") not in (None, "", {}, [])):
+                code_refs.append(ref)
+        if not code_refs:
+            return None
+        issue.pop("needs_review_sub_state", None)
+        issue.update(
+            validation_status="rejected", candidate_disposition="suppressed_by_review_memory",
+            finding_kind="suppressed_review_memory", rejection_source="review_memory_verified",
+            deterministic_rejection=False, validation_reasoning=val_data.get("reasoning"),
+            suppression_metadata={
+                "level": "same_site_code_drift" if is_drift else "verified_pattern",
+                "build_context_id": build,
+                "pattern_id": None if is_drift else pattern_id,
+                "verified_match_id": pattern_id,
+                "baseline_id": prior.get("baseline_id") if is_drift else None,
+                "match_tier": hint.get("match_tier"),
+                "verification_summary": check.get("verification_summary"),
+                "supporting_refs": code_refs,
+                "origin_review_ids": hint.get("origin_review_ids", []),
+            },
+        )
+        if is_drift:
+            issue["baseline_refresh_suggested"] = True
+        preserve_issue_location(issue, val_data)
+        return ValidationOutcome(report_bucket="suppressed", memory_status="rejected",
+                                 verdict="rejected", final_score=final_score)
 
     def apply_validation_failure(
         self,

@@ -172,8 +172,8 @@ def test_legacy_text_provider_cannot_erase_write_with_weak_mode(mode):
 @pytest.mark.parametrize(
     "mode,expected", [("shared", True), ("unknown", True), ("exclusive", False)]
 )
-@pytest.mark.parametrize("engine", ["regex", "clang"])
-def test_candidate_modes_default_off_and_explicit_enable(mode, expected, engine):
+@pytest.mark.parametrize("engine,revision", [("regex", 13), ("clang", 12)])
+def test_candidate_modes_default_off_and_explicit_enable(mode, expected, engine, revision):
     from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
     from zscope.core.candidates.regex import RegexCandidateGenerator
     from zscope.rules.catalog import RuleCatalog, EffectiveRuleSet
@@ -198,7 +198,8 @@ def test_candidate_modes_default_off_and_explicit_enable(mode, expected, engine)
     rule = ("clang_cfg_" if engine == "clang" else "") + "unsynchronized_shared_flag_or_counter"
     catalog = RuleCatalog.builtin()
     descriptor = catalog.get(rule)
-    assert descriptor.revision == 10 and not descriptor.default_enabled
+    assert descriptor.revision == revision
+    assert not descriptor.default_enabled
     code = "void f(void) {\n alpha(&m);\n shared++;\n omega(&m);\n}"
     for enabled, disabled, emits in [
         ((), (), False),

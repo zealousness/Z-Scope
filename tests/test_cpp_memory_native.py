@@ -228,9 +228,7 @@ void *nonnegative(int n) { if(n<0) return 0; return malloc(n); }
         for fn in ["checked", "unchecked"]:
             impl = index.get_function_impl(fn, file_path=str(path), include_context=False)
             issues = analyzer._detect_local_rule_candidates({"entry_func": fn, "impl_result": impl})
-            assert any(i["rule"] == "error_probe_can_return_success" for i in issues) == (
-                fn == "unchecked"
-            )
+            assert not any(i["rule"] == "error_probe_can_return_success" for i in issues)
         for fn in ["send_zero", "send_safe", "send_ignored", "send_default", "send_other"]:
             code = index.get_function_impl(fn, file_path=str(path), include_context=False)["code"]
             issues = RegexCandidateGenerator(

@@ -111,12 +111,14 @@ class ScanJobService:
         *,
         python_executable: Optional[str] = None,
         scan_command_builder: Optional[ScanCommandBuilder] = None,
+        static_only: bool = False,
         store_root: Optional[str | Path] = None,
         terminate_grace: float = 10.0,
         spawn_owner: bool = True,
     ) -> None:
         self.config_path = Path(config_path)
         self.python_executable = python_executable or sys.executable
+        self.static_only = static_only
         self.scan_command_builder = scan_command_builder or build_cli_command
         self.store_root_override = Path(store_root) if store_root is not None else None
         self.terminate_grace = max(0.5, float(terminate_grace))
@@ -241,6 +243,7 @@ class ScanJobService:
         return {"state": state, "process_id": pid if isinstance(pid, int) else None}
 
     def _serialize_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
+        options = job.get("scan_options_json") or {}
         report = dict(job.get("report_json") or {})
         artifacts: List[Dict[str, Any]] = []
         for artifact in job.get("artifacts_json") or []:
@@ -271,6 +274,12 @@ class ScanJobService:
             "job_id": job["job_id"],
             "run_id": job["run_id"],
             "revision": int(job["revision"]),
+            "scan_mode": (
+                "diff"
+                if options.get("diff_base")
+                else "maintain" if options.get("maintain") else "full"
+            ),
+            **options,
             "input_revision": job.get("input_revision"),
             "status": job["status"],
             "phase": job.get("phase"),
@@ -671,6 +680,10 @@ class ScanJobService:
         argv = self.scan_command_builder(
             self.config_path, job.get("scan_depth"), self.python_executable
         )
+        from .runner import scan_argv
+
+        options = job.get("scan_options_json") or {}
+        argv = [*argv, *scan_argv(options)]
         report_candidates = [
             str(Path(fingerprint["project_root"]) / name) for name in _REPORT_CANDIDATE_NAMES
         ]
@@ -681,6 +694,7 @@ class ScanJobService:
             run_id=str(job["run_id"]),
             owner_token=str(job["owner_token"]),
             argv=argv,
+            static_only=bool(options.get("static_only") or self.static_only),
             cwd=str(Path.cwd()),
             report_candidates=report_candidates,
             stop_at_epoch=job.get("stop_at_epoch"),
@@ -756,6 +770,11 @@ class ScanJobService:
         stop_at: Optional[str] = None,
         request_id: str,
         ignore_config_window: bool = False,
+        diff_base: str | None = None,
+        diff_head: str | None = None,
+        diff_paths: list[str] | None = None,
+        maintain: bool = False,
+        static_only: bool = False,
         expected_input_revision: Optional[str] = None,
     ) -> ServiceResponse:
         """POST /api/jobs — create a job and spawn its detached owner.
@@ -774,6 +793,17 @@ class ScanJobService:
         window-less behaviour.
         """
 
+        from .runner import scan_options
+
+        options = scan_options(
+            self.config_path.parent,
+            diff_base=diff_base,
+            diff_head=diff_head,
+            diff_paths=diff_paths,
+            maintain=maintain,
+        )
+        if self.static_only or static_only:
+            options["static_only"] = True
         depth = validate_scan_depth(scan_depth)
         request_id = validate_request_id(request_id)
         resolved_stop_time, stop_at_epoch = resolve_stop_time(stop_at)
@@ -786,6 +816,8 @@ class ScanJobService:
             )
         store.initialize()
         start_payload: Dict[str, Any] = {"scan_depth": depth, "stop_at": stop_at}
+        # The request ledger tracks caller inputs, including across upgrades of the owner policy.
+        start_payload.update({k: v for k, v in options.items() if k != "static_only"})
         if ignore_config_window or expected_input_revision is not None:
             start_payload.update(
                 ignore_config_window=ignore_config_window,
@@ -828,17 +860,20 @@ class ScanJobService:
         run_id = f"run_{uuid.uuid4().hex}"
         owner_token = secrets.token_hex(16)
         reservation = store.create_job_with_request(
-            fields=self._new_job_fields(
-                fingerprint,
-                job_id=job_id,
-                run_id=run_id,
-                owner_token=owner_token,
-                scan_depth=depth,
-                stop_at_epoch=stop_at_epoch,
-                resolved_stop_time=resolved_stop_time,
-                requested_stop_at=stop_at,
-                run_dir=str(store.db_path.parent / job_id / run_id),
-            ),
+            fields={
+                **self._new_job_fields(
+                    fingerprint,
+                    job_id=job_id,
+                    run_id=run_id,
+                    owner_token=owner_token,
+                    scan_depth=depth,
+                    stop_at_epoch=stop_at_epoch,
+                    resolved_stop_time=resolved_stop_time,
+                    requested_stop_at=stop_at,
+                    run_dir=str(store.db_path.parent / job_id / run_id),
+                ),
+                "scan_options_json": options,
+            },
             request_id=request_id,
             endpoint="start",
             payload_hash=payload_hash,
@@ -1085,6 +1120,11 @@ class ScanJobService:
             scan_depth=depth,
             run_dir=str(store.db_path.parent / job["job_id"] / run_id),
         )
+        if self.static_only:
+            updates["scan_options_json"] = {
+                **(job.get("scan_options_json") or {}),
+                "static_only": True,
+            }
         if stop_at is not None:
             updates.update(
                 requested_stop_at=stop_at,

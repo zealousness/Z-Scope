@@ -8,6 +8,8 @@ Neither an advisory 'agree' nor this module can confirm a user contract.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+
+from ..retrieval.indexing_runtime import local_workers
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -1853,7 +1855,7 @@ def propose_contracts(
 
     replacements: set[tuple[str, str, str]] = set()
     additions = []
-    with ThreadPoolExecutor(max_workers=4) as executor:
+    with ThreadPoolExecutor(max_workers=local_workers(4, max(1, len(batches)))) as executor:
         for (
             batch,
             public,

@@ -4,6 +4,8 @@ from typing import Any, Dict
 
 
 def qualify_for_advisory(pattern: Dict[str, Any]) -> bool:
+    if pattern.get("rebuttal_quality", "actionable") != "actionable":
+        return False
     if not pattern.get("project_id") or pattern.get("status") not in {"proposed", "advisory"}:
         return False
     contract = pattern.get("match_contract") or {}

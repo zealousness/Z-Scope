@@ -7,6 +7,7 @@ from bisect import bisect_right
 import hashlib
 import json
 import re
+from .compiled_structure import allocator_forwarder
 from .source_events import (
     _TOKEN,
     has_terminating_guard,
@@ -3077,32 +3078,204 @@ class ClangMemoryBoundsIntegerRules:
             ),
         )
 
-    def _direct_allocation_input(self, api: str, size: str, line_number: int) -> dict:
-        """Identify a public argument passed straight to an allocation in a branch-free body."""
+    def _allocation_callers(self, body: dict, parameter: int) -> dict:
+        from .native_memory import NativeMemoryFacts
+
+        incoming = body.get("incoming_calls") or {}
+        rows = []
+        complete = incoming.get("complete") is True
+        build = self.program_facts.get("build_context_id")
+        for edge in incoming.get("direct_sites", ()):
+            caller, site = edge["caller"], edge["site"]
+            get = self.program_facts_provider
+            facts = (get(caller["usr"], caller["file"]) or {}) if get and caller.get("usr") else {}
+            bodies = facts.get("functions") or []
+            if (
+                not build
+                or facts.get("build_context_id") != build
+                or not facts.get("complete")
+                or len(bodies) != 1
+            ):
+                complete = False
+                continue
+            parent = bodies[0]
+            if not parent.get("complete") or parent["owner"]["usr"] != caller["usr"]:
+                complete = False
+                continue
+            model = NativeMemoryFacts(parent)
+            sites = [
+                c
+                for c in model.memory["calls"]
+                if c["callee_usr"] == body["owner"]["usr"] and c["location"]["line"] == site["line"]
+            ]
+            if (
+                len(sites) != 1
+                or sites[0]["location"] != site
+                or sites[0]["end"]["line"] != site["line"]
+                or not 0 <= parameter < len(sites[0]["arguments"])
+            ):
+                complete = False
+                continue
+            invocation = sites[0]
+            value = invocation["arguments"][parameter]
+            bounds = model.allocation_upper_bounds(invocation, value)
+            rows.append(
+                {
+                    "caller_usr": caller["usr"],
+                    "site": site,
+                    "argument": value,
+                    "guards": bounds,
+                    "accounts_for_allocation": invocation.get("forwarded_allocation_extent")
+                    == parameter,
+                }
+            )
+        return {"coverage": "complete" if complete and rows else "partial", "sites": rows}
+
+    def _allocation_extent_evidence(self, api: str, size: str, line_number: int) -> dict:
         bodies = self.program_facts.get("functions") or []
-        if not self.program_facts.get("complete") or len(bodies) != 1:
-            return {}
-        body = bodies[0]
-        if not body.get("complete") or not (body.get("callable") or {}).get("external_linkage"):
-            return {}
-        memory = body.get("memory_bounds") or {}
-        calls = memory.get("calls") or []
-        if len(calls) != 1 or memory.get("assignments") or memory.get("arith_ops"):
-            return {}
-        call = calls[0]
-        if call["callee"] != api or call["location"]["line"] != line_number:
-            return {}
-        if any(edge.get("condition") for edge in body.get("cfg_edges", ())):
-            return {}
-        parameter_usrs = {p["usr"] for p in body.get("parameters", ()) if p.get("name") == size}
-        if not any(a.get("usr") in parameter_usrs for a in call["arguments"]):
-            return {}
-        return {
-            "parameter": size,
-            "function_usr": body["owner"]["usr"],
-            "allocation": api,
-            "location": call["location"],
+        gap: dict[str, Any] = {
+            "size_origin": {"kind": "unresolved", "expression": size},
+            "caller_bound_guards": {"coverage": "partial", "sites": []},
         }
+        if (
+            not self.program_facts.get("complete")
+            or len(bodies) != 1
+            or not bodies[0].get("complete")
+        ):
+            return gap
+        body = bodies[0]
+        memory = body.get("memory_bounds") or {}
+        calls = [
+            c
+            for c in memory.get("calls", ())
+            if c["callee"] == api and c["location"]["line"] == line_number
+        ]
+        if len(calls) != 1:
+            return gap
+        call = calls[0]
+        if allocator_forwarder(body.get("candidate_structure") or {}, self.semantics.contracts):
+            gap["delegated_forwarder"] = True
+            return gap
+        slots = self.semantics.contracts.allocation_extent(
+            api, [f"slot{i}" for i in range(len(call["arguments"]))]
+        )
+        arguments = [
+            a
+            for i, a in enumerate(call["arguments"])
+            if f"slot{i}" in re.findall(r"slot[0-9]+", str(slots))
+        ]
+        if call.get("forwarded_allocation_extent") is not None:
+            arguments = [call["arguments"][call["forwarded_allocation_extent"]]]
+        if not arguments:
+            return gap
+        from .native_memory import NativeMemoryFacts
+
+        origin: dict[str, Any] = {
+            "kind": "compiled_expression",
+            "expression": size,
+            "operands": arguments,
+            "build_context_id": self.program_facts.get("build_context_id"),
+            "site": call["location"],
+        }
+        gap["size_origin"] = origin
+        # The native contract reports every factor of calloc's byte extent.
+        # Preserve the factor in the receipt and in upper-bound arithmetic.
+        factor = 1
+        symbolic = []
+        for argument in arguments:
+            constant = argument.get("constant")
+            if constant is not None and str(constant).isdecimal():
+                factor *= int(constant)
+            else:
+                symbolic.append(argument)
+        if not symbolic or factor == 0:
+            origin["kind"] = "bounded_constant"
+            return gap
+        arguments = symbolic
+        origin["constant_factor"] = factor
+        if len(arguments) == 1:
+            origin["local_bounds"] = [
+                {**bound, "upper_bound": bound["upper_bound"] * factor}
+                for bound in NativeMemoryFacts(body).allocation_upper_bounds(call, arguments[0])
+            ]
+        if (
+            len(arguments) == 1
+            and arguments[0].get("kind") == "DeclRefExpr"
+            and arguments[0].get("usr")
+        ):
+            value = arguments[0]
+            uid = value["usr"]
+            # Only the current standard socket receive can supply this witness.
+            system = {
+                e["callee"]["usr"]
+                for e in body["events"]
+                if (e.get("callee") or {}).get("is_system_header")
+            }
+            for source in memory["calls"]:
+                args = source["arguments"]
+                if (
+                    source["callee_usr"] not in system
+                    or source["callee"] != "recv"
+                    or len(args) != 4
+                    or args[1].get("op") != "&"
+                    or args[1].get("operand_usr") != uid
+                    or source["block"] != call["block"]
+                    or source["location"]["offset"] >= call["location"]["offset"]
+                    or not value.get("bits")
+                    or str(args[2].get("constant")) != str(value["bits"] // 8)
+                ):
+                    continue
+                start, end = source["location"]["offset"], call["location"]["offset"]
+                if any(
+                    start < x["location"]["offset"] < end
+                    for x in memory["calls"] + memory["assignments"]
+                ):
+                    continue
+                effects = memory.get("scalar_effects")
+                if effects is None or any(
+                    e["usr"] == uid
+                    and e["location"]["offset"] <= end
+                    and not start <= e["location"]["offset"] <= source["end"]["offset"]
+                    for e in effects
+                ):
+                    continue
+                origin.update(
+                    kind="socket_receive",
+                    network_size_witness=source["location"],
+                    uncapped_direct_flow=not any(e.get("condition") for e in body["cfg_edges"]),
+                )
+        params = {p["usr"]: p for p in body.get("parameters", ())}
+        if (
+            len(arguments) != 1
+            or arguments[0].get("usr") not in params
+            or arguments[0].get("kind") != "DeclRefExpr"
+        ):
+            return gap
+        param = params[arguments[0]["usr"]]
+        origin.update(kind="parameter", parameter=param["name"], parameter_usr=param["usr"])
+        callers = self._allocation_callers(body, param["index"])
+        gap["caller_bound_guards"] = callers
+        system_allocation = any(
+            (e.get("callee") or {}).get("is_system_header")
+            and e["callee"].get("usr") == call["callee_usr"]
+            for e in body.get("events", ())
+        )
+        returns = memory.get("returns") or []
+        direct = (
+            system_allocation
+            and api in {"malloc", "calloc"}
+            and factor == 1
+            and body.get("direct_return_body")
+            and len(returns) == 1
+            and returns[0]["value"].get("kind") == "CallExpr"
+            and returns[0]["value"].get("offset") == call["location"]["offset"]
+            and call["context"].get("kind") == "return"
+        )
+        if direct and callers["coverage"] == "complete":
+            gap["delegated_forwarder"] = all(
+                site["accounts_for_allocation"] for site in callers["sites"]
+            )
+        return gap
 
     def _maybe_emit_unbounded_heap_allocation(
         self,
@@ -3113,33 +3286,45 @@ class ClangMemoryBoundsIntegerRules:
         allowed_skills: Optional[Set[str]],
         line: ClangCfgLine,
     ) -> None:
+        bodies = self.program_facts.get("functions") or []
+        compiled = bodies[0].get("memory_bounds", {}) if len(bodies) == 1 else {}
         for api, args in self._calls(line.text):
-            if api not in self._return_acquirers:
+            forwarded = [
+                c
+                for c in compiled.get("calls", ())
+                if c.get("forwarded_allocation_extent") is not None
+                and c["location"]["line"] == line.number
+                and c["callee"] == api
+            ]
+            if len(forwarded) == 1:
+                arg_slot = forwarded[0]["forwarded_allocation_extent"]
+                actuals = self._split_args(args)
+                if arg_slot >= len(actuals):
+                    continue
+                count_expr = actuals[arg_slot]
+            elif api in self._return_acquirers:
+                count_expr = self._allocation_count_expression(api, args)
+            else:
                 continue
-            count_expr = self._allocation_count_expression(api, args)
             if not count_expr:
                 continue
-            direct_input = self._direct_allocation_input(api, count_expr, line.number)
+            extent = self._allocation_extent_evidence(api, count_expr, line.number)
+            if (
+                extent.get("delegated_forwarder")
+                or extent["size_origin"]["kind"] == "bounded_constant"
+                or any(
+                    g["upper_bound"] <= 4096 for g in extent["size_origin"].get("local_bounds", ())
+                )
+            ):
+                continue
             resolved_count_expr = count_expr
-            if not direct_input and not self._looks_external_size_expr(resolved_count_expr):
-                resolved = self._resolve_recent_assignment_expr(lines, line, resolved_count_expr)
-                if resolved and self._looks_external_size_expr(resolved):
-                    resolved_count_expr = resolved
-            if not direct_input and not self._looks_external_size_expr(resolved_count_expr):
-                continue
-            guard_window = "\n".join(
-                item.text for item in lines[max(0, line.index - 12) : line.index]
-            )
-            if self._has_allocation_limit_guard(guard_window, resolved_count_expr):
-                continue
-            if self._has_small_count_bound_proof(lines, line, resolved_count_expr):
-                continue
-            if self._has_narrowing_bound_proof(
-                lines, line, resolved_count_expr
-            ) and self._allocation_has_total_local_lifetime_proof(lines, line, resolved_count_expr):
-                continue
-            if self._allocation_has_total_local_lifetime_proof(lines, line, resolved_count_expr):
-                continue
+            if extent["size_origin"]["kind"] == "unresolved":
+                # An older index may have no operand receipts. Preserve symbolic
+                # requests for investigation, regardless of the identifier spelling.
+                resolved = self._resolve_recent_assignment_expr(lines, line, count_expr)
+                resolved_count_expr = resolved or count_expr
+                if re.fullmatch(r"[\d\s()+*/uUlL-]+", count_expr):
+                    continue
             issue = self._emit(
                 issues,
                 func_name,
@@ -3171,9 +3356,21 @@ class ClangMemoryBoundsIntegerRules:
                     [line.number],
                 ),
             )
-            if direct_input and issue is not None:
-                issue["evidence_pack"]["direct_allocation_input"] = direct_input
-            return
+            if issue is not None:
+                issue["evidence_pack"].update(extent)
+                body = (self.program_facts.get("functions") or [{}])[0]
+                if (
+                    extent["size_origin"]["kind"] == "parameter"
+                    and (body.get("callable") or {}).get("external_linkage")
+                    and body.get("direct_return_body")
+                    and not any(e.get("condition") for e in body["cfg_edges"])
+                ):
+                    issue["evidence_pack"]["direct_allocation_input"] = {
+                        "parameter": extent["size_origin"]["parameter"],
+                        "function_usr": self.program_facts["functions"][0]["owner"]["usr"],
+                        "allocation": api,
+                        "location": extent["size_origin"]["site"],
+                    }
 
     def _maybe_emit_thread_stack_escape(
         self,
@@ -3982,39 +4179,6 @@ class ClangMemoryBoundsIntegerRules:
 
     def _allocation_count_expression(self, api: str, args: str) -> str:
         return str(self.semantics.contracts.allocation_extent(api, self._split_args(args)))
-
-    @staticmethod
-    def _looks_external_size_expr(expr: str) -> bool:
-        clean = re.sub(r"sizeof\s*\([^)]*\)", "", expr)
-        identifiers = re.findall(r"\b[A-Za-z_]\w*\b", clean)
-        count_names = [
-            name
-            for name in identifiers
-            if re.search(
-                r"(?:count|cnt|num|nr|len|length|size|window|batch|segment|entry|item|client|quota)",
-                name,
-                re.IGNORECASE,
-            )
-        ]
-        if not count_names:
-            return False
-        return not re.fullmatch(r"\d+\s*(?:\*\s*\d+)?", clean.strip())
-
-    @staticmethod
-    def _has_allocation_limit_guard(guard_window: str, expr: str) -> bool:
-        lowered = guard_window.lower()
-        if re.search(r"\b(?:max|limit|cap|quota|budget|threshold)\b", lowered):
-            return True
-        identifiers = re.findall(r"\b[A-Za-z_]\w*\b", expr)
-        for name in identifiers:
-            if re.search(r"(?:sizeof|malloc|calloc)", name, re.IGNORECASE):
-                continue
-            if re.search(
-                rf"\b{re.escape(name)}\b\s*(?:<|<=|>|>=)\s*(?:\d+|[A-Za-z_]\w*MAX|MAX_[A-Za-z_]\w*)",
-                guard_window,
-            ):
-                return True
-        return False
 
     def _has_terminating_null_guard(
         self,

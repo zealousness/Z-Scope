@@ -1,215 +1,178 @@
-# Z-SCOPE v1.3.2
+# Z-SCOPE v1.3.5
 
-[文档总导航](docs/README.md) · [使用指南](docs/guides/README.md) · [开发专题](docs/development/README.md) · [开发规划](docs/plans/README.md) · [历史归档](docs/archive/README.md)
+[文档总导航](docs/README.md) · [使用指南](docs/guides/README.md) · [开发专题](docs/development/README.md) · [开发规划](docs/plans/README.md) · [发布记录](docs/releases/README.md) · [历史归档](docs/archive/README.md)
 
-**Z-SCOPE** 是一款基于 **多智能体（Multi-Agent）** 协作的 C/C++ 静态分析平台，并提供 Java Preview。它把可插拔代码索引、确定性规则、结构/值流后端信号、项目语义配置、人工反馈记忆与大语言模型（LLM）验证结合起来，模拟资深安全研究员的审计过程。
+**Z-SCOPE** 是一款结合**静态程序事实**与**多智能体（Multi-Agent）验证**的本地化安全审计平台，主力面向 C/C++ 大型工程，并提供 Java Preview。它将代码索引、确定性规则、Clang/SVF 值流事实、项目知识库、人工误报记忆与大语言模型（LLM）分层验证串成一条可追溯、可恢复的审计流水线，让模型始终围绕真实代码证据做判断，而不是凭印象点评代码。
 
-v1.3.2 在 v1.3.1 稳定线之上引入 LLM Wiki 项目知识层、自适应语义发现与 Validator v3 分层验证、跨语言规则治理和 Linux Portable 离线发布，并对 Clang 索引与 SVF 值流链路做系统性性能优化。当前主线采用 public config v3、独立的项目原语准备与审阅、分层 deep 发现及持久扫描计划；升级时需迁移旧工程根字段和语义工作簿，见[配置迁移](#配置迁移)。包内 `1.3.2` 是版本唯一真源，发布标签必须为 `v1.3.2`；`zscope.candidate.v3.3` 等字符串仅代表内部数据协议，不是产品版本。主线变更与历史发布说明见 [v1.3.2 发布说明](docs/releases/v1.3.2.md)。
+### v1.3.5 重点更新
+
+- **`fast` 与 `balanced` 档位大幅强化**：重构项目级静态发现、同位点去重聚合、镜像规则共享验证与 V3 自主调查闭环（首轮预取、稳定前缀、内联事实登记与定向补证），在控制耗时的同时显著提升精确率与复杂缺陷的确认能力。
+- **`deep` 档位仍处于实验阶段**：`deep` 提供的分层契约摘要与主动发现能力仍在持续调优中，日常与生产审计请优先使用 `fast` 或 `balanced`。
+- **LLM Wiki 项目知识库完整落地**：支持 PDF、Word、Excel、HTML、Markdown 等多格式资料离线导入（扫描版 PDF 可选配视觉模型转写），通过「全局背景卡片 + 作用域约束 + Agent 主动查文档」三层机制让扫描真正理解项目文档。
+- **Review Memory 误报记忆库完整落地**：人工标误报时自动做理由质检与防污染分流，支持同点精确抑制、代码漂移自动复检与跨点核验折叠（独立展示、可随时推翻恢复），并可将成熟经验显式升级为 Wiki 约束或 C/C++ 待审原语。
+- **Web 仪表盘全面焕新与引导增强**：支持无配置直接启动、三步创建工程向导、八大一级工作区导航、新版问题工作台（含快捷键与双维度状态标签）、中文规则目录与定时/每日窗口扫描计划。
+- **新增 Coding Agent 副驾驶模式**：通过 `zscope-serve` 在单端口同时提供 WebUI 与多工程 HTTP `/mcp`，让本机 Claude Code、Codex、OpenCode 等 Coding Agent 全程引导完成 Linux 工程接入、编译预检、原语核对、扫描调度与修复复核。
+
+> 包内 `zscope._version.__version__`（当前为 `1.3.5`）是唯一产品版本真源，对应发布标签 `v1.3.5`；报告中的 `zscope.candidate.v3.5` 等标识仅代表内部数据协议版本。完整变更说明见 [v1.3.5 发布说明](docs/releases/v1.3.5.md)。
+
+---
+
+## 扫描档位说明（`fast` / `balanced` / `deep`）
+
+Z-SCOPE 提供三档扫描深度，均共用同一套按精确编译上下文（`BuildContext` + native USR）去重的项目级静态发现底座，不再按入口重复分析相同函数：
+
+| 档位 | 当前状态 | 适用场景 | 核心工作方式 |
+|---|---|---|---|
+| `fast` | **稳定推荐（默认）** | 提交前快速检查、CI 门禁、初次摸底 | 项目级确定性静态分析 + V0 确定性证明 + V1 单次结构化裁决；等价镜像规则共享验证，报告聚合去重，成本低、速度快。Java 当前仅支持 `fast`。 |
+| `balanced` | **稳定推荐（深度审计主力）** | 常规安全审计、发版前深度排查、夜间扫描 | 在 `fast` 基础上对所有未闭合候选启用 V2 索引定向补证与 V3 自主只读调查（跨实例共享队列、首轮预取候选与小函数/宏定义、稳定前缀折叠与定向并发/调用方证据），大幅提升复杂跨函数缺陷确认率。 |
+| `deep` | **实验阶段（Experimental）** | 探索性深度审计、规则外复杂逻辑挖掘 | 在 `balanced` 基础上增加分层契约摘要（函数 → 功能 → 模块）与候选盲态主动发现（Active Discovery）。**当前组合层收敛、噪声控制与长任务稳定性仍在实验中，暂不建议作为常规默认档位使用。** |
+
+> 扫描档位只决定分析深度，与何时执行无关；产品运行时不设 scan-wide token 硬上限，所有调用成本均由账本如实记录并在报告中汇总。
+
+---
 
 ## 核心特性
 
-- **多智能体协作与声明式编排**：`AGENT.md` 与 `SKILL.md` 契约定义语义建模、漏洞扫描、验证、Issue Reconciler、Wiki Compiler 及聚焦型 Deep Worker 等智能体与技能，`zscope/workflows/*.yaml` 与 `WorkflowRunner` 驱动实际执行步骤。源码搜索、读取、语义上下文、图、流与静态发现六个证据工具由 `ToolPolicy` 统一做参数校验、敏感路径拦截与审计日志。
-- **项目级静态发现与分层验证**：fast/balanced/deep 共享按 BuildContext/USR 去重的静态 pass 与低成本裁决；balanced/deep 对非 shadow 未闭合义务追加自主 Validator 调查，风险仅决定排序。deep 进一步构建函数→功能→模块契约摘要，在候选盲约束下提出新 hypothesis，并向已有候选提供待验证语义。所有来源统一进入全局 Candidate Ledger。
-- **LLM Wiki 项目知识层**：扫描 workflow 在入口分析前执行一次 session 级 `wiki_compile`，把项目内说明性 Markdown 确定性分类、按 heading 切分为稳定 source section，并以不可变 revision 发布 Wiki 知识。批量入口、Validator、Web 与 MCP 共享同一个只读 `ProjectKnowledgeService`；Compiler 不可用或 Wiki 损坏时回退带路径、标题、行号与 digest 的原文摘录查询。`project.wiki.mode` 默认 `off`，`zscope-wiki` CLI 提供独立的状态、查询与维护入口。详见 [LLM Wiki](docs/modules/wiki.md)。
-- **证据优先的候选流水线**：`CandidatePipeline` 汇总本地规则、Clang AST/CFG、SVF/Saber、跨函数图候选与 KnowledgeDB/Joern 后端信号，覆盖 fd 表示契约、raw/encoded fd 混用、EAGAIN/EINTR 无预算重试、协议元素数与字节数错配、宏锁编译为空、部分资源初始化失败回滚等模式。后端按语言隔离：C/C++ 默认 `unified`，Java 默认 `java_unified`；弱后端必须显式选择，深度后端失败不会自动降级。
-- **跨语言规则治理**：Java 与 C/C++ 内置确定性检测器、YAML pack 和 Python provider 共用严格规则目录、canonical ID、Skill 校验与 `EffectiveRuleSet`；SVF/Saber、Joern 等仍保持 backend signal 身份，禁用规则不影响后端信号与 LLM 独立发现。
-- **验证组终态与有界 Validator 协议**：`CandidateEnvelope v3.5`、`SecurityObligation` 和 scan-level validation group 按安全义务统一验证，并闭合为 `confirmed`、`rejected_with_proof`、`rejected_with_evidence`、`needs_review`、`engine_failed` 或 `interrupted`；确定性反证与有证据的模型反驳分别记录，引擎故障不会伪装成漏洞。每个 cluster 只传 bounded `ValidatorEvidenceSlice v3`：V1 是无工具、严格 schema 的单次判定，V2 按义务一次补齐事实后单次复判，V3 是最长 50 次模型迭代、仅白名单只读工具的有界调查；身份、引用、覆盖与业务前提未闭合时保持待复核。
-- **稳定缺陷身份与 Canonical 报告**：`canonical_issue_key`、`stable_issue_fingerprint` 等统一身份服务去重、baseline、SARIF partial fingerprints 与 benchmark 匹配。`ReportAssembler` 只从冻结的 canonical outcome 集合生成默认视图和含复核视图；`FindingRoot v1` 仅合并 defect family、结构化 subject、decision region、代码与 proof 上下文完全等价的义务。CLI 支持 `--export-sarif` 输出 SARIF v2.1.0，Web 端可导出包含离线阅读器与逐 issue Markdown 的 ZIP 报告包。
-- **运行模式与增量分析**：支持全新扫描（默认）、断点续扫（`--resume`）、增量维护（`--maintain`）与告警验证（`--mode alert-verify`）；diff impact 扫描（`--diff-base/--diff-head`）按变更意图选择最小必要扫描 root，并区分增量/存量发现。`--discover-entries` 自动识别头文件暴露的公共 API、网络收发、线程入口与用户输入点作为批量入口。
-- **项目原语与反馈记忆**：C/C++ 以唯一的 `zscope.semantics.yaml` 维护用户声明的原语、经 native 事实推导的 wrapper、宏、函数指针槽与 dispatcher。`--discover-primitives` 只写入待人工确认的候选，正常扫描严格只读且只消费 `confirmed` 的精确 BuildContext/USR 契约；`pending`、`stale`、身份冲突或 YAML 中未闭合的间接绑定会阻止扫描。没有闭合目标集的 native 间接调用只进入机器 coverage gap，不生成无法确认的人工配置行；它不冒充已覆盖能力，并继续阻止 formal qualification。Web 复核状态仍独立持久化为误报抑制与 finding baseline，经 `ReviewMemory` 在后续扫描复用；机器证据位于 `.zscope_snapshots/semantics/`，不构成第二份人工配置。
-- **多入口与多模型接入**：提供 CLI、Alpine.js 本地 Web 仪表盘（审计发现、规则目录、项目配置、用户配置与看板）与 MCP Server（本地 stdio；实验性 Streamable HTTP 远程绑定需显式 bearer token 与客户端 allowlist）。LLM 支持多 profile 并按 modeling/analysis/validation 角色映射，同一 profile 可配置多个 `base_urls` 与 endpoint 限流分摊批量请求。
+- **证据优先的候选与验证流水线**：由 Regex、Clang AST/CFG、跨函数图分析、SVF/Saber 与 Java 结构/信号后端先产出带 `source`/`sink`/路径/对象身份的结构化候选，统一汇入全局 `CandidateLedger` 去重冻结，再经由 **V0 确定性证明 → V1 单次结构化判定 → V2 索引定向补证 → V3 有界自主调查** 逐层收敛。确定性反证（`rejected_with_proof`）与有证据的模型反驳（`rejected_with_evidence`）严格区分，缺少关键依据或业务前提的候选保留在待复核视图，不会被静默隐藏。
+- **LLM Wiki 项目知识库**：支持仓库内说明性 Markdown 自动发现，以及 PDF、DOCX、HTML、XLSX、CSV、TXT、RST、AsciiDoc 的托管导入（扫描版 PDF 可选配置多模态模型视觉转写）。通过 **L1 全局背景卡片**（含人工钉选）、**L2 按路径/符号/缺陷族检索的文档约束** 和 **L3 Agent 只读查文档工具** 为验证与分析补充项目上下文；文档只作参考前提，源码事实始终拥有最高优先级。详见 [LLM Wiki](docs/modules/wiki.md)。
+- **Review Memory 误报记忆库**：在 WebUI 或副驾驶中将告警标为误报时，实时对理由进行质检——过短或缺少代码锚点的说明自动存入同点基线（`local_only`），不会污染通用模式；有明确依据的理由进入后台抽取与源码冲突检测。后续扫描按**同点精确抑制 → 代码漂移复检 → 跨点核验折叠**三级机制生效，折叠项单独归入 `report_views.suppressed` 视图并支持一键恢复；成熟模式还可经人工确认升级为 Wiki 约束、背景卡片或 C/C++ 待审原语。详见 [Review Memory](docs/modules/review-memory.md)。
+- **Coding Agent 副驾驶模式**：在 Linux 服务器运行 `zscope-serve` 即可同时拉起 WebUI 和无配置多工程 HTTP `/mcp`，搭配内置引导 Prompt 与 `zscope-assistant` Skill，由 Windows 或本机 Coding Agent 帮用户完成项目浏览、模型配置与测活、入口头文件预览、编译选项适配、两级预检、对话式原语确认、扫描预约与告警修复。
+- **全新 Web 仪表盘与离线复核**：零配置启动即进入工程选择器与三步创建向导；内置八大一级工作区、顶部引导条、重新设计的问题工作台（含快捷键与系统结论/验证状态双维度筛选）、中文规则目录与持久定时计划；支持导出含离线阅读器与逐条 Markdown 的 `zscope-report.zip`，离线审阅后增量回写并处理版本冲突。
+- **项目原语独立管理（C/C++）**：以工程内唯一的 `zscope.semantics.yaml` 管理自定义分配/释放、加解锁、封装宏、函数指针与分发器契约。原语发现与正式扫描解耦：发现结果须经人工确认才生效，正常扫描严格只读消费，源码或构建变动自动标为过期（`stale`）；未做原语发现时也可在副驾驶中显式跳过（仅使用内置标准库与自动推导，并在报告中如实标注）。
+- **跨语言规则治理与增量能力**：内置规则目录、YAML 规则包（`rule_pack_version: 1`）与 Python Provider 共用严格预检与 `rules.disabled_ids` 开关（禁用规则不影响 SVF/Joern 后端信号与 LLM 独立发现）。支持断点续扫（`--resume`）、增量维护（`--maintain`）、Git Diff 影响面扫描（`--diff-base/--diff-head`）、第三方 SARIF 告警二次验证（`--mode alert-verify`）与 SARIF v2.1.0 导出（`--export-sarif`）。
+
+---
 
 ## 系统架构
 
-```
-CLI / Web / MCP / SARIF 入口层
-    │
-    ├─→ 默认/批量模式 (WorkflowRunner + Analyzer)
-    ├─→ 规则驱动兼容模式 --mode ruledriven（C/C++ 在 1.x 弃用，2.0 删除）
-    ├─→ 告警验证模式 --mode alert-verify
-    ├─→ SARIF 标准导出 --export-sarif
-    ├─→ 自动入口发现 --discover-entries
-    ├─→ Diff impact 扫描 --diff-base/--diff-head [--diff-repo-root] [--diff-path]
-    ├─→ 项目原语发现 --discover-primitives（--infer-user-config 为一周期废弃别名）
-    └─→ MCP 服务 --mcp-stdio / --mcp-http
-          │
-          ▼
-声明式工作流编排 (workflows/ + SpecRegistry)
-          │
-          ▼
-CodeIndex (可插拔后端 + per-run cache) + ProjectSemanticsStore(YAML) + SnapshotStore + KnowledgeDB IR
-          │
-          ├─ CodeBackend ABC (backend_base.py)
-          │  ├─ JoernBackend    — Java 信号；C/C++ 仅保留 1.x 兼容入口
-          │  ├─ ClangBackend    — clangd LSP 批量提取 → KnowledgeDB
-          │  ├─ UnifiedBackend  — ClangBackend + SvfAnalyzer (entry cluster + bitcode pool)
-          │  ├─ JavaSource/UnifiedBackend — Java source + SootUp/WALA/Joern signals
-          │  └─ RegexBackend    — 正则回退
-          │
-          ├─→ LLM Wiki 编译 (wiki_compile, project.wiki) → ProjectKnowledgeService（session 级只读共享）
-          ├─→ 确定性候选快车道 (CandidatePipeline)
-          ├─→ deep 分层契约摘要 → candidate-blind hypotheses / 语义补证
-          ├─→ 全局 CandidateLedger (跨入口去重 + freeze)
-          ├─→ ScanTokenUsageLedger (逐调用计量，不参与运行时限流)
-          ├─→ 工具总线 (ToolsRuntime + ToolPolicy) ── 外部 MCP 集成
-          │
-          ▼
-分层验证 (agents/ + skills/)
-V0 deterministic proof → V1 structured decision → V2 evidence delta recheck → V3 bounded investigation
-          │
-          ▼
-ReviewMemory + ReportAssembler + 归因/预算审计 + SARIF 导出 + Web 反馈闭环
+```text
+入口与交互层
+├─ Coding Agent 副驾驶：zscope-serve（单端口 WebUI + 多工程 HTTP /mcp + 引导 Skill）
+├─ Web 仪表盘：zscope --web（零配置工程选择、八大工作区、持久作业与定时计划）
+├─ CLI 命令行：zscope（全量 / 批量 / --resume / --maintain / --diff-base / alert-verify / SARIF）
+└─ 单工程 MCP：zscope --mcp-stdio / --mcp-http（default / read_only / candidate_blind）
+      │
+      ▼
+配置与编排层（Public Config v3 + WorkflowRunner + AdaptiveSpecPlanner + 持久作业/计划）
+      │
+      ▼
+事实与知识层
+├─ CodeIndex（统一查询接口）
+│  ├─ UnifiedBackend     — C/C++ 默认：Clang 批量索引/clangd + SVF/Saber 指针与值流分析
+│  ├─ ClangBackend       — C/C++ 轻量：仅 Clang AST/CFG（无需 SVF）
+│  ├─ JavaUnifiedBackend — Java Preview 默认：源码结构前端 + SootUp/WALA/Joern 信号
+│  ├─ JavaSourceBackend  — Java 轻量：仅源码结构分析
+│  └─ RegexBackend       — 零外部依赖正则回退
+├─ KnowledgeDB（代码事实、宏、调用图、SVF 信号、Inspection IR）
+├─ ProjectSemanticsStore（C/C++ zscope.semantics.yaml 人工确认原语契约）
+└─ LLM Wiki（多格式导入 → L1 全局卡片 / L2 作用域约束 / L3 只读章节查询）
+      │
+      ▼
+候选与发现层
+├─ 确定性规则 + 跨函数图分析 + 后端信号（项目级一次收集，按 BuildContext + USR 去重）
+├─ [实验] deep 分层契约摘要（函数 → 功能 → 模块）与候选盲态主动发现
+└─ 全局 CandidateLedger（跨入口去重合并 + 冻结）
+      │
+      ▼
+分层验证与反馈闭环
+├─ V0 确定性证明 → V1 单次结构化判定 → V2 索引定向补证 → V3 有界自主调查
+├─ ReviewMemory（同点精确抑制 / 漂移复检 / 跨点核验折叠 / 人工升级）
+└─ ReportAssembler（default / with_needs_review / suppressed 视图 + 同位点聚合 + Markdown/SARIF/ZIP）
 ```
 
-## 数据安全与审计留痕
-Z-Scope 内置了多层防丢失和可追溯机制：
-1. **快照级持久化**：语义快照与单函数最终报告会写入 `.zscope_snapshots/snapshots.db`，`--resume` 和 `--maintain` 都以该库作为跳过、复用和调和依据。
-2. **热备份轮转**：在汇总合并最终的 `zscope_batch_report.json` 前，旧版本 JSON 会自动加盖时间戳并归档至 `.zscope_knowledge/backups/` 目录。
-3. **证据 IR 与索引留痕**：确定性规则与后端信号产生的候选会将 source/sink、路径切片、资源/锁/共享状态事件写入 `code_knowledge.db` 的 IR 表；Clang 后端还会记录 macro 定义、翻译单元哈希和删除文件影响，便于复查和回归分析。
-4. **人工反馈复用**：Web 仪表盘中的验证状态会持久化为 `finding_suppressions` 与 `finding_baselines`。`ReviewMemory` 会在验证、评分和报告前复用这些状态，后续扫描自动抑制已确认误报，并把历史反馈纳入评分。
-5. **稳定身份、结构化根因与标准报告导出**：`candidate_uid`、`occurrence_uid`、`validation_cluster_uid`、`finding_root_uid` 和 `stable_issue_fingerprint` 分别服务候选、入口溯源、验证复用、报告投影与 baseline/SARIF。v1.3.2 报告保留 alias occurrence、入口路径、decision proof、affected subjects 和聚类遥测，便于复核每次确认、拒绝与合并。Web 前端可导出包含离线阅读器与逐 issue Markdown 的 ZIP 报告包；CLI 可通过 `--export-sarif` 输出 SARIF v2.1.0。
-6. **差异影响留痕**：diff impact 扫描会把 `base_ref`、`head_ref`、路径过滤器、变更函数、分析义务、覆盖摘要、fallback 原因和报告级 `diff_relevance` 写入结构化 JSON，避免把增量审计结论和存量问题混在一起。
-7. **MCP 暴露面约束**：stdio MCP 默认本地使用；HTTP MCP 为实验性能力，远程 bind 需要 `--mcp-auth-token-env` 与 `--mcp-client-allowlist`，工具调用还会经过 `ToolPolicy`。
-8. **模型与验证成本留痕**：LLM 客户端会记录累计 prompt/completion token、工具调用次数和 endpoint 等待信息；Validator fast-path、并行验证和告警验证也会把 token 与命中统计汇总进报告或 benchmark 成本指标。
+更深入的分层设计与源码映射请阅读 [总体架构](docs/architecture.md) 与 [模块导航](docs/modules/README.md)。
 
-## 依赖说明
+---
 
-### Python 依赖
+## 环境与依赖
 
-Z-SCOPE 基于 Python 3.13 开发、测试和交付；源码安装要求 Python 3.13 及以上，离线/Portable 包内置 CPython 3.13，带哈希依赖约束位于 `requirements/constraints/py313.txt`。SQLite 运行库最低要求为 3.8.10.2，以实际解释器的 `sqlite3.sqlite_version` 为准；Python 版本本身不保证 Linux 上动态链接的 SQLite 版本。运行时依赖与外部运行库下限以 `pyproject.toml` 为准。
+### Python 运行环境
 
-| 包名 | 用途 |
-|------|------|
-| `openai>=1.0.0` | LLM 客户端（OpenAI 兼容 API） |
-| `requests>=2.31.0` | HTTP 请求 |
-| `cpgqls-client>=0.0.5` | Java 可选依赖组中的 Joern CPGQL 客户端 |
-| `click>=8.1.0` | CLI 框架 |
-| `tqdm>=4.66.0` | 进度条 |
-| `pyyaml>=6.0` | YAML 配置解析 |
+Z-SCOPE 基于 **Python 3.13** 开发、测试与交付：
 
-开发依赖（可选）：`pytest`、`pytest-cov`、`black`、`mypy`、`types-PyYAML`、`types-requests`。
+- **源码安装**：要求 Python >= 3.13（Windows 请在 WSL2 的 Linux 虚拟环境中安装和运行）。
+- **Linux Portable 包**：内置 CPython 3.13 及对应工具链，解压即可使用；带哈希约束文件位于 `requirements/constraints/py313.txt`。
+- **SQLite 运行库**：要求 `sqlite3.sqlite_version >= 3.8.10.2`。
 
-质量门禁固定使用 `mypy==1.19.1` 与 `black==26.10.1`，两者目标均为 Python 3.13；存量质量债务采用不可扩张基线管理。
+核心与可选 Python 依赖（以 [`pyproject.toml`](pyproject.toml) 为准）：
+
+| 依赖组 | 主要包 | 用途 |
+|---|---|---|
+| 核心依赖 | `openai`、`httpx`、`requests` | OpenAI 兼容模型客户端与 HTTP 通信 |
+| 核心依赖 | `click`、`tqdm`、`pyyaml`、`ruamel.yaml`、`regex` | CLI 框架、保留注释的 YAML 读写与增强正则 |
+| 核心依赖 | `pypdf`、`python-docx`、`beautifulsoup4`、`openpyxl` | LLM Wiki 多格式文档（PDF/Word/HTML/Excel）离线解析 |
+| `.[wiki-vision]` | `pypdfium2`、`pillow` | 可选：将扫描版 PDF 渲染为图片供多模态模型转写 |
+| `.[java]` | `cpgqls-client` | 可选：Java Preview 所需的 Joern CPGQL 客户端 |
+| `.[benchmark]` | `ijson` | 可选：大型 Benchmark 报告流式解析 |
+| `.[browser-test]` | `playwright` | 可选：WebUI 浏览器端自动化回归 |
+| `.[dev]` | `pytest`、`pytest-cov`、`black==26.10.1`、`mypy==1.19.1` 及类型存根 | 开发测试与质量门禁 |
 
 ### 外部工具依赖（按后端）
 
-| 后端 | 必需工具 | 说明 |
-|------|---------|------|
-| `regex` | 无 | 纯正则，零外部依赖 |
-| `joern` | Joern CLI + JDK 21 | Java 信号提供器；C/C++ 仅保留 1.x 弃用兼容入口 |
-| `clang` | clangd >= 20.1 + compile_commands.json | clangd LSP 符号提取，无需 `pip install libclang` |
-| `unified` | clangd >= 20.1 + (可选) clang-18 + Go/gllvm + binutils/objcopy + SVF 3.2 + LLVM/llvm-link/llvm-nm | Clang AST + SVF 深度分析，SVF 不可用时优雅降级；clang-18 仅用于 SVF/gllvm bitcode 链路，llvm-nm 用于入口裁剪后的符号闭包 |
-| `java_source` / `java_unified` | Temurin 21、Maven、SootUp/WALA runner；默认信号还需 Joern | CodeQL 仅用户自备 |
+| 后端 | 适用语言 | 必需工具 | 说明 |
+|---|---|---|---|
+| `unified`（默认） | C/C++ | `zscope-clang-indexer` 或 `clangd >= 20.1`、`compile_commands.json`、配套 Clang/LLVM 18、SVF 3.2（`wpa`/`saber`）、`llvm-link`/`llvm-nm`（兼容路径需 `gllvm`/`objcopy`） | Clang AST/CFG + SVF 指针与值流分析；缺少 SVF 工具链时请显式改用 `clang` 后端，系统不会静默降级 |
+| `clang` | C/C++ | `zscope-clang-indexer` 或 `clangd >= 20.1`、`compile_commands.json` | 完整 AST/CFG 与符号索引，无需 `libclang` 与 SVF |
+| `regex` | C/C++ | 无 | 零外部依赖，仅用于受限或应急环境 |
+| `java_unified`（默认） | Java Preview | JDK 21（Temurin 21）、Maven、SootUp/WALA runner；默认信号还需 Joern CLI | CodeQL 仅支持用户自备，不随包分发 |
+| `java_source` | Java Preview | JDK 21、Maven（可选） | 轻量 Java 源码结构前端 |
+| `joern` | Java（C 仅 1.x 兼容） | Joern CLI + JDK 21 | 仅 Joern CPG 信号；C/C++ 已弃用 |
+
+---
 
 ## 安装指南
 
 ### 1. Linux Portable 解压即用（推荐）
 
-按宿主架构（x86_64 / aarch64）与语言（cpp / java）选择一个独立 portable 包，并下载同次发布的校验和、签名、公钥和兼容性报告。包内已安装 Python 及对应分析工具：
+按宿主架构（`x86_64` / `aarch64`）与语言（`cpp` / `java`）下载对应的独立 portable 包及校验/签名文件。包内已打包 Python 3.13 与全套分析工具链，解压后即可运行（Windows 用户在 WSL2 中使用）：
 
 ```bash
 openssl dgst -sha256 -verify public-key.pem -signature SHA256SUMS.sig SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf zscope-1.3.2-linux-x86_64-cpp-portable.tar.gz
-export PATH="$PWD/zscope-1.3.2-linux-x86_64-cpp-portable/bin:$PATH"
+tar -xzf zscope-1.3.5-linux-x86_64-cpp-portable.tar.gz
+export PATH="$PWD/zscope-1.3.5-linux-x86_64-cpp-portable/bin:$PATH"
 zscope-doctor --json-output
 ```
 
-构建基线为 glibc 2.38，运行时使用宿主 glibc；符号需求下限和实际测试下限分别记录在逐包 ABI 与 smoke 报告中。C/C++ 包包含 clangd 22.1.7，以及独立的 LLVM 18/SVF 3.2 bitcode 链路；Java 包包含 JDK 21、Maven、预编译分析 JAR 和 Joern Java 功能，不包含 Gradle。两份语言模板不展示工具路径，代码仍保留手工实验覆盖。发布目录支持移动和只读挂载。完整布局、源码安装、旧分体安装器兼容与制作流程见 [离线安装与发布](docs/guides/offline-installation.md)。Windows 用户通过 WSL2 使用 Linux 包。
+- 构建基线为 glibc 2.38，运行时使用宿主 glibc；实际兼容范围见逐包附带的 ABI 与 smoke 报告。
+- C/C++ 包内置 `zscope-clang-indexer`、`clangd 22.1.7` 及独立的 LLVM 18 / gllvm / SVF 3.2 链路；Java 包内置 JDK 21、Maven、预编译分析 JAR 与 Joern Java 能力（不含 Gradle）。
+- 发布目录支持任意移动与只读挂载。详细布局、断网部署与制作流程见 [离线安装与发布](docs/guides/offline-installation.md)。
 
 ### 2. 从源码安装
+
+请在 Linux 或 WSL2 的 Python 3.13 虚拟环境中安装：
 
 ```bash
 git clone https://github.com/zealousness/Z-Scope.git
 cd Z-Scope
 python -m pip install -e .
 
-# Java Preview（包含 Joern Python 客户端；CodeQL 仍须用户自备）
-python -m pip install -e ".[java]"
-
-# 含开发依赖
-python -m pip install -e ".[dev]"
+# 按需安装可选功能组
+python -m pip install -e ".[wiki-vision]"  # 扫描版 PDF 视觉转写渲染
+python -m pip install -e ".[java]"         # Java Preview（含 Joern 客户端）
+python -m pip install -e ".[dev]"          # 开发与测试依赖
 ```
 
-优先从仓库根目录复制对应语言的参考配置：C/C++ 使用 [`zscope.c_cpp.yaml`](zscope.c_cpp.yaml)，Java 使用 [`zscope.java.yaml`](zscope.java.yaml)。也可以运行 `zscope-init --language c_cpp|java` 生成最小配置。准备好项目内的 `zscope.yaml` 后，运行 `zscope-doctor --profile auto --config zscope.yaml` 检查环境。
+### 3. 源码安装时的后端工具准备
 
-### 3. 安装后端依赖（按需选择）
-
-**Regex 后端**（零依赖，开箱即用）：无需额外安装。
-
-**Java Joern 信号提供器**（C/C++ Joern 已弃用）：
+- **Regex 后端**：无需额外依赖。
+- **Clang 后端**：安装 `clangd >= 20.1`（如 `sudo apt install clangd-20` 或下载独立二进制并在 `indexing.tools.clangd` 指定路径），并为目标工程生成 `compile_commands.json`（如 `cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ..` 或 `bear -- make`）。大项目推荐从源码编译安装更快的批量前端 `zscope-clang-indexer`，见 [Clang 批量索引与 SVF 输入验收](docs/development/clang-batch-indexing.md)。
+- **Unified 后端（Clang + SVF）**：在 Clang 后端基础上，补充安装与 SVF 3.2 匹配的 Clang 18、LLVM 工具链、binutils、Go/gllvm 与 SVF 预编译包：
 
 ```bash
-# 下载 Joern CLI（需要 JDK 21）
-curl -L https://github.com/joernio/joern/releases/latest/download/joern-install.sh | bash
-
-# 或手动下载解压到 dependency/joern/
-# 验证
-joern --version
-```
-
-**Clang 后端**：
-
-```bash
-# 1. 安装 clangd（用于 LSP 符号提取）
-#    方法 A: 系统包（如果发行版提供 clangd >= 20.1）
-sudo apt install clangd-20
-#    方法 B: 独立二进制（无需 root）
-mkdir -p ~/.local/clangd && cd ~/.local/clangd
-curl -sL https://github.com/clangd/clangd/releases/download/22.1.0/clangd-linux-22.1.0.zip -o clangd.zip
-unzip clangd.zip
-# 然后在 zscope.yaml 的 indexing.tools.clangd 中配置路径
-
-# 2. 生成 compile_commands.json（Clang 后端必须）
-cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ..
-# 或使用 bear: bear -- make
-```
-
-> **注意**: Clang 后端使用 clangd LSP 进行符号提取和调用图构建，不需要 `pip install libclang`。建议使用 clangd >= 20.1；配置后端不可用或索引为空时会明确失败。
-
-**Unified 后端**（Clang + SVF，完整安装）：
-
-Unified 模式 = Clang AST 提取 + SVF 深度分析，两部分都是该后端契约的一部分。缺少 SVF/gllvm/LLVM 工具链时请显式改用 `clang` 或 `regex`，系统不会代替用户降级。
-
-```bash
-# ═══ 必需：Clang AST 提取 ═══
-
-# 1. clangd（同 Clang 后端，建议 >= 20.1）
-sudo apt install clangd-20
-
-# 2. compile_commands.json
-cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ..
-
-# ═══ Unified 必需：SVF 深度分析 ═══
-
-# 3. 安装 Clang 编译器（仅 SVF/gllvm bitcode 链路需要；需与 SVF 预编译包匹配）
-sudo apt install clang-18
-
-# 4. 安装 LLVM 工具链（llvm-link）
-sudo apt install llvm
-
-# 5. 安装 binutils（objcopy，gclang 嵌入 bitcode 需要）
-sudo apt install binutils
-
-# 6. 安装 Go（gllvm 依赖）
-sudo apt install golang
-
-# 7. 安装 gllvm（LLVM bitcode 提取：gclang, get-bc）
+sudo apt install clangd-20 clang-18 llvm binutils golang
 go install github.com/SRI-CSL/gllvm/cmd/...@latest
-# 确保 ~/go/bin 在 PATH 中
 
-# 8. 安装 SVF（指针分析 + 内存缺陷检测）
-#    从 GitHub Release 下载预编译包：
+# 下载 SVF 3.2 及其配套 LLVM 18 运行库
 curl -sL -o svf.zip \
   https://github.com/SVF-tools/SVF/releases/download/SVF-3.2/SVF-3.2-ubuntu-24.04-x86_64.zip
 unzip svf.zip -d ~/.local/svf/
-#    SVF 还需要配套的 LLVM 共享库：
 curl -sL -o llvm.tar.gz \
   https://github.com/SVF-tools/SVF/releases/download/SVF-3.2/llvm-18.1.0-ubuntu20-rtti-x86-64.tar.gz
 tar xzf llvm.tar.gz -C ~/.local/svf/
 ```
 
-**环境变量**（SVF 所需，建议加入 `~/.bashrc`）：
+将以下环境变量加入 `~/.bashrc`，确保 `wpa`/`saber` 能找到配套共享库：
 
 ```bash
 export PATH="$HOME/go/bin:/usr/lib/llvm-18/bin:$HOME/.local/svf/SVF-linux-x86_64/bin:$PATH"
@@ -218,314 +181,446 @@ export LLVM_COMPILER=clang
 export LLVM_CC_NAME=clang-18
 ```
 
-`LD_LIBRARY_PATH` 中的 LLVM 目录必须与下载的 SVF 配套包一致。若 `svf_bin_dir` 已配置，Z-SCOPE 会尝试发现相邻的 `lib` 与 `llvm-*.obj/lib`；仅把 `wpa`/`saber` 加入 `PATH` 时仍应显式设置该变量。可用以下命令在真正执行扫描的 Linux/WSL 用户态验证：
+在执行扫描的 Linux/WSL 环境中快速核验工具链：
 
 ```bash
 for tool in clang clangd gclang get-bc llvm-link llvm-nm wpa saber; do
   command -v "$tool" || { echo "missing tool: $tool" >&2; exit 1; }
 done
-if ldd "$(command -v wpa)" | grep -q 'not found'; then
-  ldd "$(command -v wpa)" >&2
-  exit 1
-fi
-if ldd "$(command -v saber)" | grep -q 'not found'; then
-  ldd "$(command -v saber)" >&2
-  exit 1
-fi
+ldd "$(command -v wpa)" "$(command -v saber)" | grep 'not found' && exit 1 || echo "SVF OK"
 ```
 
-**C/C++ `zscope.yaml` 配置片段**（unified 模式；完整参考见 [`zscope.c_cpp.yaml`](zscope.c_cpp.yaml)）：
+- **Java Joern 信号提供器**：需 JDK 21，可通过 `curl -L https://github.com/joernio/joern/releases/latest/download/joern-install.sh | bash` 安装，并确认 `joern --version` 可用。
 
-```yaml
-indexing:
-  backend: unified
-  svf:
-    scope: auto
-    entry_depth: 4
-    max_selected_tus: 200
-    fallback: full
-    always_include: []
-    exclusive_pools: []
-    shared_pools: []
-    heap_limit_mb: 32768
-    timeout_seconds: 1800
-  tools:
-    clangd: clangd
-    svf_bin_dir: ~/.local/svf/SVF-linux-x86_64/bin
-    gclang: gclang
-    get_bc: get-bc
-    llvm_link: llvm-link
+> **WSL2 使用提示**：在 Windows 挂载盘（`/mnt/c/...`）直接构建 LLVM bitcode 时，部分工具（`gclang`/`objcopy`）可能受 NTFS 权限与性能限制失败；Z-SCOPE 会自动把 bitcode 构建目录重定向到 Linux 原生临时目录，并在其中保留 `bitcode_scope_<group>.json` 供排查。建议优先将代码仓和缓存放在 WSL Linux 文件系统中。
+
+---
+
+## 快速上手与使用指南
+
+Z-SCOPE 提供三种日常使用方式，你可以按团队习惯自由搭配（它们共享同一套工程配置、任务库与报告数据）：
+
+1. **Coding Agent 副驾驶模式（推荐）**：最省心，适合 Linux 跑分析、本机用 Claude Code / Codex / OpenCode 对话操作的研发工作流。
+2. **Web 仪表盘**：可视化全流程引导，适合团队集中审阅告警、管理知识库、配置定时扫描与导出离线复核包。
+3. **CLI 命令行**：适合脚本自动化、CI/CD 集成与高级批量运维。
+
+---
+
+### 方式一：Coding Agent 副驾驶模式（推荐）
+
+副驾驶模式专为“**Linux 服务器运行分析工具 + 本机/Windows Coding Agent 负责对话协作**”设计。无需事先手写 `zscope.yaml`，在任意目录（甚至空目录）即可启动：
+
+```bash
+# 仅本机监听（推荐配合 SSH 隧道从 Windows 接入）
+zscope-serve --host 127.0.0.1 --port 8765
+# 等价命令
+zscope --serve --host 127.0.0.1 --port 8765 --mcp-endpoint /mcp
+
+# 内网直连（未指定鉴权选项时，自动生成本次临时访问密码与 Bearer token）
+zscope-serve --host 0.0.0.0 --port 8765
 ```
 
-> **WSL 用户注意**: SVF 的 bitcode 构建（gclang + objcopy）在 NTFS 挂载路径 (`/mnt/c/...`) 上可能失败，Z-SCOPE 会自动重定向到 Linux 原生临时目录。启用入口裁剪时，构建目录还会写入 `bitcode_scope_<group>.json`，记录本次 SVF 选择了哪些源码和 `.bc` 文件，便于复查。详见 `.agents/workflows/wsl-pitfalls.md`。
+启动后终端会直接打印：
+1. **WebUI 地址**（如 `http://127.0.0.1:8765/`）与 **MCP 地址**（同端口的 `/mcp`）；
+2. **Windows SSH 端口转发命令**（本地监听模式）；
+3. **可直接复制到 Coding Agent 的 `mcpServers` JSON 配置**（内网直连模式自动附带临时 Bearer token，同一密码也用于浏览器访问；亦可显式传入 `--mcp-auth-token-env` 或 `--mcp-client-allowlist`）。
 
-## 端到端使用指南
+连上 MCP 后，直接把你的工程路径、模型信息、对外头文件规律、编译方式和扫描需求发给 Coding Agent（可调用内置引导 Prompt `zscope.guided_setup_and_scan`，或加载随包的 [`zscope-assistant/SKILL.md`](zscope/mcp/skills/zscope-assistant/SKILL.md)），它会带你走完整个闭环：
 
-### Step 1：初始化、校验并预览入口
+1. **定位工程与体检**：用 `zscope.projects.browse` / `open` / `create` 绑定工程，之后所有调用以返回的 `project_id` 隔离上下文；用 `zscope.onboard.inspect` 列出缺项与建议。
+2. **配置模型并测活**：用 `zscope.llm.configure` 配置一组或多组模型，凭据自动写入 Linux 当前用户的 `~/.zscope/envs/<project_id>.env`（权限 `0600`，不污染 Git 仓库），工程 YAML 仅存 `${VAR}` 引用；用 `zscope.config.probe_llm` 实测连通性、首 token 延迟与结构化输出能力。同一用户启动的后台扫描与定时任务会自动加载该 env（进程显式变量优先；测试隔离可设 `ZSCOPE_DISABLE_PROJECT_ENV=1`）。
+3. **核对入口与编译预检**：用 `zscope.entries.preview_patterns` 实测对外头文件匹配数；缺少编译库时用 `zscope.build.run_compile_db` 生成；C/C++ 先跑 `zscope.build.preflight(level="quick")` 分开核验编译参数与真实源文件头文件可达性，遇不兼容 GCC 选项可通过 `indexing.compile_flags` 适配，多可执行体强符号冲突可用 `zscope.build.record_links` 按真实链接目标拆分 SVF 组，用 `zscope.build.diagnostics` 查看诊断日志。
+4. **对话式确认项目原语（C/C++）**：如果工程尚未完成原语审阅，Agent 会主动询问是否运行原语发现，并将待审条目整理成通俗分组清单（内存、FD、锁、宏、分发器）供你直接拍板；如果你明确选择跳过，会显式登记为仅用内置目录与自动推导（报告会标注 `semantics_mode: builtin_only_skipped` 与 `formal_qualified: false`）。
+5. **导入文档与管理知识**：扫描前可用 `zscope.wiki.import_files`（Linux 工程内文件）或 `zscope.wiki.import_markdown`（本机整理文档或口述约定）导入资料，设置全局背景钉选（`wiki.set_brief_overrides`）并触发重编（`wiki.rebuild`）与检索验证（`wiki.search`）。
+6. **规划执行、定时预约与告警复核**：
+   - 用 `zscope.scan.plan` 预览自适应并发、后端和覆盖范围，再用 `zscope.scan.run` 立即运行或 `zscope.schedules.create` 创建单次/每日定时计划（副驾驶作业以静态扫描执行，即使工程配置了 `scan.reproduction: auto` 也能平滑兼容）。支持传入 `diff_base`/`diff_head`/`diff_paths` 做增量检查，或传 `maintain: true` 做维护扫描（二者互斥）。
+   - 扫描完成后，用 `zscope.findings.list` 按目录前缀 `path_prefix` 分页浏览告警，用 `zscope.findings.detail` 查看完整证据与源码，与你核实后通过 `findings.feedback`、`findings.disposition` 和 `findings.business_review` 保存结论、处置与业务前提回答。
+   - 对已折叠误报，可用 `zscope.findings.list(view="suppressed")` 查看依据，用 `review_memory.records` / `clarify` 补全 `local_only` 理由，用 `review_memory.overturn` 一键恢复折叠项，并在确认后用 `review_memory.promote` 将成熟模式升级为 Wiki 约束或 C/C++ 待审原语。
 
-仓库根目录只提供两份语言隔离的参考配置：
+---
 
-| 参考文件 | 固定语言 | 默认后端 |
-|---|---|---|
-| [`zscope.c_cpp.yaml`](zscope.c_cpp.yaml) | `c_cpp` | `unified` |
-| [`zscope.java.yaml`](zscope.java.yaml) | `java` | `java_unified` |
+### 方式二：Web 仪表盘（零配置向导与可视化审计）
 
-首次接入推荐使用初始化器识别语言并查找编译数据库。TTY 中确认语言、目标 ID、编译数据库和扫描档位；CI 中使用非交互模式：
+无需提前手写配置文件即可启动 Web 仪表盘（也可直接指定已有配置）：
+
+```bash
+# 无配置直接启动，进入最近工程与创建向导
+zscope --web
+
+# 直接打开指定工程（可选 --dashboard-host 127.0.0.1 --dashboard-port 8000）
+zscope --web -c /path/to/project/zscope.yaml
+```
+
+> **提示**：目录浏览展示的是**运行 Z-SCOPE 的执行机文件系统**（在 WSL 中浏览的是 Linux 或 `/mnt/...` 路径），最近工程记录保存在执行用户的 `~/.zscope/web/projects.json`（只保存路径与标识，不保存密钥）。每个标签页通过工程身份绑定独立工作，互不串扰。
+
+#### 三步创建工程向导与八大一级工作区
+
+首次打开目录如果没有 `zscope.yaml`，向导会分三步引导完成「1 工程与构建 → 2 模型连接 → 3 确认创建」，创建后自动跳转到项目设置检查配置。进入工程后，左侧导航提供八大工作区，顶部引导条会按工程当前状态（如尚未完成 C/C++ 原语引导）提示下一步：
+
+| 工作区 | 核心功能 |
+|---|---|
+| **项目概览** | 展示工程根目录、最近任务、告警统计与覆盖状态，并按当前准备度提示下一步操作。 |
+| **项目原语** | C/C++ 专属（Java 显示不适用）。提供连续引导、六类常见原语模板、高级 YAML 编辑、后台发现任务、分页审阅、显式勾选批量预检以及旧 XLSX 单向迁移；读写工程唯一的 `zscope.semantics.yaml`。 |
+| **项目知识库** | 拖放上传 PDF/Word/Excel/HTML/Markdown/CSV/文本、查看导入收据（含扫描版 PDF 跳过页提示）、预览归一化 Markdown、维护全局背景卡片与人工钉选、触发增量重编、查阅文档约束/冲突并在线检索章节。老工程支持一键启用。 |
+| **误报记忆** | 集中展示待完善理由、源码冲突预警、知识升级建议、跨点模式与同点基线。支持补全理由、停用/重启用模式，以及将成熟建议一键升级为 Wiki 约束、背景卡片钉选或 C/C++ 待审原语。老工程支持一键启用。 |
+| **扫描任务** | 检查已保存配置、选择扫描模式（快速 / 均衡 / 深度实验）与单次或每日定时安排；在「运行与历史」中追踪持久任务、查看绑定结果、取消或重新尝试。 |
+| **问题工作台** | 全新两栏/三栏响应式工作台：列表卡片清晰区分**系统结论**（已确认 / 待确认 / 业务前提待确认 / 已排除）与**验证状态**（已验证 / 需复核 / 误报 / 不确定 / 待处理 / 未验证）及来源角标；支持「已抑制误报」视图查看与一键恢复；内置快捷键 `j/k`（切换）、`/`（搜索）、`f`（筛选）、`1/2/3`（快捷状态）、`?`（帮助）、`Esc`（收起）；支持连续 Markdown 证据阅读、业务前提验收、独立处置（重复标记/风险接受/后续待办）与离线复核包导入导出。 |
+| **覆盖与诊断** | 展示逐编译实例的索引与分析覆盖、未完成范围、工具健康状态与配置告警；已记录缺口与未测量范围分开展示，不把“未知”当成“安全”。 |
+| **项目设置** | 结构化编辑工程、targets、模型 profile、默认模式与视觉模型，保留注释、环境变量引用与未编辑字段（空密码保留原值）；内置中文**规则目录**（支持双栏/抽屉详情与按引擎/类别/状态检索）。 |
+
+> WebUI 全部脚本与样式均随包本地化打包（不依赖外网 CDN），支持页面刷新恢复与 URL 定位。视觉规范与多视口实装截图见 [第四档界面文案及对照](docs/design/webui/visual-system.md)，历史新旧对照与交互原型见 [WebUI 交付目录](docs/design/webui/README.md)。
+
+#### 持久扫描任务与每日时间窗口
+
+扫描模式（`fast` / `balanced` / `deep`）与执行时间相互独立：
+
+- 支持**立即开始**或**指定日期时间开始**，结束条件可选**直到完成**或**总截止时间**。
+- 支持设置**每日运行时段**（支持如 `23:00–08:00` 跨午夜窗口与显式 IANA 时区）。每日计划默认循环，只有后台真实作业完整完成才结束计划；单次窗口结束时会停止新任务并有界收尾，下一窗口自动在同一作业下复用已核对状态继续推进。
+- 关闭浏览器或切换工程**不会停止**已在后台运行的任务；但关闭执行机/WSL 或系统休眠时无法计算（重启后重新打开对应工程可唤起已保存计划，非 OS 开机自启动服务）。
+- 命令行也提供复用同一计划服务的守夜人脚本：
+
+```bash
+python scripts/night_watchman.py --config /path/to/project/zscope.yaml \
+  --start 23:00 --end 08:00 --timezone Asia/Shanghai --scan-depth balanced
+```
+
+#### 离线 Markdown 复核流程
+
+适合在无网环境或分发给研发团队并行审阅问题：
+
+1. 在「问题工作台」保存未回写草稿后点击**离线导出**，下载 `zscope-report.zip`（包含 `index.html` 离线阅读器与逐条 `issues/*.md`）。
+2. 解压后双击打开 `index.html`，点击**打开报告目录**授权本地写入（Chrome/Edge 直接保存修改；其他浏览器可导出修改包）。
+3. 仅修改验证状态与**本次人工反驳 / 复核说明**（支持 Markdown 预览；Validator 原始结论与历史说明只读）。
+4. 回到线上页面点击**导入**（支持多选 `.md`、ZIP 或目录）。**本次说明为空或仅空白的条目始终跳过，不会覆盖线上记录**；无冲突条目自动合并，存在并发变更时弹出三方对比由人工确认。单 `.md` 上限 16 MiB，单次导入上限 128 MiB / 10,000 条。完整协议见 [离线复核指南](docs/guides/offline-reviews.md)。
+
+#### 跨机器迁移工程
+
+只要将 `zscope.yaml` 放在工程根目录、并使用工程内相对路径，即可连同仓库一起拷贝到另一台机器直接打开；但包含绝对路径的 `compile_commands.json`、链接记录和本地编译事实缓存须在目标机重新生成，不能直接复用旧机器缓存。
+
+---
+
+### 方式三：命令行（CLI）端到端流程
+
+#### Step 1：初始化、检查配置与准备项目原语
+
+仓库根目录提供两份语言隔离的参考模板，复制到目标工程根目录并改名为 `zscope.yaml` 即可，或者直接运行交互式初始化命令 `zscope-init`：
+
+| 参考模板 | 目标语言 | 默认后端 | 默认模式 |
+|---|---|---|---|
+| [`zscope.c_cpp.yaml`](zscope.c_cpp.yaml) | `c_cpp` | `unified` | `fast`（含 Wiki 与 Review Memory 默认开启） |
+| [`zscope.java.yaml`](zscope.java.yaml) | `java` | `java_unified` | `fast`（Java 当前仅支持 `fast`） |
 
 ```bash
 cd /path/to/target-project
 
-# 交互式
+# 交互式初始化（自动识别语言与 compile_commands.json）
 zscope-init --project-root . --output zscope.yaml
 
-# CI / 自动化
-zscope-init --project-root . --language c_cpp --no-interactive --output zscope.yaml
+# 非交互 / CI 模式
+zscope-init --project-root . --language c_cpp --preset balanced --no-interactive --output zscope.yaml
 ```
 
-生成后在执行 Z-SCOPE 的同一用户态显式设置 `Z_SCOPE_LLM_BASE_URL`、`Z_SCOPE_LLM_MODEL` 和 `Z_SCOPE_API_KEY`。不要把真实密钥写入仓库配置或提交到 Git：
+在执行扫描的同一环境中注入模型环境变量（切勿将真实 API Key 提交到仓库）：
 
 ```bash
 export Z_SCOPE_LLM_BASE_URL='https://provider.example/v1'
 export Z_SCOPE_LLM_MODEL='your-model-id'
-export Z_SCOPE_API_KEY='your-secret-from-a-secret-store'
+export Z_SCOPE_API_KEY='your-api-key'
 ```
 
-然后依次执行：
+依次校验配置、检查环境并预览入口（`prepare` 与 `--plan-entries` 均不消耗 LLM token）：
 
 ```bash
 zscope-config validate --config zscope.yaml
-zscope-doctor --config zscope.yaml
-zscope -c zscope.yaml --plan-entries
-zscope -c zscope.yaml
+zscope-config prepare --config zscope.yaml   # 只读检查路径、编译变体、工具存在性与扫描准备度
+zscope-doctor --config zscope.yaml           # 完整环境与工具链诊断
+zscope -c zscope.yaml --plan-entries         # 仅建索引并写出 entry_functions.discovered.json
 ```
 
-首次扫描前可以运行 `zscope-config prepare --config zscope.yaml`，或在 Web“项目配置”页保存配置后点击“检查已保存配置”。两处显示相同的实际配置/工程路径、编译实例数量、本地工具存在性、扫描深度、自动复现状态及产物目录；`--json` 提供相同结构化结果。检查只读，不启动模型、索引、扩展规则或加载历史运行策略；工具可执行性和模型连接仍由 doctor/实际运行确认。编译数据库有多个同源变体时会提示覆盖限制，不把命令数量当作完整扫描覆盖。
+**C/C++ 首次扫描前的项目原语准备**（Java 跳过此步）：
 
-`--plan-entries` 只构建配置后端的索引，输出入口候选并写入项目根目录的
-`entry_functions.discovered.json`；它不会调用 LLM 或执行漏洞扫描。若
-`unified` / `java_unified` 缺少配置要求的深度工具链，doctor 和实际索引都会明确失败，不会静默降级到 regex。
+C/C++ 正常扫描严格只读消费 `zscope.semantics.yaml`，不会在扫描中途调用原语发现模型或改写该文件。首次接入固定按四步完成（详细填写规范见 [项目原语清单填写与审阅](docs/guides/project-semantics.md)）：
 
-#### public config v3
+1. **声明根原语（或显式声明无）**：在 Web「项目原语」页声明项目自定义的底层分配/释放/加解锁函数；若无额外自定义根原语，运行 `zscope-config review-semantics --config zscope.yaml --declare-none`。
+2. **运行独立发现**：执行 `zscope -c zscope.yaml --discover-primitives`。系统会基于标准库与已声明根原语，在当前编译事实中自动推导高信号包装器、宏、已闭合函数指针与分发器，按需给出 LLM 审阅建议，结果以 `pending` 写入 `zscope.semantics.yaml`（模型永不能自动标为 `confirmed`）。
+3. **人工审阅确认**：在 Web「项目原语」页或编辑器中将每条待审条目改为 `confirmed` 或 `rejected`（确认时需确保条件谓词可执行且至少含一个 `applies` 分支；恒真条件请写成字符串 `op: 'true'`，不要写成布尔 `true`）。源码或编译参数变化后旧决定自动标为 `stale`。
+4. **标记审阅完成**：即使零待审候选也需运行一次 `zscope-config review-semantics --config zscope.yaml --complete`（Web 点击「完成本轮审阅」），随后即可正常扫描。
 
-所有入口仅接受 `config_version: 3`，初始化器、模板和 Web 新建工程都默认 fast。C/C++ 最小结构如下：
+> 如果此前使用旧版 `user_config.xlsx`，可执行一次单向迁移：`zscope-config migrate-semantics --config zscope.yaml --from-xlsx legacy.xlsx --output zscope.semantics.yaml`（原文件保留；`module_lifecycle` 与 `function_intents` 改由 LLM Wiki 承载）。
 
-```yaml
-config_version: 3
-llms:
-  default:
-    base_urls: ["${Z_SCOPE_LLM_BASE_URL}"]
-    models: ["${Z_SCOPE_LLM_MODEL}"]
-    api_key: "${Z_SCOPE_API_KEY}"
-project:
-  language: c_cpp
-  platform: linux_user
-  semantics_file: zscope.semantics.yaml
-  targets:
-    - id: main
-      compile_commands: build/compile_commands.json
-scan:
-  preset: balanced
-```
-
-YAML 文件所在目录就是唯一工程根目录，目标的编译数据库使用相对此目录的路径。Java 使用
-[`zscope.java.yaml`](zscope.java.yaml)，不填写编译数据库，默认预设为 `fast`，省略 scan 或 preset 也有效。
-`zscope-init --preset fast|balanced|deep --target-id main` 可选择生成的预设和目标；
-Java 只接受 `fast`。路径和目标标识按 YAML 字符串序列化，包含空格、`#` 或冒号的目录也可往返读取。
-
-C/C++ 首次扫描固定使用以下流程；正常扫描不会现场发现接口、调用原语发现模型或修改语义 YAML：
-
-1. 从 Web 一级导航“项目原语”开始引导，声明已知原语。表单从不调用模型的 native 接口目录选择精确函数，填写效果、载体、配对和条件；复杂契约可编辑高级 YAML。声明使用 `primitive: true`、`status: pending`，绑定前只用于发现。没有已知自定义原语时必须明确选择“没有”，CLI 等价命令为 `zscope-config review-semantics --config zscope.yaml --declare-none`，仍需执行发现。
-2. 运行 `zscope -c zscope.yaml --discover-primitives`。命令遍历所有精确函数实例、宏、间接调用槽与 dispatcher，但人工 YAML 只接收效果跨函数边界可观察、ObjectPath 可精确映射且存在静态规则消费者的高信号接口。普通 `strlen`/`strcmp` 等 standard-operation 薄封装和只映射一个操作数的 copy helper 保留在 native 函数事实中，不制造人工门禁记录；当前仅实际被路径协议规则消费的 `access/stat/lstat/faccessat/fstatat` wrapper 进入 standard-operation 审核。dispatcher 只有在精确 handler 实例已经进入当前高信号接口闭包时才形成审核行，普通业务 switch 不会制造无关审核项。只有目标集已由当前 native/SVF 证据闭合的 pointer binding 才进入人工 YAML，未闭合调用记录为 coverage gap。确定性推导后只对首次出现、证据变化或仍有歧义的接口候选做一次 LLM 初审和最多一次事实补全；模型永远不能自动发布 `confirmed`。
-3. 人工检查同一 YAML，将每条候选改为 `confirmed` 或 `rejected`。确认不仅是改 status：必须把 `cases` 收敛为结构化、可执行的谓词，并至少保留一个 `applies` 分支；全为 `unknown` 的候选不能发布。YAML 的 `op: true` 若要表达恒真必须写成字符串（建议 `op: 'true'`），布尔值会被拒绝，避免看似确认但运行时从未生效。源码、BuildContext、catalog、工具或证据变化后，旧决定会变为 `stale`。
-4. 查看发现摘要和独立列出的覆盖缺口，运行 `zscope-config review-semantics --config zscope.yaml --complete`（Web 为“完成本轮审阅”）。零候选也需要此步。随后运行 `zscope-config prepare --config zscope.yaml`。CLI、Web、MCP、计划创建及实际启动共同核对发现收据、当前输入、人工完成摘要、pending/stale 与身份阻塞；审阅完成不代表机器覆盖完整。省略 `--complete` 的 `review-semantics` 只查看状态。
-5. 正常运行 `zscope -c zscope.yaml`。默认自动发现入口用于可达性归因；需要固定入口时可使用项目高级设置；C/C++ fast 的项目级静态阶段仍对每个当前函数实例只分析一次，不把入口发现当成候选扫描边界。所有 preset 共用已确认的实例级 `ContractRegistry`；已复核 wrapper 的 `derived_from` 来源会随精确 BuildContext 编译为 delegate，供规则识别真实原语效果，不按 wrapper 名称授权。
-
-旧 XLSX 只允许一次性迁移：`zscope-config migrate-semantics --config zscope.yaml --from-xlsx legacy.xlsx --output zscope.semantics.yaml`。命令保留原 XLSX，输出迁移报告；dispatcher 和 pointer target 必须重新绑定 native 身份，`module_lifecycle` 与 `function_intents` 只列入删除报告，其中函数意图改由 LLM Wiki 承载。
-
-`zscope-config validate` 区分文档有效性与执行能力；多个 target 可完整校验、保存和逐项准备，
-当前执行链一次只支持一个 target。focus、reproduction 和 platform
-仍是未消费的声明。配置 execution.stop_at 已由 CLI 和新建持久作业消费；显式作业窗口优先，
-同 request_id 重放保留原窗口，resume 不重新套用配置窗口。作业启动的 CLI 采用该 attempt 保存的窗口；恢复后保存的空窗口表示本轮没有停止窗口。身份或输入已失效时拒绝启动。独立 CLI 仍使用配置窗口。这不表示完整 U01/S08 已完成。
-
-CLI 的 `--scan-depth fast|balanced|deep` 覆盖本次 `scan.preset`，优先级为 CLI > YAML > 默认 fast。CLI 先验证 YAML，再覆盖档位；无效版本、字段或 Java 的 balanced/deep 不能靠 CLI 参数修复。两种语言省略 scan/preset 都使用 fast。档位不设置 scan-wide token 硬上限。
-
-常用配置只需填写模型、语言和一个 target。需要精确控制时，可在同一 v3 文档添加 `indexing`、`concurrency`、`rules`、项目范围、Wiki 和 Review Memory 设置；不再维护第二套配置格式。
-
-#### 配置字段参考
-
-v3 的 CLI prepare/validate、初始化器和语言模板使用当前正式模型；结构化配置接口按正式 parser 校验文档，允许保存全部 targets，执行组合仍明确拒绝多目标。工程根目录固定为 YAML 所在目录；时窗解析为一次绝对边界。focus、reproduction 和平台意图尚未消费，配置时窗已由 CLI 和新建持久作业消费，resume 不重新套用配置窗口；MCP 与其他消费端迁移仍有剩余，不能把其他已解析意图当作已执行能力。模型与接线边界见[配置模块](docs/modules/configuration-state.md)。
-
-唯一公共格式为 `config_version: 3`。顶层允许 `config_version`、`llms`、`project`、`scan`、`execution`、`indexing`、`concurrency`、`rules`。除版本、模型和 project 的必填字段外，其余均可省略；未知键、重复 YAML 键、错误类型和跨语言字段严格报错。
-所有字符串值支持 `${VAR}` / `$VAR` 环境变量展开，缺失变量在加载时即报错；
-工程根目录固定为所加载 YAML 文件的父目录，项目内相对路径从该目录解析；
-不再接受独立的根目录配置字段。Agent 启停、分析预算、deadline、缓存与报告策略不在
-用户 YAML 中，由 RuntimeSpec 管理（见“内置 RuntimeSpec”一节）。
-
-**`llms`**（LLM profile 表；`default` 必需，可按需新增命名 profile）
-
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `base_urls` | 必填 | OpenAI 兼容 endpoint 列表；多 endpoint 按最闲优先分流，故障端点自动冷却 |
-| `models` | 必填 | 模型列表，按序回退；非瞬态 4xx 直接切换下一个模型 |
-| `api_key` | 必填 | 鉴权密钥，建议经 `${Z_SCOPE_API_KEY}` 注入而非写入文件 |
-| `max_tokens` | 8192 | 单次响应 token 上限；不是 scan-wide 预算 |
-| `context_window` | 192000 | 模型输入与输出合计容量；请按实际 endpoint 配置，不自动探测 |
-| `model_context_windows` | `{}` | 按 `models` 中的精确模型名覆盖上下文容量；回退模型使用自己的窗口 |
-| `timeout` | 120 | 单请求超时秒数；`null` 不限 |
-| `max_retries` | 2 | 每个模型的常规重试次数（5xx/429/传输错误） |
-| `retry_until_available` | false | 常规重试耗尽后对瞬态错误继续无限重试，直到成功或扫描取消 |
-| `base_url_rate_limit_per_minute` | 不限 | 单 endpoint 每分钟请求数上限（60 秒滑动窗口） |
-| `base_url_max_concurrent_requests` | 不限 | 单 endpoint 并发在途请求上限，与 `concurrency.llm_max_inflight` 共同生效 |
-| `supports_structured_output` | false | true 时 JSON 输出走 `response_format`，false 时用 tool 强制 |
-
-上下文窗口准入使用完整请求 UTF-8 字节数和消息开销作为未知 byte-fallback tokenizer 的保守容量上界，可能比实际 tokenizer 更早压缩工具正文。默认仍为 192000/8192；构建身份、证据引用和覆盖缺口不压缩。服务端仍报超窗时最多重投影一次，无法容纳则明确失败。
-
-`scan.llm_profiles` 把 modeling/analysis/validation 三类角色绑定到命名 profile；
-Wiki 编译器固定读取名为 `wiki_compiler` 的 profile（未定义时用 `default`）。
-
-**`project`**
-
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `language` | 必填 | `c_cpp` 或 `java`，决定其余字段的语言约束 |
-| `id` | 空 | 报告与持久化状态的项目标识；空则取项目目录名 |
-| `entry_function` | — | 单入口函数名；与 `entry_functions_list`、自动发现三选一 |
-| `entry_file_path` | — | 可选；多个 TU 存在同名函数时指定实现文件消歧 |
-| `entry_signature` | — | 可选；完整源码签名，用于区分重载/同名声明 |
-| `entry_functions_list` | — | 批量入口 JSON 路径（相对 YAML 所在工程目录），优先级最高 |
-| `include_paths` | `[]` | 源码扫描目录列表（相对 YAML 所在工程目录）；留空扫描整个工程，非空则替换扫描目录。不是编译器 `-I` 参数 |
-| `exclude_paths` | `[]` | 排除的路径，命中的文件不参与扫描 |
-| `platform` | `linux_user` | 当前只接受 Linux 用户态；保留平台意图，尚未改变执行策略 |
-| `targets` | 必填 | 非空目标列表，每项 `id` 必填且唯一。C/C++ 还须填写 `compile_commands`（相对 YAML 所在目录或绝对路径）；Java 不填写。当前扫描只支持一个目标 |
-| `semantics_file` | 初始化器写入 `zscope.semantics.yaml` | C/C++ 项目语义 YAML；相对 YAML 所在工程目录解析，扫描前须完成独立发现与审阅 |
-| `user_config_file` | 历史字段 | 仅供旧工作簿定位与 XLSX 迁移；C/C++ 规则运行时不再从 XLSX 取得执行语义 |
-
-`entry_discovery`（入口自动发现）：
-
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `enabled` | true | 启用入口自动发现；显式 `entry_functions_list` 优先于发现结果 |
-| `search_root` | `.` | 待扫模块目录（相对 YAML 所在工程目录），必须位于工程之内 |
-| `interface_files` | `[]` | 相对 search_root 的 POSIX glob，限定视为公共接口的文件 |
-| `max_entries` | 200 | 最多选出的入口数，其余候选标记 deferred 留待后续 |
-| `max_functions` | 10000 | 候选函数枚举上限（Java 生效；C/C++ 仅作安全界，不截断入口） |
-
-`project.wiki`（LLM Wiki 项目知识层；默认整体关闭，详见 [LLM Wiki](docs/modules/wiki.md)）：
-
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `mode` | `off` | `off` 关闭；`build_only` 只构建不注入；`shadow` 记录同样的上下文选择但不改变结论；`active` 注入 Validator |
-| `auto_maintain` | false | 源 manifest 未变化时是否自动重新编译维护 |
-| `state_dir` | `.zscope_knowledge/wiki` | Wiki 状态目录；仅允许工程内相对路径 |
-| `compiler_enabled` | false | 允许 LLM 编译器生成约束；false 使用确定性编译器 |
-| `documents.exclude` | `[]` | 排除出 Wiki 语料的 Markdown glob（相对 YAML 所在工程目录） |
-| `documents.classify.explanatory` | `[]` | 强制把匹配文档归类为可引用的说明文档 |
-| `documents.classify.generated` | `[]` | 强制把匹配文档归类为生成物排除；同一 glob 不得与 explanatory 重复 |
-| `max_file_bytes` | 10 MiB | 单个语料文件上限，超限跳过并记录 |
-| `max_files` | 10000 | 语料文件数上限 |
-| `max_total_bytes` | 100 MiB | 语料总字节数上限 |
-| `compiler_max_tokens` | 不限 | Wiki LLM 编译器单次请求的 max_tokens 覆盖 |
-| `max_wall_seconds` | 不限 | Wiki 构建的墙钟预算 |
-| `max_constraints` | 不限 | 约束数量上限 |
-
-`project.review_memory`（Validator 人工误报模式记忆；默认关闭，与 Wiki 语义隔离）：
-
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `mode` | `off` | `off`、`archive`、`extract` 或 `active` |
-| `state_dir` | `.zscope/review-memory` | 项目根相对的 Review Memory 状态目录 |
-| `project_scope` | `project` | 仅允许项目级隔离 |
-| `extraction` | `auto_extract` | `auto_extract` 自动后台抽取；`async_cli` 由 CLI 手动抽取 |
-| `llm_enabled` | true | 是否允许抽取命令调用 LLM；反馈归档不受影响 |
-| `max_patterns_per_finding` | 3 | 单个 finding 最大 advisory hint 数 |
-| `max_context_tokens` | 1200 | Review Memory hint 的独立预算 |
-| `stale_on_source_drift` | true | 源码上下文变化后停止复用模式 |
-| `allow_direct_suppression` | false | 固定禁止 Review Memory 直接抑制 finding |
-
-常用管理命令：
+#### Step 2：执行扫描与常用命令
 
 ```bash
+# 默认扫描（自动根据入口发现或 entry_functions_list 进入批量模式；--verbose 录制会话到 .zscope_conversations/）
+zscope -c zscope.yaml
+zscope -c zscope.yaml --verbose
+
+# 临时覆盖本轮扫描档位（优先级：CLI --scan-depth > YAML scan.preset > 默认 fast）
+zscope -c zscope.yaml --scan-depth balanced
+
+# 断点续扫：跳过已完成函数，继续中断的批量扫描
+zscope -c zscope.yaml --resume
+
+# 增量维护：未变更函数复用历史结果，变更函数先调和历史告警再重扫
+zscope -c zscope.yaml --maintain
+
+# 差异影响扫描（Diff Impact）：只分析受 Git 变更影响的最小入口集，并区分增量与存量发现
+zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD
+zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD --diff-path src/net --diff-path src/fs
+# 若工作区与 Git 根不同，可显式指定 --diff-repo-root /path/to/git/root
+
+# 自动入口发现（写出 entry_functions_list.json 并扫描）
+zscope -c zscope.yaml --discover-entries
+
+# 仅构建代码索引（预热缓存，不执行分析）
+zscope -c zscope.yaml --build-index
+
+# 扫描完成后导出标准 SARIF v2.1.0
+zscope -c zscope.yaml --export-sarif zscope-results.sarif
+
+# 外部 SAST 告警二次验证（导入第三方 SARIF，由 Validator 复核）
+zscope --mode alert-verify --sarif cppcheck_results.sarif -c zscope.yaml
+
+# 1.x 兼容：Joern 规则驱动模式（C/C++ 已弃用，计划 2.0 移除）
+zscope --mode ruledriven -c zscope.yaml
+```
+
+**常用子命令速查**：
+
+```bash
+# 规则目录查看与自定义 YAML 规则包测试
+zscope-rules list --config zscope.yaml
+zscope-rules list --config zscope.yaml --language c_cpp --engine cpp_graph --json
+zscope-rules show clang_cfg_use_after_release --config zscope.yaml
+zscope-rules validate security-rules/acme.yaml
+zscope-rules test security-rules/acme.yaml
+
+# LLM Wiki 项目知识库管理（多格式导入、查看收据与移除）
+zscope-wiki -c zscope.yaml import manuals/guide.pdf --doc-kind api_manual --scope 'src/**'
+zscope-wiki -c zscope.yaml imports
+zscope-wiki -c zscope.yaml remove-import <import_id>
+
+# Review Memory 误报记忆管理
 zscope-review-memory -c zscope.yaml list
 zscope-review-memory -c zscope.yaml extract --enqueue
 zscope-review-memory -c zscope.yaml jobs
 zscope-review-memory -c zscope.yaml extract --job-id <job-id>
 zscope-review-memory -c zscope.yaml replay <pattern-id> --input report.json --output replay.json
 zscope-review-memory -c zscope.yaml export --output review-memory.json
+
+# 将自包含共享对象格式 JSON 导出为兼容旧工具的完整展开 JSON
+zscope-report export --input zscope_batch_report.json --output report.legacy.json --format legacy-json
 ```
 
-抽取任务和 replay 结果写入项目级 Review Memory 状态目录；`replay` 是离线
-advisory projection，不会启动 benchmark 扫描，也不会改变 finding verdict。
+#### Step 3：查看报告与退出码
 
-**`scan`**
+扫描产物均写在工程根目录下：
 
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `preset` | fast | `fast`/`balanced`/`deep` 三档分析深度（Java 仅 fast）；CLI `--scan-depth` 优先 |
-| `task` | `""` | 空串启用当前语言全部适用 Skill；非空文本只指定审计重点 |
-| `llm_profiles` | 三角色均 default | modeling/analysis/validation 到 `llms` profile 的映射 |
-
-`scan.focus` 默认 `[memory, resources, async_lifecycle]`，`scan.reproduction` 只接受 `auto`；两者目前仅保存意图，不改变执行行为。
-
-**`execution`**（可选）
-
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `timezone` | 无 | IANA 时区，如 `Asia/Shanghai`；填写 stop_at 时必填 |
-| `stop_at` | 无 | 本地 `HH:MM`，解析为下一个实际停止时间；DST 不存在或重复时间报错，不代表每日计划 |
-| `max_workers` | 无 | 正整数。为入口和 Validator 提供默认 worker 数，证据准备默认最多 4 个；LLM 使用验证 profile 的端点上限，省略时使用此值。显式 concurrency 子项优先 |
-
-**`indexing`**
-
-`backend`：C/C++ 为 `unified`（clang 事实 + SVF 值流）、`clang`（仅 clang 事实）、
-`regex`（纯正则索引）；Java 为 `java_unified`（结构前端 + 全部信号 provider）、
-`java_source`（仅结构）、`joern`（仅 Joern CPG）。
-
-| 子段 | 字段 | 作用 |
-|---|---|---|
-| `clang`（仅 C/C++） | `frontend` | `auto`（优先批量工具，缺编译数据库时回退 clangd LSP）、`batch`（严格批量，缺失即报错）、`lsp`；默认 auto |
-| `svf`（仅 C/C++） | `scope` | `full` 全量链接；`auto`/`entry` 按入口可达性裁剪 TU（无入口时仍全量）；默认 auto |
-| | `entry_depth` | 入口可达性裁剪的调用展开深度；默认 4 |
-| | `max_selected_tus` | 单个分析组选中 TU 上限，超限触发 fallback；默认 200 |
-| | `fallback` | `full` 超限/裁剪失败回退全量，`skip` 放弃该组 SVF；默认 full |
-| | `groups_file` | 相对 YAML 所在工程目录的分组规划 JSON（组名到排除子串列表） |
-| | `always_include` | 路径/子串模式，匹配的源文件无条件纳入 SVF 选择集 |
-| | `exclusive_pools` | 互斥变体池 `{name, paths}`；同名符号多实现时按池拆分链接变体 |
-| | `shared_pools` | 共享池 `{name, paths, conflicts_with}`，可出现在多个链接变体中 |
-| | `heap_limit_mb` | 每个 WPA/Saber 子进程的堆上限；并发 worker 按此逐进程预留；默认 8192 |
-| | `timeout_seconds` | 单个 bitcode/SVF 子进程超时秒数；`null` 不限；默认 1800 |
-| `java`（仅 Java） | `structure_frontend` | `auto`/`spoon`/`javaparser`/`builtin` 源码结构前端；auto 按可用性依次尝试 |
-| | `signals` | 图/数据流信号 provider：`joern`/`sootup`/`wala`/`codeql`；`java_unified` 要求全部配置项可用；默认 `[joern]` |
-| | `extractor_command` | 覆盖结构提取 sidecar 命令（实验用；语言模板不展示） |
-| | `provider_commands` | 按 provider 覆盖信号命令，stdout 须为 JSON（实验用） |
-| `tools`（可选） | C/C++ | `clangd`、`clang_indexer`、`gclang`、`get_bc`、`llvm_link`、`svf_bin_dir`（wpa/saber 所在目录）；省略时按 PATH 或包内默认定位，显式配置无效时报错、不回退 |
-| | Java | `joern.command`、`joern.host`、`joern.port`（默认 127.0.0.1:8080）、`joern.heap`（默认 `8g`） |
-
-**`concurrency`**（可选，可只填需要调整的字段，全部正整数）
-
-| 字段 | 默认 | 作用 |
-|---|---|---|
-| `entry_workers` | 4 | 并行分析的入口数，每个入口一套建模+分析会话 |
-| `validator_workers` | 2 | Validator 并发验证线程数 |
-| `investigator_workers` | 1 | deep_worker 子代理调查并发（默认由 RuntimeSpec 关闭） |
-| `evidence_completion_workers` | 2 | 并行准备候选证据和补全确定性事实的 worker 数 |
-| `hierarchical_workers` | `min(validator_workers, 8)` | C/C++ 分层发现中独立函数和同层 feature 的并发上限 |
-| `index_workers` | 4 | 索引阶段并行度；C/C++ 同时决定 clangd 线程数 |
-| `wiki_compiler_workers` | 4（可省略） | Wiki 编译并行度，仅 `project.wiki` 启用时使用 |
-| `svf_workers` | 自动 | 仅 C/C++；SVF 分析组并发数，实际按内存预算收缩 |
-| `llm_max_inflight` | 4 | 进程级 LLM 并发上限，与 profile 的 endpoint 限流共同生效 |
-
-**`rules`**（可选，默认全空；治理语义见“规则目录与禁用”一节）
-
-| 字段 | 作用 |
+| 文件 / 目录 | 说明 |
 |---|---|
-| `packs` | YAML 规则包文件路径（相对 YAML 所在工程目录） |
-| `providers` | Python Provider 入口名 |
-| `enabled_ids` | 显式启用默认关闭的规则 |
-| `disabled_ids` | 禁用规则，优先于 `enabled_ids`；不抑制后端信号与 LLM 独立发现 |
+| `zscope_batch_report.md` / `zscope_batch_report.json` | 批量扫描的人类可读报告与结构化 JSON（覆盖前自动备份旧版至 `.zscope_knowledge/backups/`） |
+| `report.md` / `report.json` | 单入口模式的 Markdown 与 JSON 报告 |
+| `zscope_alert_verify_report.json` | `--mode alert-verify` 的外部告警验证报告 |
+| `*.sarif` | `--export-sarif` 生成的 SARIF v2.1.0 文件 |
+| `entry_functions_list.json` / `entry_functions_diff.json` | 入口发现或 Diff Impact 规划出的入口清单与覆盖摘要 |
+| `zscope.semantics.yaml` | C/C++ 项目原语与接口语义的唯一人工权威配置 |
+| `.zscope_knowledge/code_knowledge.db` | 代码索引、SVF/Saber 信号与候选证据 IR |
+| `.zscope_knowledge/wiki/` 与 `imports/` | LLM Wiki 编译版本库、审计链与托管导入资料 |
+| `.zscope/review-memory/` | 人工误报反馈记录、模式提议、抽取任务与审计链 |
+| `.zscope_snapshots/` | 语义快照库（`snapshots.db`）、原语发现机器证据（`semantics/`）、状态库（`user_config.state.db`） |
+| `.zscope_acceptance/dispositions.sqlite3` | Web/副驾驶的独立处置记录（重复标记、风险接受、后续待办，不改写验证结论） |
+| `.zscope_jobs/` | 持久扫描作业与定时时间计划数据库 |
 
-#### 配置迁移
+**报告三类视图**：
+- `report_views.default`：默认可报告的已确认缺陷（`confirmed`）。
+- `report_views.with_needs_review`：包含待人工复核观察项（`needs_review`），证据不足或无确定性反证的模型否决不会从审计中凭空消失。
+- `report_views.suppressed`：经同点基线或 Review Memory 源码核验后折叠的误报记录，完整保留原始理由、构建身份与核验依据，随时可恢复。
 
-运行、校验、Web 编辑、MCP 和 benchmark 只接受 v3；不能只把旧文件的版本数字改成 3。一次性迁移命令将 v2 的 `scan.depth` 改为 `scan.preset`，`project.compile_commands_path` 改为 `project.targets[0].compile_commands`，保留模型、范围、规则、Wiki、并发等设置，并显式保留旧的入口发现开关和 SVF 内存默认值。
+> 默认 JSON 报告采用自包含共享对象封套以节省体积；Python 侧统一用 `zscope.reporting.json_io.read_report(Path(...))` 读取（自动兼容新旧格式），外部旧脚本可用 `zscope-report export --format legacy-json` 导出展开版。
+
+**CLI 退出码（由 `--exit-policy` 控制，默认 `review`）**：
+- `0`：扫描完整结束，且当前策略下无触发门禁的问题。
+- `1`：`review` 策略下存在确认缺陷或 `needs_review` 项；`confirmed` 策略下存在确认缺陷；`legacy` 沿用旧版 issues 计数。
+- `2`：已启用阶段因超时、取消或工具故障未完全结束（报告已保存并标注 `completeness=partial`；`fast` 中未启用的发现阶段不会触发 `partial`）。
+
+---
+
+## 配置参考（Public Config v3）
+
+Z-SCOPE 唯一接受 **`config_version: 3`**。**YAML 所在目录就是唯一工程根目录**，所有工程内相对路径均以该目录为基准，不再接受旧版 `project.root` 或 `source_root`。所有字符串值支持 `${VAR}` / `$VAR` 环境变量展开（缺失即报错）；未知键、重复键、错误类型和跨语言字段会严格报错。
+
+最小 C/C++ 配置示例（与 [`zscope.c_cpp.yaml`](zscope.c_cpp.yaml) / `zscope-init` 一致）：
+
+```yaml
+config_version: 3
+
+llms:
+  default:
+    base_urls: ["${Z_SCOPE_LLM_BASE_URL}"]
+    models: ["${Z_SCOPE_LLM_MODEL}"]
+    api_key: "${Z_SCOPE_API_KEY}"
+    max_tokens: 8192
+
+project:
+  language: c_cpp
+  platform: linux_user
+  semantics_file: zscope.semantics.yaml
+  wiki:
+    mode: active
+    auto_maintain: true
+    compiler_enabled: true
+    project_brief_enabled: true
+  review_memory:
+    mode: active
+    extraction: auto_extract
+    auto_fold_verified_matches: true
+  targets:
+    - id: main
+      compile_commands: build/compile_commands.json
+
+scan:
+  preset: fast # fast（快速）| balanced（均衡）| deep（深度，实验阶段）
+```
+
+> 顶层仅允许 `config_version`、`llms`、`project`、`scan`、`execution`、`indexing`、`concurrency`、`rules` 八个区块。日常使用只需填写模型、语言和目标；需要精细调优时在同一文档中按需追加其余区块即可。
+
+### 1. `llms`（模型配置表，`default` 必填，可按需定义命名 profile）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `base_urls` | 必填 | OpenAI 兼容端点列表；多端点自动按最闲优先分流，故障端点自动冷却 |
+| `models` | 必填 | 模型名列表，按序回退；非瞬态 4xx 直接切换下一个模型 |
+| `api_key` | 必填 | 鉴权密钥，建议通过 `${Z_SCOPE_API_KEY}` 注入 |
+| `max_tokens` | `8192` | 单次模型响应 token 上限（不是全扫描预算） |
+| `context_window` | `192000` | 模型输入+输出上下文容量；按实际端点填写，不自动猜测 |
+| `model_context_windows` | `{}` | 按 `models` 中精确模型名单独覆盖上下文容量 |
+| `timeout` | `120` | 单请求超时秒数（`null` 表示不限） |
+| `max_retries` | `2` | 单个模型遇到 5xx/429/网络错误时的常规重试次数 |
+| `retry_until_available` | `false` | 常规重试耗尽后，对瞬态错误持续重试直至恢复或任务取消 |
+| `base_url_rate_limit_per_minute` | 不限 | 单端点每分钟请求数上限（60 秒滑动窗口） |
+| `base_url_max_concurrent_requests` | 不限 | 单端点并发在途请求上限，与 `concurrency.llm_max_inflight` 共同生效 |
+| `supports_structured_output` | `false` | `true` 时使用 `response_format` 输出 JSON，`false` 时用 tool 约束 |
+| `supports_vision` | `false` | 显式声明该 profile 支持 OpenAI 兼容图像输入（供扫描版 PDF 视觉转写） |
+
+`scan.llm_profiles` 可将 `modeling` / `analysis` / `validation` 角色分别绑定到不同 profile；Wiki 编译器固定读取 `wiki_compiler`（未定义时复用 `default`）。
+
+### 2. `project`（工程、入口、Wiki 与 Review Memory）
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `language` | 必填 | `c_cpp` 或 `java` |
+| `id` | 目录名 | 报告与持久化状态的工程标识 |
+| `platform` | `linux_user` | 当前仅接受 `linux_user`（保留声明） |
+| `targets` | 必填 | 非空目标列表，每项 `id` 必填且唯一；C/C++ 须填 `compile_commands`，Java 禁止填写。多目标可校验和保存，当前单次执行仅支持一个目标 |
+| `semantics_file` | `zscope.semantics.yaml` | 仅 C/C++；项目原语语义文件路径（须在工程内） |
+| `include_paths` / `exclude_paths` | `[]` | 相对工程根的源码纳入/排除目录（`include_paths` 非空时替换默认全工程扫描；不是编译器 `-I`） |
+| `entry_function` / `entry_file_path` / `entry_signature` | — | 单入口模式及同名消歧字段 |
+| `entry_functions_list` | — | 批量入口 JSON 路径（相对工程根），优先级高于自动发现 |
+| `user_config_file` | 历史字段 | 仅用于旧 XLSX 工作簿迁移定位，运行时不再读取 |
+
+**`project.entry_discovery`**（入口自动发现）：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 开启自动发现（头文件公共 API、网络/IPC、线程与回调入口） |
+| `search_root` | `.` | 待扫模块目录（相对工程根，须在工程内） |
+| `interface_files` | `[]` | 相对 `search_root` 的 POSIX glob，限定视为公共接口的头文件 |
+| `max_entries` | `200` | 最多选出的入口数，其余标为 `deferred` |
+| `max_functions` | `10000` | 候选函数枚举上限 |
+
+**`project.wiki`**（LLM Wiki 项目知识库；旧 YAML 省略时默认 `off`，`zscope-init` / Web 新建工程默认写入 `active`）：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `mode` | `off` | `off` 关闭 / `build_only` 只构建不注入 / `shadow` 仅记录不改结论 / `active` 注入验证与分析 |
+| `auto_maintain` | `false` | 启用编译器时自动为文档变动触发增量编译 |
+| `compiler_enabled` | `false` | `true` 启用 LLM 编译器抽取约束与背景卡；`false` 仅做确定性索引 |
+| `project_brief_enabled` | `true` | 生成带出处的 L1 项目全局背景卡片 |
+| `state_dir` | `.zscope_knowledge/wiki` | Wiki 状态目录（仅允许工程内相对路径） |
+| `imports_dir` | `.zscope_knowledge/imports` | 托管导入文档目录（仅允许工程内相对路径） |
+| `vision_llm_ref` | `null` | 扫描版 PDF 使用的视觉 profile 名称（须配置 `supports_vision: true`） |
+| `vision_max_pages_per_doc` | `50` | 单份 PDF 允许视觉转写的最大页数 |
+| `documents.exclude` | `[]` | 排除出 Wiki 语料的 Markdown glob |
+| `documents.classify.explanatory` / `generated` | `[]` | 显式覆盖文档分类为说明文档或生成物（两者不可重叠） |
+| `max_file_bytes` / `max_files` / `max_total_bytes` | `10 MiB` / `10000` / `100 MiB` | 语料文件与总容量上限 |
+| `compiler_max_tokens` / `max_wall_seconds` / `max_constraints` | 不限 | 可选的 Wiki 编译局部上限 |
+
+**`project.review_memory`**（Validator 误报记忆库；旧 YAML 省略时默认 `off`，`zscope-init` / Web 新建工程默认写入 `active`）：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `mode` | `off` | `off` 关闭 / `archive` 仅归档 / `extract` 归档并抽取 / `active` 抽取并注入 Validator |
+| `state_dir` | `.zscope/review-memory` | Review Memory 状态目录（仅允许工程内相对路径） |
+| `project_scope` | `project` | 固定项目级隔离 |
+| `extraction` | `auto_extract` | `auto_extract` 后台自动抽取；`async_cli` 由 CLI 手动触发 |
+| `llm_enabled` | `true` | 是否允许抽取流程调用 LLM |
+| `max_patterns_per_finding` | `3` | 单条告警最多注入的匹配模式数（设为 `0` 关闭跨点召回） |
+| `max_context_tokens` | `1200` | Review Memory 提示的独立 token 预算 |
+| `auto_fold_verified_matches` | `true` | `active` 模式下，经 Validator 当前源码核实的命中自动归入 `report_views.suppressed` |
+| `stale_on_source_drift` | `true` | 源码漂移后停止直接复用历史模式，交由 Validator 重验 |
+| `allow_direct_suppression` | `false` | 固定为 `false`，禁止 Review Memory 绕过 Validator 直接抑制跨点告警 |
+
+### 3. `scan` 与 `execution`
+
+| 区块与字段 | 默认值 | 说明 |
+|---|---|---|
+| `scan.preset` | `fast` | `fast` / `balanced` / `deep`（`deep` 为实验阶段；Java 仅支持 `fast`） |
+| `scan.task` | `""` | 空串启用当前语言全部适用 Skill；非空文本收窄本次审计重点（如“只关注并发与锁顺序”） |
+| `scan.llm_profiles` | 全 `default` | 映射 `modeling` / `analysis` / `validation` 到 `llms` 命名 profile |
+| `scan.reproduction` | `off` | `off` 关闭；在 Linux C/C++ 目标设为 `auto` 时，对高危未决内存/整数候选尝试受控 ASan/UBSan/TSan 动态复现（未复现绝不视为安全反证；副驾驶作业默认以静态模式运行） |
+| `scan.focus` | `[memory, resources, async_lifecycle]` | 保留意图声明，当前尚未驱动执行过滤 |
+| `execution.timezone` | 无 | IANA 时区（如 `Asia/Shanghai`）；填写 `stop_at` 时必填 |
+| `execution.stop_at` | 无 | 本地 `HH:MM`，解析为下一次有效停止时刻（用于 CLI 与新建持久作业；`resume` 不重新套用） |
+| `execution.max_workers` | 无 | 统一并发默认值，显式 `concurrency` 子项优先 |
+
+### 4. `indexing`、`concurrency` 与 `rules`
+
+**`indexing`**：
+- `backend`：C/C++ 支持 `unified` / `clang` / `regex`；Java 支持 `java_unified` / `java_source` / `joern`。
+- `compile_flags`（仅 C/C++）：把工程原始 GCC/特定编译参数适配到 Clang/SVF，且仅重编受影响的 TU：
+  ```yaml
+  indexing:
+    compile_flags:
+      strip_flags: [-mpreferred-stack-boundary=4]       # 完整单 token
+      strip_flag_pairs: [--param]                       # 选项 + 独立操作数双 token
+      replace_flags: { -march=native: -march=x86-64 }
+      extra_flags: [-DSTATIC_ANALYSIS]
+  ```
+- `clang.frontend`（仅 C/C++）：`auto`（优先 `zscope-clang-indexer` 批量工具，不可用或失败 TU 回退 clangd LSP）/ `batch`（严格批量）/ `lsp`。
+- `svf`（仅 C/C++）：支持 `scope`（`auto`/`entry`/`full`）、`entry_depth`（默认 4）、`max_selected_tus`（默认 200）、`fallback`（`full`/`skip`）、`groups_file`、`always_include`、`exclusive_pools`、`shared_pools`、`heap_limit_mb`（默认 8192）、`timeout_seconds`（默认 1800）。
+- `java`（仅 Java）：`structure_frontend`（`auto`/`spoon`/`javaparser`/`builtin`）、`signals`（`joern`/`sootup`/`wala`/`codeql`，默认 `[joern]`）、实验用 `extractor_command` / `provider_commands`。
+- `tools`（可选）：显式覆盖本地工具路径（C/C++：`clangd`、`clang_indexer`、`gclang`、`get_bc`、`llvm_link`、`svf_bin_dir`；Java：`joern.command`/`host`/`port`/`heap`）。省略时自动从 Portable 包或 `PATH` 定位。
+
+**`concurrency`**（均为正整数，按需覆盖）：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `entry_workers` | `4` | 并行分析入口数 |
+| `validator_workers` | `2` | Validator 并发验证线程数 |
+| `evidence_completion_workers` | `2` | 并行证据准备与确定性补证线程数 |
+| `index_workers` | `4` | 索引阶段并行度 |
+| `wiki_compiler_workers` | `4` | Wiki 编译并发度 |
+| `hierarchical_workers` | `min(validator_workers, 8)` | 仅 C/C++；`deep` 分层发现并发上限 |
+| `svf_workers` | 自动 | 仅 C/C++；按机器内存预算自适应收敛 |
+| `llm_max_inflight` | `4` | 进程级 LLM 并发上限 |
+| `investigator_workers` | `1` | 内部调查子代理并发 |
+
+**`rules`**（可选）：
+
+```yaml
+rules:
+  packs: [security-rules/acme.yaml]   # YAML 规则包（相对工程根）
+  providers: [acme_rules]             # Python Provider 入口名
+  enabled_ids: []                     # 显式启用默认关闭的实验规则
+  disabled_ids:                       # 禁用指定确定性规则（优先于 enabled_ids）
+    - clang_cfg_use_after_release
+```
+
+> 禁用某条规则只关闭对应确定性检测器，不会屏蔽 SVF/Saber、Joern 后端信号或 LLM 独立发现；扩展开发契约见 [规则开发与治理](docs/development/rules.md)。
+
+### 配置迁移
+
+从旧版 v2 升级到 v3 时，请勿直接把版本号改成 3，而是使用迁移命令自动转换并保留原有模型、规则、Wiki 与并发设置：
 
 ```bash
 zscope-config migrate --input /path/to/project/old-zscope.yaml \
@@ -534,388 +629,160 @@ zscope-config validate --config /path/to/project/zscope.yaml
 zscope-config prepare --config /path/to/project/zscope.yaml
 ```
 
-- v2 未填写 depth 时输出显式 `preset: fast`；已填写的 fast/balanced/deep 保持原值。Java 的 balanced/deep 会报错，须改为 fast。
-- 历史 v3 未填写 preset 时原 C/C++ 默认是 deep；如需保持强度，升级前补写 `preset: deep`，或运行同一迁移命令生成显式值。新配置省略时一律 fast。quick/overnight 仅在迁移中转换为 fast/deep，运行时无别名。
-- v2 未填写编译数据库时生成 `compile_commands.json`（原自动查找位置）并提示核对；C/C++ 扫描仍须完成 `project.semantics_file` 的原语准备和审阅。配置迁移不替代此流程。
-- 输出必须直接放在原工程目录，源文件始终保留；已有输出需显式 `--force`。候选配置先通过正式 parser，失败不会覆盖输出。环境变量引用保留原样，数值变量若无法结构校验会明确报错。
-- 旧 v2 使用相对 `project.root` 时需提供 `--legacy-working-directory ORIGINAL_CWD`；历史 v3 相对根按原 YAML 定位。分离的 root/source_root 无法安全自动合并时停止迁移，先核对扫描范围。未知字段、混合新旧字段也报错，不静默丢弃。
-- 无版本或 v1 配置不再自动转换；用 `zscope-init --output new.yaml` 生成新格式后按本节字段参考人工核对。迁移器仅负责一次性文件转换，正常加载不包含旧版本兼容逻辑。
+- 自动将 `scan.depth` 转为 `scan.preset`（旧 `quick`/`overnight` 转为 `fast`/`deep`）、`project.compile_commands_path` 转为 `project.targets[0].compile_commands`。
+- 输出文件必须直接放在原工程根目录，不会覆盖源文件；旧 v2 使用相对 `project.root` 时需附加 `--legacy-working-directory <原执行目录>`。
+- 无版本或 v1 配置请用 `zscope-init` 生成新配置后对照本节手动迁移；C/C++ 工程迁移配置后仍需完成 `zscope.semantics.yaml` 的原语审阅。
 
-#### 内置 RuntimeSpec
+### 内置 RuntimeSpec 与高级/实验性能力
 
-Agent 拓扑、Agent 到 LLM 角色的映射、分析预算、缓存、报告策略和稳定算法路径由打包的
-`zscope/config/runtime_defaults.yaml` 管理，不出现在用户 YAML 中。
-`AGENT.md`、`SKILL.md` 和 workflow YAML 仍分别是 prompt、工具和流程契约。
+- **内置 RuntimeSpec**：Agent 拓扑、内部预算、缓存与报告策略由随包的 `zscope/config/runtime_defaults.yaml` 统一管理，不暴露在用户 YAML 中。开发调试如需覆盖，须同时设置 `Z_SCOPE_DEVELOPER_MODE=1` 和绝对路径 `Z_SCOPE_RUNTIME_SPEC`。
+- **多目标与受限跨 TU 链接记录（`zscope-link-record`）**：当工程包含多个可执行体（如多个 `main()` 导致 SVF 强符号冲突），或需要启用受限跨 TU 对象协议分析时，可在 Linux/WSL 工程根目录显式记录真实链接关系（保存至 `.zscope-link-targets/`）：
+  ```bash
+  zscope-link-record --project-root . --compile-commands build/compile_commands.json -- \
+    clang build/a.o build/b.o -o build/app
+  ```
+  源码、头文件或编译参数变动后需重新记录。支持范围与边界见 [代码检索与后端](docs/modules/retrieval-backends.md#已观察链接目标与受限跨-tu)。
+- **默认关闭的实验性协议规则**：包含受限对象生命周期/单槽池协议（`object_protocol_path`）、非原子引用计数、自定义整数句柄表、读/排他锁覆写核验、有限 C++ RAII 清理，以及受限 Linux glibc `pthread` 回调、单工作者队列、条件等待与延迟取消清理等能力。这类规则默认关闭，可通过 `rules.enabled_ids` 显式启用，相关业务前提集中在 WebUI「业务前提验收」中统一确认；详细边界见 [分析流水线](docs/modules/analysis-pipeline.md)。
+- **受控动态复现**：默认关闭（`scan.reproduction: off`）；设为 `auto` 时仅对 Linux C/C++ 单编译实例且含自身 `main` 的未决高危候选尝试隔离复现，产物写入快照目录 `reproductions/`，未复现或构建失败绝不作为安全反证。
 
-开发调试可用严格覆盖文件；普通运行设置覆盖路径会直接报错：
+---
 
-```bash
-export Z_SCOPE_DEVELOPER_MODE=1
-export Z_SCOPE_RUNTIME_SPEC=/absolute/path/runtime.override.yaml
-zscope -c zscope.yaml
-```
+## Agent 分析工具与 MCP 接口
 
-有效 RuntimeSpec 的版本、来源路径和 SHA-256 会进入配置哈希、缓存身份和最终报告 metadata。
-知识库、快照和 `project.semantics_file` 均相对主 YAML 所在工程目录解析；C/C++ public v3 的语义文件必须留在该工程根内。
+### 运行时分析工具
 
-资源接口未识别或未参与检测时，可查看快照目录中的 `.semantic-modeling/publication.json` 的 `resource_inference_coverage`；报告 metadata 同时提供统计摘要。诊断区分未核验、条件未满足/未检查、缺 native 事实、消费者未支持的载体等原因，实际规则启用/执行情况仍见 rule catalog / engine coverage。其范围是本轮已调度函数；入口外清理路径未测量，零告警不代表全部资源接口已覆盖。此功能无需新增用户配置。
+Z-SCOPE 向分析与验证 Agent 暴露一套统一、带严格 `ToolPolicy` 校验与审计日志的只读工具集（不同后端通过返回信封的 `coverage`/`status` 表达能力差异，不改变工具词汇）：
 
-受限跨 TU 对象协议分析需要实际链接记录。在 Linux/WSL 中，可在项目目录显式执行以下准备命令，将参数替换为目标真实使用的对象文件与输出路径：
+| Agent 工具 | 单工程 MCP 名称 | 用途 |
+|---|---|---|
+| `search_code` | `zscope.code.search` | 搜索符号并返回稳定 `symbol_id`；`scope=text/files` 支持字面内容与路径检索 |
+| `read_code` | `zscope.code.read` | 按 `symbol_id` 或工程相对路径+行范围读取带绝对行号的源码 |
+| `get_semantic_context` | `zscope.semantic.context` | 读取函数快照，或查询 `build_contexts` 与精确实例的 `program_facts` |
+| `query_code_graph` | `zscope.graph.query` | 查询直接调用、引用、回调注册与解析出的间接调用关系 |
+| `trace_data_flow` | `zscope.flow.trace` | 基于真实 def-use/CFG 或 Joern 证据追踪有界数据流路径 |
+| `query_static_findings` | `zscope.findings.query` | 查询已冻结的 CandidateLedger 与后端静态信号（不触发新扫描） |
+| `search_project_knowledge` | `zscope.wiki.query` | Wiki 启用时开放：检索项目文档章节与已编译约束 |
+| `read_knowledge_section` | `zscope.wiki.read_section` | Wiki 启用时开放：按 `docref_*` 分页读取指定文档章节 |
 
-```bash
-python -m zscope.cli.link_record --project-root . \
-  --compile-commands build/compile_commands.json -- \
-  clang build/a.o build/b.o -o build/app
-# 更新安装后也可使用 zscope-link-record，参数相同。
-```
+### 两种 MCP 接入模式
 
-此命令会按编译数据库重建所列对象并完成链接，记录保存在 `.zscope-link-targets/`；夜间扫描只读记录，不自动重建。当前支持同版本 Clang 编译和 native SDK、相容 ABI/编译参数的 C 对象直接链接；archive、shared library、LTO、复杂链接参数和未核验编译器仍显示缺口。源码、头文件、对象、产物或目标表改变后需重新记录并索引。记录不会开启实验规则；现有对象协议规则仍默认关闭。具体支持范围见[代码检索模块](docs/modules/retrieval-backends.md#已观察链接目标与受限跨-tu)。
+1. **多工程副驾驶 HTTP MCP（`zscope-serve` / `zscope --serve`）**：
+   - 无需预先准备 YAML，单端口同时托管 WebUI 与 `/mcp`，面向 Claude Code / Codex / OpenCode 等 Coding Agent。
+   - 完整覆盖工程浏览与创建、模型配置与测活、入口预览、编译库生成与两级预检、对话式原语发现与审阅、Wiki 文档导入与检索、Review Memory 质检/推翻/升级、扫描规划与定时预约，以及告警分页查询、证据阅读与反馈回写。详见[方式一：Coding Agent 副驾驶模式](#方式一coding-agent-副驾驶模式推荐)。
 
-资源建模也可核验受限的非原子引用计数，以及成功返回 1、失败返回 0 的单槽池归还接口，无需增加 YAML 字段。当前引用计数限 signed 32-bit 成员和已支持的池对象；drop 不直接表示 free，零计数后会检查实际清理对象与调用路径。显式启用对象协议实验规则时，相关报告会分别列出清理约定和非并发执行前提，集中在验收阶段核实；未知回调、原子/并发计数及未支持协议继续保留缺口。
-
-自定义整数句柄表也支持受限源码核验：2–4 个固定槽，区分 close 失败前未消费与消费后报错、dup 共享底层对象但各自关闭，以及同一整数重开的新代次。句柄 0 可以有效；复制整数不等于 dup，关闭一个副本也不等于销毁底层对象。该能力复用已有实验规则，默认关闭；显式启用后的命名空间顺序独占、关闭责任及责任终点集中在验收时核实，无需新增 YAML。普通 OS fd、dup2/dup3 和并发关闭仍未纳入此具体路径；缺少平台证据时，标准 close 错误后的释放状态保持未知。
-
-锁分析区分读锁与排他锁，并保留 try-lock 成功条件和 EOWNERDEAD 获取效果。读锁不作为写保护；对非逃逸静态锁和受限透明包装器，验证阶段可用当前编译事实核对全部本地访问。重复获取、锁升级、cond_wait、成员/动态锁及 C++ 锁 guard 暂留未决，不从“出现加锁调用”推断安全。相关实验规则仍默认关闭，无新增配置或夜间交互。
-
-有限 C++ RAII 清理可用于核验泄漏候选：单一指针成员的局部 guard，从 malloc/calloc 对象接收指针，在析构中直接 free 或经当前源码核验的简单 deleter 清理。验证同时检查 native 构造/析构身份和当前 AST，区分空 guard、正常退出及函数内明确捕获的 throw；构建不明、move、release/reset、逃逸、未知 deleter 和未知异常仍待验证。它不授予锁保护或通用智能指针能力，也不要求新增 YAML 配置。相关候选规则仍默认关闭，实际核验依赖已有 checked-proofs 运行策略及匹配的 Clang 工具链。
-
-实验性对象路径规则可检查受限 pthread 回调与单工作者队列：工作者取走任务并解锁后，调用方清空队列、停止接收或发出取消请求，仍可能在 join 等待期间访问已释放的旧对象。成功 join 后再释放的路径与之分开；即使两次操作使用同一 mutex，也不能排除串行发生的释放后访问。当前限 Linux glibc LP64、同 TU、默认属性、堆上下文及单槽队列的一个有界调度，按当前源码重放提交/取消 helper。已支持单等待者条件等待：释放锁、匹配通知、重新加锁，再按源码检查队列条件；提前通知不会累积成下一轮可用的通知。默认延迟取消可在 cond_wait/testcancel 处触发受限 C/glibc cleanup：等待锁先重获，清理按后进先出顺序运行，保留注册时的对象代次；pop(0) 仅移除、pop(1) 实际执行。同一 C 文件中的工作者直接 helper 可传递已知堆对象及受限整数，保留嵌套调用和暂停状态；取消时区分实际取消点与注册清理的调用层。缺通知、未取得 mutex、一般唤醒/超时场景、取消模式切换/任意取消点、一般 helper、多工作者或通用 drain 仍保留缺口，无告警不代表并发安全。沿用 `object_protocol_path` 的显式实验启用方式和集中验收页，不新增配置字段，实验规则默认关闭。
-
-复查会重新核对头文件查找结果和当前资源契约。新增可选头文件、替换较高优先级头文件或增加共享变量访问者后，旧的排除结论不能直接沿用；资料不完整时回到待验证。热复查可复用有效 AST/CFG，但仍会运行预处理检查，离线历史报告不自动获得当前代码的证明资格。
-
-动态复现当前仍默认关闭。开发模式启用 `runtime.analysis.dynamic_reproduction_mode` 后，会话服务可尝试唯一编译实例中包含自身 `main` 的原程序入口；计划、二进制及结果位于快照目录的 `reproductions/<session>/<candidate>/`。`shadow` 保存证据但不确认，`on` 也仅接受通过对象/站点/构建身份和独立重放核对的见证。多 TU 链接和通用输入生成尚未完成；构建失败、环境不可用或未复现都不表示程序安全。执行边界见[分析流水线](docs/modules/analysis-pipeline.md)。
-
-#### scan.task 语义
-
-`scan.task: ""` 会启用当前语言全部适用的漏洞 Skill。非空文本只用于表达本次审计重点，
-例如“只关注并发和锁顺序”；运行时会按任务收窄 Skill，但不会把一段内置的通用漏洞描述当作默认任务。
-
-#### 规则目录与禁用
-
-包内 `zscope/rules/builtin_catalog.yaml` 管理 Java/C/C++ 确定性规则的 canonical ID、engine、CWE、Skill、revision、状态与能力要求。检测算法仍是 Python，目录不需复制到用户 YAML。扫描会在构建索引、启动外部工具或调用 LLM 前验证目录、Skill、pack、provider 和禁用列表。
-
-只在需要扩展或关闭确定性检测器时增加 public `rules`：
-
-```yaml
-rules:
-  packs:
-    - security-rules/acme.yaml
-  providers:
-    - acme_rules
-  # 默认关闭的 experimental 规则可显式启用。
-  enabled_ids: []
-  disabled_ids:
-    - clang_cfg_use_after_release
-```
-
-`disabled_ids` 统一覆盖 Java local、C/C++ Regex、Clang CFG/matcher、Graph、YAML pack 和 Python provider，并优先于 `enabled_ids`；同一 ID 同时出现在两表时以禁用为准。单表内重复、未知或跨语言 ID 会严格失败。新内置规则默认 experimental/default-disabled，只有当前 revision 通过 qualification 后才能 stable/default-enabled。禁用一条规则不会抑制 SVF/Saber、Joern/Java provider 后端信号，也不会阻止 LLM 独立发现同一问题。后端信号通过 `indexing` 关闭；已确认误报通过 finding suppression 管理。
+2. **单工程 MCP Server（`--mcp-stdio` / `--mcp-http`）**：
+   - 绑定单个已配置好的 `zscope.yaml`，支持三种权限 profile：`default`（完整工具与持久作业控制）、`read_only`（只读代码/缓存查询，不触发扫描或索引构建）、`candidate_blind`（盲调查模式，禁止读取 findings 与报告）。
+   - 除上表证据与 Wiki 工具外，`default` profile 还提供 `zscope.config.prepare`、`zscope.knowledge.query`、`zscope.entries.discover`、`zscope.scan.run/status` 与 `zscope.jobs.list/events/result/cancel/resume` 等管理工具，并暴露 `zscope://reports/latest`、`zscope://rules/effective`、`zscope://config/preparation` 等只读资源。
 
 ```bash
-# 查看当前配置的有效规则、来源与启停原因
-zscope-rules list --config zscope.yaml
-zscope-rules list --config zscope.yaml --language c_cpp --engine cpp_graph --json
-zscope-rules show clang_cfg_use_after_release --config zscope.yaml
-
-# 验证或运行 YAML pack 内的正反例
-zscope-rules validate security-rules/acme.yaml
-zscope-rules test security-rules/acme.yaml
-```
-
-`zscope-rules` 与 `zscope-config validate`、doctor、CLI、Web 和 MCP 共用同一套规则预检/序列化语义。规则目录、实现、禁用列表与扩展来源的 SHA-256 会进入配置、cache/Validator 身份和最终报告 provenance。扩展契约和开发测试见 [`docs/development/rules.md`](docs/development/rules.md)。
-
-### Step 2：执行分析
-
-运行入口由配置决定：未配置 `entry_functions_list` 且未启用 `project.entry_discovery.enabled` 时走单入口；配置了 `entry_functions_list`，或入口发现产生了候选时走批量入口。
-
-```bash
-# 单入口模式：从 entry_function 开始分析
-zscope -c zscope.yaml --verbose
-
-# 本轮启用 C/C++ balanced；token 只在扫描完成后计量
-zscope -c zscope.yaml --scan-depth balanced
-
-# --verbose 会把模型交互与工具调用录制到 .zscope_conversations/，
-# 供事后审计 llm_client 与工具行为（事件字典与调优指南见
-# docs/development/conversation-events.md）
-
-# 批量扫描模式：从 entry_functions_list JSON 开始
-zscope -c zscope.yaml
-
-# 断点续扫：跳过已完成的函数，继续中断的批量扫描
-zscope -c zscope.yaml --resume
-
-# 增量维护：仅对代码有变化的函数重新检视，复用未变化函数的历史报告
-# CLI 会自动选择 zscope/workflows/maintain.yaml
-zscope -c zscope.yaml --maintain
-
-# 强制自动发现入口点并扫描：基于启发式扫描项目网络收发、线程与 API 暴露点
-# 发现结果会写入项目根目录 entry_functions_list.json
-zscope -c zscope.yaml --discover-entries
-
-# 差异影响扫描：根据 git diff 自动选择受影响入口
-# 生成 entry_functions_diff.json，并在报告中标注增量/存量/影响待确认
-zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD
-# 需要显式指定 git worktree 根时，使用实际仓库路径
-zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD --diff-repo-root /path/to/git/root
-# 只规划 src/net 与 src/fs 下的变更；必要的扫描 root 仍可位于路径外
-zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD --diff-path src/net --diff-path src/fs
-
-# 基于已确认原语发现项目 wrapper、宏、pointer slot 和 dispatcher，然后退出
-zscope -c zscope.yaml --discover-primitives
-# --infer-user-config 是一个版本周期的废弃别名；同样只读/写 YAML，绝不再读写 XLSX
-
-# 作为本地 MCP Server 运行（配合 Claude Desktop 等 MCP 客户端使用）
+# 本地 stdio MCP（适合 IDE / Codex / Claude Desktop 本地集成）
 zscope -c zscope.yaml --mcp-stdio
 
-# Coding Agent 只读盲调查（不初始化后端、不刷新语义、不允许扫描或报告访问）
+# 只读盲调查模式（不启动后端索引、不暴露告警与报告）
 zscope -c zscope.yaml --mcp-stdio --mcp-profile candidate_blind
 
-# 作为实验性 Streamable HTTP MCP Server 运行（远程绑定必须提供 token 与 allowlist）
-export ZSCOPE_MCP_TOKEN="replace-me"
+# 单工程 Streamable HTTP MCP（远程绑定必须配置 token 环境变量与客户端 IP 白名单）
+export ZSCOPE_MCP_TOKEN="replace-with-strong-token"
 zscope -c zscope.yaml --mcp-http --mcp-host 127.0.0.1 --mcp-port 8765 \
   --mcp-auth-token-env ZSCOPE_MCP_TOKEN --mcp-client-allowlist 127.0.0.1
-
-# 1.x 兼容入口；C/C++ 已弃用并告警，2.0 删除
-zscope --mode ruledriven -c zscope.yaml
-
-# 告警验证模式：导入外部工具的 SARIF 报告，LLM 二次确认
-zscope --mode alert-verify --sarif cppcheck_results.sarif -c zscope.yaml
-
-# 扫描完成后导出 SARIF v2.1.0
-zscope -c zscope.yaml --export-sarif zscope-results.sarif
-
-# 仅构建代码索引（预热，不执行分析）
-zscope --build-index -c zscope.yaml
-# --build-cpg 仅是 1.x 弃用别名，2.0 删除
 ```
 
-### Step 3：查看分析结果
+只读权限矩阵、缓存边界与 Windows → WSL 项目级 Codex `.codex/config.toml` 示例见 [只读 MCP 与 Codex 接入](docs/guides/mcp-read-only.md)。
 
-分析完成后会按运行模式在项目根目录生成：
+---
 
-| 文件 / 目录 | 说明 |
-|------|------|
-| `report.md` | 单入口模式的人类可读报告 |
-| `report.json` | 单入口模式的结构化缺陷数据，包含 `issues[]`、`report_views` 与 metadata |
-| `zscope_batch_report.md` | 批量模式的人类可读审计汇总报告 |
-| `zscope_batch_report.json` | 批量模式的结构化缺陷数据（可供 CI 集成），包含 `issues[]`、`report_views`、严重度分组和批量统计；覆盖前会把旧 JSON 备份到 `.zscope_knowledge/backups/` |
-| `zscope_alert_verify_report.json` | 告警验证模式的验证结果 |
-| `zscope-results.sarif` | `--export-sarif` 指定路径上的 SARIF v2.1.0 导出结果 |
-| `entry_functions_list.json` | `--discover-entries` 或 `project.entry_discovery.enabled` 生成的候选入口列表 |
-| `entry_functions_diff.json` | `--diff-base` 生成的差异影响入口列表，包含 `diff_impact.path_filters`、`analysis_obligations`、`coverage_summary`、`function_coverage` 和每个入口的 `diff_focus` |
-| `.zscope_snapshots/` | 语义快照缓存（加速重复扫描） |
-| `zscope.semantics.yaml` | 人工维护的唯一 C/C++ 原语与项目接口权威；discovery 合并 pending/stale 候选，正常扫描只读 |
-| `.zscope_snapshots/semantics/` | native/LLM 原始发现证据与 receipt；不构成第二份配置，不能直接授权规则 |
-| `.zscope_snapshots/user_config.state.db` | finding suppression、baseline 与版本化业务前提回答；与项目语义授权相互独立 |
-| `.zscope_knowledge/code_knowledge.db` | 代码索引、SVF/Saber 信号和候选证据 IR |
-| `.zscope_knowledge/wiki/` | `project.wiki` 启用后的 Wiki revision 状态库与审计事件链（默认关闭；目录由 `project.wiki.state_dir` 决定） |
-| `.zscope/review-memory/` | 人工 rejected finding、模式 proposal、审计和 replay 状态；不属于 Wiki constraint |
-| `.zscope_bc/bitcode_scope_<group>.json` | SVF 入口裁剪计划，记录选中的源码、bitcode、可达函数、link variants、重复符号和回退原因；WSL/NTFS 场景可能重定向到 Linux 原生临时目录 |
-| `.zscope_bc/entry_cluster_layout_<group>.json` / `bitcode_manifest.json` | SVF 入口聚类布局与 bitcode/link 缓存 manifest，用于复用未变化的聚类和构建产物 |
+## 后端能力对比
 
-显式启用实验性 `object_protocol_path` 规则后，部分报告会列出尚待核实的业务前提。在 WebUI 打开该问题的“业务前提验收”，选择“成立／不成立／尚不确定”并填写接口规范或业务约定来源，即可一起保存该问题的回答。回答仅适用于列出的对象、入口、构建和源码版本；不新增 YAML 配置，也不会自动创建误报规则。保存后页面提示待重新核验，下次扫描会检查当前源码和回答版本；历史报告保持扫描时的结果。只有全部必要前提成立且技术证据完整时才能确认，否定前提不代表已证明代码安全。普通离线复核说明和状态修改不会被自动解析为业务回答。
+| 特性 | `regex`（C/C++） | `clang`（C/C++） | `unified`（C/C++ 默认） | `java_source` / `java_unified`（Java Preview） |
+|---|---|---|---|---|
+| 外部依赖 | 无 | `zscope-clang-indexer` 或 `clangd >= 20.1` | Clang 工具链 + 配套 LLVM 18 + SVF 3.2 | JDK 21、Maven、SootUp/WALA；默认信号含 Joern |
+| 源码与类型精度 | 正则匹配 | AST 精确 | AST 精确 | Spoon / JavaParser 源码级精确 |
+| 调用图 | 不支持 | 直接调用 | 直接 + 间接（SVF Andersen 指针分析） | 完整方法调用图 |
+| 值流 / 污点信号 | 不支持 | 不支持 | SVF Saber（泄漏 / UAF / 双重释放等） | SootUp / WALA / Joern 数据流信号 |
+| SVF 入口裁剪 | 不适用 | 不适用 | 支持入口聚类、符号闭包、互斥/共享 pool 与按需回退 | 不适用 |
+| 规则目录控制 | Regex 规则受 `disabled_ids` 控制 | Clang AST/CFG/Matcher 与 Graph 规则受控 | 确定性规则受控；SVF/Saber 信号保持 `backend_signal` | Java 本地规则受控；后端信号保持 `backend_signal` |
+| 内存占用 | 极低 | 中 | 中高（随内存预算自适应控制） | 中高（JVM） |
 
-集中验收按服务端证据展示已确认、条件性、待验证、已排除与覆盖缺口；未知覆盖显示未测。独立的重复标记、风险接受、后续待办和撤回记录保存在工程 `.zscope_acceptance/dispositions.sqlite3`，不改变验证结论、业务回答或误报规则。重复目标必须属于当前报告和同一构建；风险接受可过期，后续待办只保存在本地。报告证据或对象变化时，保存返回冲突并保留草稿，重新载入核对后再提交。
+---
 
-单函数最终报告的 `metadata` 会记录 effective scan depth、实际 consumed token、按 agent/stage 的 usage、finish reason、候选漏斗、发现/决策归因、Validator verdict transition、实际启用的发现阶段及覆盖缺口，以及现有 rule/candidate/diff/report-view 统计。`report_views.default` 只包含默认可报告问题，`report_views.with_needs_review` 会额外包含需要人工复核的观察项。有证据的模型反驳独立记为 `rejected_with_evidence`；缺少可解析引用、范围覆盖或仍有冲突的 rejected 保持 needs-review，不能被静默隐藏。
+## 数据安全与审计留痕
 
-退出码由 `--exit-policy` 控制，默认 `review`：报告中存在确认缺陷或 needs-review 观察项时返回 `1`，`clean` 返回 `0`；`confirmed` 策略只对确认缺陷返回 `1`，`legacy` 沿用 issues 计数语义。阶段因超时、取消、工具失败等原因未完成时，结果仍会保存并标记 `completeness=partial`，CLI 返回 `2`；fast 中未请求的语义/主动发现阶段不会触发 partial。token 成本超出 Benchmark 预期不会截断产品扫描。
+1. **凭据隔离**：推荐通过环境变量注入 API Key；副驾驶模式将项目模型凭据保存在 Linux 当前用户的 `~/.zscope/envs/<project_id>.env`（`0600` 权限），工程 YAML 与最近工程列表均不保存明文密钥。
+2. **快照持久化与报告热备份**：语义快照、单函数结果与作业状态均持久化到 SQLite；覆盖 `zscope_batch_report.json` 前自动按时间戳归档旧版本至 `.zscope_knowledge/backups/`。
+3. **证据可溯源**：规则、图分析与后端信号的 `source`/`sink`、路径切片及资源/锁事件均沉淀至 `code_knowledge.db` 与报告元数据；每条告警带稳定指纹与构建身份，便于跨版本比对、CI baseline 与复核。
+4. **人工决策可治理**：误报基线、Review Memory 模式、业务前提回答与验收处置分层持久化并附哈希审计链，修改冲突时保留草稿并提示重新核对，不静默覆盖。
+5. **调用成本与会话可审计**：`ScanTokenUsageLedger` 逐次记录 prompt/completion token、重试与工具调用统计；`--verbose` 录制完整工具交互至 `.zscope_conversations/`，事件字典见 [会话事件说明](docs/development/conversation-events.md)。
+6. **网络与工具暴露面收敛**：`ToolPolicy` 统一拦截敏感路径与越界文件读取；远程 HTTP 服务默认强制鉴权与来源检查。
 
-### Step 4：启动 Web 仪表盘（可选）
+---
 
-```bash
-# 不需要先准备配置，先选择或创建工程
-zscope --web
+## 开发与测试命令
 
-# 也可以直接打开已有配置
-zscope --web -c /path/to/project/zscope.yaml
-# 可选：--dashboard-host 127.0.0.1 --dashboard-port 8000
-```
-
-未传配置时先显示最近工程与“打开已有配置／创建工程”。目录浏览访问的是实际执行 Z-SCOPE 的机器；在 WSL 中选择 Linux 或 `/mnt/...` 路径，不是浏览器所在机器的上传目录。已有工程选择 YAML 或含 `zscope.yaml` 的目录；无配置时向导依次确认工程目录与语言、编译数据库、模型连接参数及快速／均衡／深度，生成配置后执行只读准备检查。向导不会覆盖已有 YAML，多目标执行和 Java 档位限制继续生效。
-
-最近工程记录位于执行用户的 `~/.zscope/web/projects.json`，只保存配置路径、工程 ID 与最近打开时间等定位信息，不复制模型参数或密钥。选择工程后请求绑定其项目身份；不同浏览器标签页和项目的迟到响应不能写入另一工程。配置文件和实际扫描状态仍属于工程自身，不由最近列表替代。
-
-Dashboard 当前作业入口为 `GET/POST /api/jobs`，复用工程侧持久 `ScanJobService`。Linux 上 MCP 的 `zscope.scan.run` 同样创建持久作业，必需 `request_id`，可选 `scan_depth`、带时区的绝对 `stop_at`；返回 `job_id`、`run_id`、`revision` 和输入绑定，重复请求重放同一作业。`zscope.scan.status` 必需 `job_id`。旧 Web `/api/scan` 的内存状态不能替代持久作业状态。接口不接受任意命令、环境、cwd 或输出路径。只读资源 `zscope://reports/latest`、`zscope://rules/effective` 保留。
-
-持久作业使用 `GET/POST /api/jobs` 与 detail/events/result/cancel/resume，SQLite 状态和独立 owner 支持页面断开后重新读取真实作业。结果核对每次运行绑定的报告，未知分母/覆盖保持未测；重新尝试会重核输入，不保证只运行剩余队列，也不沿用旧停止时间。截止时先停止新增工作并有界收尾，必要时由 owner 终止扫描进程组；完整恢复与公平剩余队列的能力以实际报告为准。
-
-v3 配置页可编辑工程、全部 targets、模型 profiles、preset 和执行意图；保存保留相对路径、环境变量引用及未编辑字段，空密码保留已有设置。保存失败时保留草稿，保存后重新检查配置。准备视图完整列出 targets、preset 映射与未消费设置；多目标可保存但禁止启动。单目标启动默认沿用保存的 preset。配置中的 execution.stop_at 作用于 CLI 和新建持久作业，任务的显式 stop_at 优先；同 request_id 重放保留原窗口，resume 不重新套用配置窗口。focus/reproduction/platform 尚不代表已执行。
-
-仪表盘默认打开项目概览，提供五个主要入口：
-
-- **项目概览**：查看当前工程、最近任务、问题统计和覆盖状态，按当前状态提示下一步。
-- **扫描任务**：检查已保存配置，选择快速／均衡／深度及单次或每日时间安排；“运行与历史”查看持久任务、结果、停止与重新尝试。普通重新尝试不继承上轮窗口；每日计划在新窗口重新绑定截止时间。
-- **问题工作台**：保留上一轮已接入的问题队列、报告证据、复核与处置功能；本轮交互方案仍待取舍，没有把它列为本轮重做完成。人工复核、业务回答与处置各自保存，系统结论不由处置按钮改变。
-- **覆盖与诊断**：查看逐编译实例、未完成范围、工具状态和配置告警。已记录缺口数量与覆盖测量状态分别展示，未知不表示零或安全。
-- **项目设置与项目原语**：设置页编辑工程、模型并查看只读规则目录；项目原语页读写 `zscope.semantics.yaml`，提供独立发现、审阅和当前性检查。旧工作簿页面不再是 C/C++ 执行语义来源。
-
-#### 扫描开始、截止与每日时段
-
-扫描模式只有快速（`fast`）、均衡（`balanced`）和深度（`deep`）；时间安排独立于模式。可立即或在指定日期时间开始，结束条件可选直到完成或总截止时间；还可限制每天的开始与结束时段，支持 23:00–08:00 这样的跨午夜窗口与显式 IANA 时区。
-
-持久计划使用 `/api/schedules` 与 `/api/schedules/cancel`。每日安排默认循环；仅当后台将真实作业判为完整完成才停止后续窗口，前端不会因进度条、零问题或窗口结束自行宣布完成。总截止已到但扫描未完整完成时，计划显示“截止已到”，真实作业仍独立显示部分完成等状态。直到完成明确不继承配置中旧的停止时间。
-
-计划保存于工程 `.zscope_jobs/` 的 SQLite，独立 Linux 协调器在时段开始才启动既有作业 owner，窗口结束停止新增工作并有界收尾，下一窗口在同一作业下创建新的运行与 owner 身份。续作复用经核对的可恢复状态，不承诺只执行剩余项；输入或外部运行身份变化时阻止自动接管，需重新检查。取消默认同时请求停止仍匹配本计划的当前运行，选择只取消未来计划时则保留当前运行到其原窗口边界。
-
-关闭网页或切换工程不会停止已启动后台；切换回原工程即可管理。关闭 WSL／执行主机或使其休眠则无法计算，重启后重新打开原工程可唤起保存的计划；这不是操作系统开机自启动服务。用户时段是否免费或优惠应向模型提供方确认。命令行守夜人也复用同一机制，例如 `python scripts/night_watchman.py --config /path/to/project/zscope.yaml --start 23:00 --end 08:00 --timezone Asia/Taipei --scan-depth balanced`。
-
-#### 工程迁移到另一执行机器
-
-把配置放在工程目录，项目内编译数据库、入口列表与规则文件使用相对路径，便于连同工程迁移；目标机器重新打开该 YAML，根目录自然变成新位置。最近工程列表是当前执行机的本地定位记录，需重新选择文件，不应复制旧绝对路径充当授权。
-
-相对配置可迁移不代表所有缓存可跨机器复用：包含绝对路径的 `compile_commands.json`、链接记录、native 事实及其收据须在目标机用实际工具和编译输入重新生成或重建。历史报告可以留存阅读，新的执行与证据仍需核对源码、工具和 BuildContext；不能把另一机器的缓存直接当作当前有效事实。
-
-页面、任务及问题支持 URL 定位与刷新恢复。链接仅用于定位，仍需校验报告、作业运行和输入身份；失效链接不会自动借用当前报告写入。问题复核草稿在当前页面的切换与迟到响应中保留，关闭页面前仍应保存；配置密钥不写入导航链接。
-
-[新旧页面对照](docs/design/webui/index.html)提供匹配演示数据的桌面与手机截图、操作录屏、可点击原型和可导出的取舍清单。原型与截图使用合成数据，不代表真实扫描效果。
-
-审计发现的详情采用连续 Markdown 报告，提供章节导航、独立纵向滚动、代码文件位置和行号。代码片段来源无法确认时标注“片段内行号”，证据记录编号不会被当成源码行号。
-
-离线复核流程：
-
-1. 先回写页面中尚未保存的验证改动，再点击“离线导出”，下载 `zscope-report.zip`。解压后包含 `index.html` 和 `issues/*.md`，每条 issue 一个文件。
-2. 离线打开 `index.html`，点击“打开报告目录”选择解压目录。支持文件写入的 Chrome/Edge 可授权后直接保存 Markdown；不支持或授权失败时，使用“选择 Markdown / ZIP”，编辑后下载修改包。
-3. 仅编辑验证状态与**本次人工反驳 / 复核说明**，说明支持 Markdown 预览。Validator 原文及已有人工说明保持只读。保存会检查磁盘文件是否被其他程序修改，失败时保留草稿。
-4. 回到线上点击“导入”选择多个 `.md` 或 ZIP，也可“导入目录”。**本次说明缺失、为空或只有空白的 issue 始终跳过，即使其状态与线上不同。** 无冲突条目自动合并；冲突展示导出时、线上和离线的差异，由用户决定，确认时再次检查版本。
-
-已应用的相同复核不会重复写入。导入只回写状态及本次说明，不导入修改过的证据或 Validator 正文；旧版单 HTML 请重新导出为 Markdown 包。单 `.md` 最大 16 MiB，单次导入总正文最大 128 MiB、最多 10000 条。
-
-完整契约及接口示例见 [离线复核](docs/guides/offline-reviews.md)。
-
-开发者可在 Linux/WSL 虚拟环境中安装 `python -m pip install -e '.[dev,browser-test]'`、运行 `python -m playwright install chromium`，再执行 `python -m pytest -q tests/test_issue_markdown.py tests/test_markdown_report_browser.py` 验证报告与离线交互。
-
-## 分析工具清单（6 个证据导向 Agent 工具）
-
-| Agent 工具 | MCP 名称 | 用途 |
-|---|---|---|
-| `search_code` | `zscope.code.search` | 默认搜索符号并返回稳定 `symbol_id`；`scope=text/files` 独立检索字面内容或文件路径 |
-| `read_code` | `zscope.code.read` | 按 `symbol_id` 或明确的项目相对文件行范围读取带绝对行号的源码 |
-| `get_semantic_context` | `zscope.semantic.context` | 读取或按需重建函数快照；`refresh_policy=cache_only` 禁止刷新；也可列出编译实例，查询对应函数的程序事实 |
-| `query_code_graph` | `zscope.graph.query` | 查询 call、reference、callback 和 resolved indirect-call 关系 |
-| `trace_data_flow` | `zscope.flow.trace` | 基于真实 def-use/CFG 或 Joern 证据追踪有界 source-to-sink 路径 |
-| `query_static_findings` | `zscope.findings.query` | 查询 frozen CandidateLedger 和已持久化 backend signal，不启动新扫描 |
-
-推荐调用链是 `search_code → symbol_id → read/semantic/graph/flow`；已有 `symbol_id` 时必须原样复用。列表结果按 `page.next_offset` 分页。所有调用返回统一的 `success/status/data/coverage/page/warnings/next_actions/error` 信封；`partial`、`unsupported` 和 `unavailable` 都不能解释为“没有问题”，`may` 路径和未验证 finding 也不能提升为已证明结论。
-
-text/files 检索按返回 file/line 续读，分页还需原样携带 view_id；语料扫描完整度独立于结果页。只读消费可选择服务端 read_only/candidate_blind profile，具体语料许可、缓存限制、权限表与 Windows→WSL 项目级 Codex 配置见 [只读 MCP 接入](docs/guides/mcp-read-only.md)。
-
-MCP 的证据工具使用上表中的 namespaced 名称；管理工具按下列接口提供，不暴露 raw 名称或重复 alias。管理工具包括 `zscope.knowledge.query`、`zscope.entries.discover`、`zscope.scan.run`、`zscope.scan.status`、`zscope.wiki.status`、`zscope.wiki.query`，以及 `zscope.jobs.list`、`zscope.jobs.events`、`zscope.jobs.result`、`zscope.jobs.cancel`、`zscope.jobs.resume`。作业工具仅在 `default` profile 提供，要求 Linux 后台和已保存配置；`read_only`、`candidate_blind` 不构造作业服务。events 使用 `job_id` 和可选非负 `after_seq`；cancel/resume 必需 `job_id`、`base_revision`、`request_id`，冲突语义与 Web 相同。显式 null 不是省略字段。result 目前提供本轮报告绑定，尚无 MCP findings 投影。多目标配置仍可编辑、不可执行；完整扫描队列接线和只执行剩余项仍未完成。MCP `2025-06-18` 返回 `outputSchema` 与 `structuredContent`；兼容 `2024-11-05` 时仍使用原生 `name/inputSchema`，但结果仅保留 text content。此次工具面切换是 breaking change，不提供旧名称兼容层。
-
-示例：先找数值宏，再按返回 ID 读取完整定义。
-
-```json
-{"query":"MAX_RETRIES","kinds":["macro"],"match_mode":"exact","limit":20,"offset":0}
-```
-
-```json
-{"symbol_id":"zs1:macro:<search_code 返回的摘要>","max_lines":200}
-```
-
-使用 native batch 索引时，可先向 `zscope.semantic.context` 传入 `{"kind":"build_contexts"}` 枚举编译实例，再传入 `kind=program_facts`、精确函数名 `query` 和原样返回的 `build_context_id` 读取该实例的程序事实。同名重载返回分页 `function_choice`，将选项的 native `usr` 原样作为 `query` 即可精确读取，不混合不同函数的事件。两种查询只读，不调用 LLM；输入变动时返回需重建索引的原因。同源多变体已独立存储，但完整扫描仍有按文件组织的消费者，不能把当前结果当成所有构建目标均已扫描。详见[构建实例边界](docs/modules/retrieval-backends.md#编译实例事实与导航投影)。
-
-## 用户辅助配置
-
-静态分析工具存在能力边界。C/C++ 的可执行接口语义必须进入 `zscope.semantics.yaml` 并通过 discovery/native 身份绑定与人工确认；反馈类状态继续由 Web 和状态库维护：
-
-| 配置类型 | 说明 | 示例 |
-|----------|------|------|
-| 外部库函数描述 | 无法获取实现的外部函数的内存/并发行为 | `pthread_mutex_lock` 的锁语义 |
-| 自定义配对函数 | 用户实现的 malloc/free、lock/unlock 等配对 | `my_alloc` ↔ `my_free` |
-| 函数指针指向 | 函数指针、ops 表或 hook slot 的具体目标函数 | `handler_ptr` → `handle_read` |
-| Dispatcher 分支 | 消息分发入口、message type、handler 及其资源 acquire/release 关系 | `MSG_APPLY` → `handle_apply` |
-| LLM Wiki 上下文 | 模块生命周期、调用者约束和设计意图；只作上下文，不授权接口效果 | "此函数不会被并发调用" |
-| Finding 抑制 | 对已确认误报按函数、位置、类别或规则进行抑制 | `src/demo.c:42` 的 `double_free` |
-| Finding baseline | 记录历史验证结论，影响后续评分与过滤 | `true_positive` / `false_positive` / `needs_review` |
-
-Web“项目原语”提供连续引导、六类常见原语模板、高级 YAML、后台发现任务、分页审阅和显式勾选的批量预检。它与 CLI 共用发现核心和 `ProjectSemanticsStore`，保留注释、顺序及扩展字段；相同证据下的人工决定可复用。保存绑定文档、条目和发现证据版本，冲突时保留浏览器草稿；发现与扫描同工程互斥。任务在关闭网页后继续，重新打开原工程可查看状态；关闭主机/WSL 不承诺继续执行。C/C++ 旧业务模型入口转至项目原语，支持工程内 XLSX 单向迁移并保留原工作簿。Java 显示“不适用”。Web 保存 finding 复核时仍维护独立的 `finding_suppressions` 与 `finding_baselines`，不能反向授予原语效果。
-
-源码、编译依赖、根原语或 native 工具改变后，从同一页面重新发现并审阅。旧收据只有在包含可核验输入时才允许补做完成确认，否则要求重新发现。高级 YAML 不用于改写机器收据，函数意图进入 Wiki。实际界面、新旧入口对照、操作录屏和可导出的取舍清单见 [项目原语对照](docs/design/webui/primitives.html)。
-
-## 后端对比
-
-| 特性 | regex（C/C++） | joern（Java；C 仅 1.x 兼容） | clang（C/C++） | unified（C/C++） |
-|------|-------|-------|-------|---------|
-| 外部依赖 | 无 | JDK 21 + Joern | clangd >= 20.1；可选 Clang 批量工具 | Clang 批量工具/clangd + 配套 Clang/LLVM + SVF；包装器兼容路径使用 gllvm |
-| 函数源码提取 | 正则匹配 | CPGQL 精确 | AST 精确 | AST 精确 |
-| 调用图 | 不支持 | 完整 CPG | 直接调用 | 直接 + 间接（SVF 指针分析） |
-| 类型查询 | 不支持 | 完整 | AST 精确 | AST 精确 |
-| 污点分析 | 不支持 | 数据流追踪 | 不支持 | SVF saber（内存泄漏/UAF/双重释放） |
-| 间接调用解析 | 不支持 | 有限 | 不支持 | SVF Andersen 指针分析 |
-| SVF bitcode 裁剪 | 不适用 | 不适用 | 不适用 | 支持按入口调用图、入口聚类、always include、互斥/共享 pool 和符号闭包裁剪，必要时回退 full/skip |
-| 候选/信号入报告链路 | Regex 确定性候选进入 `CandidatePipeline` | Java local 规则是确定性候选；Joern 原生结果标记为 backend signal | Clang CFG/matcher 确定性候选与 KnowledgeDB 信号分类进入 | 确定性规则与 SVF/Saber/KnowledgeDB backend signal 分类进入证据 IR |
-| 规则目录/禁用 | Regex 规则受 `disabled_ids` 控制 | Java local 受控；Joern signal 不受控 | Clang CFG/matcher 与 Graph 规则受控 | 确定性规则受控；SVF/Saber 信号不受控 |
-| 内存占用 | 极低 | 高（JVM） | 中 | 中高 |
-
-大项目可安装独立的 `zscope-clang-indexer`，通过 `indexing.clang.frontend: auto|batch|lsp` 切换批量抽取与 clangd 回退。普通 bitcode 编译可直接使用与 SVF 配套的 Clang；覆盖盘点、资源预算、安装与测量命令见 [Clang 批量索引与 SVF 输入验收](docs/development/clang-batch-indexing.md)。
-
-## 开发命令
-
-测试与质量命令一律在 Linux 环境执行；Windows 上必须在 WSL Linux 用户态中运行，并在 WSL 虚拟环境中完成安装（`python3 -m pip install -e ".[dev]"`）。不要用原生 Windows 解释器形成测试结论：解释器版本可能低于 3.13 基线，部分测试还依赖 POSIX 路径与文件语义。
+> **环境要求**：测试与质量检查**一律在 Linux 环境执行**；Windows 开发请进入 WSL2 Linux 虚拟环境执行，不要使用原生 Windows Python 形成测试结论。
 
 ```bash
 # 安装开发依赖
 python -m pip install -e ".[dev]"
 
-# 格式化
+# 代码格式化、严格类型检查与全量字节码编译检查
 black zscope/ --line-length 100
-
-# 严格类型检查
 python -m mypy zscope
-
-# 强制编译检查，覆盖 Python 解释执行前可能隐藏的分支语法/导入问题
 python -m compileall -f -q zscope scripts test tests
 
-# 运行测试
+# 运行单元测试与文档契约测试
 python -m pytest
+python -m pytest -q tests/test_agent_docs.py tests/test_release_contract.py
 
-# 六工具 LLM 可用性评测：离线导出/评分已有 JSONL 轨迹
-python scripts/evaluate_tool_use.py --emit-template /tmp/zscope-tool-use-traces.jsonl
-python scripts/evaluate_tool_use.py --traces /tmp/zscope-tool-use-traces.jsonl --output /tmp/zscope-tool-use-score.json
+# WebUI 第一方资源改动后离线刷新摘要锁；浏览器端复核需安装 .[browser-test] 与 chromium
+python scripts/portable/web_assets.py --refresh-first-party
+python -m pytest -q tests/test_issue_markdown.py tests/test_markdown_report_browser.py
 
-# 真实 LLM 首次选工具评测；从环境读取 Z_SCOPE_API_KEY、Z_SCOPE_LLM_BASE_URL、Z_SCOPE_LLM_MODEL
-python scripts/evaluate_tool_use.py --run-llm \
-  --trace-output /tmp/zscope-first-tool-traces.jsonl \
-  --output /tmp/zscope-first-tool-score.json
-
-# 对已有真实轨迹仅重算首次工具选择与首次参数合法率
-python scripts/evaluate_tool_use.py --traces /tmp/zscope-first-tool-traces.jsonl \
-  --first-tool-only --output /tmp/zscope-first-tool-score.json
-
-# 存量质量基线校验（mypy/Black 债务只允许缩小；--update 收敛需人工审查）
+# 存量质量基线与密钥审计
 python scripts/check_mypy_baseline.py
 python scripts/check_black_baseline.py
-
-# 密钥历史审计（处理单分支用 --ref HEAD；全引用审计不带 --ref）
 python scripts/scan_git_history_secrets.py --current-only
 
-# Benchmark 仓库卫生与 clean-clone 离线 smoke（不调用 LLM）
+# Benchmark 卫生检查与无 LLM 离线 smoke
 python scripts/check_benchmark_hygiene.py
 zscope-benchmark run --language c_cpp --mode smoke
 zscope-benchmark run --language java --mode smoke
 
-# 正式运行至少五轮；C/C++ 在 Windows 上自动转入 WSL
+# 正式 Range Benchmark（至少 5 轮；C/C++ 在 Windows 下自动转入 WSL）
 zscope-benchmark run --language c_cpp --mode formal --runs 5
 
-# 外部 benchmark 协议：新结果输出 zscope.benchmark.v4，formal 聚合为 zscope.formal-benchmark.v3
+# 外部 Benchmark 协议与工具可用性评测
 python scripts/external_benchmark.py run-prepared --suite-root benchmarks/external/workspace/<suite> --condition candidate_layer --run-kind smoke
+python scripts/evaluate_tool_use.py --emit-template /tmp/zscope-tool-use-traces.jsonl
+python scripts/evaluate_tool_use.py --traces /tmp/zscope-tool-use-traces.jsonl --output /tmp/zscope-tool-use-score.json
+python scripts/agent_plan_evaluation.py --help
 ```
 
-Agent 实施计划的开发评测准备使用 `python scripts/agent_plan_evaluation.py --help`。`plan` 生成无答案的冷/热/增量矩阵，`record` 冻结既有报告与用量账本，`compare` 核对源码、入口、构建、模型、配置与工具身份后比较。工具不启动扫描、不读取 truth、不评分；未知值保留 null、零分母显示 N/A，失败和重试成本保留。声明身份与报告实测绑定会明确区分；冻结记录内容变化会被拒绝。它不替代正式 benchmark 或完整 S09 验收，详情见 [Benchmark 模块说明](docs/modules/benchmarking.md)。
+详细评测协议见 [Benchmark 模块说明](docs/modules/benchmarking.md)。
+
+---
 
 ## 更新日志
 
+### v1.3.5
+
+完整说明见 [v1.3.5 发布说明](docs/releases/v1.3.5.md)。
+
+- **`fast` 与 `balanced` 档位大幅强化**：重构项目级静态发现与同位点报告聚合（保护近邻独立资源、显著降低跨引擎重复告警），新增 V0 后置严格 1:1 镜像规则共享验证、修复 `calloc` 乘积溢出跨行/非数值误报与拷贝长度证据；`balanced` 引入跨编译实例共享 Validator 队列、V1 局部确定性反证直拒、V2 索引定向补证，以及全面优化的 V3 自主调查闭环（固定工具 schema、高水位前缀折叠、终态内联登记证据、首轮预取候选与小函数/宏定义、定向并发/调用方编译证据与截断恢复）。
+- **`deep` 档位状态如实标注**：`deep` 分层契约摘要与候选盲态主动发现继续处于**实验阶段**，正在持续收敛组合层开销与噪声，日常推荐优先使用 `fast` 或 `balanced`。
+- **LLM Wiki 项目知识库完整落地**：新增 PDF/DOCX/HTML/XLSX/CSV/TXT/RST/AsciiDoc 多格式托管导入与扫描版 PDF 可选多模态视觉转写；落地 L1 项目全局背景卡片（支持人工钉选）、L2 按路径/符号/缺陷族检索的作用域约束与 L3 Agent 只读查文档工具；`zscope-init` 与 Web 向导默认开启，旧 YAML 兼容保持关闭。
+- **Review Memory 误报记忆库完整落地**：新增人工误报理由实时质检与 `local_only` 防污染分流、后台抽取与源码冲突预警，以及「同点精确抑制 → 代码漂移自动复检 → 跨点核验折叠到 `report_views.suppressed`」三级闭环，支持一键恢复（`overturn`）与显式升级为 Wiki 约束、背景卡片或 C/C++ 待审原语。
+- **Web 仪表盘全面焕新与引导增强**：支持无配置直接启动与三步创建工程向导；重构八大一级工作区导航、顶部引导条、全新问题工作台（系统结论与验证状态双维度展示、快捷键与折叠结构化证据）与中文规则目录；支持持久化扫描任务与跨午夜每日定时窗口。
+- **新增 Coding Agent 副驾驶模式与自适应执行底座**：新增 `zscope-serve` / `zscope --serve` 单端口托管 WebUI 与无配置多工程 HTTP `/mcp`，随包提供引导 Prompt 与 `zscope-assistant` Skill；支持项目级 env 安全持久化（`~/.zscope/envs/<project_id>.env`）、`indexing.compile_flags` 编译参数适配、两级构建预检、真实链接记录驱动的 SVF 多目标分组、对话式原语审阅与跳过、硬件/规模自适应并发规划（`AdaptiveSpecPlanner`）与 LLM 双向探速。
+
 ### v1.3.2
 
-以下记录版本早期能力；2026-11-02 主线的配置迁移、项目原语、分层发现和扫描计划变化见[主线同步说明](docs/releases/v1.3.2.md#2026-11-02-主线同步)，当前行为以上方使用指南与模块文档为准。
-- **LLM Wiki 项目知识层**：新增 `zscope/wiki` 子系统与 `zscope-wiki` CLI。扫描 workflow 在入口分析前执行一次 session 级 `wiki_compile`，把项目说明性 Markdown 确定性分类、按 heading 切分为稳定 source section，经不可变 revision 与原子 active pointer 发布；批量入口、Validator、Web 与 MCP 共享同一只读 `ProjectKnowledgeService`，Compiler 不可用或 Wiki 损坏时回退带路径、行号与 digest 的原文摘录查询。
-- **自适应语义发现与 Validator v3**：该版本在 balanced/deep 中通过候选盲调查提出待验证的假设。验证收敛为 V0 确定性 proof、V1 单次结构化判定、V2 定向补证复判与高风险 V3 有界调查（每 cluster 一个最长 50 次模型迭代的连续会话，仅白名单只读工具）。验证结论保留完整 reasoning，并新增 `user_rebuttal` 人工复议字段。
-- **规则治理与 public config v2**：`zscope.yaml` 收敛为最小公共结构，Agent 拓扑、预算与稳定算法默认值移入可审计 RuntimeSpec；`rules.disabled_ids` 统一覆盖 Java local、C/C++ Regex/Clang/Graph、YAML pack 与 Python provider，且不抑制 backend signal 或 LLM 独立发现。
-- **Clang 索引与 SVF 链路性能**：新增源码构建的 `zscope-clang-indexer` 批量前端（portable 包内随 LLVM 18 安装）与可选多实例 clangd 分片池；include-closure 作用域的部分派生重建、按 use-site 身份解析派生引用显著降低重复索引成本。SVF 支持可选懒 scope-first bitcode 构建、heap 预算内并行 Saber 分组执行，并跳过无法放进预算的 wpa 组。
-- **Linux Portable 四包发布**：按架构（x86_64/aarch64）× 语言（cpp/java）交付四个解压即用的 portable 包，锁定 Ubuntu 23.10/glibc 2.38 构建基线，逐包附带 ABI 报告、SPDX SBOM、smoke 证据与签名校验和；旧 `install.sh` 分体资产仅保留兼容回滚。
-- **可观测性与运维**：conversation-event v2 录制流逐事件记录 llm_client 行为；LLM 4xx 拒绝输出 wire-shape 诊断；批量报告携带 task id 与终端状态标记；SQLite 运行库下限明确为 3.8.10.2；正式 benchmark 与 Release 资产按发布 SHA 绑定。
-- **Python 基线切换到 3.13**：`requires-python` 提升为 `>=3.13`，mypy/Black 目标同步 3.13；移除 Python 3.9–3.14 兼容矩阵、多版本带哈希约束与 CI workflow，规则 provider 的 3.9 `importlib.metadata` 回退一并清理。
-- **用户配置推断增强**：resource/lock 推断覆盖 13 类风险接口角色，LLM 逐行筛选/修订/丢弃，低置信度行独立二轮复核（冲突标记 `llm:needs_review`），歧义符号定向分类，并生成 `user_config.infer_report.md` 审阅汇总；工作簿自带 README sheet。
+以下记录 v1.3.2 早期及主线同步能力，详见 [v1.3.2 发布说明](docs/releases/v1.3.2.md) 与 [2026-11-02 主线同步](docs/releases/v1.3.2.md#2026-11-02-主线同步)。
+
+- **LLM Wiki 初版底座**：新增 `zscope/wiki` 子系统与 `zscope-wiki` CLI，支持仓库说明性 Markdown 分类切分、不可变 revision 发布与损坏回退原文摘录查询。
+- **自适应语义发现与 Validator v3**：收敛为 V0–V3 分层验证协议，保留完整 reasoning 并新增 `user_rebuttal` 人工复议字段；Agent 与单工程 MCP 工具收敛为 6 个核心证据导向工具。
+- **配置 v3 与项目原语独立化**：推出 `config_version: 3`（以 YAML 父目录为唯一工程根）与 `zscope.semantics.yaml`，分离原语发现与正式扫描；内置 RuntimeSpec 管理内部策略，`rules.disabled_ids` 统一治理确定性规则。
+- **Clang 批量索引与 SVF 链路性能**：新增源码构建的 `zscope-clang-indexer` 批量前端、按 use-site 身份解析派生引用与 SVF 懒构建/内存预算内并行执行。
+- **Linux Portable 四包发布与 Python 3.13 基线**：按架构（`x86_64`/`aarch64`）× 语言（`cpp`/`java`）交付解压即用 portable 包，Python 最低要求升至 3.13、SQLite 最低要求明确为 3.8.10.2。
 
 ### v1.3.1
 - **版本与 Python 门禁**：包版本、CLI/MCP/Web 同步到 `1.3.1`，Python 3.9–3.14 使用独立带哈希约束和真实解释器 CI。
@@ -1002,7 +869,7 @@ Agent 实施计划的开发评测准备使用 `python scripts/agent_plan_evaluat
 ### v0.4.0 (2026-02-28)
 - **UnifiedBackend Facade**：新增 `unified` 后端，组合 ClangBackend + SvfAnalyzer，共享 KnowledgeDB，通过 `(file_path, line)` 坐标缝合 Clang AST 与 SVF LLVM IR 结果。
 - **告警验证模式**：新增 `--mode alert-verify --sarif <file>`，导入外部工具 SARIF 报告，LLM 二次确认。
-- **工具增强**：增加高聚合的调用、间接调用和静态信号调查能力；该历史接口现已由六工具证据契约取代。
+- **工具增强**：增加高聚合的调用、间接调用和静态信号调查能力；该历史接口现已由证据导向工具契约取代。
 - **KnowledgeDB schema v3**：`indirect_calls` 表增加 `call_file`/`call_line` 坐标列，新增 `find_function_at()` 和 `get_enriched_taint_bugs()` 缝合查询。
 - **废弃 SvfBackend**：独立 SVF 后端已废弃，功能合并至 `unified` 后端。
 
@@ -1016,30 +883,8 @@ Agent 实施计划的开发评测准备使用 `python scripts/agent_plan_evaluat
 
 ### v0.2.0 (2026-02-18)
 - **重大重构**：代码索引后端从 clangd LSP 迁移至 Joern CPG。
-- **工具增强**：增加调用、类型、图、流和函数指针调查能力；这些历史入口现已收敛到六工具证据契约。
+- **工具增强**：增加调用、类型、图、流和函数指针调查能力；这些历史入口现已收敛到证据导向工具契约。
 - **依赖变更**：移除 `libclang`，新增 `cpgqls-client`。
 
 ### v0.1.0
 - 初始版本：多智能体协作、语义建模缓存、模型自动降级。
-
-### 项目原语发现与实例级契约
-
-原语发现与漏洞扫描是两个独立命令。Discovery 以当前系统头/USR/签名/BuildContext 验证的 packaged catalog 以及 YAML 中人工确认的项目原语为根，遍历项目全部精确函数实例，在 link group/SCC 上组合直接或多层 wrapper、宏、条件效果、ownership transfer、realloc、引用计数、FD/handle、锁模式、taint、函数指针与 dispatcher。dispatcher 候选同样受这条根化闭包约束，只保留连接到已推导接口实例的精确 handler 分支。函数名相似只参与排序，不能生成可执行语义。
-
-YAML 的 effect 使用结构化 ObjectPath（return/argument/global、pre/post、解引用层数、成员路径）以及显式 `must_under_guard`/`may`。资源配对属于接口自身的 `pairs`；每个 effect role 必须存在规则适配器。Discovery 可记录模型的 `agree/refine/disagree/insufficient` 建议，但 status 保持 pending；只有人工确认且当前 native 证据仍匹配的契约才编译进实例级 Registry。闭源 `external_model` 是明确标注的用户假设，不伪装成 native 证明。
-
-普通扫描不会执行 discovery、调用接口发现 LLM 或修改 YAML。源码、构建、catalog、native 工具或证据变化使旧决定变为 stale；不同编译变体不复用，unknown build 不是通配符。规则按 resolved call-site effect 查询统一 Registry，不再以散落名称表识别项目 malloc/free/lock wrapper。报告记录 catalog/YAML 摘要、逐构建授权和拒绝、consumer、pointer/dispatcher 精度及覆盖缺口。
-
-### 共享报告与接口审核
-
-默认 JSON 报告是完整自包含的共享对象格式。Python 集成用 `zscope.reporting.json_io.read_report(Path(...))` 读取，新旧格式均返回相同逻辑字段；外部只支持旧 JSON 的工具可先完整导出：
-
-```bash
-zscope-report export --input report.json --output report.legacy.json --format legacy-json
-```
-
-`zscope.semantics.yaml` 列出无法由实现证据自动发布的项目接口。检查 selector、BuildContext variants、源码证据、条件和 effect 后，可将 status 改为 `confirmed`；下一次扫描把它编译为实例级人工契约，并沿已核验映射静态传播。`pending`、`rejected`、`stale` 均不生效；确认接口角色也不能替代某次运行时调用成功的程序证据。
-
-条件等待的受限分析还会在默认通知路径未闭合时，尝试最多一次无通知唤醒或 `pthread_cond_timedwait`/`pthread_cond_clockwait` 超时。只处理当前 native 核验的函数局部 timespec、有效纳秒范围，以及 timedwait 默认 CLOCK_REALTIME 或 clockwait 直接系统 CLOCK_REALTIME/CLOCK_MONOTONIC 常量；返回前重获锁，之后按源码检查返回值和队列条件。报告保留选中分支、尝试范围及截止时间/时钟前提，在现有验收页集中确认。自定义时钟、任意截止时间来源、多次唤醒序列和一般错误结果仍未覆盖。
-
-受限单工作者队列分析现可跟踪调用方通过条件变量等待活动任务退出：只接受匹配通知、原锁重获和源码条件重检。报告仍会指出提前清零活动标志、收到通知后工作者继续访问对象，以及 free 后才开始等待的问题；等待返回不会自动视为线程已结束或 join。调用方超时/无通知返回、取消和通用注销协议继续保留覆盖缺口，业务前提仍在现有验收页集中确认，实验规则默认关闭。

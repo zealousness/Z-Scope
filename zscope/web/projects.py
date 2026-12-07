@@ -29,6 +29,7 @@ class ProjectContext:
     def __init__(self, path: Path, scan_depth: str | None = None):
         from ..config.user_config_store import UserConfigStore
         from ..snapshots.store import SnapshotStore
+        from ..wiki.store.revision_store import resolve_project_state_root
 
         # An already registered project's controls must remain reachable even
         # after a bad edit; start/resume still pass the full execution parser.
@@ -51,9 +52,48 @@ class ProjectContext:
             if config is not None:
                 project = config.project
                 store = UserConfigStore(
-                    Path(config.analysis.user_config_db or config.analysis.snapshot_dir)
+                    Path(config.analysis.user_config_db or config.analysis.snapshot_dir),
+                    project_root=path.parent,
                 )
+                snapshot_db = Path(config.analysis.snapshot_dir) / "snapshots.db"
+                resolve_project_state_root(path.parent, snapshot_db.relative_to(path.parent))
                 snapshots = SnapshotStore.from_config(config)
+        knowledge_config: Any = config
+        if raw and config is None:
+            # Offline documents and settings remain available before LLM credentials are supplied.
+            from ..config.editor import _available_environment
+            from ..config.project_env import project_environment
+            from ..config.v3 import compose_effective_config, parse_user_config_v3_document
+
+            document, unresolved = _available_environment(raw, project_environment(path))
+            model = parse_user_config_v3_document(path, document)
+            if model.project.options is not None:
+                project = model.project.options
+            if multi:
+                # Wiki and human feedback are project-wide. Their clients only need the
+                # declared model profiles and metering, never a synthesized scan target.
+                from types import SimpleNamespace
+                from ..config.support import load_runtime_spec
+
+                runtime = load_runtime_spec()
+                snapshots_dir = resolve_project_state_root(path.parent, runtime.snapshot_dir)
+                authority = model.project.semantics_file or resolve_project_state_root(
+                    path.parent, runtime.default_user_config_file
+                )
+                store = UserConfigStore(authority, project_root=path.parent)
+                if not unresolved:
+                    knowledge_config = SimpleNamespace(
+                        llms=model.llms,
+                        concurrency=model.concurrency,
+                        scan=model.scan.options,
+                        analysis=SimpleNamespace(snapshot_dir=str(snapshots_dir)),
+                    )
+            else:
+                offline = compose_effective_config(model)
+                store = UserConfigStore(
+                    Path(offline.analysis.user_config_db or offline.analysis.snapshot_dir),
+                    project_root=path.parent,
+                )
         feedback = services.ReportFeedbackService(
             store,
             snapshots,
@@ -92,17 +132,22 @@ class ProjectContext:
         self._scan_jobs_http_service = ScanJobsHttpService(path, feedback)
         from .semantics_service import SemanticsService
 
+        from .wiki_service import WikiService
+        from .review_memory_service import ReviewMemoryService
+
+        self.wiki = WikiService(path, project, knowledge_config)
         self._semantics_service = SemanticsService(path)
+        self.review_memory = ReviewMemoryService(feedback, knowledge_config, self.wiki, self._semantics_service)
+        self.config_path = path
         self._worker: Any = None
-        self._worker_config = config
+        self._worker_config = knowledge_config
 
     def activate(self) -> None:
         config = self._worker_config
         review = getattr(self._report_feedback_service.project_config, "review_memory", None)
         store = self._report_feedback_service.review_memory_store
         if (
-            config is not None
-            and review is not None
+            review is not None
             and review.mode in {"extract", "active"}
             and review.extraction == "auto_extract"
             and store is not None
@@ -112,7 +157,9 @@ class ProjectContext:
 
             self._worker = ReviewMemoryWorker(
                 store,
-                llm_client_factory=lambda: _llm_client(config),
+                llm_client_factory=lambda: _llm_client(
+                    config or ConfigLoader.load(str(self.config_path), read_only=True)
+                ),
                 llm_enabled=review.llm_enabled,
             )
             self._worker.start()
@@ -135,7 +182,9 @@ class ProjectLibrary:
 
     @staticmethod
     def project_id(path: Path) -> str:
-        return hashlib.sha256(os.path.normcase(str(path.resolve())).encode()).hexdigest()[:24]
+        from ..config.project_env import project_id
+
+        return project_id(path)
 
     def _read(self) -> list[dict[str, str]]:
         if not self.registry.exists():
@@ -284,7 +333,30 @@ class ProjectLibrary:
             "project": {**row, "root": str(path.parent), "name": path.parent.name},
         }
 
-    def context(self, project_id: str) -> ProjectContext:
+    def enable_knowledge(self, project_id: str, section: str) -> dict[str, Any]:
+        from ..config.semantics_workflow import project_activity
+
+        with self._lock, project_activity(self.resolve_path(project_id).parent, wait_seconds=0.5):
+            context = self.context(project_id)
+            document = load_yaml_unique(context.config_path)
+            settings = document["project"].get(section)
+            if settings is None:
+                settings = {}
+                document["project"][section] = settings
+            elif not isinstance(settings, dict):
+                raise ValueError(f"project.{section} 必须是配置映射或 null")
+            settings["mode"] = "active"
+            if section == "wiki":
+                settings["auto_maintain"] = True
+            elif section == "review_memory":
+                settings["extraction"] = "auto_extract"
+            else:
+                raise ValueError("未知项目配置区域")
+            context._config_service.save_document(document)
+            refreshed = self.context(project_id)
+            return {"mode": "active", "worker_running": refreshed._worker is not None}
+
+    def resolve_path(self, project_id: str) -> Path:
         with self._lock:
             row = next((r for r in self._read() if r["project_id"] == project_id), None)
             if row is None:
@@ -293,6 +365,11 @@ class ProjectLibrary:
             # A symlink retarget cannot silently switch an existing project ID.
             if self.project_id(path) != project_id:
                 raise ValueError("配置路径目标已变化，请重新选择项目")
+            return path
+
+    def context(self, project_id: str) -> ProjectContext:
+        with self._lock:
+            path = self.resolve_path(project_id)
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             cached = self._contexts.get(project_id)
             if cached is None or cached[0] != digest:
@@ -304,6 +381,10 @@ class ProjectLibrary:
                     replacement.close()
                     raise ValueError("配置在加载期间变化，请重新打开项目")
                 if cached is not None:
+                    # Project settings may be saved while its background compile is in progress.
+                    if replacement.wiki.wiki.state_dir == cached[1].wiki.wiki.state_dir:
+                        replacement.wiki.lock = cached[1].wiki.lock
+                        replacement.wiki.task = cached[1].wiki.task
                     cached[1].close()
                 replacement.activate()
                 cached = (digest, replacement)

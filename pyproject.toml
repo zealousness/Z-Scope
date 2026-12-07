@@ -21,10 +21,15 @@ dependencies = [
     "click>=8.1.0",
     "tqdm>=4.66.0",
     "pyyaml>=6.0",
+    "pypdf>=5",
+    "python-docx>=1.1.2",
+    "beautifulsoup4>=4.12",
+    "openpyxl>=3.1",
     "ruamel.yaml>=0.18.6,<0.19",
 ]
 
 [project.optional-dependencies]
+wiki-vision = ["pypdfium2>=4.30", "pillow>=10"]
 benchmark = ["ijson>=3.4,<4"]
 browser-test = ["playwright>=1.49.0"]
 java = [
@@ -36,12 +41,14 @@ dev = [
     "black==26.10.1",
     "mypy==1.19.1",
     "types-PyYAML>=6.0.0",
+    "types-openpyxl>=3.1",
     "types-requests>=2.31.0",
     "types-regex>=2026.11.15.20261116",
 ]
 
 [project.scripts]
 zscope = "zscope.cli.cli:main"
+zscope-serve = "zscope.cli.serve:main"
 zscope-init = "zscope.cli.init:main"
 zscope-doctor = "zscope.cli.doctor:main"
 zscope-index-audit = "zscope.cli.index_audit:main"
@@ -73,6 +80,7 @@ zscope = [
     "rules/qualification_evidence/*.json",
     "agents/*/AGENT.md",
     "skills/*/SKILL.md",
+    "mcp/skills/*/SKILL.md",
     "skills/*/references/*.md",
     "semantics/*.yaml",
     "workflows/*.yaml",

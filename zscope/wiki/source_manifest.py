@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 from .classification import classify_document, override_digest, validate_overrides
+from .ingestion.registry import DEFAULT_IMPORTS_DIR
 from .discovery import DiscoveryResult, discover_markdown
 from .markdown_parser import parse_markdown
 from .models import ExcludedRecord, SourceManifest, SourceRecord
@@ -78,6 +79,7 @@ def build_source_manifest(
     *,
     project_id: Optional[str] = None,
     overrides: Optional[Mapping[str, Any]] = None,
+    imports_dir: str = DEFAULT_IMPORTS_DIR,
     max_file_bytes: int = 10 * 1024 * 1024,
     max_files: int = 10_000,
     max_total_bytes: int = 100 * 1024 * 1024,
@@ -92,6 +94,7 @@ def build_source_manifest(
     exclude_patterns = tuple(pattern for _, pattern in normalized_overrides["exclude"])
     discovered = discover_markdown(
         root,
+        imports_dir=imports_dir,
         max_file_bytes=max_file_bytes,
         max_files=max_files,
         max_total_bytes=max_total_bytes,
@@ -168,7 +171,7 @@ def build_source_manifest(
         schema_version="zscope.document-source-manifest.v1",
         project_id=pid,
         project_root_digest=root_digest,
-        scanner={"discovery_version": DISCOVERY_VERSION, "classifier_version": CLASSIFIER_VERSION, "parser_version": PARSER_VERSION},
+        scanner={"discovery_version": DISCOVERY_VERSION, "classifier_version": CLASSIFIER_VERSION, "parser_version": PARSER_VERSION, **({"imports_dir": imports_dir} if imports_dir != DEFAULT_IMPORTS_DIR else {})},
         accepted=tuple(accepted),
         excluded=tuple(excluded),
         unsupported_extensions=dict(sorted(unsupported_extensions.items())),

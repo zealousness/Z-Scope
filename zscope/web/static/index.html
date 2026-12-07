@@ -22,6 +22,10 @@
     <script src="dashboard_projects.js"></script>
     <script src="dashboard_schedules.js"></script>
     <script src="dashboard_semantics.js"></script>
+    <script src="dashboard_wiki.js"></script>
+    <script src="dashboard_review_memory.js"></script>
+    <link rel="stylesheet" href="dashboard_wiki.css">
+    <link rel="stylesheet" href="dashboard_review_memory.css">
     <link rel="stylesheet" href="report_view.css">
     <link rel="stylesheet" href="dashboard_workbench.css">
     <link rel="stylesheet" href="dashboard_semantics.css">
@@ -78,6 +82,8 @@
         <nav class="ui-navigation" aria-label="主导航">
             <button @click="navigate('overview')" :aria-current="activeTab==='overview' ? 'page' : null"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 4h18v16H3z M3 10h18 M9 10v10"/></svg>项目概览</button>
             <button @click="navigate('semantics')" :aria-current="activeTab==='semantics' ? 'page' : null"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2 22 8 12 14 2 8z M3 12l9 6 9-6 M3 16l9 6 9-6"/></svg>项目原语</button>
+            <button @click="navigate('wiki')" :aria-current="activeTab==='wiki' ? 'page' : null"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h6l3 2 3-2h6v15h-6l-3 2-3-2H3z M12 6v15"/></svg>项目知识库<span class="memory-nav-count" x-show="wikiOverview?.task.status==='running'">重编中</span><span class="memory-nav-count" x-show="wikiBadges.attention || wikiBadges.conflicts" x-text="wikiBadges.attention+' 待处理 · '+wikiBadges.conflicts+' 冲突'"></span></button>
+            <button @click="navigate('review_memory')" :aria-current="activeTab==='review_memory' ? 'page' : null"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v13H9l-5 3v-3H3z M7 9h10 M7 13h7"/></svg>误报记忆<span class="memory-nav-count" x-show="memoryOverview?.pending_count || memoryOverview?.conflict_count" x-text="(memoryOverview?.pending_count || 0)+' 待完善 · '+(memoryOverview?.conflict_count || 0)+' 冲突'"></span></button>
             <button @click="navigate('prepare')" :aria-current="['prepare','jobs'].includes(activeTab) ? 'page' : null"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M6 3v18l14-9z"/></svg>扫描任务</button>
             <button @click="navigate('findings')" :aria-current="['findings','acceptance'].includes(activeTab) ? 'page' : null"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M8 6h13 M8 12h13 M8 18h13 M3 6h1 M3 12h1 M3 18h1"/></svg>问题工作台</button>
             <button @click="navigate('coverage')" :aria-current="['coverage','warnings'].includes(activeTab) ? 'page' : null"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 3v18h18 M7 16v-4 M12 16V6 M17 16V9"/></svg>覆盖与诊断</button>
@@ -100,6 +106,87 @@
 
     <main id="workspace" x-ref="workspace" x-cloak x-show="projectReady" class="main-shell p-5" tabindex="-1">
     <div class="sem-strip" x-show="['overview','prepare','project'].includes(activeTab) && semStatus?.applicable && !semStatus?.ready"><div><strong>完成项目原语引导，再开始扫描</strong><small x-text="semStageLabel(semStatus?.stage)"></small></div><button class="wb-button wb-button-primary" @click="navigate('semantics')">继续原语引导 →</button></div>
+    <section class="knowledge-page" x-cloak x-show="activeTab==='wiki'" aria-labelledby="wiki-title">
+      <header class="sem-heading"><div><h2 id="wiki-title">项目知识库</h2><p class="sem-muted" x-text="wikiOverview ? '共 '+wikiOverview.document_count+' 份文档 · '+(wikiOverview.status?.active?.revision_id || '尚无编译版本') : '读取中…'"></p></div>
+        <button class="wb-button wb-button-primary" x-show="wikiOverview?.mode==='off'" :disabled="wikiBusy" @click="enableWiki()">一键启用知识库</button>
+        <button class="wb-button wb-button-primary" x-show="wikiOverview && wikiOverview.mode!=='off'" :disabled="wikiBusy || wikiOverview?.task.status==='running'" @click="compileWiki()" x-text="wikiOverview?.task.status==='running' ? '正在增量重编…' : '增量重编'"></button>
+      </header>
+      <p role="alert" class="ui-state ui-state-error" x-show="wikiError" x-text="wikiError"></p>
+      <template x-if="wikiOverview && wikiOverview.mode!=='off'"><div class="knowledge-stack">
+        <div role="status" class="knowledge-status"><span x-text="'运行模式 · '+wikiOverview.mode"></span><span x-text="wikiOverview.vision_ready ? '扫描页转写已配置' : '扫描页转写未配置'"></span><span x-text="({'idle':'等待编译',running:wikiOverview.task.stage==='indexing'?'正在索引文档':'正在编译',completed:'编译完成',failed:wikiOverview.task.error})[wikiOverview.task.status]"></span></div>
+        <section class="sem-card"><h3>导入文档</h3>
+          <div class="wiki-drop" :class="wikiDrop && 'is-dragging'" @dragover.prevent="wikiDrop=true" @dragleave.prevent="wikiDrop=false" @drop.prevent="wikiDrop=false;uploadWikiFiles($event.dataTransfer.files)">
+            <strong>拖放文件到这里</strong><span>支持 PDF、Word、Excel、Markdown、HTML、CSV 和文本</span>
+            <label>文档类型 <select x-model="wikiKind"><template x-for="pair in [['general','通用'],['architecture','架构'],['api_manual','接口手册'],['protocol_spec','协议规范'],['security_policy','安全策略'],['deployment_assumption','部署前提']]"><option :value="pair[0]" x-text="pair[1]"></option></template></select></label>
+            <input type="file" x-ref="wikiUpload" hidden multiple accept=".md,.markdown,.txt,.rst,.adoc,.docx,.html,.htm,.xlsx,.csv,.pdf" @change="uploadWikiFiles($event.target.files)">
+            <button class="wb-button" :disabled="wikiBusy" @click="$refs.wikiUpload.click()">选择文件</button>
+          </div>
+          <template x-for="(r,i) in wikiReceipts" :key="i"><p role="status" class="wiki-receipt"><strong x-text="r.original_filename"></strong> <span x-text="r.conversion_status==='ok'?'已导入':r.warnings.join(' ')"></span>
+            <span x-show="r.skipped_scanned_pages.length" x-text="'已跳过扫描页：'+r.skipped_scanned_pages.join('、')"></span> <button class="wb-button wb-button-sm" x-show="r.skipped_scanned_pages.length" @click="navigate('project'); $nextTick(()=>$refs.visionSettings?.scrollIntoView())">配置视觉模型</button></p></template>
+        </section>
+        <section class="sem-card"><h3>文档台账</h3><p class="sem-muted" x-show="!wikiOverview.document_count">尚无文档。上传资料，或在工程中加入 Markdown。</p>
+          <div class="knowledge-scroll" x-show="wikiOverview.document_count"><table class="ui-table"><thead><tr><th>文档</th><th>来源</th><th>状态</th><th>操作</th></tr></thead><tbody>
+          <template x-for="row in [...wikiOverview.imports,...wikiOverview.documents]" :key="row.import_id || row.source_id"><tr>
+          <td x-text="row.original_filename || row.relative_path"></td><td x-text="row.import_id?'托管导入':'仓库文档'"></td><td x-text="row.conversion_status==='failed'?'转换失败':row.enabled===false?'已停用':row.skipped_scanned_pages?.length?'部分页已跳过':'已收录'"></td>
+          <td><button class="wb-button wb-button-sm" :disabled="wikiBusy || row.conversion_status==='failed'" @click="wikiDocument(row,'preview')">预览</button>
+          <template x-if="row.import_id"><span><button class="wb-button wb-button-sm" :disabled="wikiBusy || row.conversion_status==='failed'" @click="wikiDocument(row,'toggle')" x-text="row.enabled?'停用':'启用'"></button> <button class="wb-button wb-button-sm" :disabled="wikiBusy" @click="wikiDocument(row,'remove')">移除</button></span></template></td></tr></template>
+          </tbody></table></div>
+        </section>
+        <aside class="wiki-preview sem-card" role="dialog" aria-label="归一化 Markdown 预览" x-show="wikiPreview" @keydown.escape.window="wikiPreview=null"><header><h3 x-text="wikiPreview?.title"></h3><button class="wb-button" x-ref="wikiClose" @click="wikiPreview=null">关闭预览</button></header><pre x-text="wikiPreview?.markdown"></pre></aside>
+        <section class="sem-card"><h3>项目全局背景卡片</h3><p class="sem-muted" x-show="!wikiBrief">尚无当前版本卡片，可在导入后重编。</p>
+          <template x-for="[field,label] in Object.entries(briefLabels)" :key="field"><div x-show="wikiBrief?.[field] && (field==='system_overview' || wikiBrief[field].length)" class="wiki-brief-row"><strong x-text="label"></strong><div><template x-for="(entry,i) in [].concat(wikiBrief?.[field] || [])" :key="i"><p x-text="entry.text"></p></template></div></div></template>
+          <label class="knowledge-editor">人工钉选（每行一条）<textarea rows="3" maxlength="2411" x-model="wikiPins"></textarea></label><button class="wb-button" :disabled="wikiBusy || wikiOverview.task.status==='running'" @click="compileWiki(true)">保存钉选并重编</button>
+        </section>
+        <section class="sem-card"><h3>文档约束与冲突</h3><p class="sem-muted" x-show="!wikiConstraints.length">当前版本暂无约束。</p><template x-for="c in wikiConstraints" :key="c.constraint_id"><p class="wiki-brief-row"><strong :class="c.status==='conflicted' && 'memory-danger'" x-text="c.status==='conflicted'?'文档冲突':c.status"></strong><span x-text="c.statement"></span></p></template></section>
+        <section class="sem-card"><h3>检索章节</h3><form class="sem-actions" @submit.prevent="searchWiki()"><input aria-label="检索词" x-model="wikiQuery" placeholder="输入术语、函数或文档关键词" maxlength="500" required><button class="wb-button" :disabled="wikiBusy">检索</button></form>
+          <template x-for="(item,i) in wikiResults" :key="i"><article class="wiki-hit"><strong x-text="wikiCitation(item)"></strong><p x-text="item.snippet"></p></article></template></section>
+      </div></template>
+    </section>
+    <section class="memory-page" x-cloak x-show="activeTab==='review_memory'" aria-labelledby="memory-title">
+      <header class="sem-heading"><h2 id="memory-title">误报记忆</h2><button class="wb-button" @click="loadMemory()">刷新</button></header>
+      <p role="alert" class="ui-state ui-state-error" x-show="memoryError" x-text="memoryError"></p>
+      <button class="wb-button wb-button-primary" x-show="memoryOverview?.mode==='off'" @click="memoryAction('enable',{})" :disabled="memoryBusy">一键启用误报记忆</button>
+      <template x-if="memoryOverview && memoryOverview.mode!=='off'"><div class="knowledge-stack">
+        <div class="memory-metrics"><template x-for="pair in [['pattern_count','跨点模式'],['pending_count','待完善'],['conflict_count','源码冲突'],['promotion_count','升级建议'],['suppressed_count','当前报告已抑制'],['overturn_count','当前报告已恢复']]">
+          <div class="sem-card"><span x-text="pair[1]"></span><strong x-text="memoryOverview[pair[0]]"></strong></div></template></div>
+        <template x-for="section in ['conflicts','pending']" :key="section"><section class="sem-card">
+          <h3 :class="section==='conflicts' && 'memory-danger'" x-text="section==='conflicts'?'源码冲突预警':'待完善理由'"></h3>
+          <p class="sem-muted" x-show="!(section==='conflicts'?memoryOverview.conflict_count:memoryOverview.pending_count)">暂无待处理记录。</p>
+          <template x-for="r in memoryRecords.filter(r=>section==='conflicts'?r.status==='conflict_warning':pendingMemory(r))" :key="r.review_id">
+            <article class="memory-record" :class="section==='conflicts' && 'memory-conflict'"><header><strong x-text="r.finding.function || r.finding.title || r.finding.location"></strong><span class="ui-tag" x-text="memoryStateLabel(r.status)"></span></header>
+              <p x-text="r.user_rebuttal || '未填写理由'"></p><p class="memory-danger" x-show="r.code_contradiction" x-text="r.code_contradiction?.summary"></p>
+              <small x-text="(r.code_contradiction?.evidence_refs || []).join(' · ')"></small>
+              <template x-for="(q,i) in (r.clarification_questions || r.quality_warnings || [])" :key="i"><p x-text="q"></p></template>
+              <label class="knowledge-editor">补充可核查的理由<textarea rows="2" x-model="memoryDrafts[r.review_id]"></textarea></label>
+              <button class="wb-button" :disabled="memoryBusy || !memoryDrafts[r.review_id]?.trim()" @click="memoryAction('records/'+encodeURIComponent(r.review_id)+'/clarify',{rebuttal:memoryDrafts[r.review_id]})">提交并重新抽取</button>
+            </article></template>
+        </section></template>
+        <section class="sem-card"><h3>知识升级建议</h3><p class="sem-muted" x-show="!memoryOverview.promotion_count">暂无升级建议。</p>
+          <template x-for="p in memoryPatterns.filter(p=>['wiki_constraint','project_semantics'].includes(p.promotion_suggestion?.target))" :key="p.pattern_id">
+          <article class="memory-record"><strong x-text="p.promotion_suggestion.target==='wiki_constraint'?'建议加入 Wiki 约束':'建议加入项目原语'"></strong>
+            <p x-text="p.promotion_suggestion.reason"></p><pre x-text="JSON.stringify(p.promotion_suggestion.draft_payload,null,2)"></pre>
+            <p x-show="p.required_checks?.length" x-text="'核验条件：'+(p.required_checks || []).join('；')"></p>
+            <p x-show="p.counter_conditions?.length" x-text="'例外条件：'+(p.counter_conditions || []).join('；')"></p>
+            <p class="sem-muted" x-show="p.promotion_suggestion.target==='project_semantics' && memoryOverview.language!=='c_cpp'">项目原语仅适用于 C/C++。</p>
+            <div class="sem-actions"><template x-for="dest in (p.promotion_suggestion.target==='wiki_constraint'?['wiki_constraint','project_brief']:['project_semantics'])" :key="dest">
+              <button class="wb-button" :disabled="!canPromote(p,dest)" @click="promotePattern(p,dest)"
+                x-text="p.promotions?.[dest] ? ({wiki_constraint:'已写入托管文档',project_brief:'已添加钉选',project_semantics:'已提交原语审阅'})[dest] : ({wiki_constraint:'转为 Wiki 约束文档',project_brief:'钉选到全局背景卡片',project_semantics:'创建待审原语'})[dest]"></button>
+            </template>
+              <button class="wb-button" x-show="Object.keys(p.promotions || {}).length" @click="openPromotion(p)"
+                x-text="p.promotions?.project_semantics ? '查看原语条目' : '查看来源文档'"></button>
+            </div>
+          </article></template></section>
+        <section class="sem-card"><h3>跨点模式库</h3><p class="sem-muted" x-show="!memoryPatterns.length">暂无抽取的模式。</p><template x-for="p in memoryPatterns" :key="p.pattern_id"><article class="memory-record">
+          <header><strong x-text="p.false_positive_reason || p.pattern_id"></strong><span class="ui-tag" x-text="memoryStateLabel(p.status)"></span></header>
+          <p x-text="(p.required_checks || []).join(' · ')"></p><div class="sem-actions">
+          <button class="wb-button" :disabled="memoryBusy || !['disabled','proposed','stale'].includes(p.status)" @click="memoryAction('patterns/'+encodeURIComponent(p.pattern_id)+'/state',{state:'enable'})">启用</button>
+          <button class="wb-button" :disabled="memoryBusy || p.status==='disabled'" @click="memoryAction('patterns/'+encodeURIComponent(p.pattern_id)+'/state',{state:'disable'})">停用</button>
+          <button class="wb-button" :disabled="memoryBusy || p.status==='stale'" @click="memoryAction('patterns/'+encodeURIComponent(p.pattern_id)+'/state',{state:'stale'})">标记失效</button></div></article></template></section>
+        <section class="sem-card"><h3>同点基线台账</h3><p class="sem-muted" x-show="!memoryBaselines.length">暂无同点误报基线。</p><template x-for="row in memoryBaselines" :key="row.dedup_key"><article class="memory-record">
+          <header><strong x-text="[row.function,row.location].filter(Boolean).join(' · ') || row.dedup_key"></strong><button class="wb-button" :disabled="memoryBusy" @click="memoryAction('baselines/'+encodeURIComponent(row.dedup_key),{build_context_id:row.build_context_id},'DELETE')">移除基线</button></header>
+          <small x-text="row.build_context_id || '未登记构建变体'"></small><p x-text="row.user_rebuttal"></p></article></template></section>
+      </div></template>
+    </section>
     <section class="sem-shell" x-cloak x-show="activeTab==='semantics'" aria-labelledby="semantics-title">
       <header class="sem-heading"><div><h2 id="semantics-title">让分析理解你的项目接口。</h2><p class="sem-muted">先声明已知原语，再发现包装接口。每一份执行语义，都由你审阅后生效。</p></div><span class="ui-tag" x-text="semStageLabel(semStatus?.stage)"></span></header>
       <p class="ui-state ui-state-error" role="alert" x-show="semError" x-text="semError"></p><p class="sem-note" role="status" x-show="semNotice" x-text="semNotice"></p>
@@ -375,7 +462,11 @@
         <div class="ui-report-chip">
             <span>当前报告</span>
             <button type="button" class="ui-report-id" :title="currentReportId ? '复制完整报告编号：' + currentReportId : ''" :disabled="!currentReportId" @click="copyText(currentReportId, '报告编号已复制')" x-text="currentReportId ? currentReportId.slice(0,12) : '尚未载入'"></button>
-            <span class="ui-report-view" x-text="reportView === 'with_needs_review' ? '含需复核视图' : '仅已验证视图'"></span>
+            <div class="sem-actions" role="group" aria-label="报告视图">
+                <button class="wb-button wb-button-sm" @click="setReportView('default')" :aria-pressed="reportView==='default'">仅已验证</button>
+                <button class="wb-button wb-button-sm" @click="setReportView('with_needs_review')" :aria-pressed="reportView==='with_needs_review'">含需复核</button>
+                <button class="wb-button wb-button-sm" @click="setReportView('suppressed')" :aria-pressed="reportView==='suppressed'" x-text="'已抑制误报 ('+(viewSummary?.suppressed?.issue_count || 0)+')'"></button>
+            </div>
         </div>
         <div class="wb-actions"><button class="wb-button" @click="refreshData()">刷新</button><details class="ui-report-menu"><summary class="wb-button">导入与导出</summary><div><button @click="exportOfflinePage()" :disabled="exportingReport" x-text="exportingReport ? '导出中…' : '离线导出'"></button><button @click="triggerOfflineImport()" :disabled="importingReviews">导入 Markdown / ZIP</button><button @click="triggerDirectoryImport()" :disabled="importingReviews">导入目录</button></div></details><button class="wb-button" @click="saveFindings()" :disabled="savingFindings || savingSingleFinding" x-text="savingFindings ? '保存中…' : '保存全部复核草稿'"></button><button type="button" class="wb-button ui-shortcut-button" @click="showShortcutHelp = !showShortcutHelp" :aria-expanded="showShortcutHelp" title="键盘快捷键（?）">快捷键</button></div>
         <div class="ui-shortcut-help" x-show="showShortcutHelp" x-transition @click.outside="showShortcutHelp = false" @keydown.escape.window="showShortcutHelp = false" role="dialog" aria-label="键盘快捷键">
@@ -391,7 +482,15 @@
     </section>
     <input type="file" x-ref="reviewDirectoryInput" @change="importOfflinePage($event)" class="hidden" webkitdirectory multiple>
     <input type="file" x-ref="offlineImportInput" @change="importOfflinePage($event)" class="hidden" accept=".md,.zip" multiple>
-    <div x-show="activeTab==='findings' && !routeError" class="findings-shell" x-cloak>
+    <section class="memory-folds" x-cloak x-show="activeTab==='findings' && reportView==='suppressed' && !routeError">
+      <template x-for="group in [['suppressed_by_human_baseline','同点基线'],['suppressed_by_review_memory','历史记忆核验']]" :key="group[0]">
+        <section class="sem-card"><h3 x-text="group[1]"></h3><p class="sem-muted" x-show="!findings.some(i=>i.candidate_disposition===group[0])">该组没有已抑制误报。</p>
+          <template x-for="i in findings.filter(i=>i.candidate_disposition===group[0])" :key="JSON.stringify([i.issue_id,i.build_context_id])"><article class="memory-record">
+            <header><strong x-text="i.title || i.description || i.function"></strong><button class="wb-button" :disabled="memoryBusy" @click="restoreSuppression(i)">一键恢复 / 推翻</button></header>
+            <small x-text="[i.function,i.location,i.build_context_id].filter(Boolean).join(' · ')"></small><p x-text="i.suppression_metadata?.user_rebuttal || i.origin_rebuttals?.join(' · ') || i.user_rebuttal"></p>
+            <p x-text="i.suppression_metadata?.verification_summary || i.validation_reasoning"></p><small x-text="(i.suppression_metadata?.supporting_refs || []).join(' · ')"></small>
+          </article></template></section></template></section>
+    <div x-show="activeTab==='findings' && reportView!=='suppressed' && !routeError" class="findings-shell" x-cloak>
         <div class="mobile-findings-switch">
             <button type="button" class="wb-button wb-button-sm flex-1" :class="mobileFindingView === 'queue' ? 'wb-button-primary' : ''" @click="mobileFindingView='queue'">问题列表</button>
             <button type="button" class="wb-button wb-button-sm flex-1" :class="mobileFindingView === 'detail' ? 'wb-button-primary' : ''" @click="mobileFindingView='detail'">问题详情</button>
@@ -539,6 +638,8 @@
             <template x-if="selectedFinding">
                 <div class="finding-workspace markdown-workspace glass rounded-lg">
                     <section class="finding-summary-bar ui-detail-head">
+                        <p class="ui-state ui-state-warning" x-show="selectedFinding.reopened_after_code_drift" x-text="'代码漂移后重新打开 · '+(selectedFinding.prior_human_rejection_summary || '原误报前提需要重新核对')"></p>
+                        <template x-if="selectedFinding.wiki_excerpts?.length"><details><summary>引用的 Wiki 章节</summary><template x-for="(e,i) in selectedFinding.wiki_excerpts" :key="i"><blockquote class="wiki-hit"><strong x-text="wikiCitation(e)"></strong><p x-text="e.text"></p></blockquote></template></details></template>
                         <h2 x-text="selectedFinding.acceptance?.trigger_summary || selectedFinding.root_cause || selectedFinding.description || selectedFinding.function || '问题摘要'"></h2>
                         <div class="ui-detail-location">
                             <code :title="findingFullLocation(selectedFinding)" x-text="findingShortLocation(selectedFinding)"></code>
@@ -620,6 +721,11 @@
                             <span x-show="selectedFinding._validation_dirty">未保存</span>
                         </div>
                         <textarea x-ref="rebuttalInput" aria-label="人工反驳 / 复核说明" placeholder="填写人工复核依据，支持 Markdown。" :value="selectedFinding.user_rebuttal" @input="setFindingUserRebuttal(selectedFinding, $event.target.value)" :disabled="savingFindings || savingSingleFinding || reportLoading || !!reportError"></textarea>
+                        <div class="memory-quality" x-show="selectedFinding.validation_status==='rejected' && projectPickerEnabled">
+                          <p role="status" x-show="rebuttalQuality?.tier==='low_quality'" x-text="(rebuttalQuality?.warning_message || '')+' 仍可保存，仅抑制本条。'"></p>
+                          <div class="sem-actions"><template x-for="t in rebuttalQuality?.suggested_templates || []" :key="t.id"><button class="wb-button wb-button-sm" @click="setFindingUserRebuttal(selectedFinding,t.text)" x-text="t.text"></button></template>
+                          <button class="wb-button" :disabled="memoryBusy || !selectedFinding.user_rebuttal" @click="refineRebuttal(selectedFinding)">AI 整理理由</button></div>
+                        </div>
                         <div class="markdown-report report-review-preview" x-show="reviewPreview" x-html="renderReviewPreview()"></div>
                         <p class="text-xs subtle-text" x-show="saveFeedbackStatus" x-text="saveFeedbackStatus"></p>
                     </section>
@@ -936,6 +1042,13 @@
                         </div>
                     </template>
                 </section>
+                <section class="wb-card" x-ref="visionSettings"><h3>知识库与误报记忆</h3><div class="wb-config-grid">
+                  <label>Wiki 模式<select x-model="v3Form.wiki.mode" @change="markConfigDirty()"><option value="off">关闭</option><option value="build_only">仅编译</option><option value="shadow">影子模式</option><option value="active">启用</option></select></label>
+                  <label>视觉模型<select aria-label="视觉模型" x-model="v3Form.wiki.vision_llm_ref" @change="markConfigDirty()"><option value="">跳过扫描页</option><template x-for="p in v3Form.profiles.filter(p=>p.supports_vision==='true' || p.name===v3Form.wiki.vision_llm_ref)" :key="p.name"><option :value="p.name" :selected="p.name===v3Form.wiki.vision_llm_ref" x-text="p.name"></option></template></select></label>
+                  <label>每份文档最多转写页数<input type="text" inputmode="numeric" x-model="v3Form.wiki.vision_max_pages_per_doc" @input="markConfigDirty()"></label>
+                  <label>误报记忆模式<select x-model="v3Form.review_memory.mode" @change="markConfigDirty()"><option value="off">关闭</option><option value="archive">仅归档</option><option value="extract">抽取模式</option><option value="active">启用</option></select></label>
+                  <label>自动折叠已核验的匹配<select x-model="v3Form.review_memory.auto_fold_verified_matches" @change="markConfigDirty()"><option value="true">开启</option><option value="false">关闭</option></select></label>
+                </div><p class="wb-muted">在下方模型设置中启用「支持图像输入」，即可在这里选择视觉模型。</p></section>
                 <section class="wb-card">
                     <h3>扫描执行设置</h3>
                     <div class="wb-config-grid">
@@ -1174,7 +1287,7 @@
                 reportViewCache: {},
                 reportViewRequests: {},
                 findingsRequestSeq: 0,
-                appVersion: 'v1.3.2',
+                appVersion: 'v1.3.5',
                 statusText: '就绪',
                 statusClass: '',
                 toastMessage: '',
@@ -1231,6 +1344,10 @@
                 async init() {
                     if (this.initProjects && !(await this.initProjects())) return;
                     await this.initSemantics?.();
+                    if (this.projectPickerEnabled) {
+                        this.loadMemoryOverview?.().catch(() => {});
+                        this.loadWikiBadges?.().catch(() => {});
+                    }
                     window.addEventListener('beforeunload', event => {
                         if (this.configDirty || this.configSaving) { event.preventDefault(); event.returnValue = ''; }
                     });
@@ -1468,6 +1585,7 @@
                         return;
                     }
                     issue.validation_status = status || 'pending';
+                    this.checkRebuttal?.(issue);
                     this.markFindingValidationDirty(issue);
                     if (issue.validation_status === 'rejected' && !this.validationRebuttal(issue)) {
                         this.$nextTick(() => {
@@ -1481,6 +1599,8 @@
                         return;
                     }
                     issue.user_rebuttal = rebuttal || '';
+                    clearTimeout(this._rebuttalTimer);
+                    this._rebuttalTimer = setTimeout(() => this.checkRebuttal?.(issue), 250);
                     this.markFindingValidationDirty(issue);
                 },
 
@@ -1548,7 +1668,7 @@
                         issues: findings,
                         issue_count: this.viewSummary?.[view]?.issue_count ?? this.reportViews[view]?.issue_count ?? findings.length,
                     };
-                    if (findings.length > 0) {
+                    if (findings.length > 0 && view !== 'suppressed') {
                         const previousKey = this.findingIdentity(previousFinding || this.selectedFinding);
                         const current = previousKey
                             ? findings.find(item => this.findingIdentity(item) === previousKey)
@@ -1830,6 +1950,7 @@
                         .then(res => res.json())
                         .then(data => {
                             if (data.success) {
+                                if (this.projectPickerEnabled) this.loadMemoryOverview?.().catch(() => {});
                                 const persistence = data.feedback_persistence || {};
                                 const snapshotPersistence = data.snapshot_persistence || {};
                                 this.markSavedFindingsClean(issuesToSave, {
@@ -2217,6 +2338,7 @@
 
                 selectFinding(finding, options = {}) {
                     this.selectedFinding = finding;
+                    this.checkRebuttal?.(finding);
                     this.activeCodeSnippet = this.defaultCodeSnippet(finding);
                     if (!['evidence', 'reasoning', 'fix', 'context'].includes(this.activeDetailTab)) {
                         this.activeDetailTab = 'evidence';
@@ -3104,6 +3226,8 @@
                 ...(window.ZScopeProjects || {}),
                 ...(window.ZScopeSchedules || {}),
                 ...(window.ZScopeSemantics || {}),
+                ...(window.ZScopeWiki || {}),
+                ...(window.ZScopeReviewMemory || {}),
             }
         }
     </script>

@@ -47,6 +47,8 @@ def coalesce_terminal_candidates(
         "deduplicated_alias": 10,
         "rejected_with_proof": 20,
         "rejected_with_evidence": 20,
+        "suppressed_by_human_baseline": 19,
+        "suppressed_by_review_memory": 19,
         "confirmed": 30,
         "needs_review": 40,
         "deferred_budget": 50,
@@ -231,6 +233,8 @@ def finding_status(
             "interrupted",
             "rejected_with_proof",
             "rejected_with_evidence",
+            "suppressed_by_human_baseline",
+            "suppressed_by_review_memory",
             "deduplicated_alias",
             "shadow_observation",
         }

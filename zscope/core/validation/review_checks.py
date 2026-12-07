@@ -19,14 +19,14 @@ from ...retrieval.validation_facts import CompleteFactStore, digest, walk_ast
 
 CHECKER_VERSION = "zscope.review-checkers.v8"
 RULE_CONTRACT_REVISIONS = {
-    "clang_cfg_external_size_allocation_without_limit": {12, 13},
+    "clang_cfg_external_size_allocation_without_limit": {12, 13, 14},
     "unsynchronized_shared_flag_or_counter": {9, 10},
     "clang_cfg_unsynchronized_shared_flag_or_counter": {9, 10},
     "clang_cfg_parent_release_without_owned_member_cleanup": {1, 7, 8, 9, 10},
     "clang_cfg_acquire_without_release_on_exit": {1, 10, 11, 14, 15, 16, 17, 18},
     "clang_cfg_unchecked_insert_after_ownership_handoff": {1, 8, 9},
     "clang_cfg_unbounded_count_indexes_fixed_array": {1, 6, 7, 8},
-    "clang_cfg_nonliteral_format_string": {1, 6, 7, 8},
+    "clang_cfg_nonliteral_format_string": {1, 6, 7, 8, 9},
     "clang_cfg_narrowed_allocation_original_length_copy": {1, 6, 7, 8},
     "clang_cfg_return_with_lock_held": {1, 8, 9, 10, 11, 12},
     "clang_cfg_fd_open_return_without_close": {1, 8, 9, 10, 11},

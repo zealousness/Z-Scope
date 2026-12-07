@@ -4,6 +4,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -813,7 +814,7 @@ def test_validation_runner_coalesces_identical_inflight_work_across_entry_runner
 
 
 def test_validation_runner_keeps_uncited_legacy_verified_outcome_for_review() -> None:
-    memory = []
+    memory: list[tuple[str, str]] = []
     agent = FakeValidatorAgent(
         [
             AgentResponse(
@@ -1334,7 +1335,7 @@ def test_balanced_v3_admits_high_risk_or_v1_missing_fact_request(monkeypatch, po
         assert issue["validator_v3_eligibility"]["reason"] == "v1_missing_fact_request"
 
     assert len(agent.investigations) == 1
-    assert agent.investigations[0][1] == {"max_iterations": 50}
+    assert agent.investigations[0][1] == {"max_iterations": 20 if policy == "all" else 14}
     assert issue["validator_pass_history"][-1]["pass"] == "investigation_synthesis"
     assert issue["attribution"]["decision_level"] == "V3"
 
@@ -1375,7 +1376,7 @@ def test_balanced_runs_v3_without_v2_when_local_fact_providers_add_no_delta() ->
     _runner(agent, scan=SimpleNamespace(depth="balanced")).run(state)
 
     assert len(agent.calls) == 1
-    assert agent.calls[0][1] == {"max_iterations": 50}
+    assert agent.calls[0][1] == {"max_iterations": 24}
     assert [entry["pass"] for entry in state["observations"][0]["validator_pass_history"]] == [
         "initial",
         "investigation_synthesis",
@@ -1429,7 +1430,7 @@ def test_balanced_runs_v3_for_medium_candidate_when_explicitly_external() -> Non
 
         def investigate(self, input_data, **kwargs):
             self.calls += 1
-            assert kwargs == {"max_iterations": 50}
+            assert kwargs == {"max_iterations": 14}
             return AgentResponse(
                 success=True,
                 data=_validator_v3_result(
@@ -1550,7 +1551,7 @@ def test_balanced_escalates_unclosed_model_verdicts_to_v3(verdict) -> None:
     _runner(agent, scan=SimpleNamespace(depth="balanced")).run(_state(issue))
 
     assert len(agent.calls) == 1
-    assert agent.calls[0][1] == {"max_iterations": 50}
+    assert agent.calls[0][1] == {"max_iterations": 30 if verdict == "rejected" else 20}
     assert issue["validator_result_pass"] == "investigation_synthesis"
     assert issue["candidate_disposition"] == "needs_review"
 
@@ -1716,7 +1717,7 @@ def test_v3_rejects_unbacked_fact_uid_from_default_promotion() -> None:
 
 
 def test_v3_closure_normalizes_obligation_event_aliases() -> None:
-    issue = {
+    issue: dict[str, Any] = {
         "missing_fact_kinds": ["event:shared_state_access", "lockset"],
         "decision_fact_slice": {
             "fact_uids": ["FACT_BASE"],
@@ -1820,7 +1821,7 @@ def test_deep_runs_v3_for_every_unclosed_non_shadow_candidate() -> None:
     _runner(agent, scan=SimpleNamespace(depth="deep")).run(_state(issue))
 
     assert agent.called is True
-    assert agent.kwargs == {"max_iterations": 50}
+    assert agent.kwargs == {"max_iterations": 14}
     assert issue["validator_result_pass"] == "investigation_synthesis"
 
 
@@ -1945,7 +1946,7 @@ def test_validation_runner_compacts_large_validator_payloads() -> None:
 
 
 def test_validation_runner_keeps_entry_root_rejection_without_proof_for_review() -> None:
-    memory = []
+    memory: list[tuple[str, str]] = []
     agent = FakeValidatorAgent(
         [
             AgentResponse(
@@ -1971,7 +1972,7 @@ def test_validation_runner_keeps_entry_root_rejection_without_proof_for_review()
 
 
 def test_validation_runner_keeps_contract_scope_rejection_without_proof_for_review() -> None:
-    memory = []
+    memory: list[tuple[str, str]] = []
     agent = FakeValidatorAgent(
         [
             AgentResponse(
@@ -2000,7 +2001,7 @@ def test_validation_runner_keeps_contract_scope_rejection_without_proof_for_revi
 
 
 def test_validation_runner_keeps_structured_reachable_rejection_for_review() -> None:
-    memory = []
+    memory: list[tuple[str, str]] = []
     agent = FakeValidatorAgent(
         [
             AgentResponse(
@@ -2731,12 +2732,32 @@ rules:
             'if (rc != 0 || flag) {\nprintf("probe failed");\nreturn rc;\n}\nreturn 0;\n}'
         )
         if case == "regex_probe":
-            generator = RegexCandidateGenerator()
-            rule = "error_probe_can_return_success"
+            import subprocess
+            from cpp_memory_tools import compiler
+            from test_single_slot_pool import native_index
+
+            code = ("static int check(int n) { if (n < 0) return -1; return 0; }\n"
+                    "static int next(int n) { return n; }\nint f(int n) {\n"
+                    "int status = check(n);\nstatus = next(n);\nreturn status;\n}")
+            file.write_text(code)
+            cmd = [compiler(), "-c", str(file), "-o", str(tmp_path / "status.o")]
+            subprocess.run(cmd, check=True)
+            database = tmp_path / "compile_commands.json"
+            database.write_text(json.dumps([{"directory": str(tmp_path), "file": str(file), "arguments": cmd}]))
+            backend, index = native_index(tmp_path, file, database)
+            try:
+                get = index.get_function_program_facts
+                detector = RegexCandidateGenerator(program_facts_provider=get,
+                    callee_facts_provider=lambda build, usr: get(usr, str(file), build_context_id=build))
+                numbered = "\n".join(f"{n} | {t}" for n, t in enumerate(code.splitlines(), 1) if n >= 3)
+                issue = next(i for i in detector.generate_issues("f", numbered, str(file))
+                             if i["rule"] == "error_probe_can_return_success")
+            finally:
+                backend.close()
         else:
             generator = ClangAstCfgCandidateGenerator()
             rule = "clang_cfg_probe_error_branch_can_return_success_status"
-        issue = next(i for i in generator.generate_issues("f", code, str(file)) if i["rule"] == rule)
+            issue = next(i for i in generator.generate_issues("f", code, str(file)) if i["rule"] == rule)
     elif case == "unchecked":
         code = "int f(void) {\nint *p = malloc(sizeof *p);\np[0] = 1;\nfree(p);\nreturn 0;\n}"
         rows = ClangAstCfgCandidateGenerator().generate_issues("f", code, str(file))
@@ -2797,6 +2818,11 @@ def test_non_native_candidates_confirm_with_current_evidence(tmp_path, case, pro
                                        "validation_cluster_uid": issue["validation_cluster_uid"]})
     assert [value["candidate_uid"] for value in decisions] == [issue["candidate_uid"]], (issue.get("validator_decision_readiness"), state["notes"])
     assert issue["obligation_profile_id"] == profile
+    if case == "regex_probe":
+        assert issue["candidate_disposition"] == "needs_review"
+        replay = replay_positive_claim(issue, decisions[0])
+        assert "rule_condition_not_replayed:failure_changes_output_or_success_contract" in replay.failures
+        return
     assert issue["candidate_disposition"] == "confirmed", issue.get("validator_claim_replay")
     assert not issue["missing_fact_kinds"]
     replay = replay_positive_claim(issue, decisions[0])
@@ -2804,7 +2830,8 @@ def test_non_native_candidates_confirm_with_current_evidence(tmp_path, case, pro
     assert not replay_positive_claim(issue, {**decisions[0], "evidence_refs": []}).accepted
 
 
-def test_nonvariant_semantic_counter_claim_replays_a_real_source_read(tmp_path):
+@pytest.mark.parametrize("inline", [False, True])
+def test_nonvariant_semantic_counter_claim_replays_a_real_source_read(tmp_path, inline):
     from zscope.agents.validator_agent.agent import ValidatorAgent
     from zscope.core.validation.claims import replay_semantic_counter_claim
     from zscope.core.validation.evidence import build_validator_evidence_slice_v3
@@ -2824,19 +2851,24 @@ def test_nonvariant_semantic_counter_claim_replays_a_real_source_read(tmp_path):
             executor = kwargs["tool_executor"]
             read = executor("read_code", {"file_path": "Example.java", "start_line": 2, "end_line": 2})
             assert 'print("constant")' in str(read)
-            recorded = executor(executor.fact_tool_name, {
+            fact = {
                 "fact_kind": "counterexample", "summary": "The response writes a fixed string.",
                 "claim_scope": "candidate_premise", "subject_uid": subject,
                 "evidence_refs": [read["evidence_ref"]],
-            })
-            assert recorded["success"]
+            }
             payload = {
                 **_validator_v3_result(verdict="rejected", validation_pass="investigation_synthesis"),
                 "candidate_uid": issue["candidate_uid"], "validation_cluster_uid": issue["validation_cluster_uid"],
                 "negative_evidence": ["The value at the output site is a literal."],
                 "positive_evidence": [], "blocking_negative_evidence": True,
-                "evidence_refs": [recorded["fact"]["fact_uid"]],
+                "evidence_refs": [],
             }
+            if inline:
+                payload["recorded_facts"] = [fact]
+            else:
+                recorded = executor(executor.fact_tool_name, fact)
+                assert recorded["success"]
+                payload["evidence_refs"] = [recorded["fact"]["fact_uid"]]
             assert kwargs["terminal_tool_handler"](payload)["valid"]
             return {"content": json.dumps(payload), "iterations": 1, "terminal_tool_valid": True}
 

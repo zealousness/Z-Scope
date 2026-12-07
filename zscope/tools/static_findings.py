@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import re
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from ..semantics.build_scope import current_build_id
 from .contracts import (
@@ -21,6 +21,14 @@ from .contracts import (
 from .symbols import SymbolCatalog, normalize_project_path, valid_symbol_id
 
 _BACKEND_SIGNAL_LIMIT = 1_000_000
+
+
+def _mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _rows(value: Any) -> Sequence[Any]:
+    return value if isinstance(value, (list, tuple)) else ()
 
 DESCRIPTION = """Read frozen candidates and persisted rule/graph/SVF/Saber/Java/discovery signals.
 Does not scan; returns evidence references, authority, provenance and validation.
@@ -208,14 +216,17 @@ class QueryStaticFindingsTool(ContractTool):
                 warnings=["The symbol ID may belong to an older index revision."],
             )
         records: List[Dict[str, Any]] = []
-        symbols_by_file: Dict[str, List[Dict[str, Any]]] = {}
-        for symbol in self.catalog.snapshot().records:
-            symbols_by_file.setdefault(normalize_project_path(symbol.get("file")), []).append(
-                symbol
-            )
+        symbols_by_file: Dict[str, List[Mapping[str, Any]]] = {}
         providers: set[str] = set()
         missing: List[str] = []
         warnings: List[str] = []
+        for symbol in self.catalog.snapshot().records:
+            if not isinstance(symbol, Mapping):
+                missing.append("symbol_record")
+                continue
+            symbols_by_file.setdefault(normalize_project_path(symbol.get("file")), []).append(
+                symbol
+            )
         ledger = self.candidate_ledger
         if ledger is None:
             missing.append("ledger")
@@ -225,6 +236,9 @@ class QueryStaticFindingsTool(ContractTool):
         else:
             providers.add("candidate_ledger")
             for item in ledger.frozen_records():
+                if not isinstance(item, Mapping):
+                    missing.append("candidate_record")
+                    continue
                 if build_context_id and item.get("build_context_id") != build_context_id:
                     if not item.get("build_context_id"):
                         missing.append("candidate_build_identity")
@@ -233,7 +247,7 @@ class QueryStaticFindingsTool(ContractTool):
 
         if build_context_id:
             getter = getattr(self.code_index, "get_instance_backend_signals", None)
-            signals = (
+            signals = _mapping(
                 getter(build_context_id=build_context_id, limit=_BACKEND_SIGNAL_LIMIT)
                 if callable(getter)
                 else {}
@@ -243,24 +257,29 @@ class QueryStaticFindingsTool(ContractTool):
                 and signals.get("build_context_id") == build_context_id
             ):
                 providers.add("knowledge_db")
-                rows = signals["rows"]
-                if len(rows) >= _BACKEND_SIGNAL_LIMIT:
-                    missing.append("backend_signal_limit")
-                records.extend(self._backend_record(item, symbols_by_file) for item in rows)
+                rows = signals.get("rows")
             else:
                 missing.append(str(signals.get("reason") or "instance_backend_signals"))
+                rows = []
         else:
             database = self._database()
             getter = getattr(database, "get_enriched_taint_bugs", None) if database else None
             if callable(getter):
                 providers.add("knowledge_db")
                 rows = getter(limit=_BACKEND_SIGNAL_LIMIT)
-                if len(rows) >= _BACKEND_SIGNAL_LIMIT:
-                    missing.append("backend_signal_limit")
-                records.extend(self._backend_record(item, symbols_by_file) for item in rows)
             else:
                 missing.append("persisted_backend_signals")
+                rows = []
 
+        if not isinstance(rows, (list, tuple)):
+            missing.append("backend_signal_rows")
+        for row in _rows(rows):
+            if not isinstance(row, Mapping):
+                missing.append("backend_signal_record")
+                continue
+            records.append(self._backend_record(row, symbols_by_file))
+        if len(_rows(rows)) >= _BACKEND_SIGNAL_LIMIT:
+            missing.append("backend_signal_limit")
         filtered = self._filter(records, arguments)
         filtered.sort(
             key=lambda item: (
@@ -292,12 +311,12 @@ class QueryStaticFindingsTool(ContractTool):
         )
 
     def _candidate_record(
-        self, item: Dict[str, Any], symbols_by_file: Dict[str, List[Dict[str, Any]]]
+        self, item: Mapping[str, Any], symbols_by_file: Dict[str, List[Mapping[str, Any]]]
     ) -> Dict[str, Any]:
-        ticket = item.get("ticket") or {}
-        evidence = ticket.get("evidence") or {}
-        payload = evidence.get("candidate_payload") or {}
-        terminal = item.get("terminal_issue") or {}
+        ticket = _mapping(item.get("ticket"))
+        evidence = _mapping(ticket.get("evidence"))
+        payload = _mapping(evidence.get("candidate_payload"))
+        terminal = _mapping(item.get("terminal_issue"))
         combined = {**payload, **terminal}
         producer = self._producer(item, combined)
         location = self._location(combined, ticket)
@@ -324,8 +343,8 @@ class QueryStaticFindingsTool(ContractTool):
         if location.get("file") and location.get("line"):
             refs.append({"kind": "source", **location})
         for raw_ref in [
-            *(evidence.get("evidence_refs") or []),
-            *(combined.get("evidence_refs") or []),
+            *_rows(evidence.get("evidence_refs")),
+            *_rows(combined.get("evidence_refs")),
         ]:
             compact = self._evidence_ref(raw_ref)
             if compact and compact not in refs:
@@ -369,20 +388,20 @@ class QueryStaticFindingsTool(ContractTool):
             "evidence_refs": refs,
             "confidence": self._confidence(combined.get("confidence")),
             "provenance": {
-                "backend": ",".join(item.get("sources") or []),
+                "backend": ",".join(str(source) for source in _rows(item.get("sources"))),
                 "revision": getattr(self.candidate_ledger, "revision", ""),
             },
         }
 
     def _backend_record(
-        self, item: Dict[str, Any], symbols_by_file: Dict[str, List[Dict[str, Any]]]
+        self, item: Mapping[str, Any], symbols_by_file: Dict[str, List[Mapping[str, Any]]]
     ) -> Dict[str, Any]:
         location = {
             "file": normalize_project_path(item.get("file_path")) or None,
             "line": self._positive_coordinate(item.get("line")),
             "column": None,
         }
-        identity = json.dumps(item, sort_keys=True, default=str)
+        identity = json.dumps(dict(item), sort_keys=True, default=str)
         source_func = str(item.get("source_func") or "")
         sink_func = str(item.get("sink_func") or "")
         return {
@@ -435,7 +454,7 @@ class QueryStaticFindingsTool(ContractTool):
         ]
 
     def _symbols_at(
-        self, location: Dict[str, Any], symbols_by_file: Dict[str, List[Dict[str, Any]]]
+        self, location: Dict[str, Any], symbols_by_file: Dict[str, List[Mapping[str, Any]]]
     ) -> List[str]:
         file_path = normalize_project_path(location.get("file"))
         line = int(location.get("line") or 0)
@@ -443,24 +462,24 @@ class QueryStaticFindingsTool(ContractTool):
             return []
         refs = []
         for record in symbols_by_file.get(file_path, []):
-            start = int(record.get("start_line") or 0)
-            end = int(record.get("end_line") or start)
-            if start <= line <= end:
+            start = self._positive_coordinate(record.get("start_line"))
+            end = self._positive_coordinate(record.get("end_line")) or start
+            if start and end and start <= line <= end and record.get("symbol_id"):
                 refs.append(str(record["symbol_id"]))
         return sorted(refs)
 
     @staticmethod
-    def _producer(item: Dict[str, Any], payload: Dict[str, Any]) -> str:
+    def _producer(item: Mapping[str, Any], payload: Mapping[str, Any]) -> str:
         sources = " ".join(
             str(value or "").lower()
             for value in [
-                *(item.get("sources") or []),
+                *_rows(item.get("sources")),
                 payload.get("candidate_source"),
                 payload.get("finding_kind"),
             ]
         )
-        attribution = payload.get("attribution") or {}
-        discovered = set(attribution.get("discovered_by") or [])
+        attribution = _mapping(payload.get("attribution"))
+        discovered = {str(value) for value in _rows(attribution.get("discovered_by"))}
         if "llm_active_discovery" in discovered or "active_discovery" in sources:
             return "active_discovery"
         if "backend_signal" in discovered or any(
@@ -495,7 +514,7 @@ class QueryStaticFindingsTool(ContractTool):
     def _evidence_ref(value: Any) -> Optional[Dict[str, Any]]:
         if isinstance(value, str) and value:
             return {"kind": "backend_record", "id": value[:500]}
-        if not isinstance(value, dict):
+        if not isinstance(value, Mapping):
             return None
         kind = str(value.get("kind") or "evidence")[:80]
         result: Dict[str, Any] = {"kind": kind}
@@ -504,16 +523,16 @@ class QueryStaticFindingsTool(ContractTool):
         file_path = normalize_project_path(value.get("file") or value.get("file_path"))
         if file_path:
             result["file"] = file_path
-        if value.get("line") is not None:
-            result["line"] = int(value["line"])
-        if value.get("column") is not None:
-            result["column"] = int(value["column"])
+        for key in ("line", "column"):
+            coordinate = QueryStaticFindingsTool._positive_coordinate(value.get(key))
+            if coordinate is not None:
+                result[key] = coordinate
         return result if len(result) > 1 else None
 
     @staticmethod
-    def _location(payload: Dict[str, Any], ticket: Dict[str, Any]) -> Dict[str, Any]:
+    def _location(payload: Mapping[str, Any], ticket: Mapping[str, Any]) -> Dict[str, Any]:
         raw = payload.get("location")
-        if isinstance(raw, dict):
+        if isinstance(raw, Mapping):
             file_path = raw.get("file") or raw.get("file_path")
             line = raw.get("line") or raw.get("lineNumber")
             column = raw.get("column")

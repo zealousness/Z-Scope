@@ -56,17 +56,19 @@ class ClangExtractorPool:
         max_threads: int,
         shard_count: int,
     ):
-        shard_count = max(2, min(int(shard_count), _MAX_SHARDS))
-        total_threads = max(1, int(max_threads or 1))
-        per_shard_threads = max(2, -(-total_threads // shard_count))
+        from .indexing_runtime import local_workers
+
+        total_threads = local_workers(max_threads or 1, max_threads or 1)
+        shard_count = local_workers(min(shard_count, _MAX_SHARDS), total_threads, 512)
+        per_shard_threads, extra = divmod(total_threads, shard_count)
         self._shards: List[ClangExtractor] = [
             ClangExtractor(
                 project_root=project_root,
                 clangd_path=clangd_path,
                 compile_commands_dir=compile_commands_dir,
-                max_threads=per_shard_threads,
+                max_threads=per_shard_threads + int(index < extra),
             )
-            for _ in range(shard_count)
+            for index in range(shard_count)
         ]
         self._max_threads = total_threads
         self._last_base_stats: Dict[str, Any] = {}
@@ -263,7 +265,6 @@ class ClangExtractorPool:
         results_by_shard: List[List[_Collected]] = [
             [] for _ in range(len(self._shards))
         ]
-        workers_per_shard = max(1, -(-self._max_threads // len(self._shards)))
 
         def run_shard(shard_index: int) -> None:
             shard = self._shards[shard_index]
@@ -284,6 +285,7 @@ class ClangExtractorPool:
                 except Exception as exc:
                     return fp, tu_id, None, False, exc
 
+            workers_per_shard = shard.max_threads
             if len(items) <= 1 or workers_per_shard <= 1:
                 shard_results = [collect_one(item) for item in items]
             else:
@@ -363,10 +365,7 @@ class ClangExtractorPool:
             if not call_tasks:
                 return
             try:
-                workers = max(
-                    1,
-                    min(self._max_threads // len(self._shards) or 1, len(call_tasks)),
-                )
+                workers = min(shard.max_threads, len(call_tasks))
                 if workers <= 1:
                     materialized = [
                         shard._extract_deferred_call_edges(work) for work in call_tasks

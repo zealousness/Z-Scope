@@ -1,0 +1,11 @@
+.memory-metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(8rem,1fr)); gap: .7rem; }
+.memory-metrics strong { display: block; font-size: 1.6rem; font-variant-numeric: tabular-nums; }
+.memory-record { border-top: 1px solid #dde4e4; padding: .85rem 0; display: grid; gap: .4rem; overflow-wrap: anywhere; }
+.memory-record header { display: flex; align-items: baseline; justify-content: space-between; gap: .6rem; flex-wrap: wrap; }
+.memory-record button { justify-self: start; }
+.memory-danger { color: #a52e24; }
+.memory-conflict { border-left: 3px solid #a52e24; padding-left: .75rem; }
+.memory-quality { margin: .6rem 0; display: grid; gap: .5rem; }
+.memory-folds { display: grid; gap: 1rem; margin: 1rem 0; }
+.memory-nav-count { margin-left: auto; font-size: .75rem; font-variant-numeric: tabular-nums; }
+

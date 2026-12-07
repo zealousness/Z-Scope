@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from ..retrieval.indexing_runtime import local_workers
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -389,7 +391,7 @@ def filter_user_config_rows_with_llm(
 
     decisions: Dict[str, Dict[str, Any]] = {}
     batches = list(_chunks(candidates, max(1, batch_size)))
-    worker_count = max(1, min(_coerce_positive_int(max_workers, 1), len(batches)))
+    worker_count = local_workers(_coerce_positive_int(max_workers, 1), max(1, len(batches)))
     if worker_count == 1:
         for batch in batches:
             try:
@@ -512,7 +514,7 @@ def _recheck_low_confidence_decisions(
 
     second_decisions: Dict[str, Dict[str, Any]] = {}
     batches = list(_chunks(recheck_candidates, max(1, batch_size)))
-    worker_count = max(1, min(_coerce_positive_int(max_workers, 1), len(batches)))
+    worker_count = local_workers(_coerce_positive_int(max_workers, 1), max(1, len(batches)))
     if worker_count == 1:
         for batch in batches:
             try:
@@ -687,7 +689,7 @@ def classify_ambiguous_interfaces_with_llm(
 
     decisions: Dict[str, Dict[str, Any]] = {}
     batches = list(_chunks(ambiguous, max(1, batch_size)))
-    worker_count = max(1, min(_coerce_positive_int(max_workers, 1), len(batches)))
+    worker_count = local_workers(_coerce_positive_int(max_workers, 1), max(1, len(batches)))
     if worker_count == 1:
         for batch in batches:
             try:

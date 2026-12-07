@@ -22,7 +22,7 @@ import yaml
 
 from .support import load_yaml_unique
 from ..semantics.contract_conditions import predicate_errors
-from ..semantics.contracts import CONTRACT_COMPILER_VERSION
+from ..semantics.contracts import CONTRACT_COMPILER_VERSION, PROJECT_EFFECT_ALIASES, canonical_effect
 
 
 SCHEMA_VERSION = "zscope.project-semantics.v1"
@@ -132,6 +132,7 @@ class SemanticsReadiness:
     primitives: int
     derived: int
     digest: str
+    mode: str = "strict"
 
     @property
     def reasons(self) -> tuple[str, ...]:
@@ -174,6 +175,15 @@ def empty_project_semantics() -> dict[str, Any]:
         "function_pointer_bindings": [],
         "discovery_receipt": {},
     }
+
+
+BUILTIN_ONLY_SKIPPED = "builtin_only_skipped"
+
+
+def runtime_semantics(document: dict[str, Any]) -> dict[str, Any]:
+    if (document.get("discovery_receipt") or {}).get("declaration") == BUILTIN_ONLY_SKIPPED:
+        return {**empty_project_semantics(), "discovery_receipt": {"declaration": BUILTIN_ONLY_SKIPPED}}
+    return document
 
 
 def render_empty_project_semantics() -> str:
@@ -307,7 +317,8 @@ def validate_project_semantics(
     for key in TOP_LEVEL_KEYS[1:]:
         if key not in data:
             raise ProjectSemanticsError(f"project semantics is missing {key}")
-    interfaces = _list(data["interfaces"], "interfaces")
+    interfaces = list(_list(data["interfaces"], "interfaces"))
+    data["interfaces"] = interfaces
     known_ids: set[str] = set()
     for index, raw in enumerate(interfaces):
         path = f"interfaces[{index}]"
@@ -334,6 +345,13 @@ def validate_project_semantics(
         _nonempty(selector.get("name"), f"{path}.selector.name")
         cases = _list(row.get("cases"), f"{path}.cases")
         effects = _list(row.get("effects"), f"{path}.effects")
+        if any(isinstance(e, Mapping) and str(e.get("role")) in PROJECT_EFFECT_ALIASES for e in effects):
+            effects = list(effects)
+            for i, effect_row in enumerate(effects):
+                if isinstance(effect_row, Mapping) and str(effect_row.get("role")) in PROJECT_EFFECT_ALIASES:
+                    role, protocol = canonical_effect(str(effect_row["role"]), effect_row, str(selector.get("signature") or ""))
+                    effects[i] = {**effect_row, "role": role, "protocol": protocol}
+            interfaces[index] = {**row, "effects": effects}
         if status == "confirmed" and not effects:
             raise ProjectSemanticsError(f"{path} confirmed interface requires effects")
         if row.get("otherwise") != "unknown":
@@ -460,9 +478,10 @@ def load_project_semantics(
         raw = load_yaml_unique(path)
     except Exception as exc:
         raise ProjectSemanticsError(str(exc)) from exc
+    skipped = isinstance(raw.get("discovery_receipt"), dict) and raw["discovery_receipt"].get("declaration") == BUILTIN_ONLY_SKIPPED
     return validate_project_semantics(
         raw,
-        allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+        allow_unbound_primitive_proposals=allow_unbound_primitive_proposals or skipped,
     )
 
 
@@ -1092,7 +1111,7 @@ def semantics_readiness(
     project_root: Path,
     build_context_ids: Iterable[str] = (),
 ) -> SemanticsReadiness:
-    data = validate_project_semantics(document)
+    data = validate_project_semantics(runtime_semantics(dict(document)))
     builds = {str(value) for value in build_context_ids if str(value)}
     pending: list[str] = []
     stale: list[str] = []
@@ -1168,6 +1187,7 @@ def semantics_readiness(
         primitives=primitives,
         derived=derived,
         digest=digest,
+        mode=BUILTIN_ONLY_SKIPPED if data["discovery_receipt"].get("declaration") == BUILTIN_ONLY_SKIPPED else "strict",
     )
 
 
@@ -1310,7 +1330,7 @@ def compiled_project_contracts(
 ) -> list[dict[str, Any]]:
     """Compile confirmed rows into exact instance-scoped ApiContract payloads."""
 
-    data = validate_project_semantics(document)
+    data = validate_project_semantics(runtime_semantics(dict(document)))
     data["interfaces"] = enrich_derived_interface_pairs(data["interfaces"])
     identifiers = {str(row["id"]): row for row in data["interfaces"]}
     result: list[dict[str, Any]] = []
@@ -1531,7 +1551,7 @@ class ProjectSemanticsStore:
     # function-intent or module-lifecycle execution.
     def list_external_functions(self) -> list[dict[str, Any]]:
         rows = []
-        for item in self.read()["interfaces"]:
+        for item in runtime_semantics(self.read())["interfaces"]:
             if item["status"] != "confirmed":
                 continue
             for effect in item.get("effects", []) or []:
@@ -1556,6 +1576,7 @@ class ProjectSemanticsStore:
         document = self.read(
             allow_unbound_primitive_proposals=allow_unbound_primitive_proposals
         )
+        document = runtime_semantics(document)
         by_id = {row["id"]: row for row in document["interfaces"]}
         rows = []
         for item in document["interfaces"]:
@@ -1579,7 +1600,7 @@ class ProjectSemanticsStore:
 
     def list_dispatchers(self) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
-        for raw in self.read()["dispatchers"]:
+        for raw in runtime_semantics(self.read())["dispatchers"]:
             if raw["status"] != "confirmed":
                 continue
             row = dict(raw)
@@ -1604,7 +1625,7 @@ class ProjectSemanticsStore:
                 "target_functions": row.get("target_names", []),
                 "scope": row.get("file", ""),
             }
-            for row in self.read()["function_pointer_bindings"]
+            for row in runtime_semantics(self.read())["function_pointer_bindings"]
             if row["status"] == "confirmed"
         ]
         if pointer_location:

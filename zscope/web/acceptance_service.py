@@ -60,7 +60,7 @@ class AcceptanceReviewService:
     def _error(code: str, message: str, status: int) -> tuple[int, dict[str, Any]]:
         return status, {"error": message, "code": code}
 
-    def get(self, query: str) -> tuple[int, dict[str, Any]]:
+    def get(self, query: str, *, resolve: Any = None) -> tuple[int, dict[str, Any]]:
         values = parse_qs(query, keep_blank_values=True)
         if set(values) != {"report_id", "issue_id"} or any(
             len(items) != 1 for items in values.values()
@@ -68,7 +68,7 @@ class AcceptanceReviewService:
             return self._error("invalid_request", "处置查询参数无效", 400)
         try:
             service = self._service()
-            resolve = self._resolver()
+            resolve = resolve or self._resolver()
             params = {key: items[0] for key, items in values.items()}
             status, payload = service.get_dispositions(params, resolve)
             if status == 200:

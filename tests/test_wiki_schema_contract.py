@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_DIR = ROOT / "zscope" / "wiki" / "schemas"
 
 EXPECTED = {
+    "zscope.project-brief.v1": "project-brief.schema.json",
     "zscope.document-source.v1": "document-source.schema.json",
     "zscope.document-section.v1": "document-section.schema.json",
     "zscope.document-source-manifest.v1": "document-source-manifest.schema.json",

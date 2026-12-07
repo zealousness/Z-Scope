@@ -64,7 +64,8 @@ CONCURRENCY_KEYS = (
     "llm_max_inflight",
 )
 RULES_KEYS = ("packs", "providers", "enabled_ids", "disabled_ids")
-INDEXING_KEYS = ("backend", "clang", "svf", "java", "tools")
+COMPILE_FLAG_KEYS = ("strip_flags", "strip_flag_pairs", "replace_flags", "extra_flags")
+INDEXING_KEYS = ("backend", "clang", "svf", "java", "tools", "compile_flags")
 ENV_PATTERN = re.compile(r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 SCAN_DEPTHS = frozenset({"fast", "balanced", "deep"})
 # Shared LLM profile field table: consumed by _parse_llms and reused by the
@@ -81,6 +82,7 @@ LLM_PROFILE_KEYS = (
     "timeout",
     "max_retries",
     "retry_until_available",
+    "supports_vision",
     "supports_structured_output",
 )
 SCAN_DEPTHS_BY_LANGUAGE = {
@@ -211,11 +213,11 @@ def _boolean(value: Any, path: str) -> bool:
     return value
 
 
-def _expand_env(value: Any, path: str = "config") -> Any:
+def _expand_env(value: Any, path: str = "config", environment: Mapping[str, str] = os.environ) -> Any:
     if isinstance(value, dict):
-        return {key: _expand_env(item, f"{path}.{key}") for key, item in value.items()}
+        return {key: _expand_env(item, f"{path}.{key}", environment) for key, item in value.items()}
     if isinstance(value, list):
-        return [_expand_env(item, f"{path}[{index}]") for index, item in enumerate(value)]
+        return [_expand_env(item, f"{path}[{index}]", environment) for index, item in enumerate(value)]
     if not isinstance(value, str):
         return value
 
@@ -223,10 +225,10 @@ def _expand_env(value: Any, path: str = "config") -> Any:
 
     def replace(match: re.Match[str]) -> str:
         name = match.group(1) or match.group(2)
-        if name not in os.environ:
+        if name not in environment:
             missing.append(name)
             return match.group(0)
-        return os.environ[name]
+        return environment[name]
 
     expanded = ENV_PATTERN.sub(replace, value)
     if missing:
@@ -297,6 +299,15 @@ def _validate_runtime_shape(raw: Mapping[str, Any], *, partial: bool) -> None:
             "llm_decision_explanation_budget",
             "enable_subagent_workers",
             "active_investigation_timeout_seconds",
+            "active_discovery_max_units",
+            "active_discovery_max_function_units",
+            "active_discovery_max_feature_units",
+            "active_discovery_max_module_units",
+            "active_discovery_max_iterations",
+            "active_discovery_leaf_max_iterations",
+            "active_discovery_soft_token_budget",
+            "active_discovery_max_candidates",
+            "active_discovery_max_candidates_per_unit",
             "semantic_snapshot_candidate_mode",
             "semantic_model_demand_mode",
             "dynamic_reproduction_mode",
@@ -429,6 +440,21 @@ def _runtime_analysis(data: Mapping[str, Any]) -> AnalysisConfig:
         ),
         active_investigation_timeout_seconds=data.get(
             "active_investigation_timeout_seconds", 120.0
+        ),
+        active_discovery_max_units=integer("active_discovery_max_units", 96),
+        active_discovery_max_function_units=integer("active_discovery_max_function_units", 64),
+        active_discovery_max_feature_units=integer("active_discovery_max_feature_units", 24),
+        active_discovery_max_module_units=integer("active_discovery_max_module_units", 8),
+        active_discovery_max_iterations=integer("active_discovery_max_iterations", 8),
+        active_discovery_leaf_max_iterations=integer("active_discovery_leaf_max_iterations", 4),
+        active_discovery_soft_token_budget=integer(
+            "active_discovery_soft_token_budget", 15_000_000, non_negative=True
+        ),
+        active_discovery_max_candidates=integer(
+            "active_discovery_max_candidates", 60, non_negative=True
+        ),
+        active_discovery_max_candidates_per_unit=integer(
+            "active_discovery_max_candidates_per_unit", 3, non_negative=True
         ),
         max_subagent_tickets=integer("max_subagent_tickets", 4, non_negative=True),
         subagent_max_turns=integer("subagent_max_turns", 20),
@@ -634,6 +660,7 @@ def _parse_llms(raw: Any) -> Dict[str, LLMConfig]:
                 profile.get("retry_until_available", False),
                 f"{profile_path}.retry_until_available",
             ),
+            supports_vision=_boolean(profile.get("supports_vision", False), f"{profile_path}.supports_vision"),
             supports_structured_output=_boolean(
                 profile.get("supports_structured_output", False),
                 f"{profile_path}.supports_structured_output",
@@ -710,9 +737,33 @@ def _parse_pool_list(value: Any, path: str, *, shared: bool) -> List[Dict[str, A
     return result
 
 
+def _compile_flags(raw: Any) -> dict[str, Any]:
+    field = "indexing.compile_flags"
+    data = _mapping(raw, field, required=True)
+    _check_keys(data, COMPILE_FLAG_KEYS, field)
+    result: dict[str, Any] = {}
+    for key in COMPILE_FLAG_KEYS:
+        if key not in data:
+            continue
+        if key == "replace_flags":
+            pairs = _mapping(data[key], field + "." + key, required=True)
+            result[key] = {old: _string(new, field + "." + key) for old, new in pairs.items()}
+            options = list(pairs)
+        else:
+            options = _string_list(data[key], field + "." + key)
+            result[key] = options
+        if key != "extra_flags" and any(not value.startswith("-") or value == "--" for value in options):
+            raise ValueError(f"{field}.{key} requires complete option tokens")
+        if key == "strip_flag_pairs" and any("=" in value for value in options):
+            raise ValueError(f"{field}.{key} requires separate option and value tokens")
+    return result
+
+
 def _parse_indexing(raw: Any, *, language: str, runtime: RuntimeSpec) -> IndexingConfig:
     data = _mapping(raw, "indexing", required=True)
     _check_keys(data, INDEXING_KEYS, "indexing")
+    if language == "java" and "compile_flags" in data:
+        raise ValueError("indexing.compile_flags is not valid for Java")
     backend = _string(data.get("backend"), "indexing.backend").lower().replace("-", "_")
     allowed_backends = (
         {"unified", "clang", "regex"}
@@ -841,6 +892,7 @@ def _parse_indexing(raw: Any, *, language: str, runtime: RuntimeSpec) -> Indexin
     return IndexingConfig(
         backend=backend,
         knowledge_db_path=runtime.knowledge_db_path,
+        compile_flags=_compile_flags(data["compile_flags"]) if "compile_flags" in data else {},
         clang_frontend=_string(clang.get("frontend", "auto"), "indexing.clang.frontend"),
         clang_indexer_path=_string(
             (
@@ -958,6 +1010,39 @@ def _wiki_document_patterns(value: Any, path: str) -> List[str]:
     return patterns
 
 
+WIKI_KEYS = {
+    "mode",
+    "auto_maintain",
+    "state_dir",
+    "compiler_enabled",
+    "documents",
+    "max_file_bytes",
+    "max_files",
+    "max_total_bytes",
+    "compiler_max_tokens",
+    "max_wall_seconds",
+    "max_constraints",
+    "imports_dir",
+    "project_brief_enabled",
+    "vision_llm_ref",
+    "vision_max_pages_per_doc",
+}
+
+
+REVIEW_MEMORY_KEYS = {
+    "mode",
+    "state_dir",
+    "project_scope",
+    "extraction",
+    "llm_enabled",
+    "max_patterns_per_finding",
+    "max_context_tokens",
+    "stale_on_source_drift",
+    "allow_direct_suppression",
+    "auto_fold_verified_matches",
+}
+
+
 def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> ProjectConfig:
     data = _mapping(raw, "project", required=True)
     reject_legacy_project_roots(data)
@@ -1008,23 +1093,7 @@ def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> Pro
     )
 
     wiki_data = _mapping(data.get("wiki"), "project.wiki")
-    _check_keys(
-        wiki_data,
-        {
-            "mode",
-            "auto_maintain",
-            "state_dir",
-            "compiler_enabled",
-            "documents",
-            "max_file_bytes",
-            "max_files",
-            "max_total_bytes",
-            "compiler_max_tokens",
-            "max_wall_seconds",
-            "max_constraints",
-        },
-        "project.wiki",
-    )
+    _check_keys(wiki_data, WIKI_KEYS, "project.wiki")
     documents = _mapping(wiki_data.get("documents"), "project.wiki.documents")
     _check_keys(documents, {"exclude", "classify"}, "project.wiki.documents")
     classify = _mapping(documents.get("classify"), "project.wiki.documents.classify")
@@ -1053,6 +1122,10 @@ def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> Pro
         state_dir=_string(
             wiki_data.get("state_dir", ".zscope_knowledge/wiki"), "project.wiki.state_dir"
         ),
+        imports_dir=_string(wiki_data.get("imports_dir", ".zscope_knowledge/imports"), "project.wiki.imports_dir"),
+        project_brief_enabled=_boolean(wiki_data.get("project_brief_enabled", True), "project.wiki.project_brief_enabled"),
+        vision_llm_ref=(_string(wiki_data["vision_llm_ref"], "project.wiki.vision_llm_ref") if wiki_data.get("vision_llm_ref") is not None else None),
+        vision_max_pages_per_doc=_positive_int(wiki_data.get("vision_max_pages_per_doc", 50), "project.wiki.vision_max_pages_per_doc"),
         compiler_enabled=_boolean(
             wiki_data.get("compiler_enabled", False), "project.wiki.compiler_enabled"
         ),
@@ -1072,21 +1145,7 @@ def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> Pro
     )
 
     review_data = _mapping(data.get("review_memory"), "project.review_memory")
-    _check_keys(
-        review_data,
-        {
-            "mode",
-            "state_dir",
-            "project_scope",
-            "extraction",
-            "llm_enabled",
-            "max_patterns_per_finding",
-            "max_context_tokens",
-            "stale_on_source_drift",
-            "allow_direct_suppression",
-        },
-        "project.review_memory",
-    )
+    _check_keys(review_data, REVIEW_MEMORY_KEYS, "project.review_memory")
     review_memory = ReviewMemoryConfig(
         mode=_string(review_data.get("mode", "off"), "project.review_memory.mode"),
         state_dir=_string(
@@ -1098,6 +1157,7 @@ def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> Pro
         extraction=_string(
             review_data.get("extraction", "auto_extract"), "project.review_memory.extraction"
         ),
+        auto_fold_verified_matches=_boolean(review_data.get("auto_fold_verified_matches", True), "project.review_memory.auto_fold_verified_matches"),
         llm_enabled=_boolean(
             review_data.get("llm_enabled", True), "project.review_memory.llm_enabled"
         ),
@@ -1117,6 +1177,10 @@ def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> Pro
             "project.review_memory.allow_direct_suppression",
         ),
     )
+
+    from ..wiki.store.revision_store import resolve_project_state_root
+    for path in (wiki.imports_dir, wiki.state_dir, review_memory.state_dir):
+        resolve_project_state_root(root_path, path)
 
     project = ProjectConfig(
         project_root=root_path,

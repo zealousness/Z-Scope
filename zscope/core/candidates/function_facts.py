@@ -230,6 +230,64 @@ class FunctionFactSummary:
         }
 
 
+class LinkedAccessScopes:
+    """Positive access leads for a C data symbol shared by observed link members."""
+
+    def __init__(self, summaries: Iterable[FunctionFactSummary], targets: Iterable[Mapping[str, Any]],
+                 healthy_builds: set[str]):
+        self.targets: dict[str, list[Mapping[str, Any]]] = {}
+        self.sites: dict[tuple[str, str], dict[str, list[dict]]] = {}
+        for target in targets:
+            for build in target["members"]:
+                self.targets.setdefault(build, []).append(target)
+        self.healthy = healthy_builds
+        for summary in summaries:
+            if summary.build_context_id not in self.targets:
+                continue
+            for scope in summary.program_facts.get("object_scopes", ()):
+                key = (scope["object_usr"], scope.get("receiver_usr") or "")
+                if not re.fullmatch(r"c:@\w+", key[1] or key[0]):
+                    continue
+                members = self.sites.setdefault(key, {})
+                for site in scope["sites"]:
+                    if site["owner"]["usr"] == summary.usr and site["access"] in {"read", "write"}:
+                        members.setdefault(summary.build_context_id, []).append(site)
+
+    def for_function(self, caller: FunctionFactSummary) -> tuple[list[dict], set[str]]:
+        build = caller.build_context_id
+        choices = self.targets.get(build, [])
+        if not choices or any(not set(t["members"]).issubset(self.healthy) for t in choices):
+            return [], set()
+        shared = set.intersection(*(set(t["members"]) for t in choices)) - {build}
+        rows: list[dict] = []
+        ids = {t["receipt"]["target_id"] for t in choices}
+        for scope in caller.program_facts.get("object_scopes", ()):
+            key = (scope["object_usr"], scope.get("receiver_usr") or "")
+            members = self.sites.get(key, {})
+            if not shared.intersection(members):
+                continue
+            symbol = (key[1] or key[0])[3:]
+            # nm data/BSS and exactly one defining object in every observed
+            # executable. Static, weak, ambiguous and variant-only peers stay local.
+            definitions = set()
+            for target in choices:
+                defining = [m for m, record in target["members"].items()
+                            if record.get("symbols", {}).get(symbol) in {"B", "D"}]
+                ambiguous = any(r.get("symbols", {}).get(symbol) in {"C", "W", "V", "u", "i", "I"}
+                                for r in target["members"].values())
+                if (ambiguous or len(defining) != 1
+                        or target["receipt"].get("symbols", {}).get(symbol) not in {"B", "D"}):
+                    break
+                definitions.add(defining[0])
+            else:
+                if len(definitions) == 1:
+                    sites = [dict(site, peer_build_context_id=member) for member in sorted(shared.intersection(members))
+                             for site in members[member]]
+                    rows.append({"object_usr": key[0], "receiver_usr": scope.get("receiver_usr"),
+                                 "sites": sites, "link_target_ids": sorted(ids)})
+        return rows, ids if rows else set()
+
+
 @dataclass(frozen=True)
 class ResolvedStatusCallee:
     summary: FunctionFactSummary

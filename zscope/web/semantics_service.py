@@ -449,6 +449,74 @@ class SemanticsService:
                 os.unlink(name)
         return self.status()
 
+    def propose_review_pattern(self, pattern):
+        path = self.location()
+        if path is None:
+            raise ValueError("Java 项目不适用项目原语")
+        draft = pattern["promotion_suggestion"]["draft_payload"]
+        selector = draft.get("selector") or {}
+        if not isinstance(selector, dict):
+            raise ValueError("原语 selector 必须是对象")
+        name = (
+            selector.get("name")
+            or draft.get("function")
+            or (pattern.get("candidate_snapshot") or {}).get("function")
+        )
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("原语建议缺少函数名")
+        if selector.get("kind", "function") != "function":
+            raise ValueError("项目原语建议需要函数选择器")
+        proposed_selector = {"kind": "function", "name": name.strip()}
+        if "file" in selector:
+            raw_file = selector["file"]
+            if not isinstance(raw_file, str) or not raw_file:
+                raise ValueError("函数文件必须是工程内相对路径")
+            relative = Path(raw_file)
+            if (
+                not relative.parts
+                or relative.is_absolute()
+                or ".." in relative.parts
+                or "\\" in raw_file
+                or ":" in raw_file
+                or not (self.root / relative).resolve().is_relative_to(self.root)
+            ):
+                raise ValueError("函数文件必须是工程内相对路径")
+            proposed_selector["file"] = relative.as_posix()
+        identifier = "project:review:" + canonical_digest(pattern["pattern_id"])[:24]
+        marker = "promoted_from_review_memory:" + pattern["pattern_id"]
+        with project_activity(self.root):
+            if path.exists():
+                _, document, version, _ = self.snapshot()
+            else:
+                document, version = empty_project_semantics(), "missing"
+            existing = next(
+                (row for row in document["interfaces"] if row["id"] == identifier), None
+            )
+            if existing:
+                if existing.get("promoted_from_review_memory") != pattern["pattern_id"]:
+                    raise ValueError("原语候选标识冲突")
+                return {"interface_id": identifier, "status": existing["status"], "source": marker}
+            # Bindings, confirmation and discovery receipts belong to native discovery / human review.
+            row = {
+                "id": identifier,
+                "primitive": True,
+                "status": "pending",
+                "basis": "expected_contract",
+                "selector": proposed_selector,
+                "effects": draft.get("effects", []),
+                "cases": draft.get("cases", []),
+                "otherwise": "unknown",
+                "variants": [],
+                "pairs": [],
+                "derived_from": [],
+                "promoted_from_review_memory": pattern["pattern_id"],
+                "evidence_summary": marker + " · " + pattern["promotion_suggestion"]["reason"],
+            }
+            document["interfaces"].append(row)
+            document["discovery_receipt"]["declaration"] = "custom"
+            save_document(path, document, root=self.root, expected_revision=version)
+        return {"interface_id": identifier, "status": "pending", "source": marker}
+
     def _primitive(self, document, payload):
         inventory = self._inventory()
         if not inventory["current"] or payload.get("inventory_version") != inventory["version"]:
@@ -556,6 +624,18 @@ class SemanticsService:
                     save_document(
                         path, empty_project_semantics(), root=self.root, expected_revision="missing"
                     )
+                    return 200, self.status()
+                if endpoint == "/api/semantics/skip":
+                    from ..config.project_semantics import BUILTIN_ONLY_SKIPPED
+
+                    if payload.get("reason") != "user_declined_discovery" or self.tasks.has_active():
+                        raise ValueError("跳过需要用户明确选择，且原语任务已结束。")
+                    if path.exists():
+                        _, document, version, _ = self.snapshot()
+                    else:
+                        document, version = empty_project_semantics(), "missing"
+                    document["discovery_receipt"]["declaration"] = BUILTIN_ONLY_SKIPPED
+                    save_document(path, document, root=self.root, expected_revision=payload.get("version", version))
                     return 200, self.status()
                 path, document = self.read()
                 self._guard(path, document, payload)

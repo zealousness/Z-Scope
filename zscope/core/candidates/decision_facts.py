@@ -434,6 +434,16 @@ class DecisionFactGraph:
             if witness_kind in {"wait", "out_param"}:
                 native_fact("caller_contract", "output_initialized_only_after_success")
 
+        status_flow = _mapping(pack.get("status_flow"))
+        if build_context_id and status_flow.get("build_context_id") == build_context_id and status_flow.get("observed_output_uses"):
+            add_fact("caller_contract", subject=issue.get("resource_identity") or issue.get("source"), producer="clang_native_fact",
+                     attributes={"failure_bypasses_output_write": status_flow["observed_output_uses"]})
+        extent = _mapping(pack.get("size_origin"))
+        if build_context_id and extent.get("build_context_id") == build_context_id and extent.get("network_size_witness"):
+            add_fact("source_controllability", subject=issue.get("resource_identity") or issue.get("source"), producer="clang_native_fact", attributes=extent)
+            if extent.get("uncapped_direct_flow"):
+                add_fact("guard_dominance", subject=issue.get("resource_identity") or issue.get("source"), producer="clang_native_fact", attributes=extent)
+
         direct_input = _mapping(pack.get("direct_allocation_input"))
         if direct_input:
             for kind, observation in (

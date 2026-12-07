@@ -57,7 +57,13 @@ class SvfAnalyzer:
         exclusive_pools: Optional[List[Dict[str, Any]]] = None,
         shared_pools: Optional[List[Dict[str, Any]]] = None,
         parallel_workers: int = 1,
+        lazy_bitcode: bool = False,
+        compile_workers: Optional[int] = None,
+        compile_flags: Optional[Dict[str, Any]] = None,
     ):
+        self.lazy_bitcode = lazy_bitcode
+        self.compile_workers = compile_workers
+        self.compile_flags = compile_flags or {}
         self._db = db
         self._svf_bin_dir = svf_bin_dir
         self._gclang = gclang_path
@@ -106,7 +112,8 @@ class SvfAnalyzer:
                 self._compile_preparation = prepare_compile_commands(
                     Path(compile_commands_path),
                     discover_tools(llvm_link=self._llvm_link, gclang=self._gclang),
-                    workers=self._parallel_workers,
+                    workers=self.compile_workers or self._parallel_workers,
+                    compile_flags=self.compile_flags,
                 )
             else:
                 self._compile_preparation.validate()
@@ -140,8 +147,9 @@ class SvfAnalyzer:
                 timeout=self._timeout,
             )
             builder._compile_preparation = self._compile_preparation
+            builder.max_compile_workers = self.compile_workers
             only_sources: Optional[Set[str]] = None
-            if self._lazy_bitcode_enabled():
+            if self.lazy_bitcode or self._lazy_bitcode_enabled():
                 only_sources = self._plan_lazy_bitcode(
                     builder=builder,
                     groups=groups,
@@ -995,6 +1003,7 @@ class SvfAnalyzer:
     def _cache_config(self) -> Dict[str, Any]:
         return {
             "cache_schema_version": 6,
+            "lazy_bitcode": self.lazy_bitcode or self._lazy_bitcode_enabled(),
             "tool_identity": self._analysis_identity(),
             "svf_bin_dir": str(self._svf_bin_dir or ""),
             "gclang_path": str(self._gclang),

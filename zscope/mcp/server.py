@@ -11,8 +11,10 @@ from typing import Any, Dict, Optional, cast
 
 from .._version import __version__
 from ..common.cancellation import CancellationToken, bind_cancellation_token
-from ..config.config import ConfigLoader
-from .provider import ZScopeMcpProvider, MCP_PROFILES
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .provider import ZScopeMcpProvider
 
 LATEST_PROTOCOL_VERSION = "2025-06-18"
 LEGACY_PROTOCOL_VERSION = "2024-11-05"
@@ -246,6 +248,9 @@ def run_stdio_server(
     scan_depth: Optional[str] = None,
     profile: str = "default",
 ) -> None:
+    from ..config.config import ConfigLoader
+    from .provider import ZScopeMcpProvider
+
     config = ConfigLoader.load(
         config_path,
         scan_depth=scan_depth,
@@ -257,6 +262,7 @@ def run_stdio_server(
 
 def main() -> None:
     import argparse
+    from .provider import MCP_PROFILES
 
     parser = argparse.ArgumentParser(description="Run the local Z-SCOPE MCP stdio server.")
     parser.add_argument("--config", "-c", default="zscope.yaml", help="Path to zscope.yaml")

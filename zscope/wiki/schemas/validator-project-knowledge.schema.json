@@ -255,6 +255,11 @@
           "score"
         ],
         "properties": {
+          "original_filename": {"type": "string"},
+          "doc_kind": {"type": "string"},
+          "scope_paths": {"type": "array", "items": {"type": "string"}},
+          "page_start": {"type": "integer", "minimum": 1},
+          "page_end": {"type": "integer", "minimum": 1},
           "ref_id": {
             "type": "string",
             "pattern": "^docref_[a-z0-9_:-]+$"
@@ -391,6 +396,7 @@
         }
       }
     },
+    "project_brief": {"$ref": "zscope.project-brief.v1"},
     "selection": {
       "type": "object",
       "additionalProperties": false,

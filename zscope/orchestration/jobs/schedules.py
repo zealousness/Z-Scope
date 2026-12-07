@@ -60,10 +60,20 @@ def daily_window_at(now: float, policy: dict[str, Any]) -> tuple[float, float]:
 
 
 def validate_policy(payload: dict[str, Any], now: float) -> dict[str, Any]:
-    allowed = {"request_id", "scan_depth", "start_at", "end_mode", "stop_at", "daily_window"}
+    allowed = {
+        "request_id",
+        "scan_depth",
+        "start_at",
+        "end_mode",
+        "stop_at",
+        "daily_window",
+        "maintain",
+    }
     if not {"request_id", "scan_depth", "end_mode"} <= set(payload) <= allowed:
         raise JobError("invalid_request", "Schedule fields are invalid.", status_code=400)
     request = validate_request_id(payload["request_id"])
+    if type(payload.get("maintain", False)) is not bool:
+        raise JobError("invalid_request", "maintain must be boolean", status_code=400)
     depth = validate_scan_depth(payload["scan_depth"])
     if depth is None:
         raise JobError("invalid_request", "Select fast, balanced or deep.", status_code=400)
@@ -119,6 +129,7 @@ def validate_policy(payload: dict[str, Any], now: float) -> dict[str, Any]:
     return {
         "request_id": request,
         "scan_depth": depth,
+        "maintain": payload.get("maintain", False),
         "start_epoch": start,
         "deadline_epoch": stop,
         "end_mode": payload["end_mode"],
@@ -133,6 +144,7 @@ class ScanScheduleService:
         *,
         engine: Any = None,
         spawn_daemon: bool = True,
+        assistant_preflight: bool = False,
         clock: Any = time.time,
     ):
         self.config_path = Path(config_path).resolve()
@@ -143,6 +155,7 @@ class ScanScheduleService:
         suffix = hashlib.sha256(str(self.config_path).encode()).hexdigest()[:16]
         self.db_path = self.root / f"schedules-{suffix}.db"
         self.spawn_daemon = spawn_daemon
+        self.assistant_preflight = assistant_preflight
         self.clock = clock
         with self._db() as db:
             db.executescript("""CREATE TABLE IF NOT EXISTS schedules
@@ -212,7 +225,10 @@ class ScanScheduleService:
     def create(self, **payload: Any) -> ServiceResponse:
         now = self.clock()
         policy = validate_policy(payload, now)
-        digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        canonical = dict(payload)
+        if not policy["maintain"]:
+            canonical.pop("maintain", None)
+        digest = hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
         # Resolve execution compatibility now and again at every actual launch.
         fingerprint = self.engine._fingerprint(scan_depth=policy["scan_depth"])
         with self._db() as db:
@@ -237,6 +253,7 @@ class ScanScheduleService:
                     "created_at": iso(now),
                     "config_path": str(self.config_path),
                     "scan_depth": policy["scan_depth"],
+                    "maintain": policy["maintain"],
                     "start_at": iso(policy["start_epoch"]),
                     "end_mode": policy["end_mode"],
                     "stop_at": iso(policy["deadline_epoch"]),
@@ -252,17 +269,45 @@ class ScanScheduleService:
                     "error": None,
                     "stop_running_on_cancel": True,
                 }
+                next_start = policy["start_epoch"]
                 if policy["daily_window"]:
                     left, _ = daily_window_at(
                         max(now, policy["start_epoch"]), policy["daily_window"]
                     )
-                    value["next_start_at"] = iso(max(left, policy["start_epoch"]))
+                    next_start = max(left, policy["start_epoch"])
+                    value["next_start_at"] = iso(next_start)
+                if self.assistant_preflight:
+                    value["static_only"] = True
+                    if next_start > now:
+                        from ..build_preflight import BuildPreflightService
+
+                        value["preflight"] = BuildPreflightService(self.config_path).launch(
+                            "deep", scan_depth=policy["scan_depth"]
+                        )
+                        value["preflight"].setdefault("input_revision", value["input_revision"])
                 db.execute(
                     "INSERT INTO schedules VALUES (?,?,?,?)",
                     (value["schedule_id"], policy["request_id"], digest, json.dumps(value)),
                 )
         self.ensure_coordinator()
         return ServiceResponse(202, {"schema": SCHEMA, "schedule": self._public(value)})
+
+    def _refresh_preflight(self, value: dict[str, Any]) -> None:
+        from ..build_preflight import BuildPreflightService
+
+        prior = value.get("preflight")
+        if not prior:
+            return
+        latest = BuildPreflightService(self.config_path)._status("deep", value["scan_depth"])
+        if not latest or (
+            prior.get("level") == "quick" and prior.get("run_id") == latest.get("run_id")
+        ):
+            return
+        fields = ("state", "run_id", "diagnostics", "error", "svf_skipped", "input_revision")
+        value["preflight"] = {k: latest[k] for k in fields if k in latest}
+        value["preflight"].setdefault(
+            "input_revision", prior.get("input_revision", value["input_revision"])
+        )
 
     @_envelope_errors
     def list(self) -> ServiceResponse:
@@ -271,6 +316,9 @@ class ScanScheduleService:
                 json.loads(row[0])
                 for row in db.execute("SELECT data FROM schedules ORDER BY rowid DESC")
             ]
+        for item in values:
+            if item["status"] in LIVE and not item.get("job_id"):
+                self._refresh_preflight(item)
         if any(item["status"] in LIVE or item.get("cancel_pending") for item in values):
             self.ensure_coordinator()
         return ServiceResponse(
@@ -431,8 +479,17 @@ class ScanScheduleService:
             value.update(status="running", next_start_at=None)
             return
         if job and job["status"] == "completed":
-            value.update(status="completed", next_start_at=None)
-            return
+            if not value.get("maintain") or not value["daily_window"]:
+                value.update(status="completed", next_start_at=None)
+                return
+            value.update(
+                last_completed_job_id=value["job_id"],
+                job_id=None,
+                run_id=None,
+                job_status=None,
+                status="waiting",
+            )
+            job = None
         deadline = parse_stop_at(value["stop_at"]).timestamp() if value["stop_at"] else None
         if deadline is not None and now >= deadline:
             value.update(
@@ -444,6 +501,10 @@ class ScanScheduleService:
                 },
             )
             return
+        if "preflight" in value and not job:
+            self._refresh_preflight(value)
+            if value["preflight"].get("state") == "checking":
+                return
         start = parse_stop_at(value["start_at"]).timestamp()
         if now < start:
             return
@@ -471,7 +532,39 @@ class ScanScheduleService:
                     )
                 return
             stop = min(right, deadline) if right is not None and deadline is not None else right
-            fingerprint = self.engine._fingerprint(scan_depth=value["scan_depth"])
+            try:
+                fingerprint = self.engine._fingerprint(scan_depth=value["scan_depth"])
+            except JobError as exc:
+                if "preflight" not in value or job or exc.code != "config_unavailable":
+                    raise
+                # A half-written or invalid edit must not terminate a repairable reservation.
+                value["error"] = {"code": exc.code, "message": str(exc)}
+                return
+            value["error"] = None
+            if "preflight" in value and not job:
+                from ..build_preflight import BuildPreflightService
+
+                checked = value["preflight"]
+                revision = fingerprint["sha256"]
+                if revision != checked.get("input_revision", value["input_revision"]):
+                    build = BuildPreflightService(self.config_path)
+                    quick = build.quick()
+                    if quick["state"] != "ready":
+                        value["preflight"] = {
+                            **quick,
+                            "level": "quick",
+                            "input_revision": revision,
+                            "run_id": checked.get("run_id"),
+                        }
+                        return
+                    checked = build.launch("deep", scan_depth=value["scan_depth"])
+                    value["preflight"] = checked
+                    checked.setdefault("input_revision", revision)
+                if checked["state"] != "ready":
+                    return
+                value["input_revision"] = revision
+            if value.get("maintain") and value.get("last_completed_job_id") and not job:
+                value["input_revision"] = fingerprint["sha256"]
             if fingerprint["sha256"] != value["input_revision"]:
                 raise JobError(
                     "schedule_input_changed",
@@ -495,6 +588,10 @@ class ScanScheduleService:
                     )
                 action.update(job_id=job["job_id"], base_revision=job["revision"])
             else:
+                if value.get("maintain"):
+                    action["maintain"] = True
+                if value.get("static_only") or "preflight" in value:
+                    action["static_only"] = True
                 action.update(scan_depth=value["scan_depth"], ignore_config_window=True)
             value.update(
                 pending_action=action, window_end_at=iso(stop), last_window_start=iso(left)

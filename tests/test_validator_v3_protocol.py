@@ -1,4 +1,5 @@
 import json
+from typing import Any, cast
 
 import pytest
 
@@ -12,7 +13,12 @@ from zscope.common.validator_protocol import (
     validator_result_schema_v3,
     validator_decision_schema_v3,
 )
+from zscope.framework.llm_client import LLMClient
 from zscope.framework.base import BaseTool, validate_function_arguments
+
+
+def _validator(stub: object, tools: list[BaseTool]) -> ValidatorAgent:
+    return ValidatorAgent(cast(LLMClient, stub), tools)
 
 
 def _slice() -> dict:
@@ -88,7 +94,7 @@ class _FailingStructuredLLM(_DirectLLM):
 def test_initial_reuse_descriptor_matches_actual_closed_request(structured):
     llm = _DirectLLM([{"content": json.dumps(_result())}])
     llm.supports_structured_output = structured
-    agent = ValidatorAgent(llm, [])
+    agent = _validator(llm, [])
     request = {"evidence_slice": _slice(), "agent_contract": "exact runtime skill contract"}
     descriptor = agent.initial_reuse_descriptor(request)
     response = agent.run(request)
@@ -198,8 +204,8 @@ class _InvestigationLLM:
 
     def __init__(self, *, no_gain=False) -> None:
         self.no_gain = no_gain
-        self.calls = []
-        self.executor_results = []
+        self.calls: list[dict[str, Any]] = []
+        self.executor_results: list[dict[str, Any]] = []
 
     def run_conversation_with_tools(self, **kwargs):
         self.calls.append(kwargs)
@@ -276,7 +282,7 @@ class _InvestigationLLM:
 
 def test_validator_v3_uses_one_direct_strict_completion() -> None:
     llm = _DirectLLM([{"content": json.dumps(_result())}])
-    agent = ValidatorAgent(llm, [])
+    agent = _validator(llm, [])
 
     response = agent.run(
         {
@@ -290,7 +296,7 @@ def test_validator_v3_uses_one_direct_strict_completion() -> None:
     assert response.success
     assert response.data["verdict"] == "verified"
     assert len(llm.calls) == 1
-    assert "max_tokens" not in llm.calls[0][1]
+    assert llm.calls[0][1]["max_tokens"] >= 12288
     assert llm.calls[0][1]["response_format"]["json_schema"]["strict"] is True
     wire_schema = llm.calls[0][1]["response_format"]["json_schema"]["schema"]
     assert "oneOf" not in wire_schema
@@ -344,7 +350,7 @@ def test_validator_direct_schema_and_prompt_close_exhausted_provider_requests() 
     evidence_slice = _slice()
     evidence_slice["allowed_missing_fact_kinds"] = []
 
-    response = ValidatorAgent(llm, []).run(
+    response = _validator(llm, []).run(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -366,7 +372,7 @@ def test_validator_direct_schema_and_prompt_close_exhausted_provider_requests() 
 def test_validator_v3_does_not_add_tool_fallback_after_structured_call_failure() -> None:
     llm = _FailingStructuredLLM()
 
-    response = ValidatorAgent(llm, []).run(
+    response = _validator(llm, []).run(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -386,7 +392,7 @@ def test_validator_v3_does_not_add_tool_fallback_after_structured_call_failure()
 def test_validator_v3_never_accepts_reasoning_metadata_as_terminal_output() -> None:
     llm = _ReasoningOnlyLLM([])
 
-    response = ValidatorAgent(llm, []).run(
+    response = _validator(llm, []).run(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -406,7 +412,7 @@ def test_validator_v3_never_accepts_reasoning_metadata_as_terminal_output() -> N
 
 def test_validator_v3_malformed_output_gets_one_strict_repair_attempt() -> None:
     llm = _DirectLLM([{"content": "not-json"}, {"content": "still-not-json"}])
-    response = ValidatorAgent(llm, []).run(
+    response = _validator(llm, []).run(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -430,7 +436,7 @@ def test_validator_v3_malformed_output_can_be_repaired_once() -> None:
             {"content": json.dumps(_result())},
         ]
     )
-    response = ValidatorAgent(llm, []).run(
+    response = _validator(llm, []).run(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -454,7 +460,7 @@ def test_validator_v3_length_retries_once_with_doubled_output_ceiling() -> None:
             {"content": json.dumps(_result())},
         ]
     )
-    response = ValidatorAgent(llm, []).run(
+    response = _validator(llm, []).run(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -467,7 +473,7 @@ def test_validator_v3_length_retries_once_with_doubled_output_ceiling() -> None:
     assert len(llm.calls) == 2
     # The first call keeps pure config semantics (no explicit max_tokens);
     # only the length retry carries the doubled output ceiling.
-    assert "max_tokens" not in llm.calls[0][1]
+    assert llm.calls[0][1]["max_tokens"] >= 12288
     assert llm.calls[1][1]["max_tokens"] >= 8192
     assert llm.calls[1][1]["thinking"] == {"type": "disabled"}
     assert "length_retry=1" in llm.calls[1][1]["trace_label"]
@@ -484,7 +490,7 @@ def test_validator_v3_length_retry_failure_still_degrades_to_uncertain() -> None
             {"content": "{", "finish_reason": "length"},
         ]
     )
-    response = ValidatorAgent(llm, []).run(
+    response = _validator(llm, []).run(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -497,7 +503,7 @@ def test_validator_v3_length_retry_failure_still_degrades_to_uncertain() -> None
     assert response.data["stop_reason"] == "output_truncated"
     assert parse_validator_result_v3(response.data) is not None
     assert len(llm.calls) == 2
-    assert "max_tokens" not in llm.calls[0][1]
+    assert llm.calls[0][1]["max_tokens"] >= 12288
     assert response.metadata["validator_length_retry_count"] == 1
 
 
@@ -505,7 +511,7 @@ def test_validator_v3_length_retry_exception_keeps_first_response() -> None:
     # A retry that fails at the provider level must not lose the original
     # truncated response; the run still degrades to uncertain/output_truncated.
     llm = _LengthThenFailingLLM()
-    response = ValidatorAgent(llm, []).run(
+    response = _validator(llm, []).run(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -535,7 +541,7 @@ def test_v3_uncertain_prompt_does_not_require_legacy_fields():
             }
         ]
     )
-    response = ValidatorAgent(llm, []).run({"evidence_slice": _slice()})
+    response = _validator(llm, []).run({"evidence_slice": _slice()})
     system = "\n".join(
         message["content"] for message in llm.calls[0][0] if message["role"] == "system"
     )
@@ -690,7 +696,7 @@ def test_validator_v3_investigation_uses_one_50_turn_session_and_records_tool_fa
     evidence_slice = _slice()
     evidence_slice["decision_facts"] = {"missing_fact_kinds": ["value_range"]}
 
-    response = ValidatorAgent(llm, [_ReadOnlyEvidenceTool()]).investigate(
+    response = _validator(llm, [_ReadOnlyEvidenceTool()]).investigate(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -721,7 +727,7 @@ def test_validator_v3_investigation_stops_after_three_no_gain_rounds_and_rejects
 ):
     llm = _InvestigationLLM(no_gain=True)
 
-    response = ValidatorAgent(llm, [_ReadOnlyEvidenceTool()]).investigate(
+    response = _validator(llm, [_ReadOnlyEvidenceTool()]).investigate(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -753,7 +759,7 @@ def test_validator_window_failure_keeps_facts_but_cannot_accept_earlier_decision
 
     evidence_slice = _slice()
     evidence_slice["decision_facts"] = {"missing_fact_kinds": ["value_range"]}
-    response = ValidatorAgent(WindowLimitedLLM(), [_ReadOnlyEvidenceTool()]).investigate(
+    response = _validator(WindowLimitedLLM(), [_ReadOnlyEvidenceTool()]).investigate(
         {
             "finding_uid": "CAND_1",
             "validation_cluster_uid": "VAL_1",
@@ -778,7 +784,7 @@ def test_complete_json_in_truncated_direct_response_still_requires_repair():
             {"content": json.dumps(_result(verdict="uncertain", stop_reason="unsupported_fact"))},
         ]
     )
-    response = ValidatorAgent(llm, []).run({"evidence_slice": _slice()})
+    response = _validator(llm, []).run({"evidence_slice": _slice()})
     assert len(llm.calls) == 2
     assert response.data["verdict"] == "uncertain"
     assert response.metadata["validator_length_retry_count"] == 1
@@ -792,7 +798,7 @@ def test_failed_investigation_terminal_cannot_be_recovered_from_earlier_json(fai
             result["content"] = result["message"]["tool_calls"][0]["function"]["arguments"]
             return {**result, **failure}
 
-    response = ValidatorAgent(IncompleteLLM(), [_ReadOnlyEvidenceTool()]).investigate(
+    response = _validator(IncompleteLLM(), [_ReadOnlyEvidenceTool()]).investigate(
         {"evidence_slice": _slice()}
     )
     assert response.data["verdict"] == "uncertain"
@@ -806,7 +812,7 @@ def test_investigation_failure_keeps_error_category_without_logging_provider_bod
         def run_conversation_with_tools(self, **kwargs):
             raise RuntimeError("private-endpoint-body-DO-NOT-LOG")
 
-    response = ValidatorAgent(FailedLLM(), []).investigate({"evidence_slice": _slice()})
+    response = _validator(FailedLLM(), []).investigate({"evidence_slice": _slice()})
     assert response.data["verdict"] == "uncertain"
     assert response.metadata["validator_error_type"] == "RuntimeError"
     assert "RuntimeError" in caplog.text

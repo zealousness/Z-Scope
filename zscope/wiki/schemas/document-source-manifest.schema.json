@@ -45,6 +45,7 @@
           "type": "string",
           "minLength": 1
         },
+        "imports_dir": {"type": "string", "minLength": 1},
         "parser_version": {
           "type": "string",
           "minLength": 1

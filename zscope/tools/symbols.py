@@ -8,7 +8,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import PurePosixPath
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import regex
 
@@ -458,6 +458,12 @@ class SymbolCatalog:
             )
         return [record for record in records if self._permitted(record)]
 
+    def _source_index(self, getter_name: str) -> Mapping[str, Any]:
+        """Scoped indexes may decline an unscoped source projection."""
+        getter = getattr(self.code_index, getter_name, None)
+        result = getter() if callable(getter) else None
+        return result if isinstance(result, Mapping) else {}
+
     def _collect_records(self) -> Tuple[List[Dict[str, Any]], set[str]]:
         records = self._function_records()
         origin = self._origin()
@@ -468,8 +474,7 @@ class SymbolCatalog:
             macros = list(db.get_all_macro_definitions() or [])
             if macros:
                 providers.add("knowledge_db")
-        macro_index_getter = getattr(self.code_index, "_get_macro_definition_index", None)
-        source_macros = macro_index_getter() if callable(macro_index_getter) else {}
+        source_macros = self._source_index("_get_macro_definition_index")
         known_macro_keys = {
             (
                 str(item.get("name") or ""),
@@ -525,8 +530,7 @@ class SymbolCatalog:
                 for item in types:
                     item["_catalog_origin"] = origin
         if not types:
-            type_index_getter = getattr(self.code_index, "_get_regex_type_definition_index", None)
-            type_index = type_index_getter() if callable(type_index_getter) else {}
+            type_index = self._source_index("_get_regex_type_definition_index")
             for items in type_index.values():
                 types.extend(items)
             if types:
@@ -561,8 +565,7 @@ class SymbolCatalog:
         if db is not None and callable(getattr(db, "get_global_variables", None)):
             globals_ = list(db.get_global_variables() or [])
         if not globals_:
-            global_index_getter = getattr(self.code_index, "_get_global_definition_index", None)
-            global_index = global_index_getter() if callable(global_index_getter) else {}
+            global_index = self._source_index("_get_global_definition_index")
             for items in global_index.values():
                 globals_.extend(items)
             if globals_:

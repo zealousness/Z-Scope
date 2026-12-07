@@ -12,6 +12,9 @@ def _config(tmp_path: Path) -> SimpleNamespace:
     wiki = SimpleNamespace(
         state_dir=".zscope_knowledge/wiki",
         max_constraints=None,
+        imports_dir="knowledge/imports",
+        project_brief_enabled=True,
+        compiler_enabled=True,
         document_exclude=["legacy/**"],
         explanatory_overrides=["docs/contracts/**/*.md"],
         generated_overrides=["artifacts/**"],
@@ -53,6 +56,8 @@ def test_wiki_control_service_uses_configured_readonly_scope(tmp_path: Path, mon
     assert calls[0] == ("status", tmp_path, ".zscope_knowledge/wiki")
     assert calls[1][2]["subjects"] == ["parse_byte", "api:parse_byte"]
     assert calls[1][2]["project_id"] == "fixture"
+    assert calls[1][2]["imports_dir"] == "knowledge/imports"
+    assert calls[1][2]["project_brief_enabled"] is True
     assert calls[1][2]["max_file_bytes"] == 1024
     assert calls[1][2]["overrides"]["exclude"] == ["legacy/**"]
 
@@ -82,6 +87,7 @@ def test_web_wiki_routes_are_get_only(monkeypatch) -> None:
         ),
     )
     handler = object.__new__(server.ZScopeHandler)
+    handler.server = SimpleNamespace(project_library=None)
     sent = []
     handler._send_json = lambda payload, status=200: sent.append((status, payload))
 
@@ -118,6 +124,7 @@ def test_web_wiki_routes_do_not_expose_internal_exception_text(monkeypatch) -> N
         ),
     )
     handler = object.__new__(server.ZScopeHandler)
+    handler.server = SimpleNamespace(project_library=None)
     sent = []
     handler._send_json = lambda payload, status=200: sent.append((status, payload))
 

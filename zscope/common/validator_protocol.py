@@ -150,6 +150,21 @@ def _string_schema(*, max_length: Optional[int] = None) -> Dict[str, Any]:
     return schema
 
 
+_OPTIONAL_RESULT_FIELDS = {"corrected_category", "review_memory_check"}
+
+
+def _review_memory_check_schema() -> Dict[str, Any]:
+    properties = {
+        "matched_pattern_id": _string_schema(max_length=240),
+        "checks_verified": {"type": "boolean"},
+        "counter_conditions_triggered": {"type": "boolean"},
+        "verification_summary": _string_schema(max_length=1000),
+        "supporting_refs": {"type": "array", "maxItems": 12, "items": _string_schema(max_length=512)},
+    }
+    return {"type": ["object", "null"], "properties": properties,
+            "required": list(properties), "additionalProperties": False}
+
+
 def validator_result_schema_v3() -> Dict[str, Any]:
     """列出完整答案的填写要求，包括哪些项目能同时出现。"""
 
@@ -217,6 +232,7 @@ def validator_result_schema_v3() -> Dict[str, Any]:
         "properties": {
             **properties,
             "corrected_category": _string_schema(max_length=96),
+            "review_memory_check": _review_memory_check_schema(),
         },
         "required": list(properties),
         # 分开看每一栏都可能合格，合起来却可能矛盾。例如一边填“确认”，一边又说还缺关键证据。
@@ -251,6 +267,7 @@ def validator_result_provider_schema_v3(
     # Strict gateways require every advertised property. Optional correction
     # metadata is accepted by the reader when a gateway returns it.
     schema["properties"].pop("corrected_category", None)
+    schema["properties"].pop("review_memory_check", None)
     if allowed_evidence_refs is not None:
         refs = sorted(
             {
@@ -310,6 +327,7 @@ def validator_decision_schema_v3(
     *,
     allowed_missing_fact_kinds: Optional[Iterable[str]] = None,
     allowed_evidence_refs: Optional[Iterable[str]] = None,
+    review_memory_pattern_ids: Iterable[str] = (),
 ) -> Dict[str, Any]:
     """给模型的表单只留需要它判断的部分。告警编号和检查阶段由程序填写。"""
     schema = validator_result_provider_schema_v3(
@@ -321,6 +339,12 @@ def validator_decision_schema_v3(
         key: value for key, value in properties.items() if key in _DECISION_FIELDS
     }
     schema["required"] = list(schema["properties"])
+    ids = sorted(set(review_memory_pattern_ids))
+    if ids:
+        check = _review_memory_check_schema()
+        check["properties"]["matched_pattern_id"]["enum"] = ids
+        schema["properties"]["review_memory_check"] = check
+        schema["required"].append("review_memory_check")
     request = properties["missing_fact_request"]
     if "anyOf" in request:
         request["description"] = (
@@ -364,7 +388,7 @@ def normalize_validator_provider_payload_v3(value: Any) -> Optional[Dict[str, An
     while match := _DSML_PARAMETER.match(body, cursor):
         cursor = match.end()
         name = str(match.group("name") or "")
-        if name in payload or (name not in _REQUIRED_FIELDS and name != "corrected_category"):
+        if name in payload or name not in (_REQUIRED_FIELDS | _OPTIONAL_RESULT_FIELDS):
             return None
         raw = match.group("value")
         if match.group("string") == "true":
@@ -377,7 +401,7 @@ def normalize_validator_provider_payload_v3(value: Any) -> Optional[Dict[str, An
     tail = body[cursor:]
     if _DSML_TERMINAL.fullmatch(tail.strip()) is None:
         return None
-    if set(payload) - {"corrected_category"} not in (_REQUIRED_FIELDS, _DECISION_FIELDS):
+    if set(payload) - _OPTIONAL_RESULT_FIELDS not in (_REQUIRED_FIELDS, _DECISION_FIELDS):
         return None
     return payload
 
@@ -396,6 +420,7 @@ class ValidatorResultV3:
     missing_fact_request: Optional[Mapping[str, str]]
     stop_reason: str
     corrected_category: str | None = None
+    review_memory_check: Optional[Mapping[str, Any]] = None
 
     def __post_init__(self) -> None:
         for name in (
@@ -420,6 +445,25 @@ class ValidatorResultV3:
             raise ValueError("invalid Validator category correction")
         if self.verdict not in VALIDATOR_VERDICTS:
             raise ValueError("unsupported Validator v3 verdict")
+        if self.review_memory_check is not None:
+            from ..framework.base import validate_function_arguments
+
+            if not isinstance(self.review_memory_check, Mapping) or validate_function_arguments(
+                _review_memory_check_schema(), dict(self.review_memory_check)
+            ):
+                raise ValueError("invalid review_memory_check")
+            properties = _review_memory_check_schema()["properties"]
+            check = dict(self.review_memory_check)
+            if set(check) != set(properties) or any(
+                type(check[key]) is not bool for key in ("checks_verified", "counter_conditions_triggered")
+            ) or any(
+                _strict_string(check[key], required=True, max_length=properties[key]["maxLength"]) is None
+                for key in ("matched_pattern_id", "verification_summary")
+            ) or not isinstance(check["supporting_refs"], list) or not _valid_string_tuple(
+                tuple(check["supporting_refs"]), limit=12, max_length=512
+            ):
+                raise ValueError("invalid review_memory_check")
+            object.__setattr__(self, "review_memory_check", MappingProxyType(check))
         for name, (limit, max_length) in _EVIDENCE_LIMITS.items():
             values = getattr(self, name)
             if not _valid_string_tuple(values, limit=limit, max_length=max_length):
@@ -443,6 +487,8 @@ class ValidatorResultV3:
         result = {"schema_version": VALIDATOR_RESULT_VERSION, **_wire_fields(self, ValidatorResultV3)}
         if self.corrected_category is None:
             result.pop("corrected_category")
+        if self.review_memory_check is None:
+            result.pop("review_memory_check")
         return result
 
 
@@ -552,7 +598,7 @@ def parse_validator_result_v3(
 
     if not isinstance(value, Mapping):
         return None
-    if set(value) - {"corrected_category"} != _REQUIRED_FIELDS:
+    if set(value) - _OPTIONAL_RESULT_FIELDS != _REQUIRED_FIELDS:
         return None
     if value.get("schema_version") != VALIDATOR_RESULT_VERSION:
         return None
@@ -562,6 +608,7 @@ def parse_validator_result_v3(
     fields = {key: value[key] for key in _REQUIRED_FIELDS - {"schema_version", "pass"}}
     fields["validation_pass"] = value["pass"]
     fields["corrected_category"] = value.get("corrected_category")
+    fields["review_memory_check"] = value.get("review_memory_check")
     for name in _EVIDENCE_LIMITS:
         if not isinstance(fields[name], list):
             return None
@@ -619,7 +666,7 @@ def bind_validator_decision(
                 for item in value[key]
                 if not isinstance(item, str) or item.strip()
             ]
-    if set(value) - {"corrected_category"} == _DECISION_FIELDS:
+    if set(value) - _OPTIONAL_RESULT_FIELDS == _DECISION_FIELDS:
         request = value["missing_fact_request"]
         if request is not None:
             if not isinstance(request, Mapping) or set(request) != {"fact_kind", "reason"}:

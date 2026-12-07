@@ -191,10 +191,8 @@ class GlobalModeler:
             1,
             int(getattr(config.concurrency, "llm_max_inflight", 1) or 1),
         )
-        self.max_workers = max(
-            1,
-            min(int(max_workers or configured_inflight), configured_inflight),
-        )
+        from ..retrieval.indexing_runtime import local_workers
+        self.max_workers = local_workers(int(max_workers or configured_inflight), configured_inflight)
         self._stats_lock = threading.Lock()
         self.result: Any = None
 

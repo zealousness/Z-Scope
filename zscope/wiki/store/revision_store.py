@@ -15,7 +15,7 @@ import sqlite3
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import PureWindowsPath, Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from ..identity import digest_json, slugify, stable_id
@@ -34,6 +34,7 @@ from ..source_index import SourceIndex
 
 ACTIVE_POINTER_MAX_BYTES = 64 * 1024
 REVISION_METADATA_MAX_BYTES = 1024 * 1024
+PROJECT_BRIEF_MAX_BYTES = 16 * 1024
 SOURCE_MANIFEST_MAX_BYTES = 64 * 1024 * 1024
 _REVISION_ID_PATTERN = re.compile(r"^wikirev_[a-z0-9_:-]+$")
 _DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -60,7 +61,12 @@ def resolve_project_state_root(
 ) -> Path:
     root = Path(project_root).expanduser().resolve()
     relative = Path(str(state_dir or "").strip())
-    if not str(relative) or relative.is_absolute() or ".." in relative.parts:
+    if (
+        not relative.parts
+        or PureWindowsPath(relative).anchor
+        or "\\" in str(relative)
+        or ".." in relative.parts
+    ):
         raise ValueError("Wiki state_dir must be project-root relative")
     current = root
     for part in relative.parts:
@@ -169,6 +175,12 @@ def read_revision_metadata(
 
 
 DB_SCHEMA = """
+CREATE TABLE IF NOT EXISTS project_briefs (
+  revision_id TEXT PRIMARY KEY, brief_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS brief_pins (
+  singleton INTEGER PRIMARY KEY CHECK (singleton=1), pins_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS revisions (
   revision_id TEXT PRIMARY KEY,
   parent_revision_id TEXT,
@@ -311,8 +323,11 @@ class WikiChangeSetApplyError(ValueError):
 
 
 class WikiStore:
-    def __init__(self, state_root: Union[Path, str], *, read_only: bool = False) -> None:
+    def __init__(self, state_root: Union[Path, str], *, read_only: bool = False, project_brief_enabled: bool = False) -> None:
         self.state_root = Path(state_root).resolve()
+        self.brief_client: Any = None
+        self.project_brief_enabled = project_brief_enabled
+        self.source_index: Optional[SourceIndex] = None
         self.read_only = bool(read_only)
         if self.read_only:
             if not self.state_root.is_dir():
@@ -590,20 +605,91 @@ class WikiStore:
         # schema coercion rules.
         return SourceIndex._manifest(manifest)  # type: ignore[arg-type]
 
+    def human_overrides(self) -> List[str]:
+        row = self.connection.execute(
+            "SELECT pins_json FROM brief_pins WHERE singleton=1"
+        ).fetchone()
+        return json.loads(row[0]) if row else []
+
+    def save_human_overrides(self, items):
+        from ..compiler.project_brief import compile_brief, validate_overrides
+
+        pins = validate_overrides(items)
+        compile_brief("wikirev_" + "0" * 32, "sha256:" + "0" * 64, [], pins, _utc_now())
+        with self.connection:
+            self.connection.execute(
+                "INSERT OR REPLACE INTO brief_pins VALUES (1, ?)", (json.dumps(pins),)
+            )
+
+    def _stage_brief(self, directory, revision, refs, *, pins, parent_card=None, allow_model=False):
+        from ..compiler.project_brief import budget, compile_brief, validate_overrides
+
+        if not self.project_brief_enabled or not refs:
+            return None
+        if parent_card is None:
+            card = compile_brief(
+                revision["revision_id"], revision["source_manifest_digest"], refs, pins,
+                revision["created_at"], client=self.brief_client if allow_model else None,
+            )
+        else:
+            card = {
+                **parent_card,
+                "wiki_revision_id": revision["revision_id"],
+                "source_manifest_digest": revision["source_manifest_digest"],
+                "updated_at": revision["created_at"],
+                "human_overrides": validate_overrides(pins),
+            }
+            card["estimated_tokens"] = budget(card)
+            if card["estimated_tokens"] > 1000:
+                raise ValueError("人工钉选与已有背景条目合计超过卡片预算")
+        revision["project_brief_digest"] = digest_json(card)
+        serialized = json.dumps(card, ensure_ascii=False, sort_keys=True)
+        _write_state_text(directory / "project_brief.json", serialized + "\n")
+        return serialized
+
+    def read_project_brief(self, revision, refs):
+        from ..compiler.project_brief import validate_brief
+
+        if "project_brief_digest" not in revision:
+            return None
+        rid = validate_revision_id(revision["revision_id"])
+        path = resolve_state_child(self.state_root, "revisions", rid, "project_brief.json")
+        card = _read_bounded_json_object(path, max_bytes=PROJECT_BRIEF_MAX_BYTES, label="project brief")
+        row = self.connection.execute(
+            "SELECT brief_json FROM project_briefs WHERE revision_id=? AND length(CAST(brief_json AS BLOB))<=?",
+            (rid, PROJECT_BRIEF_MAX_BYTES),
+        ).fetchone()
+        if (
+            not row
+            or json.loads(row[0]) != card
+            or digest_json(card) != revision["project_brief_digest"]
+        ):
+            raise ValueError("project brief projection mismatch")
+        return validate_brief(card, rid, revision["source_manifest_digest"], refs, allow_legacy_budget=True)
+
     def _load_sections(
         self, project_root: Path, manifest: SourceManifest
     ) -> Tuple[Dict[str, Any], ...]:
-        index = SourceIndex(":memory:")
+        owned = self.source_index is None
+        index = self.source_index or SourceIndex(":memory:")
         try:
-            index.rebuild(project_root, manifest=manifest)
-            rows = index.connection.execute(
-                "SELECT s.*, d.relative_path, d.content_digest AS source_digest "
-                "FROM sections s JOIN documents d ON d.source_id=s.source_id "
-                "ORDER BY d.relative_path, s.start_line, s.section_id"
-            ).fetchall()
-            return tuple(dict(row) for row in rows)
+            if owned:
+                index.rebuild(project_root, manifest=manifest)
+            elif index.source_manifest_digest != manifest.source_manifest_digest:
+                raise ValueError("source index belongs to a different manifest")
+            return tuple(
+                {
+                    **row,
+                    "source_digest": row["content_digest"],
+                    "source_metadata": index.source_metadata(
+                        stable_id("docref", row["source_id"], row["section_id"])
+                    ),
+                }
+                for row in index.section_rows()
+            )
         finally:
-            index.close()
+            if owned:
+                index.close()
 
     def _source_ref(self, row: Mapping[str, Any]) -> Dict[str, Any]:
         import hashlib
@@ -612,6 +698,7 @@ class WikiStore:
         excerpt = str(row["excerpt"])
         ref_id = stable_id("docref", row["source_id"], row["section_id"])
         return {
+            **row.get("source_metadata", {}),
             "schema_version": "zscope.document-ref.v1",
             "ref_id": ref_id,
             "source_id": row["source_id"],
@@ -675,14 +762,30 @@ class WikiStore:
         manifest_obj = self._manifest(manifest)
         project_root_path = Path(project_root).resolve()
         parent = (self.active_revision() or {}).get("revision_id")
+        pins = self.human_overrides() if self.project_brief_enabled else []
         rid = validate_revision_id(
             revision_id
             or stable_id(
                 "wikirev",
                 manifest_obj.project_id,
                 manifest_obj.source_manifest_digest,
+                *((digest_json(pins),) if self.project_brief_enabled else ()),
             )
         )
+        if self.project_brief_enabled and resolve_state_child(self.state_root, "revisions", rid).exists():
+            from ..lint import lint_revision
+            if not lint_revision(self, rid).passed:
+                raise WikiChangeSetApplyError("existing Wiki revision failed lint")
+            previous = self.revision_metadata(rid)
+            if previous["source_manifest_digest"] != manifest_obj.source_manifest_digest:
+                raise WikiChangeSetApplyError("existing revision belongs to a different manifest")
+            if parent != rid:
+                self.rollback(rid)
+            refs_count = self.connection.execute(
+                "SELECT count(*) FROM document_refs WHERE revision_id=?", (rid,)
+            ).fetchone()[0]
+            return WikiBuildResult(rid, previous["parent_revision_id"], manifest_obj.source_manifest_digest,
+                                   0, refs_count, 0, self.active_path)
         rows = self._load_sections(project_root_path, manifest_obj)
         refs = [self._source_ref(row) for row in rows]
         module_sources: Dict[str, List[str]] = {}
@@ -759,6 +862,7 @@ class WikiStore:
         )
         _write_state_text(revision_dir / "constraints.json", "[]\n")
         _write_state_text(revision_dir / "edges.json", "[]\n")
+        brief = self._stage_brief(revision_dir, revision, refs, pins=pins)
         _write_state_text(
             revision_dir / "revision.json",
             json.dumps(revision, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -770,6 +874,10 @@ class WikiStore:
             shutil.rmtree(final_dir)
         os.replace(revision_dir, final_dir)
         with self.connection:
+            if brief is not None:
+                self.connection.execute("INSERT OR REPLACE INTO project_briefs VALUES (?, ?)", (rid, brief))
+            else:
+                self.connection.execute("DELETE FROM project_briefs WHERE revision_id=?", (rid,))
             self.connection.execute(
                 "INSERT OR REPLACE INTO revisions VALUES (?, ?, ?, ?, ?)",
                 (
@@ -974,6 +1082,8 @@ class WikiStore:
             if isinstance(item, Mapping)
         }
         source_ids = {ref_sources.get(ref, "") for ref in source_refs}
+        paths = sorted({path for ref in workset.get("source_ref_catalog", ())
+                        if ref.get("ref_id") in source_refs for path in ref.get("scope_paths", ())})
         module_ids = sorted(
             {
                 str(module)
@@ -1001,7 +1111,7 @@ class WikiStore:
             "scope": {
                 "project_id": manifest.project_id,
                 "module_ids": module_ids,
-                "path_globs": [],
+                "path_globs": paths,
             },
             "kind": kind,
             "statement": statement,
@@ -1109,6 +1219,7 @@ class WikiStore:
         # wording-only change cannot create revision churn.
         revision_identity = dict(validated)
         revision_identity.pop("summary", None)
+        pins = self.human_overrides() if self.project_brief_enabled else []
         rid = validate_revision_id(
             revision_id
             or stable_id(
@@ -1117,6 +1228,7 @@ class WikiStore:
                 manifest_obj.source_manifest_digest,
                 parent_id or "none",
                 digest_json(revision_identity),
+                *((digest_json(pins),) if self.project_brief_enabled else ()),
             )
         )
         proposals: List[Dict[str, Any]] = []
@@ -1206,9 +1318,11 @@ class WikiStore:
         # not downgrade the revision to a skeleton/deterministic Wiki.  The
         # newly stale constraints remain excluded by the runtime resolver.
         parent_compiler: Mapping[str, Any] = {}
+        parent_card = None
+        has_new_text = bool(workset.get("added_source_ids") or workset.get("changed_source_ids"))
         if parent_id:
             try:
-                parent_compiler = self.revision_metadata(str(parent_id)).get("compiler", {})
+                parent_revision = self.revision_metadata(str(parent_id))
             except (OSError, ValueError):
                 try:
                     row = self.connection.execute(
@@ -1223,6 +1337,14 @@ class WikiStore:
                     )
                 except (sqlite3.Error, TypeError, ValueError, json.JSONDecodeError):
                     parent_compiler = {}
+            else:
+                parent_compiler = parent_revision.get("compiler", {})
+                if self.project_brief_enabled and not has_new_text and not workset.get("removed_source_ids"):
+                    try:
+                        parent_card = self.read_project_brief(parent_revision, current_refs)
+                    except (OSError, ValueError):
+                        # Invalid projections or missing current citations must be rebuilt.
+                        parent_card = None
         if (
             str(revision["compiler"].get("kind", "")) == "deterministic"
             and str(parent_compiler.get("kind", "")) in {"llm", "mixed"}
@@ -1267,6 +1389,10 @@ class WikiStore:
             revision_dir / "edges.json",
             json.dumps(edges_list, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         )
+        brief = self._stage_brief(
+            revision_dir, revision, list(current_refs.values()),
+            pins=pins, parent_card=parent_card, allow_model=has_new_text,
+        )
         _write_state_text(
             revision_dir / "revision.json",
             json.dumps(revision, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -1278,6 +1404,10 @@ class WikiStore:
             shutil.rmtree(final_dir)
         os.replace(revision_dir, final_dir)
         with self.connection:
+            if brief is not None:
+                self.connection.execute("INSERT OR REPLACE INTO project_briefs VALUES (?, ?)", (rid, brief))
+            else:
+                self.connection.execute("DELETE FROM project_briefs WHERE revision_id=?", (rid,))
             self.connection.execute(
                 "INSERT OR REPLACE INTO revisions VALUES (?, ?, ?, ?, ?)",
                 (

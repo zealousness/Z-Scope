@@ -1,7 +1,7 @@
 import http.server
 import json
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .._version import __version__
 from .dashboard_server import DashboardHttpServer
@@ -38,6 +38,10 @@ def persist_validation_feedback(updates):
 
 
 class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
+    @property
+    def project_library(self):
+        return getattr(self.__dict__.get("server"), "project_library", _project_library)
+
     def __getattr__(self, name):
         if name in {
             "_config_service", "_rule_service", "_wiki_control_service", "_workbook_service",
@@ -52,7 +56,7 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
 
     def _bind_project(self):
         self._project_context = None
-        if _project_library is None:
+        if self.project_library is None:
             return True
         parsed = urlparse(self.path)
         if not parsed.path.startswith("/api/") or parsed.path == "/api/version" or parsed.path.startswith("/api/projects"):
@@ -64,14 +68,14 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json({"code": "project_required", "error": "请先选择工程 YAML"}, status=409)
             return False
         try:
-            self._project_context = _project_library.context(identity)
+            self._project_context = self.project_library.context(identity)
         except (OSError, ValueError, TypeError, KeyError) as exc:
             self._send_json({"code": "project_unavailable", "error": str(exc)}, status=409)
             return False
         return True
 
     def _same_origin_write(self):
-        if _project_library is None:
+        if self.project_library is None:
             return True
         origin = self.headers.get("Origin")
         if origin and (urlparse(origin).scheme != "http" or urlparse(origin).netloc != self.headers.get("Host")):
@@ -100,21 +104,74 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Expires", "0")
         super().end_headers()
 
+    def _knowledge_route(self, method):
+        parts = urlparse(self.path).path.split("/")
+        if (len(parts) < 4 or parts[1] != "api" or parts[2] not in {"wiki", "review_memory"}
+                or (parts[2] == "wiki" and parts[3] in {"query", "status"})):
+            return False
+        context = self.__dict__.get("_project_context")
+        if context is None:
+            self._send_json({"error": "请先选择工程 YAML", "code": "project_required"}, status=409)
+            return True
+        section = parts[2]
+        route = [unquote(part) for part in parts[3:]]
+        service = getattr(context, section)
+        try:
+            payload = {}
+            if method != "GET":
+                size = int(self.headers.get("Content-Length", 0))
+                limit = (4 * ((context.wiki.wiki.max_total_bytes + 2) // 3) + 1024 * 1024
+                         if section == "wiki" and route == ["imports", "upload"] else 1024 * 1024)
+                if not 0 <= size <= limit:
+                    self.close_connection = True
+                    self._send_json({"error": "请求超过大小限制"}, status=413)
+                    return True
+                if size:
+                    if self.headers.get_content_type() != "application/json":
+                        raise ValueError("请使用 application/json")
+                    payload = json.loads(self.rfile.read(size))
+                if not isinstance(payload, dict):
+                    raise ValueError("请求必须是 JSON 对象")
+            if method == "POST" and route == ["enable"]:
+                result = self.project_library.enable_knowledge(self.headers["X-ZScope-Project"], section)
+            else:
+                result = service.handle(method, route, payload)
+            self._send_json(result, status=202 if method == "POST" and route == ["rebuild"] else 200)
+        except KeyError:
+            self._send_json({"error": "当前工程中找不到该资源"}, status=404)
+        except TimeoutError:
+            self._send_json({"error": "当前工程正在写入，请稍后再试"}, status=409)
+        except (ValueError, TypeError) as exc:
+            self._send_json({"error": str(exc)[:500]}, status=400)
+        except Exception:
+            self._send_json({"error": "当前工程操作失败，请检查配置或状态目录"}, status=500)
+        return True
+
+    def do_PATCH(self):
+        if self._same_origin_write() and self._bind_project() and not self._knowledge_route("PATCH"):
+            self.send_error(404)
+
+    def do_PUT(self):
+        if self._same_origin_write() and self._bind_project() and not self._knowledge_route("PUT"):
+            self.send_error(404)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/api/projects":
             try:
-                self._send_json(_project_library.list() if _project_library else {"enabled": False})
+                self._send_json(self.project_library.list() if self.project_library else {"enabled": False})
             except (OSError, ValueError) as exc:
                 self._send_json({"error": str(exc)}, status=400)
             return
-        if parsed.path == "/api/projects/browse" and _project_library:
+        if parsed.path == "/api/projects/browse" and self.project_library:
             try:
-                self._send_json(_project_library.browse((parse_qs(parsed.query).get("path") or [""])[0]))
+                self._send_json(self.project_library.browse((parse_qs(parsed.query).get("path") or [""])[0]))
             except (OSError, ValueError) as exc:
                 self._send_json({"error": str(exc)}, status=400)
             return
         if not self._bind_project():
+            return
+        if self._knowledge_route("GET"):
             return
         if parsed.path == "/api/semantics" or parsed.path.startswith("/api/semantics/"):
             status, response = self._semantics_service.get(parsed.path, parsed.query)
@@ -241,6 +298,8 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         if not self._same_origin_write() or not self._bind_project():
             return
+        if self._knowledge_route("POST"):
+            return
         try:
             content_length = int(self.headers.get("Content-Length", 0))
             if content_length < 0:
@@ -288,14 +347,14 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(response, status=status)
             return
 
-        if self.path.startswith("/api/projects/") and _project_library:
+        if self.path.startswith("/api/projects/") and self.project_library:
             try:
                 if self.headers.get_content_type() != "application/json":
                     raise ValueError("项目操作需要 application/json 请求")
                 if self.path == "/api/projects/open":
-                    result = _project_library.open(payload.get("path", ""))
+                    result = self.project_library.open(payload.get("path", ""))
                 elif self.path == "/api/projects/create":
-                    result = _project_library.create(payload)
+                    result = self.project_library.create(payload)
                 else:
                     self.send_error(404)
                     return
@@ -418,6 +477,8 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_DELETE(self):
         if not self._same_origin_write() or not self._bind_project():
+            return
+        if self._knowledge_route("DELETE"):
             return
         if self._legacy_semantics_blocked(urlparse(self.path).path):
             self.close_connection = True

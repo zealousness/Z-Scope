@@ -112,7 +112,7 @@ def test_review_memory_allows_line_shift_when_source_context_matches(tmp_path: P
     assert baseline["match_strategy"] == "stable_fingerprint"
 
 
-def test_review_memory_rejects_stable_baseline_when_source_context_conflicts(tmp_path: Path) -> None:
+def test_review_memory_reports_source_context_drift(tmp_path: Path) -> None:
     store = UserConfigStore(tmp_path)
     memory = ReviewMemory(store)
     original_issue = {
@@ -140,7 +140,7 @@ def test_review_memory_rejects_stable_baseline_when_source_context_conflicts(tmp
 
     baseline = memory.get_finding_baseline_for_issue(shifted_issue, shifted_issue["dedup_key"])
 
-    assert baseline is None
+    assert baseline is not None and baseline["drift_detected"] is True
 
 
 def test_review_memory_backfills_legacy_empty_stable_fingerprint(tmp_path: Path) -> None:

@@ -55,6 +55,10 @@ def test_scan_session_finishes_wiki_compile_before_analysis(
 ) -> None:
     config = _config(tmp_path)
     config.project.wiki.mode = "active"
+    monkeypatch.setattr(
+        "zscope.config.project_semantics.require_project_semantics_ready",
+        lambda _: SimpleNamespace(ready=True, confirmed=0, rejected=0, digest="fixture"),
+    )
     # This case verifies session-stage ordering, not semantic premodeling.  An
     # empty entry keeps the test independent of a real compile database.
     config.project.entry_function = ""

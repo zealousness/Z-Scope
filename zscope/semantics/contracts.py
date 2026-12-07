@@ -291,6 +291,29 @@ class ApiPair:
         return dataclass_dict(self)
 
 
+PROJECT_EFFECT_ALIASES = {
+    "lock_acquire": "lock", "lock_release": "unlock", "rwlock_read_lock": "lock",
+    "rwlock_write_lock": "lock", "rwlock_unlock": "unlock", "pure_log": "format_sink",
+}
+
+
+def canonical_effect(role: str, effect: Mapping, signature: str = "") -> tuple[str, dict]:
+    value = effect.get("protocol")
+    protocol = dict(value) if isinstance(value, Mapping) else {}
+    if role in {"rwlock_read_lock", "rwlock_write_lock"}:
+        protocol.setdefault("lock_mode", "shared" if role == "rwlock_read_lock" else "exclusive")
+    elif role == "lock_acquire":
+        symbol = effect.get("symbol")
+        if isinstance(symbol, Mapping):
+            signature = str(symbol.get("signature") or signature)
+        if (effect.get("resource_family") == "mutex" or
+                ("pthread_mutex_t" in signature and "pthread_rwlock_t" not in signature)):
+            protocol.setdefault("lock_mode", "exclusive")
+    elif role == "pure_log":
+        protocol["pure_diagnostic"] = True
+    return PROJECT_EFFECT_ALIASES.get(role, role), protocol
+
+
 @dataclass(frozen=True)
 class ApiContract:
     symbol: SymbolIdentity
@@ -387,7 +410,9 @@ class ApiContract:
         if not isinstance(raw, dict):
             return None
         role = str(row.get("kind") or raw.get("role") or "")
-        role = {"resource_acquire": "allocator", "resource_release": "deallocator"}.get(role, role)
+        role, protocol = canonical_effect(role, raw)
+        role = {"resource_acquire": "allocator", "resource_release": "deallocator",
+                "io_read": "recv_source", "io_write": "send_sink"}.get(role, role)
         status = str(row.get("status") or raw.get("status") or "active")
         if role not in ROLES or status not in {"active", "valid", "confirmed", ""}:
             return None
@@ -440,7 +465,7 @@ class ApiContract:
                 if raw.get("resource_domain")
                 else None
             ),
-            raw.get("protocol") or {},
+            protocol,
         )
 
     def applicability(

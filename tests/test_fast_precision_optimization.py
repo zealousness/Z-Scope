@@ -238,16 +238,15 @@ void copy_record(int fd, char *dst, char *src) {
                     if i["rule"] == "error_probe_can_return_success"
                 ]
 
-            statuses = detected()
-            assert any("delete_item" in s for s in statuses)
-            assert not any("success:" in s for s in statuses)
+            assert detected() == []  # Independent calls have no observable failure dependency.
+            uid = next(e["callee"]["usr"] for e in caller["events"] if (e.get("callee") or {}).get("name") == "success")
+            assert gen._callee_always_returns_zero(uid)
             gen.callee_facts_provider = lambda *_: caller
-            assert any("success:" in s for s in detected())
+            assert not gen._callee_always_returns_zero(uid)
             gen.callee_facts_provider = lambda build, usr: {
-                **targets.get((build, usr), {}),
-                "build_context_id": "other",
+                **targets.get((build, usr), {}), "build_context_id": "other",
             }
-            assert any("success:" in s for s in detected())
+            assert not gen._callee_always_returns_zero(uid)
 
         ambiguous = StatusCalleeFacts([*snapshots, snapshots[0]])
         assert not ambiguous(snapshots[0].build_context_id, snapshots[0].usr)
@@ -785,7 +784,12 @@ def test_status_callee_real_link_boundaries(tmp_path, case, kept, bound):
             assert receipt["symbols"]["status"] == "W"
         deps = provider.dependencies(caller)
         assert bool(deps) == bound
-        assert bool(candidates) == kept
+        assert not candidates  # The compiled caller has no output/state dependency in any variant.
+        evidence = caller.program_facts
+        callee = next(e["callee"] for e in evidence["events"] if (e.get("callee") or {}).get("name") == "status")
+        detector = RegexCandidateGenerator(callee_facts_provider=provider)
+        detector.program_facts = evidence
+        assert detector._callee_always_returns_zero(callee["usr"], call_callee=callee) is (not kept)
         if case == "static":
             assert set(deps) == {"c:a.c@F@status"}
             assert not provider(caller.build_context_id, "c:b.c@F@status")
@@ -829,7 +833,7 @@ def test_status_callee_multiple_real_executables(tmp_path):
     with _status_index(db) as index:
         caller, lookup, linked, issues = _status_facts(index, db)
         assert len(linked.targets) == 2, linked.diagnostics
-        assert issues
+        assert not issues
         assert not lookup.dependencies(caller)
         assert not lookup.used_target_ids(caller)
 
@@ -885,26 +889,26 @@ def test_status_callee_disk_cache_and_publish_barrier(tmp_path, monkeypatch):
 
     db = _status_database(tmp_path)
 
-    def scan(expected):
+    def scan():
         state, records = _scan_status_cache(db)
         assert state["activated"] and not state["failures"], state["failures"]
         rows = {r["function"]: r for r in state["analysis_units"] if r.get("usr")}
         assert len(rows) == 3
-        assert (rows["main"]["candidate_count"] > 0) == expected
-        assert bool(state["rule_execution"]["emitted_by_rule"].get(_STATUS_RULE)) == expected
-        assert any(r["build_context_id"] == rows["main"]["build_context_id"] for r in records) == expected
+        assert rows["main"]["candidate_count"] == 0
+        assert not state["rule_execution"]["emitted_by_rule"].get(_STATUS_RULE)
+        assert not any(r["build_context_id"] == rows["main"]["build_context_id"] for r in records)
         return rows
 
     _record_status(db)
-    assert scan(False)["main"]["execution_status"] == "executed"
-    assert scan(False)["main"]["execution_status"] == "cache_reused"
+    assert scan()["main"]["execution_status"] == "executed"
+    assert scan()["main"]["execution_status"] == "cache_reused"
 
     (tmp_path / "b.c").write_text("int status(int v) { return -1; }\n")
     _record_status(db)
-    negative = scan(True)
+    negative = scan()
     assert negative["main"]["execution_status"] == "executed"
     assert negative["unrelated"]["execution_status"] == "cache_reused"
-    assert scan(True)["main"]["execution_status"] == "cache_reused"
+    assert scan()["main"]["execution_status"] == "cache_reused"
 
     # Change only the linked output after the hot local function has been read.
     original = LinkedTargets.current_many
@@ -924,7 +928,7 @@ def test_status_callee_disk_cache_and_publish_barrier(tmp_path, monkeypatch):
 
     (tmp_path / "b.c").write_text("int status(int v) { if (v) return 0; return 0; }\n")
     _record_status(db)
-    restored = scan(False)
+    restored = scan()
     assert restored["main"]["execution_status"] == "executed"
     assert restored["unrelated"]["execution_status"] == "cache_reused"
 

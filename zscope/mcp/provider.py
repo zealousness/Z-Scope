@@ -24,7 +24,8 @@ from ..orchestration.rollout import rollout_runtime_policy
 from ..retrieval.code_index import CodeIndex
 from ..rules.catalog import serialize_effective_rules
 from ..rules.extensions import preflight_rules
-from ..wiki.control import wiki_query, wiki_status
+from ..tools.project_knowledge import READ, KnowledgeTool
+from ..wiki.control import open_knowledge_service, wiki_query, wiki_status
 from .jobs_adapter import McpJobsAdapter
 
 MCP_TOOL_NAMES: Dict[str, str] = {
@@ -46,6 +47,7 @@ MCP_TOOL_NAMES: Dict[str, str] = {
     "zscope.jobs.resume": "jobs_resume",
     "zscope.wiki.status": "wiki_status",
     "zscope.wiki.query": "wiki_query",
+    "zscope.wiki.read_section": "wiki_read_section",
 }
 
 # MCP job tools dispatch onto the shared persistent service through the
@@ -349,6 +351,8 @@ class ZScopeMcpProvider:
             tools.extend(self._management_tool_schemas(include_output=include_output))
         else:
             tools = [t for t in tools if self._profile_allows_tool(t["name"])]
+        if self._profile_allows_tool("zscope.wiki.read_section"):
+            tools.append(READ.mcp_schema("zscope.wiki.read_section", include_output=include_output))
         if self.config_path is not None and self._profile_allows_tool("zscope.config.prepare"):
             preparation_schema: Dict[str, Any] = {
                 "name": "zscope.config.prepare",
@@ -372,6 +376,8 @@ class ZScopeMcpProvider:
         return self.tool_policy.filter_tool_schemas(tools)
 
     def _profile_allows_tool(self, name: str) -> bool:
+        if name == "zscope.wiki.read_section":
+            return self.profile == "default" or (self.profile == "read_only" and self.config.project.wiki.mode == "active")
         if name == "zscope.config.prepare":
             return self.profile in {"default", "read_only"}
         return self.profile == "default" or (
@@ -438,6 +444,10 @@ class ZScopeMcpProvider:
                             "enum": ["fast", "balanced", "deep"],
                             "description": "Optional depth override; omit to use the saved config",
                         },
+                        "diff_base": {"type": "string"},
+                        "diff_head": {"type": "string"},
+                        "diff_paths": {"type": "array", "items": {"type": "string"}},
+                        "maintain": {"type": "boolean"},
                         "stop_at": {
                             "type": "string",
                             "minLength": 1,
@@ -696,6 +706,21 @@ class ZScopeMcpProvider:
                 requested_name, self._call_jobs_tool(runtime_name, arguments)
             )
             return self._post_tool_result(requested_name, arguments, result, start)
+        if runtime_name == "wiki_read_section":
+            wiki = self.config.project.wiki
+            tool = KnowledgeTool(None, READ)
+            result = tool.execute(arguments)
+            if result["status"] == "unavailable" and wiki.mode == "active":
+                try:
+                    with open_knowledge_service(self.config.project.project_root, project_id=self.config.project.project_id,
+                            state_dir=wiki.state_dir, imports_dir=wiki.imports_dir, max_file_bytes=wiki.max_file_bytes,
+                            max_files=wiki.max_files, max_total_bytes=wiki.max_total_bytes,
+                            overrides={"exclude": wiki.document_exclude, "generated": wiki.generated_overrides,
+                                       "explanatory": wiki.explanatory_overrides}) as (service, _):
+                        result = KnowledgeTool(service, READ).execute(arguments)
+                except (OSError, ValueError):
+                    result = tool_result(status="unavailable", missing=["项目知识库不可用"])
+            return self._post_tool_result(requested_name, arguments, self.tools_runtime._enforce_result_limit(result, self.max_result_chars), start)
         if runtime_name in {"wiki_status", "wiki_query"}:
             wiki = self.config.project.wiki
             root = self.config.project.project_root
@@ -742,6 +767,8 @@ class ZScopeMcpProvider:
                         max_tokens=max_tokens,
                         project_id=str(self.config.project.project_id or root.name),
                         state_dir=wiki.state_dir,
+                        imports_dir=wiki.imports_dir,
+                        project_brief_enabled=wiki.compiler_enabled and wiki.project_brief_enabled,
                         overrides={
                             "exclude": list(wiki.document_exclude),
                             "explanatory": list(wiki.explanatory_overrides),

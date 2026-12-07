@@ -219,7 +219,9 @@ class _ScopedIndex:
 class _CannedIndex(_ScopedIndex):
     """Serves canned program-facts responses to model inconsistent getters."""
 
-    def __init__(self, contexts: List[Dict[str, Any]], responses: Dict[Tuple[str, str, str], Any]):
+    def __init__(
+        self, contexts: List[Dict[str, Any]], responses: Dict[Tuple[str, str, str], Dict[str, Any]]
+    ):
         super().__init__(contexts, {})
         self.responses = dict(responses)
 
@@ -957,10 +959,7 @@ def test_analyze_entry_instances_rejects_closed_and_concurrent(tmp_path: Path) -
     from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
 
     analyzer = ParallelAnalyzer.__new__(ParallelAnalyzer)
-    analyzer.base_config = SimpleNamespace(
-        project=SimpleNamespace(language="c_cpp", project_root=tmp_path)
-    )
-    analyzer._candidate_ledger = SimpleNamespace(lifecycle_snapshot=lambda: {})
+    analyzer.base_config = _native_config(tmp_path, tmp_path / "compile_commands.json")
     instance = SimpleNamespace(
         build_context_id="ctx-a",
         usr="usr-a",
@@ -1304,7 +1303,8 @@ def test_real_two_variant_instances_analyze_with_scoped_candidates(native_varian
         result.metadata["fast_static_entry_projection"] is True for result in raw_results.values()
     )
     assert all(
-        result.instance_collection["collection_closed"] is True for result in raw_results.values()
+        result.instance_collection is not None and result.instance_collection["collection_closed"] is True
+        for result in raw_results.values()
     )
 
     plan_payload = plan.to_payload(report)
@@ -1736,7 +1736,8 @@ class _ArtifactReuseTransport:
         self.calls = []
 
     def __call__(self, _url, payload):
-        prompt = payload["messages"][-1]["content"]
+        # The request is the first user turn; later turns can carry budget reminders.
+        prompt = next(msg["content"] for msg in payload["messages"] if msg["role"] == "user")
         tools = {tool["function"]["name"] for tool in payload.get("tools", [])}
         if "emit_contract_summary" in tools:
             request = json.loads(prompt)
@@ -1880,8 +1881,8 @@ def test_native_summary_and_initial_reuse_matches_fresh_after_edit_and_repair(
     source = root / "unit.c"
     original = source.read_text(encoding="utf-8")
     gap = (
-        "void model_gap(size_t n) {\n"
-        "  char *p = malloc(n);\n"
+        "void model_gap(void) {\n"
+        "  char *p = malloc(1);\n"
         "  if (!p) return;\n"
         "  p[0] = VALUE;\n"
         "  CLEANUP\n"
@@ -1919,6 +1920,14 @@ def test_native_summary_and_initial_reuse_matches_fresh_after_edit_and_repair(
         source.write_text(original + gap.replace("VALUE", value).replace("CLEANUP", cleanup), encoding="utf-8")
         assert backend.initialize(str(root), compile_commands_path=str(cdb))
         current = run(stage, reuse=True)
+        if stage in ("cold", "changed"):
+            # Deduplication can retain the native memory_leak candidate for the
+            # same allocation as the model's resource_leak hypothesis.
+            leaking_builds = {
+                row["build_context_id"] for row in map(json.loads, current["candidates"])
+                if row["function"] == "model_gap" and row["defect_class"] in {"memory_leak", "resource_leak"}
+            }
+            assert len(leaking_builds) == 2
         if stage == "cold":
             assert any(call["kind"] == "summary" for call in current["calls"])
             assert any(call["kind"] == "initial" for call in current["calls"])
@@ -2122,6 +2131,7 @@ def test_deep_keeps_healthy_translation_units_after_source_failure(native_varian
     def offline_result(self, hierarchy, lifecycle):
         return {
             "schema_version": "test",
+            "status": "complete_with_gaps" if hierarchy["gaps"] else "complete",
             "input_digest": "fixture",
             "summaries": {},
             "candidates": [],

@@ -5,6 +5,8 @@ covers:
   - zscope/orchestration
   - zscope/workflows
 sources:
+  - zscope/orchestration/adaptive_spec.py
+  - zscope/orchestration/build_preflight.py
   - zscope/orchestration/primitive_preparation.py
   - zscope/orchestration/primitive_tasks.py
   - scripts/balanced_rollout_operator.py
@@ -32,6 +34,8 @@ sources:
   - zscope/orchestration/workflow_executor.py
   - zscope/workflows/default.yaml
 tests:
+  - tests/test_assistant_adaptive.py
+  - tests/test_assistant_build.py
   - tests/test_semantics_workflow.py
   - tests/test_job_queue_receipts.py
   - tests/test_balanced_rollout_operator.py
@@ -201,6 +205,8 @@ Deep 分层摘要在当前 native 清单上构建稳定的模型任务视图，�
 
 `entry_instances` 在索引后枚举精确 BuildContext+USR 并拒绝外来身份/错误文件；metadata 分开 planned_instances 和 scheduled_instances（未接入时 null）。`ParallelAnalyzer.analyze_entry_instances` 已提供逐实例实际 Analyzer/候选/共享验证入口；验证按唯一精确实例选择 scoped index，不允许无身份或多个身份的候选借用全局语义，无法绑定的义务保持 needs_review。批次仍沿用一次冻结及集中裁决。普通 C/C++ `ScanSessionRunner` 在当前 native 计划可核验时实际进入逐实例 Analyzer，单入口、批量和恢复共用这条路径；无法核验的实例保留缺口，不回退名称报告。计划枚举、实际分析和全扫描覆盖分别报告，当前全扫描覆盖仍为 false。
 
+fast、balanced、deep 的精确实例都按作用域准备证据并执行 V0。待验证项共用扫描级 `ScanScheduler` 队列，预计需要较长 V3 调查的项优先启动。worker 绑定该项的 BuildContext 和入口 USR。fast 沿用带锁的扫描级结果缓存，相同构建与验证键的在途请求可以合并。balanced 的实例缓存按作用域隔离。绑定索引在实例内保留最近插入的最多 8 个完整函数事实结果。同一构建、USR 和文件的查询可复用只读数据，调用方取得独立副本，发布结果仍检查输入当前性。主线程按原作用域顺序归并首轮结果，再统一调度未确认主项的镜像，最后依次完成各作用域的收尾和 deep 关联候选验证。调度和归并都核验输入当前性，取消会传给在途任务。
+
 逐实例入口不运行旧全局建模、确定性事实建模或主动发现。当前实例的 native call/reference 收据已供给受限 callee/caller、函数枚举和类型/宏/全局引用，查询按当前构建、native USR、文件和位置消歧，发布与复用前复核依赖；真实头文件变化撤回旧缓存。完整定义、其他图查询、导航缓存与无成员收据的契约仍为显式缺口。函数正文只在导航文件及起始行与当前 native owner 对应时提供；不能核验的条件定义返回缺口。共享 callee/声明注释不随正文返回，未知消费者不回退裸名或第一变体。因此该入口的身份隔离通过不等于消费者齐备、全变体建模、真实链接或完整 S01 完成。
 
 owner 截止先触发当前扫描令牌的合作停止，调度器停止领取新工作并保存真实剩余，在途 Analyzer/验证有界收尾；watchdog 处理未退出进程。resume 启动新 attempt。当前保存的是扫描范围的整体完成，逐实例部分恢复、公平持续批次和完整 JOB04/JOB06、INC05 仍未完成。
@@ -255,10 +261,20 @@ fast 先准备各 TU 的函数摘要、规划缺口和图视图，再运行各�
 
 扫描启动时记录生效的并发配置。报告的 `metadata.phase_timings_seconds` 用单调时钟分配顶层墙钟。重叠的验证阶段按当时活跃的 worker 数分摊，嵌套的 SVF 时间单列。顶层加上 `unaccounted_gap_s` 等于采样时的墙钟。子阶段和外部命令可同时运行，只用于定位热点。`project_semantics_ready_s` 和 `instance_input_checks_s` 分别计量项目语义就绪和实例输入核验。`entry_instance_orchestration_s` 仅计实例协调器内尚未归给其他顶层阶段的墙钟。报告旁的 `.timings.json` 另含写完 JSON、落盘后的采样值。
 
-Deep 分层发现先处理函数，再处理同层 feature，最后按序处理 module。函数层和 feature 层最多同时运行配置数量的单元，任一单元完成就补交下一个。提交和接收结果时检查取消及输入变化。等待模型响应期间也监听取消，取消后调度器可以先行返回，在途单元无法发布本层结果。整层汇合后强制复核输入，再按稳定单元 ID 写缓存并发布结果。候选准备复用 `evidence_completion_workers`，按原候选顺序记入终态。子进程耗时、缓存命中和每秒并发采样随本次扫描结束。
+Deep 分层发现先处理函数，再处理同层 feature，最后按序处理 module，受 `RuntimeSpec` 的有界单元上限、叶子/组合轮数上限、物理软 Token 预算与单单元/全局候选上限约束（触及预算后停止派发新单元并保留显式覆盖缺口；程序侧登记前抑制与已有确定性候选同构建同函数同机制重复的假设，不向 LLM prompt 注入静态候选）。函数层和 feature 层最多同时运行配置数量的单元，任一单元完成就补交下一个。提交和接收结果时检查取消及输入变化。等待模型响应期间也监听取消，取消后调度器可以先行返回，在途单元无法发布本层结果。整层汇合后强制复核输入，再按稳定单元 ID 写缓存并发布结果。候选准备复用 `evidence_completion_workers`，按原候选顺序记入终态。子进程耗时、缓存命中和每秒并发采样随本次扫描结束。
 
 ### 增量入口与报告归因
 
 差异规划器从 Git hunk 的增删行识别变更意图。只涉及注释或可确认无副作用日志的函数记入 `triage_only`。全部改动均已映射且均为此类时，扫描会保存零入口报告。含校验、读取或加锁的近距外部调用方可作为入口，高扇出内部 helper 则保留上游调用者列表。入口来源随编译实例、候选和批量验证传递。
 
 合并报告在取得台账的最终结果后，对确认项和待复核项分别计算 `diff_relevance_granularity`。直接命中改动行、同函数未改动行和调用链上的其他位置仍共享兼容标签 `incremental`。判断缺陷是否由这次提交引入，还需比较前后版本。
+
+## Assistant 预检与实际执行规格
+
+[BuildPreflightService](../../zscope/orchestration/build_preflight.py) 在快检里分别报告 driver 选项探针和样本源文件预处理结果。深检委托 Linux 后台进程，保存每个工程的状态和日志，按当前目标生成正式扫描可复用的 bitcode。预约收到快检结果后即可排队，查询时区分深检中、已就绪和需要处理。clang 后端跳过 SVF 深检。
+
+[AdaptiveSpecPlanner](../../zscope/orchestration/adaptive_spec.py) 读取 cgroup、可用内存、TU 数、工具与模型测活记录，保留 YAML 中显式选择的后端和配置上限。规格预览与实际扫描复用规划器。默认以 150 个 TU 为入口范围实验阈值，以 8 GiB 为低内存实验阈值，可通过 `Z_SCOPE_ADAPTIVE_ENTRY_TUS` 和 `Z_SCOPE_ADAPTIVE_LOW_MEMORY_GIB` 调整。资源不足以容纳一个 worker 时，预演返回 `needs_attention`。
+
+### 增量和维护作业
+
+持久作业把 `diff_base`、`diff_head` 和 `diff_paths` 或 `maintain` 同时绑定到幂等请求、作业记录和扫描器命令行。恢复作业沿用原扫描模式。状态中的 `scan_mode` 为 full、diff 或 maintain。配置每日窗口的维护预约在上次作业完成后，下一窗口启动新的维护作业。未来预约会预先深检；深检失败后，工程指纹变化会触发复检。

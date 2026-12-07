@@ -19,6 +19,11 @@
     "schema_version": {
       "const": "zscope.document-ref.v1"
     },
+    "original_filename": {"type": "string"},
+    "doc_kind": {"type": "string"},
+    "scope_paths": {"type": "array", "items": {"type": "string"}},
+    "page_start": {"type": "integer", "minimum": 1},
+    "page_end": {"type": "integer", "minimum": 1},
     "ref_id": {
       "type": "string",
       "pattern": "^docref_[a-z0-9_:-]+$"

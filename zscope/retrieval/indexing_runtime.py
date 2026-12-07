@@ -184,6 +184,13 @@ def admitted_workers(
     return min(workers, int(budget) // max(1, reservation_mb * 1024 * 1024))
 
 
+def local_workers(requested: int, count: int, reservation_mb: int = 128) -> int:
+    workers = admitted_workers(requested, count, reservation_mb)
+    if workers < 1:
+        raise RuntimeError(f"Insufficient local resources for {reservation_mb} MiB worker")
+    return workers
+
+
 def process_rss(pid: int) -> Optional[int]:
     try:
         for line in Path(f"/proc/{pid}/status").read_text().splitlines():
@@ -255,6 +262,15 @@ def run_process(
         "peak_rss_bytes": None,
         "sampled_peak_rss_bytes": 0,
     }
+    # Recheck before each new child. In-flight processes keep their time to drain.
+    pressure_started = time.monotonic()
+    while not admitted_workers(1, 1, min(memory_limit_mb or 128, 256)):
+        if (cancel and cancel.is_set()) or (timeout is not None and time.monotonic() - started >= timeout):
+            metrics.update(cancelled=bool(cancel and cancel.is_set()), memory_exceeded=True,
+                           admission_wait_s=time.monotonic() - pressure_started)
+            return MeasuredProcess(125, "", "insufficient memory at dispatch", metrics)
+        time.sleep(0.1)
+    metrics["admission_wait_s"] = time.monotonic() - pressure_started
     next_log = started + heartbeat_seconds
     with (
         stdout_path.open("wb") as stdout,

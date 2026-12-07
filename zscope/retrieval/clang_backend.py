@@ -46,7 +46,8 @@ class ClangBackend(CodeBackend):
         self._clangd_path = clangd_path
         self._db_path = db_path
         self._batch_size = batch_size
-        self._max_threads = max_threads
+        from .indexing_runtime import local_workers
+        self._max_threads = local_workers(max_threads, max(1, max_threads), 128)
         self._extractor: Optional[Union[ClangExtractor, ClangExtractorPool]] = None
         self._db: Optional[KnowledgeDB] = None
         self._status = "idle"
@@ -57,6 +58,7 @@ class ClangBackend(CodeBackend):
         self._compile_preparation: Any = None
         self._compile_commands_path: Optional[str] = None
         self._compile_generation_started = False
+        self._compile_flags: dict[str, Any] = {}
         self._compile_preparation_tools: Dict[str, Any] = {}
 
     @property
@@ -71,6 +73,7 @@ class ClangBackend(CodeBackend):
         self._compile_commands_path = kwargs.get("compile_commands_path")
         self._compile_preparation = kwargs.get("compile_preparation")
         self._compile_generation_started = False
+        self._compile_flags = kwargs.get("compile_flags", {})
         self._compile_preparation_tools = kwargs.get("compile_preparation_tools", {})
         wait = kwargs.get("wait", True)
 
@@ -217,6 +220,7 @@ class ClangBackend(CodeBackend):
                             **self._compile_preparation_tools,
                         ),
                         workers=self._max_threads,
+                        compile_flags=self._compile_flags,
                     )
                 else:
                     self._compile_preparation.validate()

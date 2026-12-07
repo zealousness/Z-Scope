@@ -25,6 +25,7 @@ from .compiler_compat import ADAPTER_DIGEST, POLICY_DIGEST, POLICY_VERSION, adju
 from .compile_preflight import (
     CheckTool,
     compiler_offset,
+    driver_positions,
     preflight,
     probe_arguments,
     x86_64_arguments,
@@ -36,7 +37,7 @@ from .indexing_identity import (
     executable_identity,
     file_digest,
 )
-from .indexing_runtime import heartbeat
+from .indexing_runtime import heartbeat, local_workers
 
 logger = logging.getLogger(__name__)
 PREPARATION_VERSION = 1
@@ -139,6 +140,7 @@ class PreparationReceipt:
     dependencies_json: str
     environment_json: str
     report_path: str
+    compile_flags_digest: str = ""
 
     def validate(self, *, check_tools: bool = True) -> None:
         if (
@@ -169,6 +171,7 @@ def _receipt(path: Path, real: Path, record: dict[str, Any], report: Path) -> Pr
         json.dumps(record["dependencies"]),
         json.dumps(record["environment"]),
         str(report),
+        record.get("compile_flags_digest", ""),
     )
 
 
@@ -211,8 +214,52 @@ def _expand(
     return expand(arguments, frozenset()), used
 
 
+def original_database(path: Path) -> Path:
+    real = path.resolve(strict=True)
+    managed = real.parent / MANAGED_DIRECTORY
+    marker = managed / "effective" / (file_digest(real) + ".json")
+    if not marker.is_file():
+        return real
+    digest = str(json.loads(marker.read_bytes())["original_digest"])
+    backup = managed / "original" / (digest + ".json")
+    if file_digest(backup) != digest:
+        raise ValueError("Compile database backup checksum mismatch")
+    return backup
+
+
+def apply_compile_flags(arguments: list[str], rules: dict[str, Any]) -> list[str]:
+    """Rewrite only direct driver options; preserve every forwarded token and operand."""
+    if not rules:
+        return arguments
+    from .compiler_compat import POLICY
+
+    forwarded = set(POLICY["forwarded_options"])
+    operands = set(POLICY["operand_options"])
+    result = arguments[:1]
+    i = 1
+    while i < len(arguments):
+        token = arguments[i]
+        if token == "--":
+            return result + list(rules.get("extra_flags", [])) + arguments[i:]
+        forwarding = token in forwarded or token.startswith(("-Xarch_", "-plugin-arg-"))
+        pair = token in rules.get("strip_flag_pairs", [])
+        width = 2 if forwarding or token in operands or pair else 1
+        if forwarding or token.startswith(("-Wp,", "-Wa,", "-Wl,", "-Xclang=")):
+            result.extend(arguments[i:i + width])
+        elif pair:
+            if i + 1 >= len(arguments) or arguments[i + 1] == "--":
+                raise ValueError(f"Missing operand for {token}")
+        else:
+            if token not in rules.get("strip_flags", []):
+                result.append(rules.get("replace_flags", {}).get(token, token))
+            result.extend(arguments[i + 1:i + width])
+        i += width
+    return result + list(rules.get("extra_flags", []))
+
+
 def prepare_compile_commands(
-    path: Path, tools: list[CheckTool], *, workers: int = 4, host_arch: str | None = None
+    path: Path, tools: list[CheckTool], *, workers: int = 4, host_arch: str | None = None,
+    compile_flags: dict[str, Any] | None = None
 ) -> PreparationReceipt:
     path = Path(os.path.abspath(path))
     real = path.resolve(strict=True)
@@ -249,6 +296,7 @@ def prepare_compile_commands(
         context_identity = dict(
             version=PREPARATION_VERSION,
             policy=POLICY_DIGEST,
+            compile_flags=compile_flags or {},
             adapter=ADAPTER_DIGEST,
             preparation=PREPARATION_DIGEST,
             database_directory=str(path.parent),
@@ -289,7 +337,7 @@ def prepare_compile_commands(
                 directory = path.parent / directory
             expanded, response = _expand(arguments, directory, dependencies, response_contents)
             offset = compiler_offset(expanded)
-            adjusted, changes = adjust_arguments(expanded[offset:])
+            adjusted, changes = adjust_arguments(apply_compile_flags(expanded[offset:], compile_flags or {}))
             adjusted, architecture = x86_64_arguments(adjusted, str(context_identity["host_arch"]))
             effective = expanded[:offset] + adjusted
             probe, cxx = probe_arguments(effective, str(row.get("file", "")), directory)
@@ -325,7 +373,7 @@ def prepare_compile_commands(
         results = {}
         pending = {}
         with ThreadPoolExecutor(
-            max_workers=max(1, min(workers, 4)), thread_name_prefix="CompilePreflight"
+            max_workers=local_workers(min(workers, 4), max(1, len(groups))), thread_name_prefix="CompilePreflight"
         ) as pool:
             for key, (tool, probe, directory) in groups.items():
                 cached = managed / "checks" / (key + ".json")
@@ -411,10 +459,12 @@ def prepare_compile_commands(
         )
         report_path = managed / "reports" / (report_name + ".json")
         record = dict(
+            original_stat=(previous or {}).get("original_stat", {"mtime_ns": real.stat().st_mtime_ns, "size": len(original)}),
             original_digest=origin,
             effective_digest=effective_digest,
             signature=signature,
             policy_version=POLICY_VERSION,
+            compile_flags_digest=digest_json(compile_flags or {}),
             policy_digest=POLICY_DIGEST,
             tools=identities,
             dependencies={**dependencies, **generated},

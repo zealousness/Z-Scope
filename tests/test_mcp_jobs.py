@@ -544,6 +544,26 @@ def test_result_scope_stays_independent_when_current_report_differs(job_env) -> 
     bound_logical = read_report(snapshot)
     assert findings["report_id"] == report_identity(bound_logical, str(snapshot))
 
+    from zscope.mcp.assistant import AssistantProvider
+    from zscope.web.projects import ProjectLibrary
+    library = ProjectLibrary(job_env["tmp_path"] / "registry.json")
+    assistant = AssistantProvider(library)
+    pid = library.open(str(project / "zscope.yaml"))["project"]["project_id"]
+    try:
+        scope = {"project_id": pid, "job_id": job_id}
+        listing = assistant.call_tool("findings.list", {**scope, "view": "default"})
+        assert listing["report_id"] == findings["report_id"]
+        assert not assistant.call_tool("findings.list", {"project_id": pid})["findings"]
+        issue_id = listing["findings"][0]["issue_id"]
+        detail = assistant.call_tool("findings.detail", {**scope, "issue_id": issue_id})
+        assert detail["report_id"] == listing["report_id"] and detail["disposition"]["success"]
+        with pytest.raises(ValueError):
+            assistant.call_tool("findings.feedback", {"project_id": pid, "items": [{
+                "issue_id": issue_id, "report_id": listing["report_id"], "validation_status": "confirmed",
+                "user_rebuttal": "Historical scope"}]})
+    finally:
+        assistant.close()
+
 
 def test_result_rebuilt_provider_serves_identical_findings(job_env) -> None:
     project = job_env["project"]

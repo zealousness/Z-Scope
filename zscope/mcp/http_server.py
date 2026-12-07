@@ -11,8 +11,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union, cast
 from urllib.parse import urlparse
 
-from ..config.config import ConfigLoader
-from .provider import ZScopeMcpProvider
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .provider import ZScopeMcpProvider
 from .security import validate_remote_mcp_server_options
 from .server import handle_jsonrpc_request, jsonrpc_error
 
@@ -39,13 +41,17 @@ class ZScopeStreamableHttpServer(ThreadingHTTPServer):
         auth_token: str = "",
         client_allowlist: Optional[Sequence[str]] = None,
     ) -> None:
-        super().__init__(server_address, ZScopeMcpHttpHandler)
+        super().__init__(server_address, self.handler_type())
         self.provider = provider
         self.endpoint = endpoint if endpoint.startswith("/") else f"/{endpoint}"
         self.auth_token = auth_token
         self.client_allowlist = {
             str(item).strip() for item in (client_allowlist or ()) if str(item).strip()
         }
+
+    @staticmethod
+    def handler_type() -> type[BaseHTTPRequestHandler]:
+        return ZScopeMcpHttpHandler
 
     def server_close(self) -> None:
         try:
@@ -257,6 +263,9 @@ def run_http_server(
     )
     if errors:
         raise ValueError("; ".join(errors))
+    from ..config.config import ConfigLoader
+    from .provider import ZScopeMcpProvider
+
     config = ConfigLoader.load(
         config_path,
         scan_depth=scan_depth,

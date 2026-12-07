@@ -12,25 +12,98 @@ import os
 import signal
 import sys
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Dict, List, Optional
 
-from .models import LAUNCH_SCHEMA_VERSION
+from .models import JobError, LAUNCH_SCHEMA_VERSION
 
 ScanCommandBuilder = Callable[[Path, Optional[str], str], List[str]]
+
+
+def scan_options(
+    root: Path,
+    *,
+    diff_base: str | None = None,
+    diff_head: str | None = None,
+    diff_paths: list[str] | None = None,
+    maintain: bool = False,
+) -> dict[str, Any]:
+    def invalid(message: str) -> None:
+        raise JobError("invalid_request", message, status_code=400)
+
+    if not isinstance(maintain, bool):
+        invalid("maintain must be a boolean")
+    if diff_base is None and (diff_head is not None or diff_paths is not None):
+        invalid("diff_head and diff_paths require diff_base")
+    if maintain and diff_base is not None:
+        invalid("maintain and diff_base are mutually exclusive")
+    if diff_base is None:
+        return {"maintain": True} if maintain else {}
+    for ref in (diff_base, diff_head if diff_head is not None else "HEAD"):
+        if (
+            not isinstance(ref, str)
+            or not ref.strip()
+            or ref.startswith("-")
+            or any(ord(c) < 32 for c in ref)
+        ):
+            invalid("Invalid Git ref")
+    result: dict[str, Any] = {"diff_base": diff_base, "diff_head": diff_head or "HEAD"}
+    if diff_paths is not None:
+        if not isinstance(diff_paths, list):
+            invalid("diff_paths must be an array")
+        paths = []
+        for raw in diff_paths:
+            if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+                invalid("Invalid diff path")
+            path = Path(raw.replace("\\", "/"))
+            if (
+                path.is_absolute()
+                or PureWindowsPath(raw).drive
+                or ".." in path.parts
+                or not (root / path).resolve().is_relative_to(root.resolve())
+            ):
+                invalid("diff_paths must be project-relative")
+            paths.append(path.as_posix())
+        if paths:
+            result["diff_paths"] = list(dict.fromkeys(paths))
+    return result
+
+
+def scan_argv(options: dict[str, Any]) -> list[str]:
+    if options.get("maintain"):
+        return ["--maintain"]
+    if not options.get("diff_base"):
+        return []
+    args = ["--diff-base", options["diff_base"], "--diff-head", options["diff_head"]]
+    for path in options.get("diff_paths", []):
+        args.extend(["--diff-path", path])
+    return args
 
 
 def build_cli_command(
     config_path: Path,
     scan_depth: Optional[str],
     python_executable: str,
+    *,
+    diff_base: str | None = None,
+    diff_head: str | None = None,
+    diff_paths: list[str] | None = None,
+    maintain: bool = False,
 ) -> List[str]:
     """Default scan command: the existing single entry point ``zscope`` CLI."""
 
     command = [python_executable, "-m", "zscope.cli.cli", "-c", str(config_path)]
     if scan_depth:
         command += ["--scan-depth", scan_depth]
-    return command
+    return command + scan_argv(
+        scan_options(
+            config_path.parent,
+            diff_base=diff_base,
+            diff_head=diff_head,
+            diff_paths=diff_paths,
+            maintain=maintain,
+        )
+    )
 
 
 def write_launch_file(
@@ -45,6 +118,7 @@ def write_launch_file(
     stop_at_epoch: Optional[float],
     resolved_stop_time: Optional[str],
     expected_input_revision: Optional[str] = None,
+    static_only: bool = False,
 ) -> None:
     import json
 
@@ -59,6 +133,8 @@ def write_launch_file(
         "stop_at_epoch": stop_at_epoch,
         "resolved_stop_time": resolved_stop_time,
     }
+    if static_only:
+        payload["static_only"] = True
     if expected_input_revision is not None:
         payload["expected_input_revision"] = expected_input_revision
     tmp = path.with_suffix(".tmp")

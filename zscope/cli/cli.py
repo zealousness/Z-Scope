@@ -2,6 +2,8 @@
 Command Line Interface for Z-SCOPE.
 """
 
+from __future__ import annotations
+
 import click
 import hashlib
 import json
@@ -11,25 +13,26 @@ import os
 from pathlib import Path  # Keep this import as it's used for 'config: Path'
 from typing import Optional
 from .._version import __version__
-from ..retrieval.code_index import CodeIndex
-from ..common.utils import setup_logging
-from ..config.config import ConfigLoader
-from ..framework.conversation_recorder import enable_conversation_recording
-from ..framework.llm_usage import (
-    ensure_scan_token_usage_ledger,
-    scan_token_usage_snapshot,
-)
-from ..orchestration.scan_session import ScanSessionResult, ScanSessionRunner, _task_slug
-from ..orchestration.execution_profile import (
-    ExpiredStopWindowError,
-    InvalidJobBindingError,
-    arm_persisted_deadline,
-    arm_session_deadline,
-    session_stop_window_authority,
-    stop_window_from_config,
-)
-from ..orchestration.rollout import rollout_runtime_policy
-from ..reporting.schema import apply_report_schema_v2, exit_code_for_report
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..config.config import ConfigLoader
+    from ..retrieval.code_index import CodeIndex
+    from ..orchestration.scan_session import ScanSessionResult, ScanSessionRunner
+
+
+def __getattr__(name):
+    # Keep existing factory injection points without importing the scan pipeline at startup.
+    if name == "CodeIndex":
+        from ..retrieval.code_index import CodeIndex
+        return CodeIndex
+    if name == "ScanSessionRunner":
+        from ..orchestration.scan_session import ScanSessionRunner
+        return ScanSessionRunner
+    if name == "ConfigLoader":
+        from ..config.config import ConfigLoader
+        return ConfigLoader
+    raise AttributeError(name)
 
 
 @click.command()
@@ -40,6 +43,7 @@ from ..reporting.schema import apply_report_schema_v2, exit_code_for_report
     type=click.Path(exists=True, dir_okay=False, path_type=Path),
     help="Path to config file (zscope.yaml).",
 )
+@click.option("--serve", is_flag=True, help="Serve the WebUI and project-scoped MCP on one port.")
 @click.option("--verbose", "-v", is_flag=True, help="Enable verbose logging.")
 @click.option("--web", "--dashboard", "-d", "dashboard", is_flag=True, help="Open the Web project picker; --config is optional.")
 @click.option(
@@ -139,10 +143,10 @@ from ..reporting.schema import apply_report_schema_v2, exit_code_for_report
     help="Run experimental remote MCP server over Streamable HTTP.",
 )
 @click.option(
-    "--mcp-host", default="127.0.0.1", show_default=True, help="Host/IP to bind for --mcp-http."
+    "--mcp-host", "--host", default="127.0.0.1", show_default=True, help="Host/IP to bind for --mcp-http."
 )
 @click.option(
-    "--mcp-port", default=8765, show_default=True, type=int, help="Port to bind for --mcp-http."
+    "--mcp-port", "--port", default=8765, show_default=True, type=int, help="Port to bind for --mcp-http."
 )
 @click.option("--mcp-endpoint", default="/mcp", show_default=True, help="HTTP path for --mcp-http.")
 @click.option(
@@ -181,6 +185,7 @@ from ..reporting.schema import apply_report_schema_v2, exit_code_for_report
 )
 def main(
     config: Path,
+    serve: bool,
     verbose: bool,
     dashboard: bool,
     dashboard_host: str,
@@ -215,6 +220,31 @@ def main(
     """
     Z-SCOPE: AI-powered defect detection for C/C++ and Java projects.
     """
+    if serve:
+        if mcp_http or mcp_stdio or dashboard or mcp_profile != "default":
+            raise click.UsageError("--serve requires a single server mode")
+        from .serve import run
+        run(mcp_host, mcp_port, mcp_endpoint, mcp_auth_token_env, mcp_client_allowlist)
+        return
+    from ..common.utils import setup_logging
+    from ..framework.conversation_recorder import enable_conversation_recording
+    from ..framework.llm_usage import (
+        ensure_scan_token_usage_ledger,
+        scan_token_usage_snapshot,
+    )
+    from ..orchestration.scan_session import _task_slug
+    from ..orchestration.execution_profile import (
+        ExpiredStopWindowError,
+        InvalidJobBindingError,
+        arm_persisted_deadline,
+        arm_session_deadline,
+        session_stop_window_authority,
+        stop_window_from_config,
+    )
+    from ..orchestration.rollout import rollout_runtime_policy
+    from ..reporting.schema import apply_report_schema_v2, exit_code_for_report
+    from . import cli as runtime
+
     setup_logging(verbose)
     logger = logging.getLogger("zscope.cli")
 
@@ -283,7 +313,7 @@ def main(
 
     code_index: Optional[CodeIndex] = None
     try:
-        zscope_config = ConfigLoader.load(str(config), scan_depth=scan_depth)
+        zscope_config = runtime.ConfigLoader.load(str(config), scan_depth=scan_depth)
         logger.info(f"Loaded configuration from: {config}")
         if task_id:
             click.echo(f"Task ID: {task_id}")
@@ -376,7 +406,7 @@ def main(
 
             discovery_cfg = zscope_config.project.entry_discovery
             click.echo("Building the deterministic index for entry planning...")
-            code_index = CodeIndex(
+            code_index = runtime.CodeIndex(
                 zscope_config.project.project_root,
                 zscope_config.project.compile_commands_path,
                 source_root=zscope_config.project.project_root,
@@ -430,7 +460,7 @@ def main(
 
         if build_index:
             click.echo("Building configured language index...")
-            code_index = CodeIndex(
+            code_index = runtime.CodeIndex(
                 zscope_config.project.project_root,
                 zscope_config.project.compile_commands_path,
                 source_root=zscope_config.project.project_root,
@@ -457,7 +487,7 @@ def main(
             logger.info("Rule-driven mode: running Joern rules + validation")
             from ..rules.analyzer import RuleDrivenAnalyzer
 
-            code_index = CodeIndex(
+            code_index = runtime.CodeIndex(
                 zscope_config.project.project_root,
                 zscope_config.project.compile_commands_path,
                 source_root=zscope_config.project.project_root,
@@ -494,7 +524,7 @@ def main(
             from ..config.user_config_store import UserConfigStore
             from ..orchestration.scheduler import ScanScheduler
 
-            code_index = CodeIndex(
+            code_index = runtime.CodeIndex(
                 zscope_config.project.project_root,
                 zscope_config.project.compile_commands_path,
                 source_root=zscope_config.project.project_root,
@@ -679,7 +709,7 @@ def main(
                 )
             )
 
-        session_runner = ScanSessionRunner(
+        session_runner = runtime.ScanSessionRunner(
             zscope_config,
             resume=resume,
             maintain=maintain,
