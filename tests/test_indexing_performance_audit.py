@@ -194,3 +194,150 @@ def test_native_function_owner_lookup(tmp_path):
     )
     result = subprocess.run([str(executable)], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("include_all_names", [False, True])
+def test_search_membership_scandir_matches_os_walk_semantics(tmp_path, include_all_names):
+    root = tmp_path / "inc"
+    (root / "sub" / "nested").mkdir(parents=True)
+    (root / "sub" / "keep.h").write_text("int a;\n")
+    (root / "sub" / "nested" / "excluded.h").write_text("int b;\n")
+    (root / ".git").mkdir()
+    (root / ".git" / "HEAD").write_text("ref: main\n")
+    (root / ".zscope_cache").mkdir()
+    (root / ".zscope_cache" / "tmp.db").write_text("x\n")
+    (root / "skip_dir").mkdir()
+    (root / "skip_dir" / "ignored.h").write_text("int c;\n")
+    ext = tmp_path / "external_dir"
+    ext.mkdir()
+    (ext / "ext.h").write_text("int d;\n")
+    if os.name != "nt":
+        os.symlink(root / "sub" / "keep.h", root / "link_file.h")
+        os.symlink(ext, root / "link_dir")
+        os.symlink(root / "skip_dir", root / "link_to_skip")
+        os.symlink(tmp_path / "does_not_exist.h", root / "broken.h")
+
+    excludes = [root / "skip_dir", root / "sub" / "nested" / "excluded.h"]
+    excluded = {p.resolve() for p in excludes}
+    excluded_parents = {parent for p in excluded for parent in p.parents}
+    ignored = {".git", ".zscope_bc", "clang_batch_cache", "__pycache__"}
+
+    ref_entries = []
+    for current, directories, files in os.walk(root.resolve()):
+        directories[:] = sorted(
+            name
+            for name in directories
+            if include_all_names
+            or (
+                name not in ignored
+                and not name.startswith(".zscope")
+                and (Path(current) / name).resolve() not in excluded
+            )
+        )
+        for name in sorted(directories + files):
+            path = Path(current) / name
+            if not include_all_names and path in excluded:
+                continue
+            if (
+                not include_all_names
+                and name in directories
+                and path in excluded_parents
+                and not path.is_symlink()
+            ):
+                continue
+            ref_entries.append(
+                (path.relative_to(root.resolve()).as_posix(), os.readlink(path) if path.is_symlink() else "")
+            )
+    expected = {str(root.resolve()): (identity.digest_json(ref_entries), tuple(ref_entries))}
+    observed = identity._search_membership(
+        [root], exclude_paths=excludes, include_all_names=include_all_names
+    )
+    assert observed == expected
+
+
+def test_input_validation_pass_shares_checks_and_detects_post_pass_edits(tmp_path, monkeypatch):
+    from zscope.retrieval.build_context import context_input_status, input_validation_pass
+
+    src = tmp_path / "unit.c"
+    hdr = tmp_path / "inc" / "common.h"
+    hdr.parent.mkdir()
+    src.write_text('#include "common.h"\nint f(void) { return 0; }\n')
+    hdr.write_text("#define X 1\n")
+    cdb = tmp_path / "compile_commands.json"
+    cdb.write_text("[]")
+    cmd = identity.command_identity(
+        {"file": str(src), "directory": str(tmp_path), "arguments": ["clang", "-c", str(src)]},
+        tmp_path,
+    )
+    cmd_id = identity.digest_json(cmd)
+    context = {
+        "source": str(src),
+        "build_context_id": "bc-1",
+        "status": "indexed",
+        "dependencies_complete": True,
+        "dependencies": {
+            str(src): identity.file_digest(src),
+            str(hdr): identity.file_digest(hdr),
+            str(cdb): identity.file_digest(cdb),
+        },
+        "compilation_database": {"path": str(cdb), "sha256": identity.file_digest(cdb)},
+        "command": cmd,
+        "command_id": cmd_id,
+        "search_directories": identity.search_directories_snapshot([hdr.parent]),
+        "search_excludes": [],
+        "include_probes": {
+            "version": "zscope.include-probes.v1",
+            "search_directories": [str(hdr.parent)],
+            "queries": [],
+        },
+    }
+
+    walks = 0
+    orig_snapshot = identity.search_directories_snapshot
+
+    def counted_snapshot(*args, **kwargs):
+        nonlocal walks
+        walks += 1
+        return orig_snapshot(*args, **kwargs)
+
+    monkeypatch.setattr(identity, "search_directories_snapshot", counted_snapshot)
+    with input_validation_pass():
+        for _ in range(10):
+            assert context_input_status(context) == "current"
+    assert walks == 1
+
+    # After exiting the pass, live edits must be caught immediately on the next check.
+    (hdr.parent / "shadow.h").write_text("#define X 2\n")
+    assert context_input_status(context) == "stale_include_search"
+    (hdr.parent / "shadow.h").unlink()
+    hdr.write_text("#define X 3\n")
+    assert context_input_status(context) == "stale_build_dependencies"
+
+
+def test_compilation_facts_owner_usr_and_symbol_queries_use_dedicated_indexes(tmp_path):
+    from zscope.retrieval.knowledge_db import KnowledgeDB
+
+    db = KnowledgeDB(str(tmp_path / "knowledge.db"))
+    try:
+        conn = db._connect()
+        plan_usr = " ".join(
+            str(row[3])
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT kind, symbol, data FROM compilation_facts "
+                "WHERE context_id = ? AND owner_usr = ? "
+                "AND kind IN (?, ?) ORDER BY sequence",
+                ("bc-1", "c:@F@foo", "call", "call_summary"),
+            ).fetchall()
+        )
+        plan_sym = " ".join(
+            str(row[3])
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT kind, symbol, data FROM compilation_facts "
+                "WHERE context_id = ? AND symbol = ? AND kind IN (?, ?) ORDER BY sequence",
+                ("bc-1", "foo", "function", "program_function"),
+            ).fetchall()
+        )
+        assert "idx_compilation_fact_context_usr_seq" in plan_usr
+        assert "idx_compilation_fact_context_sym_seq" in plan_sym
+    finally:
+        db.close()

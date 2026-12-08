@@ -29,7 +29,7 @@ import posixpath
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Sequence, Tuple, cast
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, cast
 
 if TYPE_CHECKING:
     from ..tools.source_access import ProjectSourceAccess
@@ -634,7 +634,7 @@ class ScopedCodeIndex:
 
     def prefetch_function_span(
         self, name: str, access: ProjectSourceAccess, *, usr: str = "", file_hint: str = "",
-        linked_neighbor: bool = False,
+        linked_neighbor: bool = False, links_loader: Callable[[], Any] | None = None,
     ) -> dict[str, Any] | None:
         """Locate a native body in this TU or one uniquely observed link member."""
         from .build_context import context_input_status
@@ -647,8 +647,11 @@ class ScopedCodeIndex:
         else:
             view = self._scoped_callee_view(query)
         if view is None and linked_neighbor and usr and not self._receipt_scope_problem():
-            factory = getattr(self._base, "linked_targets", None)
-            links = factory() if callable(factory) else None
+            if links_loader is not None:
+                links = links_loader()
+            else:
+                factory = getattr(self._base, "linked_targets", None)
+                links = factory() if callable(factory) else None
             # Without observed objects resolve() would search every build by USR.
             if not links or not getattr(links, "targets", ()):
                 return None
@@ -707,7 +710,8 @@ class ScopedCodeIndex:
         if view is None or not view._source_matches(file) or view._receipt_scope_problem():
             return []
         locations: dict[str, set[tuple[str, int]]] = {}
-        for row in view._context_rows(("macro_reference",)):
+        macro_symbol = view._usr_fact_symbol(view.scope.usr)
+        for row in view._context_rows(("macro_reference",), symbol=macro_symbol):
             target = self._row_target(row)
             macro = target.get("name")
             if macro not in identifiers or not view._owner_is_entry(self._row_owner(row)):
@@ -1276,6 +1280,14 @@ class ScopedCodeIndex:
     _TYPE_RECEIPT_KINDS = ("type_reference",)
     _FUNCTION_RECEIPT_KINDS = ("program_function", "function")
 
+    def _usr_fact_symbol(self, usr: str) -> str:
+        """Pass a Clang USR to SQLite's indexed owner.usr filter on real CodeIndex."""
+        return (
+            usr
+            if usr.startswith("c:") and getattr(self._base, "_SUPPORTS_USR_FACT_SYMBOL", False)
+            else ""
+        )
+
     def _context_rows(self, kinds: Sequence[str], *, symbol: str = "") -> List[Dict[str, Any]]:
         cached = self.__dict__.setdefault("_context_row_cache", {})
         key = (tuple(kinds), str(symbol or ""))
@@ -1361,10 +1373,16 @@ class ScopedCodeIndex:
                 return None
             return {"usr": self.scope.usr, "file": native_file, "line": native_line}
         is_usr = text.startswith("c:")
+        if is_usr:
+            fact_symbol = self._usr_fact_symbol(text)
+        elif getattr(self._base, "_SUPPORTS_USR_FACT_SYMBOL", False):
+            fact_symbol = text
+        else:
+            fact_symbol = ""
         owners: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
-        for row in self._context_rows(self._FUNCTION_RECEIPT_KINDS) + self._context_rows(
-            self._CALL_RECEIPT_KINDS
-        ):
+        for row in self._context_rows(
+            self._FUNCTION_RECEIPT_KINDS, symbol=fact_symbol
+        ) + self._context_rows(self._CALL_RECEIPT_KINDS, symbol=fact_symbol):
             owner = self._row_owner(row)
             usr = str(owner.get("usr") or "")
             name = str(owner.get("name") or "")
@@ -1473,7 +1491,8 @@ class ScopedCodeIndex:
             return []
         records: List[Dict[str, Any]] = []
         seen: set[tuple[str, int]] = set()
-        for row in self._context_rows(self._CALL_RECEIPT_KINDS):
+        owner_symbol = self._usr_fact_symbol(str(identity.get("usr") or ""))
+        for row in self._context_rows(self._CALL_RECEIPT_KINDS, symbol=owner_symbol):
             owner = self._row_owner(row)
             if not self._same_owner(owner, identity):
                 continue
@@ -1962,9 +1981,16 @@ class ScopedCodeIndex:
         ):
             return "incomplete_compilation_instance"
         try:
+            from .build_context import active_input_validator
             from .indexing_identity import dependencies_current
 
-            if not dependencies_current(context.get("dependencies")):
+            validator = active_input_validator(context)
+            deps_ok = (
+                validator.dependencies(context.get("dependencies"))
+                if validator is not None
+                else dependencies_current(context.get("dependencies"))
+            )
+            if not deps_ok:
                 return GAP_STALE_BUILD_CONTEXT
         except Exception as exc:  # never promote an unverifiable context
             logger.warning("Instance dependency check unavailable: %s", exc)

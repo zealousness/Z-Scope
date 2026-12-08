@@ -7,8 +7,10 @@ shared source path nor a shared USR makes two instances interchangeable.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from pathlib import Path
 
@@ -124,6 +126,37 @@ def program_facts_result(
     return result
 
 
+_ACTIVE_VALIDATORS: ContextVar[dict[tuple[str, ...], InputValidator] | None] = ContextVar(
+    "zscope_input_validation_pass", default=None
+)
+
+
+@contextmanager
+def input_validation_pass() -> Iterator[None]:
+    """Share one InputValidator per exclude set within one live validation pass."""
+    if _ACTIVE_VALIDATORS.get() is not None:
+        yield
+        return
+    token = _ACTIVE_VALIDATORS.set({})
+    try:
+        yield
+    finally:
+        _ACTIVE_VALIDATORS.reset(token)
+
+
+def active_input_validator(context: Mapping[str, Any]) -> InputValidator | None:
+    """Return the active per-pass InputValidator for context's exclude set, if any."""
+    active = _ACTIVE_VALIDATORS.get()
+    if active is None:
+        return None
+    excludes = tuple(str(path) for path in context.get("search_excludes", []))
+    validator = active.get(excludes)
+    if validator is None:
+        validator = InputValidator(Path(path) for path in excludes)
+        active[excludes] = validator
+    return validator
+
+
 def context_input_status(
     context: Mapping[str, Any], *, validator: InputValidator | None = None
 ) -> str:
@@ -134,6 +167,8 @@ def context_input_status(
     """
     if not context.get("dependencies_complete") or context.get("status") != "indexed":
         return "incomplete_compilation_instance"
+    if validator is None:
+        validator = active_input_validator(context)
     dependencies = validator.dependencies if validator else dependencies_current
     if not dependencies(context.get("dependencies")):
         return "stale_build_dependencies"

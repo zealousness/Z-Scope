@@ -113,6 +113,8 @@ class CodeIndex:
     Delegates backend-specific queries to a pluggable CodeBackend.
     """
 
+    _SUPPORTS_USR_FACT_SYMBOL = True
+
     def __init__(
         self,
         project_root: Path,

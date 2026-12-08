@@ -520,6 +520,7 @@ class KnowledgeDB:
                 kind TEXT NOT NULL,
                 file_path TEXT NOT NULL,
                 symbol TEXT NOT NULL,
+                owner_usr TEXT NOT NULL DEFAULT '',
                 data TEXT NOT NULL,
                 PRIMARY KEY(context_id, sequence)
             );
@@ -527,6 +528,10 @@ class KnowledgeDB:
                 ON compilation_facts(symbol, file_path, kind, context_id);
             CREATE INDEX IF NOT EXISTS idx_compilation_fact_file
                 ON compilation_facts(file_path, context_id);
+            CREATE INDEX IF NOT EXISTS idx_compilation_fact_context_kind
+                ON compilation_facts(context_id, kind, sequence);
+            CREATE INDEX IF NOT EXISTS idx_compilation_fact_context_sym_seq
+                ON compilation_facts(context_id, symbol, sequence, kind);
             CREATE TABLE IF NOT EXISTS translation_units (
                 id          INTEGER PRIMARY KEY,
                 file_path   TEXT NOT NULL UNIQUE,
@@ -1124,6 +1129,33 @@ class KnowledgeDB:
                 CREATE INDEX idx_ir_stmt_func ON ir_statements(function);
                 CREATE INDEX idx_ir_stmt_file_line ON ir_statements(file_path,line);
             """)
+        if "owner_usr" not in {
+            row[1] for row in c.execute("PRAGMA table_info(compilation_facts)")
+        }:
+            c.execute(
+                "ALTER TABLE compilation_facts ADD COLUMN owner_usr TEXT NOT NULL DEFAULT ''"
+            )
+            updates = []
+            for context_id, sequence, raw_data in c.execute(
+                "SELECT context_id, sequence, data FROM compilation_facts"
+            ).fetchall():
+                try:
+                    parsed = json.loads(raw_data)
+                except ValueError:
+                    continue
+                owner = parsed.get("owner") if isinstance(parsed, dict) else None
+                usr = str(owner.get("usr") or "") if isinstance(owner, dict) else ""
+                if usr:
+                    updates.append((usr, context_id, sequence))
+            if updates:
+                c.executemany(
+                    "UPDATE compilation_facts SET owner_usr=? WHERE context_id=? AND sequence=?",
+                    updates,
+                )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_compilation_fact_context_usr_seq "
+            "ON compilation_facts(context_id, owner_usr, sequence, kind)"
+        )
         c.execute(
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
             ("schema_version", self.SCHEMA_VERSION),
@@ -2405,9 +2437,7 @@ class KnowledgeDB:
         """Exact context only: an unknown identity never falls back to another TU."""
         terms, args = ["context_id=?"], [context_id]
         if symbol:
-            terms.append(
-                "json_extract(data, '$.owner.usr')=?" if symbol.startswith("c:") else "symbol=?"
-            )
+            terms.append("owner_usr=?" if symbol.startswith("c:") else "symbol=?")
             args.append(symbol)
         if file_path:
             terms.append("file_path=?")
@@ -2421,9 +2451,7 @@ class KnowledgeDB:
         ]
 
     def get_function_build_contexts(self, name: str, file_path: str = "") -> List[Dict[str, Any]]:
-        selector = (
-            "json_extract(f.data, '$.owner.usr')=?" if name.startswith("c:") else "f.symbol=?"
-        )
+        selector = "f.owner_usr=?" if name.startswith("c:") else "f.symbol=?"
         terms, args = [selector, "f.kind='program_function'"], [name]
         if file_path:
             terms.append("f.file_path=?")

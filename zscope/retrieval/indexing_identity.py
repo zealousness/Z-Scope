@@ -757,9 +757,12 @@ def _search_membership(
     """The one original namespace walker, shared by raw and derived checks."""
     result: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
     ignored = {".git", ".zscope_bc", "clang_batch_cache", "__pycache__"}
-    excluded = {path.resolve() for path in exclude_paths}
-    excluded_parents = {parent for path in excluded for parent in path.parents}
+    excluded_paths = [path.resolve() for path in exclude_paths]
+    excluded = {str(path) for path in excluded_paths}
+    excluded_parents = {str(parent) for path in excluded_paths for parent in path.parents}
+    sep = os.sep
     for root in sorted(set(Path(path).resolve() for path in roots)):
+        root_str = str(root)
         if not root.is_dir():
             try:
                 root.stat()
@@ -768,39 +771,72 @@ def _search_membership(
                 state = "absent"
             except OSError:
                 state = "missing"
-            result[str(root)] = (state, ())
+            result[root_str] = (state, ())
             continue
         entries: list[tuple[str, str]] = []
         errors: list[OSError] = []
-        for current, directories, files in os.walk(root, onerror=errors.append):
-            directories[:] = sorted(
-                name
-                for name in directories
-                if include_all_names
-                or (
-                    name not in ignored
-                    and not name.startswith(".zscope")
-                    and (Path(current) / name).resolve() not in excluded
-                )
+
+        def walk_dir(current: str, rel_prefix: str) -> None:
+            try:
+                with os.scandir(current) as it:
+                    scanned = list(it)
+            except OSError as exc:
+                errors.append(exc)
+                return
+
+            dirs: list[tuple[str, str, bool]] = []
+            files: list[tuple[str, str, bool]] = []
+            for entry in scanned:
+                name = entry.name
+                try:
+                    is_sym = entry.is_symlink()
+                except OSError:
+                    is_sym = False
+                try:
+                    is_dir = entry.is_dir()
+                except OSError:
+                    is_dir = False
+                full = entry.path
+                if is_dir:
+                    if not include_all_names:
+                        if name in ignored or name.startswith(".zscope"):
+                            continue
+                        if excluded:
+                            resolved_full = os.path.realpath(full) if is_sym else full
+                            if resolved_full in excluded:
+                                continue
+                    dirs.append((name, full, is_sym))
+                else:
+                    files.append((name, full, is_sym))
+
+            dirs.sort(key=lambda item: item[0])
+            dir_names = (
+                {item[0] for item in dirs} if excluded_parents and not include_all_names else None
             )
-            for name in sorted(directories + files):
-                path = Path(current) / name
-                if not include_all_names and path in excluded:
-                    continue
-                if (
-                    not include_all_names
-                    and name in directories
-                    and path in excluded_parents
-                    and not path.is_symlink()
-                ):
-                    continue
-                entries.append(
-                    (
-                        path.relative_to(root).as_posix(),
-                        os.readlink(path) if path.is_symlink() else "",
-                    )
-                )
-        result[str(root)] = ("missing" if errors else digest_json(entries), tuple(entries))
+            combined = sorted(dirs + files, key=lambda item: item[0])
+            for name, full, is_sym in combined:
+                if not include_all_names:
+                    if excluded and full in excluded:
+                        continue
+                    if (
+                        dir_names is not None
+                        and name in dir_names
+                        and full in excluded_parents
+                        and not is_sym
+                    ):
+                        continue
+                rel = f"{rel_prefix}{name}" if rel_prefix else name
+                if sep != "/":
+                    rel = rel.replace(sep, "/")
+                entries.append((rel, os.readlink(full) if is_sym else ""))
+
+            for name, full, is_sym in dirs:
+                if not is_sym:
+                    child_prefix = f"{rel_prefix}{name}/" if rel_prefix else f"{name}/"
+                    walk_dir(full, child_prefix)
+
+        walk_dir(root_str, "")
+        result[root_str] = ("missing" if errors else digest_json(entries), tuple(entries))
     return result
 
 

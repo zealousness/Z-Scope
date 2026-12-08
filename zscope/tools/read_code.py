@@ -257,47 +257,54 @@ class ReadCodeTool(ContractTool):
         requested = arguments.get("build_context_id")
         getter = getattr(self.code_index, "get_build_context", None)
         if requested and callable(getter):
-            from ..retrieval.build_context import context_input_status
+            from ..retrieval.build_context import context_input_status, input_validation_pass
 
-            context = getter(requested)
-            linked = self._linked_prefetch.get()
-            locator = (requested, source["file"], arguments.get("start_line"), arguments.get("end_line"))
-            if linked and locator == linked[0]:
-                context = (
-                    self.code_index.coverage_index().get_build_context(linked[1])
-                    if context and context_input_status(context) == "current" else None
+            with input_validation_pass():
+                context = getter(requested)
+                linked = self._linked_prefetch.get()
+                locator = (
+                    requested,
+                    source["file"],
+                    arguments.get("start_line"),
+                    arguments.get("end_line"),
                 )
-            elif (
-                context
-                and context.get("build_context_id") == requested
-                and context_input_status(context) == "current"
-                and absolute not in context.get("dependencies", {})
-            ):
-                base = getattr(self.code_index, "coverage_index", lambda: self.code_index)()
-                enumerate_contexts = getattr(base, "get_build_contexts", None)
-                alternatives = [
-                    row
-                    for row in (
-                        enumerate_contexts(absolute) if callable(enumerate_contexts) else []
+                if linked and locator == linked[0]:
+                    context = (
+                        self.code_index.coverage_index().get_build_context(linked[1])
+                        if context and context_input_status(context) == "current"
+                        else None
                     )
-                    if (row.get("command") or {}).get("source", row.get("source")) == absolute
-                    and row.get("dependencies", {}).get(absolute) == source["revision"]
-                    and context_input_status(row) == "current"
-                ]
-                context = alternatives[0] if len(alternatives) == 1 else None
-            if (
-                context
-                and context.get("dependencies", {}).get(absolute) == source["revision"]
-                and context_input_status(context) == "current"
-            ):
-                source["build_context_id"] = context["build_context_id"]
-                token = secrets.token_hex(24)
-                code = re.sub(r"(?m)^[ \t]*\d+[ \t]*\| ?", "", source["code"])
-                with _RECEIPT_LOCK:
-                    _RECEIPTS[token] = (context, source["revision"], code, requested)
-                    if len(_RECEIPTS) > 4096:
-                        _RECEIPTS.popitem(last=False)
-                source["read_receipt"] = token
+                elif (
+                    context
+                    and context.get("build_context_id") == requested
+                    and context_input_status(context) == "current"
+                    and absolute not in context.get("dependencies", {})
+                ):
+                    base = getattr(self.code_index, "coverage_index", lambda: self.code_index)()
+                    enumerate_contexts = getattr(base, "get_build_contexts", None)
+                    alternatives = [
+                        row
+                        for row in (
+                            enumerate_contexts(absolute) if callable(enumerate_contexts) else []
+                        )
+                        if (row.get("command") or {}).get("source", row.get("source")) == absolute
+                        and row.get("dependencies", {}).get(absolute) == source["revision"]
+                        and context_input_status(row) == "current"
+                    ]
+                    context = alternatives[0] if len(alternatives) == 1 else None
+                if (
+                    context
+                    and context.get("dependencies", {}).get(absolute) == source["revision"]
+                    and context_input_status(context) == "current"
+                ):
+                    source["build_context_id"] = context["build_context_id"]
+                    token = secrets.token_hex(24)
+                    code = re.sub(r"(?m)^[ \t]*\d+[ \t]*\| ?", "", source["code"])
+                    with _RECEIPT_LOCK:
+                        _RECEIPTS[token] = (context, source["revision"], code, requested)
+                        if len(_RECEIPTS) > 4096:
+                            _RECEIPTS.popitem(last=False)
+                    source["read_receipt"] = token
         return result
 
     def _read(self, arguments: Dict[str, Any]) -> Dict[str, Any]:

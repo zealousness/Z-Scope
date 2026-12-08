@@ -219,20 +219,21 @@ def record_link(
     return receipt
 
 
-def receipt_status(receipt: dict[str, Any]) -> str:
+def receipt_status(receipt: dict[str, Any], *, validator: InputValidator | None = None) -> str:
     try:
-        if receipt.get("libraries") and not dependencies_current(receipt["libraries"]):
+        deps = validator.dependencies if validator is not None else dependencies_current
+        if receipt.get("libraries") and not deps(receipt["libraries"]):
             return "stale_link_library"
         if receipt.get("schema") != SCHEMA or receipt.get("target_id") != digest_json(
             {k: v for k, v in receipt.items() if k != "target_id"}
         ):
             return "invalid_link_receipt"
-        if not receipt["members"] or file_digest(Path(receipt["output"])) != receipt["sha256"]:
+        if not receipt["members"] or not deps({str(receipt["output"]): receipt["sha256"]}):
             return "stale_link_output"
         for member in receipt["members"]:
-            if file_digest(Path(member["object"])) != member[
-                "object_sha256"
-            ] or not dependencies_current(member["dependencies"]):
+            if not deps({str(member["object"]): member["object_sha256"]}) or not deps(
+                member["dependencies"]
+            ):
                 return "stale_link_inputs"
             command = member["command"]
             current = command_identity(
@@ -264,6 +265,11 @@ class LinkedTargets:
         statuses: dict[str, str] = {}
         from .build_context import context_input_status
 
+        sample_ctx = next(iter(self.contexts.values()), None)
+        receipt_validator = (
+            self._input_validator(sample_ctx, validators) if sample_ctx is not None else None
+        )
+
         for path in paths:
             try:
                 with path.open(encoding="utf-8") as stream:
@@ -271,7 +277,7 @@ class LinkedTargets:
                     receipt = json.load(stream)
                 if not isinstance(receipt, dict):
                     raise ValueError("link receipt must be an object")
-                reason = receipt_status(receipt)
+                reason = receipt_status(receipt, validator=receipt_validator)
                 bound = {}
                 for member in receipt.get("members", []) if reason == "current" else []:
                     matches = [
@@ -367,26 +373,40 @@ class LinkedTargets:
             return {"complete": False, "reason": "link_target_missing_or_ambiguous"}
         else:
             builds = set(self.contexts)
-        from .build_context import context_input_status
+        from .build_context import context_input_status, input_validation_pass
 
-        if context_input_status(self.contexts[caller_build]) != "current":
-            return {"complete": False, "reason": "stale_caller"}
-        definitions = []
-        for build in sorted(builds):
-            try:
-                facts = self.index.get_function_program_facts(usr, build_context_id=build)
-            except (OSError, ValueError, KeyError):
-                return {"complete": False, "reason": "callee_inventory_unavailable"}
-            bodies = facts.get("functions") or []
-            if len(bodies) != 1 or not facts.get("complete"):
-                continue
-            owner = bodies[0].get("owner") or {}
-            if owner.get("usr") != usr:
-                continue
-            if not owner.get("external_linkage", usr.startswith("c:@")):
-                return {"complete": False, "reason": "non_external_c_function"}
-            if context_input_status(self.contexts[build]) == "current":
-                definitions.append((build, facts))
+        with input_validation_pass():
+            validators: dict[str, InputValidator] = {}
+            caller_ctx = self.contexts[caller_build]
+            if (
+                context_input_status(
+                    caller_ctx, validator=self._input_validator(caller_ctx, validators)
+                )
+                != "current"
+            ):
+                return {"complete": False, "reason": "stale_caller"}
+            definitions = []
+            for build in sorted(builds):
+                try:
+                    facts = self.index.get_function_program_facts(usr, build_context_id=build)
+                except (OSError, ValueError, KeyError):
+                    return {"complete": False, "reason": "callee_inventory_unavailable"}
+                bodies = facts.get("functions") or []
+                if len(bodies) != 1 or not facts.get("complete"):
+                    continue
+                owner = bodies[0].get("owner") or {}
+                if owner.get("usr") != usr:
+                    continue
+                if not owner.get("external_linkage", usr.startswith("c:@")):
+                    return {"complete": False, "reason": "non_external_c_function"}
+                target_ctx = self.contexts[build]
+                if (
+                    context_input_status(
+                        target_ctx, validator=self._input_validator(target_ctx, validators)
+                    )
+                    == "current"
+                ):
+                    definitions.append((build, facts))
         if len(definitions) != 1:
             return {"complete": False, "reason": "linked_definition_missing_or_ambiguous"}
         build, facts = definitions[0]
@@ -440,6 +460,12 @@ class LinkedTargets:
                 validators[key] = runtime_factory(context)
             return validators[key]
 
+        from .build_context import active_input_validator
+
+        active = active_input_validator(context)
+        if active is not None:
+            return active
+
         excluded = context.get("search_excludes", [])
         key = f"filesystem:{digest_json(excluded)}"
         if key not in validators:
@@ -457,13 +483,21 @@ class LinkedTargets:
         matched: set[str] = set()
         from .build_context import context_input_status
 
+        sample_ctx = next(iter(self.contexts.values()), None)
+        receipt_validator = (
+            self._input_validator(sample_ctx, validators) if sample_ctx is not None else None
+        )
+
         for target in self.targets:
             target_id = str(target["receipt"].get("target_id") or "")
             if target_id not in required:
                 continue
             try:
                 current = json.loads(Path(target["path"]).read_text(encoding="utf-8"))
-                if current != target["receipt"] or receipt_status(current) != "current":
+                if (
+                    current != target["receipt"]
+                    or receipt_status(current, validator=receipt_validator) != "current"
+                ):
                     return False
                 for build in target["members"]:
                     context = self.contexts[build]

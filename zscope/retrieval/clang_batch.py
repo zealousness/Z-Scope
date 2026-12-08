@@ -1183,6 +1183,7 @@ class BatchIndexer:
                 owner = row.get("owner") or {}
                 target = row.get("target") or {}
                 symbol = owner.get("name") or row.get("name") or target.get("qualified_name") or ""
+                owner_usr = str(owner.get("usr") or "") if isinstance(owner, dict) else ""
                 # Raw compiler identities remain intact. The surrounding context
                 # supplies their namespace, including file-local USRs in headers.
                 rows.append(
@@ -1192,15 +1193,24 @@ class BatchIndexer:
                         row.get("kind", ""),
                         self._relative(_file(row)),
                         symbol,
+                        owner_usr,
                         json.dumps(row),
                     )
                 )
                 if len(rows) >= 1000:
                     stage._conn.executemany(
-                        "INSERT INTO compilation_facts VALUES (?,?,?,?,?,?)", rows
+                        "INSERT INTO compilation_facts "
+                        "(context_id, sequence, kind, file_path, symbol, owner_usr, data) "
+                        "VALUES (?,?,?,?,?,?,?)",
+                        rows,
                     )
                     rows.clear()
-            stage._conn.executemany("INSERT INTO compilation_facts VALUES (?,?,?,?,?,?)", rows)
+            stage._conn.executemany(
+                "INSERT INTO compilation_facts "
+                "(context_id, sequence, kind, file_path, symbol, owner_usr, data) "
+                "VALUES (?,?,?,?,?,?,?)",
+                rows,
+            )
 
     def _publish_program_facts(self, stage: KnowledgeDB) -> None:
         # This stage contains the complete selected native projection. Replace

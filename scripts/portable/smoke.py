@@ -43,11 +43,12 @@ class PageAssets(HTMLParser):
 def reports():
     from zscope.reporting.report import FinalReport, ReportGenerator
     from zscope.reporting.sarif_exporter import save_sarif_report
+    from zscope.reporting.shared_objects import decode_storage
 
     report = FinalReport(entry_function="portable-smoke", overall_verdict="no_issue_found")
     generator = ReportGenerator(WORK)
     result = generator.save_json_report(report)
-    assert json.loads(result.read_text())["entry_function"] == "portable-smoke"
+    assert decode_storage(json.loads(result.read_text()))["entry_function"] == "portable-smoke"
     assert "portable-smoke" in generator.save_markdown_report(report).read_text()
     sarif = save_sarif_report(result, WORK / "report.sarif", source_root=WORK)
     assert json.loads(sarif.read_text())["version"] == "2.1.0"
@@ -488,10 +489,22 @@ def interfaces(profile):
     )
     output = command("zscope", "--config", config, "--mcp-stdio", timeout=1200, input=request)
     responses = {}
-    for header in re.finditer(r"Content-Length: \d+\n\n", output):
-        value, _ = json.JSONDecoder().raw_decode(output[header.end() :])
-        assert "error" not in value
-        responses[value["id"]] = value["result"]
+    headers = list(re.finditer(r"Content-Length: \d+\r?\n\r?\n", output))
+    if headers:
+        for header in headers:
+            value, _ = json.JSONDecoder().raw_decode(output[header.end() :])
+            assert "error" not in value, value
+            if "id" in value:
+                responses[value["id"]] = value["result"]
+    else:
+        for line in output.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            value = json.loads(line)
+            assert "error" not in value, value
+            if "id" in value:
+                responses[value["id"]] = value["result"]
     assert responses[1]["protocolVersion"] and responses[2]["tools"]
     functions = json.loads(responses[3]["contents"][0]["text"])["functions"]
     assert functions and "twice" in json.dumps(functions)

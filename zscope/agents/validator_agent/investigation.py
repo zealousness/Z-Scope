@@ -1184,6 +1184,20 @@ class InvestigationSession:
         replayed: Iterable[Dict[str, Any]] = (),
     ) -> Dict[str, Any] | None:
         """Add current source reads and published symbol IDs to the first turn."""
+        from ...retrieval.build_context import input_validation_pass
+
+        with input_validation_pass():
+            return self._prefetch_local_context_body(
+                messages, read_tool=read_tool, replayed=replayed
+            )
+
+    def _prefetch_local_context_body(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        read_tool: Any,
+        replayed: Iterable[Dict[str, Any]] = (),
+    ) -> Dict[str, Any] | None:
         if (
             not self.inline_facts_enabled
             or self._local_context_prefetched
@@ -1250,6 +1264,14 @@ class InvestigationSession:
                 for name in names.intersection((record["name"], record["qualified_name"], record["index_name"])):
                     named.setdefault(name, []).append(record)
 
+        cached_links: list[Any] = []
+
+        def load_links() -> Any:
+            if not cached_links:
+                factory = getattr(scoped.base_index(), "linked_targets", None) if scoped else None
+                cached_links.append(factory() if callable(factory) else None)
+            return cached_links[0]
+
         def symbol(
             locator: tuple[str, Any, Any],
             file_hint: str = "",
@@ -1266,7 +1288,8 @@ class InvestigationSession:
                 file_hint = hint_path
             if scoped:
                 span = scoped.prefetch_function_span(
-                    name, access, usr=usr or "", file_hint=file_hint, linked_neighbor=linked,
+                    name, access, usr=usr or "", file_hint=file_hint,
+                    linked_neighbor=linked, links_loader=load_links,
                 )
                 if span and (not containing_line or span["start_line"] <= containing_line <= span["end_line"]):
                     return span
