@@ -277,7 +277,7 @@ public:
         }
       }
     }
-    state.emit(Object{{"kind", "program_function"}, {"owner", state.owner(loc)},
+    state.emitProgramFunction(Object{{"kind", "program_function"}, {"owner", state.owner(loc)},
       {"callable", state.target(decl)}, {"linkage_facts_version", "zscope.c-linkage.v1"},
       {"definition_start", state.location(decl->getBeginLoc()).json()},
       {"definition_end", state.location(decl->getBody()->getEndLoc()).json()},

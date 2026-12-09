@@ -675,7 +675,7 @@ class InvestigationSession:
                     "source_line matching an excerpt in the cited evidence_refs",
                 }
             fact["assumption_witness"] = {**witness, "assumption": assumption}
-        if rule_condition and outcome != "refuted":
+        if rule_condition and (outcome != "refuted" or rule_condition in condition_ids):
             witness = self._source_witness(refs, args.get("source_line", ""), exact_line=True)
             if not witness:
                 return {

@@ -37,12 +37,22 @@ def transaction(db: Any) -> Iterator[None]:
             connection.execute("RELEASE function_type_materialization")
 
 
-def initialize_states(db: Any, generation: str, contexts: dict[str, str]) -> None:
-    """Called in the unpublished batch database after all base rows exist."""
+def initialize_states(
+    db: Any, generation: str, contexts: dict[str, str], *, files: set[str] | None = None,
+) -> None:
+    """Update materialization state in the same transaction as its base rows."""
     with transaction(db):
-        db._conn.execute("DELETE FROM function_type_ref_state")
+        scope = ""
+        if files is None:
+            db._conn.execute("DELETE FROM function_type_ref_state")
+        else:
+            db._conn.execute("CREATE TEMP TABLE IF NOT EXISTS native_type_state_files(file TEXT PRIMARY KEY)")
+            db._conn.execute("DELETE FROM native_type_state_files")
+            db._conn.executemany("INSERT INTO native_type_state_files VALUES (?)", ((file,) for file in files))
+            scope = " AND file_path IN (SELECT file FROM native_type_state_files)"
+            db._conn.execute("DELETE FROM function_type_ref_state WHERE 1=1" + scope)
         rows = []
-        for function in db._conn.execute("SELECT * FROM functions WHERE is_declaration=0"):
+        for function in db._conn.execute("SELECT * FROM functions WHERE is_declaration=0" + scope):
             file = str(function["file_path"])
             context = contexts.get(file, "native")
             identity = cache_key(

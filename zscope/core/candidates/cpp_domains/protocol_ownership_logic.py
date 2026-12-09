@@ -9,6 +9,8 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from ..adapters import closed_literal_forward
+from .compiled_structure import structure_body
+from .resource_lifecycle import persistent_call_assignment
 from .models import (
     ClangCfgLine,
     CodeLine,
@@ -21,6 +23,7 @@ from .models import (
 
 from .models import DetectorStage
 from .shared_access import SharedAccessIndex
+from .source_events import strip_comments_preserve_literals
 
 
 _PATH_STATE_QUERY_ROOTS = frozenset({"access", "stat", "lstat", "faccessat", "fstatat"})
@@ -752,6 +755,10 @@ class RegexProtocolOwnershipLogicRules:
                 positive=[f"line {write_line.number}: write to peer fd without SIGPIPE handling"],
             )
 
+        body = structure_body(self.program_facts)
+        # Capture the full compiler-qualified slot while keeping the legacy
+        # owner spelling used by the existing Regex release checks.
+        member_prefix = r"(?:[A-Za-z_]\w*\s*(?:->|\.)\s*)*?" if body else ""
         for idx, line in enumerate(lines):
             cpp_new = re.search(
                 r"\b(?:[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s*<[^;=]+>)?\s*)?"
@@ -769,15 +776,16 @@ class RegexProtocolOwnershipLogicRules:
 
             alloc = re.search(
                 self._semantic_api_pattern(
-                    r"\b(?P<owner>[A-Za-z_]\w*(?:->[A-Za-z_]\w*)?)\s*=\s*(?:\([^)]*\)\s*)?"
+                    rf"\b(?P<lvalue>{member_prefix}(?P<owner>[A-Za-z_]\w*(?:->[A-Za-z_]\w*)?))"
+                    r"\s*=\s*(?:\([^)]*\)\s*)?"
                     r"(?P<alloc>(?:malloc|calloc|realloc|strdup))\s*\("
                 ),
                 line.text,
                 re.IGNORECASE,
             )
-            if not alloc:
+            if not alloc or persistent_call_assignment(body, line.number, alloc["lvalue"], alloc["alloc"]):
                 continue
-            owner = alloc.group("owner")
+            owner = alloc["owner"]
             later_lines = lines[idx + 1 : idx + 18]
             release_re = re.compile(
                 self._semantic_api_pattern(rf"\b(?:free)\s*\(\s*{re.escape(owner)}\s*\)")
@@ -1022,10 +1030,9 @@ class RegexProtocolOwnershipLogicRules:
             return False
         return bool(re.search(r"\b(?:int|long|short|ssize_t|int\d+_t|status|err\w*)\b", text))
 
-    def _callee_always_returns_zero(
-        self, usr: str, *, call_callee: Mapping[str, Any] | None = None
-    ) -> bool:
-        build = self.program_facts.get("build_context_id")
+    def _verified_status_body(
+        self, build: str, usr: str, *, call_callee: Mapping[str, Any] | None = None
+    ) -> tuple[dict, str, tuple[str, ...]] | None:
         if (
             not build
             or not usr
@@ -1033,7 +1040,7 @@ class RegexProtocolOwnershipLogicRules:
             or self.program_facts.get("complete") is not True
             or self.program_facts.get("reason")
         ):
-            return False
+            return None
         facts = self.callee_facts_provider(build, usr) or {}
         facts_build = facts.get("build_context_id")
         bodies = facts.get("functions") or []
@@ -1043,7 +1050,7 @@ class RegexProtocolOwnershipLogicRules:
             or facts.get("reason")
             or len(bodies) != 1
         ):
-            return False
+            return None
         body = bodies[0]
         definition = body.get("callable") or {}
         identity = facts.get("function_identity") or {}
@@ -1055,7 +1062,7 @@ class RegexProtocolOwnershipLogicRules:
             or identity.get("usr", usr) != usr
             or identity.get("build_context_id", facts_build) != facts_build
         ):
-            return False
+            return None
         if facts_build != build:
             link = facts.get("status_callee_link")
             callers = self.program_facts.get("functions") or []
@@ -1084,7 +1091,18 @@ class RegexProtocolOwnershipLogicRules:
                 or not isinstance(call_callee.get("record_layouts"), Mapping)
                 or call_callee.get("record_layouts") != definition.get("record_layouts")
             ):
-                return False
+                return None
+            return body, facts_build, tuple(link["target_ids"])
+        return body, facts_build, ()
+
+    def _callee_always_returns_zero(
+        self, usr: str, *, call_callee: Mapping[str, Any] | None = None
+    ) -> bool:
+        resolved = self._verified_status_body(self.program_facts.get("build_context_id", ""), usr, call_callee=call_callee)
+        return bool(resolved and self._status_body_returns_zero(resolved[0]))
+
+    @staticmethod
+    def _status_body_returns_zero(body: dict) -> bool:
         memory = body.get("memory_bounds") or {}
         returns = memory.get("returns") or []
         if (
@@ -1122,22 +1140,9 @@ class RegexProtocolOwnershipLogicRules:
             and exits == {block for block, _ in sites}
         )
 
-    def _returned_argument(self, build: str, call: dict, uid: str) -> bool:
-        """Check that a callee returns the exact by-value argument, without modifying it."""
-        if not self.callee_facts_provider:
-            return False
-        facts = self.callee_facts_provider(build, call["callee_usr"]) or {}
-        bodies: list[dict[str, Any]] = facts.get("functions") or []
-        if not (
-            facts.get("build_context_id") == build and facts.get("complete") and len(bodies) == 1
-        ):
-            return False
-        body = bodies[0]
-        if not (
-            body.get("complete")
-            and body["owner"]["usr"] == call["callee_usr"]
-            and body.get("direct_return_body")
-        ):
+    def _returned_argument(self, body: dict, call: dict, uid: str) -> bool:
+        """Check the verified callee returns the exact by-value argument."""
+        if not body.get("direct_return_body"):
             return False
         returns = body["memory_bounds"]["returns"]
         if len(returns) != 1 or returns[0]["value"].get("kind") != "DeclRefExpr":
@@ -1160,7 +1165,7 @@ class RegexProtocolOwnershipLogicRules:
                 return (*base, arg["usr"])
         return ()
 
-    def _tail_releases_subject(self, build: str, call: dict, index: int) -> bool:
+    def _tail_releases_subject(self, call: dict, index: int, body: dict) -> bool:
         if call.get("release_argument") == index:
             return True
         args = [a.get("name") or f"@arg{i}" for i, a in enumerate(call["arguments"])]
@@ -1169,25 +1174,15 @@ class RegexProtocolOwnershipLogicRules:
                                                           file_path=call["location"]["file"])
             if any(m.effects_trusted and m.applicability == "applies" and m.object == args[index] for m in matches):
                 return True
-        receipt = self.callee_facts_provider(build, call["callee_usr"]) if self.callee_facts_provider else {}
-        bodies = (receipt or {}).get("functions") or []
-        if (not receipt or receipt.get("build_context_id") != build or not receipt.get("complete")
-                or len(bodies) != 1 or not bodies[0].get("complete") or bodies[0]["owner"]["usr"] != call["callee_usr"]
-                or index >= len(bodies[0].get("parameters", ()))):
+        if index >= len(body.get("parameters", ())):
             return False
-        param = bodies[0]["parameters"][index]["usr"]
+        param = body["parameters"][index]["usr"]
         return any(arg.get("usr") == param and inner.get("release_argument") == i
-                   for inner in bodies[0]["memory_bounds"]["calls"] for i, arg in enumerate(inner["arguments"]))
+                   for inner in body["memory_bounds"]["calls"] for i, arg in enumerate(inner["arguments"]))
 
-    def _status_flow(self, body: dict, call: dict, ret: dict) -> dict:
-        """Map callee writes through formal/actual USRs to later data consumers."""
-        build = self.program_facts.get("build_context_id")
-        facts = (
-            self.callee_facts_provider(build, call["callee_usr"])
-            if build and self.callee_facts_provider
-            else {}
-        )
-        definitions = (facts or {}).get("functions") or []
+    def _status_flow(self, body: dict, call: dict, ret: dict, native_callees: dict) -> dict:
+        """Map verified callee writes through formal/actual USRs to later consumers."""
+        build = self.program_facts.get("build_context_id", "")
         flow: dict[str, Any] = {
             "build_context_id": build,
             "callee_usr": call["callee_usr"],
@@ -1199,19 +1194,24 @@ class RegexProtocolOwnershipLogicRules:
             "output_dependencies": [],
             "callee_failure_returns": [],
         }
-        if not (
-            facts
-            and facts.get("complete")
-            and facts.get("build_context_id") == build
-            and len(definitions) == 1
-        ):
+        def resolve(site: dict) -> tuple[dict, str]:
+            usr = site["callee_usr"]
+            identity = native_callees.get((usr, site["location"]["offset"]))
+            resolved = self._verified_status_body(build, usr, call_callee=identity)
+            if not resolved:
+                return {}, ""
+            definition, owner_build, ids = resolved
+            if ids:
+                flow.setdefault("linked_callees", {})[usr] = {
+                    "callee_build_context_id": owner_build, "link_target_ids": list(ids),
+                }
+            return definition, owner_build
+
+        target, target_build = resolve(call)
+        if not target:
             return flow
-        target = definitions[0]
-        if (
-            not target.get("complete")
-            or (target.get("owner") or {}).get("usr") != call["callee_usr"]
-        ):
-            return flow
+        if target_build != build:
+            flow.update(flow["linked_callees"][call["callee_usr"]])
         mem = target.get("memory_bounds") or {}
         flow["callee_failure_returns"] = [
             r["location"]
@@ -1241,6 +1241,7 @@ class RegexProtocolOwnershipLogicRules:
         returned_call = next(
             (c for c in later if c["location"]["offset"] == ret["value"].get("offset")), None
         )
+        tail_body = resolve(returned_call)[0] if returned_call else {}
         if failure_blocks and (returned_call or ret["value"].get("constant") == "0"):
             caller_outputs = {p["usr"] for p in body.get("parameters", ()) if p.get("writable_pointee")}
             for formal, actual in zip(target.get("parameters", ()), call["arguments"]):
@@ -1265,29 +1266,22 @@ class RegexProtocolOwnershipLogicRules:
                 if returned_call and not any(a.get("target_usr") in subject and first < a["location"]["offset"] < last
                                              for a in writes):
                     for i, arg in enumerate(returned_call["arguments"]):
-                        if self._status_subject(arg) == subject and self._tail_releases_subject(build, returned_call, i):
+                        if self._status_subject(arg) == subject and self._tail_releases_subject(returned_call, i, tail_body):
                             flow["output_dependencies"].append({"kind": "same_subject_cleanup", "object_usr": uid,
                                 "receiver_path": list(subject[:-1]), "first_call": call["location"], "cleanup": returned_call["location"],
                                 "cleanup_callee_usr": returned_call["callee_usr"], "return_site": ret["location"]})
         returns_success = ret["value"].get("constant") == "0" or bool(
             global_writes
             and returned_call
-            and self._callee_always_returns_zero(returned_call["callee_usr"])
+            and self._status_body_returns_zero(tail_body)
         )
         # A callee skips a persistent write on error. The immediately following
         # operation reads that exact object, and the wrapper still returns success.
         if returns_success and global_writes and later and self.callee_facts_provider:
             consumer = min(later, key=lambda c: c["location"]["offset"])
-            next_facts = self.callee_facts_provider(build, consumer["callee_usr"]) or {}
-            next_bodies = next_facts.get("functions") or []
-            if (
-                next_facts.get("build_context_id") == build
-                and next_facts.get("complete")
-                and len(next_bodies) == 1
-                and next_bodies[0].get("complete")
-                and next_bodies[0]["owner"]["usr"] == consumer["callee_usr"]
-            ):
-                consumer_memory = next_bodies[0].get("memory_bounds") or {}
+            consumer_body, consumer_build = resolve(consumer)
+            if consumer_body and consumer_build == target_build:
+                consumer_memory = consumer_body.get("memory_bounds") or {}
                 # A discarded pure read has no observable effect. Require an
                 # actual state write or a call which receives the stale value.
                 uses = [
@@ -1364,14 +1358,11 @@ class RegexProtocolOwnershipLogicRules:
                                     for a in local.get("assignments", ()))):
                     # Passing a scalar to a proven constant, side-effect-free tail call
                     # cannot transmit the failure into the caller's result or state.
-                    consumer_call = next((c for c in local.get("calls", ())
+                    consumer_call = next((c for c in later
                                           if c["location"]["offset"] <= offset <= c["end"]["offset"]), None)
                     if consumer_call and self.callee_facts_provider:
-                        receipt = self.callee_facts_provider(build, consumer_call["callee_usr"]) or {}
-                        definitions = receipt.get("functions") or []
-                        if (receipt.get("complete") and receipt.get("build_context_id") == build and len(definitions) == 1
-                                and definitions[0].get("direct_return_body")
-                                and self._callee_always_returns_zero(consumer_call["callee_usr"])):
+                        consumer_body = resolve(consumer_call)[0]
+                        if consumer_body.get("direct_return_body") and self._status_body_returns_zero(consumer_body):
                             continue
                     flow["output_dependencies"].append({"formal_usr": formal["usr"], "object_usr": uid,
                                                         "writes": writes, "use": use["location"]})
@@ -1399,7 +1390,7 @@ class RegexProtocolOwnershipLogicRules:
                     continue
                 if "arguments" in consumer and (
                     consumer["location"]["offset"] != ret["value"].get("offset")
-                    or not self._returned_argument(build, consumer, uid)
+                    or not self._returned_argument(resolve(consumer)[0], consumer, uid)
                 ):
                     continue
                 flow["observed_output_uses"].append(
@@ -1412,7 +1403,7 @@ class RegexProtocolOwnershipLogicRules:
                 )
         return flow
 
-    def _emit_status_overwrites(self, body: dict, line_map: dict, emit) -> None:
+    def _emit_status_overwrites(self, body: dict, line_map: dict, emit, native_callees: dict) -> None:
         memory = body["memory_bounds"]
         if "status_uses" not in memory:
             return
@@ -1451,7 +1442,7 @@ class RegexProtocolOwnershipLogicRules:
                     writes = [point(a) for a in assignments if a.get("target_usr") == uid and a is not replacement]
                     if not path(point(overwrite, "end"), point(ret), writes):
                         continue
-                    flow = self._status_flow(body, op, ret)
+                    flow = self._status_flow(body, op, ret, native_callees)
                     if not flow["callee_failure_returns"]:
                         continue
                     line = line_map.get(op["location"]["line"])
@@ -1487,12 +1478,12 @@ class RegexProtocolOwnershipLogicRules:
         if memory.get("schema") != "zscope.memory-bounds-facts.v1":
             return
         line_map = {line.number: line for line in lines}
-        self._emit_status_overwrites(body, line_map, emit)
         native_callees = {
             (e["callee"].get("usr"), e["location"].get("offset")): e["callee"]
             for e in body.get("events", ())
             if e.get("event_kind") == "call" and e.get("callee")
         }
+        self._emit_status_overwrites(body, line_map, emit, native_callees)
         direct_calls = {
             (e["callee"].get("usr"), e["location"].get("offset"))
             for e in body.get("events", ())
@@ -1549,7 +1540,7 @@ class RegexProtocolOwnershipLogicRules:
                 call["callee_usr"], call_callee=callee
             ):
                 continue
-            flow = self._status_flow(body, call, ret)
+            flow = self._status_flow(body, call, ret, native_callees)
             if not (flow["observed_output_uses"] or flow["output_dependencies"]):
                 continue
             flow["dependency_kind"] = "output_or_persistent_state"
@@ -2004,36 +1995,52 @@ class GraphProtocolOwnershipLogicRules:
         issues: List[Dict[str, Any]],
     ) -> None:
         signature = view.signature or ""
-        if not re.search(r"\b(?:reliable|encoded)[A-Za-z_0-9]*fd\b", signature, re.I):
+        formals = " ".join(view.parameter_names) if view.parameter_names is not None else signature
+        fd_params = set(re.findall(r"\b(?:reliable|encoded)\w*fd\b", formals, re.I))
+        if not fd_params:
             return
-        line = self._first_line_matching(
-            view,
-            re.compile(
-                r"\b[A-Za-z_]\w*(?:inter|raw|lower)[A-Za-z_0-9]*fd[A-Za-z_0-9]*\s*\([^;]*(?:reliable|encoded)[A-Za-z_0-9]*fd",
-                re.I,
-            ),
+        param_pattern = "|".join(map(re.escape, sorted(fd_params)))
+        call_pattern = re.compile(
+            rf"\b(?P<callee>(?=[A-Za-z_])\w*(?:inter|raw|lower)\w*fd\w*)\s*\([^;]*?\b(?P<fd>{param_pattern})\b",
+            re.I,
         )
-        if not line:
-            return
-        issues.append(
-            self._issue(
-                defect_class="fd_type_mismatch",
-                rule="encoded_or_reliable_fd_passed_to_raw_fd_contract",
-                view=view,
-                line=line,
-                description="一个经过编码/可靠的描述符被传递给期望原始描述符的底层 API。",
-                root_cause="由于两种表示都是类整数的值，描述符的表示契约被丢失了。",
-                suggested_fix="在调用原始 fd 辅助函数之前解码/剥离校验位，或修改被调用方以接受经过编码的描述符类型。",
-                source=signature,
-                sink=line.text.strip(),
-                confidence=0.86,
-                impact_level="medium",
-                positive=[
-                    "function signature exposes an encoded/reliable descriptor parameter",
-                    f"line {line.number}: descriptor is passed to an inter/raw-fd helper",
-                ],
-            )
-        )
+        body = structure_body(self._current_program_facts)
+        native_calls = {((c.get("location") or {}).get("line"), c.get("callee"))
+                        for c in (body.get("memory_bounds") or {}).get("calls", ())}
+        native_calls.update(((event.get("location") or {}).get("line"), (event.get("callee") or {}).get("name"))
+                            for event in body.get("events", ()) if event.get("event_kind") == "call")
+        for line in view.lines:
+            for match in call_pattern.finditer(line.text):
+                callee_name = match["callee"]
+                if body and (line.number, callee_name) not in native_calls:
+                    continue
+                prefix = line.text[:match.start()]
+                if (not body and re.fullmatch(r"[A-Z_][A-Z_0-9]*", callee_name)
+                        and re.search(r"\breturn\s+$", prefix)):
+                    prior = "\n".join([*(item.text for item in view.lines[:line.index]), prefix])
+                    if re.search(rf"\b{re.escape(match['fd'])}\b[^;{{}}]*>>[^;{{}}]*(?<!&)&(?!&)",
+                                 strip_comments_preserve_literals(prior)):
+                        continue
+                issues.append(
+                    self._issue(
+                        defect_class="fd_type_mismatch",
+                        rule="encoded_or_reliable_fd_passed_to_raw_fd_contract",
+                        view=view,
+                        line=line,
+                        description="一个经过编码/可靠的描述符被传递给期望原始描述符的底层 API。",
+                        root_cause="由于两种表示都是类整数的值，描述符的表示契约被丢失了。",
+                        suggested_fix="在调用原始 fd 辅助函数之前解码/剥离校验位，或修改被调用方以接受经过编码的描述符类型。",
+                        source=signature,
+                        sink=line.text.strip(),
+                        confidence=0.86,
+                        impact_level="medium",
+                        positive=[
+                            "function signature exposes an encoded/reliable descriptor parameter",
+                            f"line {line.number}: descriptor is passed to an inter/raw-fd helper",
+                        ],
+                    )
+                )
+                return
 
     def _rule_unchecked_ownership_transfer_return(
         self,

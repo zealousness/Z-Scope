@@ -39,11 +39,9 @@ def invoke(executable, root, options, source="int f(void) { return 1; }\n"):
         text=True,
         timeout=30,
     )
-    rows = (
-        [json.loads(line) for line in artifact.read_text().splitlines()]
-        if artifact.exists()
-        else []
-    )
+    from zscope.retrieval.clang_fact_storage import records
+
+    rows = list(records(artifact)) if artifact.exists() else []
     assert json.loads(job.read_text())["arguments"] == command
     return process, rows
 
@@ -259,7 +257,12 @@ def test_adjusted_tu_cache_and_failed_retry_keep_old_published_facts(
 )
 def test_old_native_tool_is_not_silently_used(monkeypatch, caplog, version, accepted):
     monkeypatch.setattr(clang_batch.shutil, "which", lambda _: "/test/indexer")
-    capability = {"protocol": clang_batch.PROTOCOL, "position_encoding": "utf-8"}
+    capability = {
+        "protocol": clang_batch.PROTOCOL,
+        "position_encoding": "utf-8",
+        "dictionary_version": 1,
+        "compression": ["none", "gzip"],
+    }
     if version is not None:
         capability["argument_policy_version"] = version
         capability["argument_policy_digest"] = clang_batch.POLICY_DIGEST

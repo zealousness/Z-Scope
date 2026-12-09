@@ -23,6 +23,7 @@ so the saved file is never overwritten with an invalid document.
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 from contextlib import contextmanager
@@ -163,6 +164,52 @@ def save_document_data(
     save_document_text(
         config_path, STRUCTURED_DOCUMENT_HEADER + text, expand_environment=expand_environment
     )
+
+
+def _preserves_explicit_null(path: tuple[str, ...]) -> bool:
+    return (
+        len(path) == 3 and path[0] == "llms" and path[2] == "timeout"
+    ) or path == ("indexing", "svf", "timeout_seconds")
+
+
+def merge_document_patch(
+    base: Mapping[str, Any], patch: Mapping[str, Any], *, _path: tuple[str, ...] = ()
+) -> Dict[str, Any]:
+    """Deep-merge a partial v3 patch onto an existing structured document.
+
+    Nested mappings merge recursively, lists and scalars replace the target
+    value, and ``None`` deletes optional keys except timeout settings where an
+    explicit ``null`` disables the timeout.
+    """
+
+    merged: Dict[str, Any] = copy.deepcopy(dict(base))
+    for key, value in patch.items():
+        if not isinstance(key, str):
+            raise ValueError("patch keys must be strings")
+        key_path = (*_path, key)
+        if value is None:
+            if _preserves_explicit_null(key_path):
+                merged[key] = None
+            else:
+                merged.pop(key, None)
+        elif isinstance(value, Mapping) and isinstance(merged.get(key), Mapping):
+            merged[key] = merge_document_patch(merged[key], value, _path=key_path)
+        elif isinstance(value, Mapping):
+            merged[key] = merge_document_patch({}, value, _path=key_path)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def patch_document_data(
+    config_path: Path | str, patch: Mapping[str, Any], *, expand_environment: bool = True
+) -> Dict[str, Any]:
+    """Apply a partial deep-merge patch to the saved v3 configuration and save atomically."""
+
+    current = read_structured_document(config_path)["config"]
+    merged = merge_document_patch(current, patch)
+    save_document_data(config_path, merged, expand_environment=expand_environment)
+    return merged
 
 
 def _write_text(path: Path, text: str) -> None:

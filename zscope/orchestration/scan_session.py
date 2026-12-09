@@ -195,6 +195,12 @@ class ScanSessionRunner:
         }
 
     def _run_locked(self) -> ScanSessionResult:
+        from .jobs.scheduler_hook import bind_active_job_hook, job_window_hook_from_environment
+
+        with bind_active_job_hook(job_window_hook_from_environment()):
+            return self._run_locked_body()
+
+    def _run_locked_body(self) -> ScanSessionResult:
         if str(getattr(self.config.project, "language", "")) != "java":
             from ..config.project_semantics import require_project_semantics_ready
 
@@ -306,6 +312,9 @@ class ScanSessionRunner:
                 "thread creation, and input sources..."
             )
         code_index = self._ensure_code_index(state, defer_svf=True)
+        from .jobs.scheduler_hook import report_job_phase
+
+        report_job_phase("discovering_entries", message="discovering public scan entries")
         discovery_cfg = self.config.project.entry_discovery
         discovery_type = (
             JavaEntryDiscovery if self.config.project.language == "java" else EntryDiscovery
@@ -346,6 +355,9 @@ class ScanSessionRunner:
             return False
 
         logger.info("[wiki-compile] start mode=%s", mode)
+        from .jobs.scheduler_hook import report_job_phase
+
+        report_job_phase("compiling_wiki", message=f"compiling project Wiki (mode={mode})")
         self.emit("Compiling project Wiki before entry analysis and validation...")
         llm_clients = ParallelAnalyzer._build_shared_llm_clients(self.config)
         state["llm_clients"] = llm_clients
@@ -386,6 +398,12 @@ class ScanSessionRunner:
         if self.diff_paths:
             self.emit("Diff path filters: " + ", ".join(self.diff_paths))
         code_index = self._ensure_code_index(state, defer_svf=True)
+        from .jobs.scheduler_hook import report_job_phase
+
+        report_job_phase(
+            "planning_diff_impact",
+            message=f"planning diff impact for {self.diff_base}..{self.diff_head}",
+        )
         discovery_cfg = self.config.project.entry_discovery
         planner = DiffImpactPlanner(
             code_index,
@@ -867,6 +885,9 @@ class ScanSessionRunner:
         defer_svf: bool = False,
     ) -> CodeIndex:
         if state.get("code_index") is None:
+            from .jobs.scheduler_hook import report_job_phase
+
+            report_job_phase("indexing", message="initializing code index")
             state["code_index"] = CodeIndex(
                 self.config.project.project_root,
                 self.config.project.compile_commands_path,
@@ -911,6 +932,12 @@ class ScanSessionRunner:
         if not entry_names and self.config.project.entry_function:
             entry_names = [self.config.project.entry_function]
         if entry_names:
+            from .jobs.scheduler_hook import report_job_phase
+
+            report_job_phase(
+                "indexing_svf",
+                message=f"running SVF enrichment for {len(entry_names)} entry point(s)",
+            )
             try:
                 code_index.run_svf(svf_entries)
             except RuntimeError as exc:

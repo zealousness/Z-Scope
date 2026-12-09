@@ -9,16 +9,18 @@ import shutil
 import subprocess
 import time
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 from ..common.utils import matches_configured_path, normalize_path
 from .knowledge_db import KnowledgeDB
+from .indexing_runtime import local_workers
 
 logger = logging.getLogger(__name__)
 
-ENTRY_CLUSTER_STRATEGY_VERSION = "cost_agglomerative_v1"
+ENTRY_CLUSTER_STRATEGY_VERSION = "cost_agglomerative_v2"
 
 
 def _bit_count(value: int) -> int:
@@ -44,6 +46,8 @@ class BitcodeScopeConfig:
     symbol_closure: bool = True
     exclusive_pools: List[Dict[str, Any]] = field(default_factory=list)
     shared_pools: List[Dict[str, Any]] = field(default_factory=list)
+    max_cluster_bc_bytes: Optional[int] = None
+    max_saber_cluster_bc_bytes: Optional[int] = None
 
 
 @dataclass
@@ -240,22 +244,38 @@ class LlvmNmSymbolReader:
     def __init__(self, llvm_nm_path: str = "") -> None:
         self.llvm_nm_path = llvm_nm_path or self._find_llvm_nm()
         self._available: Optional[bool] = None
+        self.verified_symbols: Dict[Path, BitcodeSymbols] = {}
 
     def read_symbols(self, bc_path: Path) -> BitcodeSymbols:
+        symbols = self.verified_symbols.get(bc_path.resolve())
+        return symbols or self._read_symbols(bc_path) or BitcodeSymbols()
+
+    def read_symbols_batch(self, bc_paths: Iterable[Path]) -> Dict[Path, BitcodeSymbols]:
+        paths = list(dict.fromkeys(bc_paths))
+        if not paths or not self._is_available():
+            return {}
+        with ThreadPoolExecutor(max_workers=local_workers(min(16, len(paths)), len(paths))) as pool:
+            return {
+                path: symbols
+                for path, symbols in zip(paths, pool.map(self._read_symbols, paths))
+                if symbols is not None
+            }
+
+    def _read_symbols(self, bc_path: Path) -> Optional[BitcodeSymbols]:
         if not self._is_available():
-            return BitcodeSymbols()
-        defined = self._run_nm(bc_path, ["--defined-only"])
-        undefined = self._run_nm(bc_path, ["--undefined-only"])
-        external_defined = self._run_nm(
-            bc_path,
-            ["--defined-only", "--extern-only"],
-            strong_external_only=True,
-        )
-        return BitcodeSymbols(
-            defined=defined,
-            undefined=undefined,
-            external_defined=external_defined,
-        )
+            return None
+        try:
+            proc = subprocess.run(
+                [self.llvm_nm_path, "--no-sort", str(bc_path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=True,
+            )
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+            logger.debug("llvm-nm failed for %s: %s", bc_path, exc)
+            return None
+        return self._parse_symbols(proc.stdout)
 
     def _is_available(self) -> bool:
         if self._available is None:
@@ -264,39 +284,23 @@ class LlvmNmSymbolReader:
                 logger.info("llvm-nm not found; SVF bitcode symbol closure is disabled")
         return self._available
 
-    def _run_nm(
-        self,
-        bc_path: Path,
-        flags: Sequence[str],
-        *,
-        strong_external_only: bool = False,
-    ) -> Set[str]:
-        try:
-            proc = subprocess.run(
-                [self.llvm_nm_path, *flags, str(bc_path)],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=True,
-            )
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
-            logger.debug("llvm-nm failed for %s: %s", bc_path, exc)
-            return set()
-        return self._parse_symbols(proc.stdout, strong_external_only=strong_external_only)
-
-    @staticmethod
-    def _parse_symbols(text: str, *, strong_external_only: bool = False) -> Set[str]:
-        symbols: Set[str] = set()
+    @classmethod
+    def _parse_symbols(cls, text: str) -> BitcodeSymbols:
+        symbols = BitcodeSymbols()
         for line in text.splitlines():
-            parts = line.strip().split()
-            if not parts:
+            fields = line.split()
+            if len(fields) < 2 or len(fields[-2]) != 1:
                 continue
-            if strong_external_only:
-                if len(parts) < 2 or parts[-2] not in LlvmNmSymbolReader._STRONG_EXTERNAL_TYPES:
-                    continue
-            symbol = parts[-1]
-            if symbol and symbol not in {"U", "T", "t", "D", "d", "B", "b"}:
-                symbols.add(symbol)
+            kind, name = fields[-2:]
+            # Preserve the names exposed by the three legacy symbol queries.
+            if name in {"U", "T", "t", "D", "d", "B", "b"}:
+                continue
+            if kind in {"U", "w", "v"}:
+                symbols.undefined.add(name)
+            else:
+                symbols.defined.add(name)
+                if kind in cls._STRONG_EXTERNAL_TYPES:
+                    symbols.external_defined.add(name)
         return symbols
 
     @staticmethod
@@ -438,6 +442,7 @@ class EntryBitcodeSelector:
                 bc_to_src=bc_to_src,
                 entries=entries,
             )
+            selected = self._apply_cluster_budget(selected, plan)
             return [
                 EntryBitcodeCluster(
                     group_name=group_prefix,
@@ -505,6 +510,7 @@ class EntryBitcodeSelector:
                 bc_to_src=bc_to_src,
                 entries=entries,
             )
+            selected = self._apply_cluster_budget(selected, plan)
             return (
                 [
                     EntryBitcodeCluster(
@@ -514,7 +520,7 @@ class EntryBitcodeSelector:
                         plan=plan,
                     )
                 ]
-                if selected
+                if selected or plan.skipped_variants
                 else []
             )
 
@@ -607,6 +613,7 @@ class EntryBitcodeSelector:
                 all_bcs=all_bcs,
                 bc_to_src=bc_to_src,
             )
+            selected = self._apply_cluster_budget(selected, plan)
             logger.info(
                 "SVF entry clustering '%s': finalized cluster %d/%d as '%s' with %d .bc%s",
                 group_prefix,
@@ -616,7 +623,7 @@ class EntryBitcodeSelector:
                 len(selected),
                 f" (fallback={plan.fallback_reason})" if plan.fallback_reason else "",
             )
-            if selected:
+            if selected or plan.skipped_variants:
                 result.append(
                     EntryBitcodeCluster(
                         group_name=group_name,
@@ -626,6 +633,20 @@ class EntryBitcodeSelector:
                     )
                 )
         return result
+
+    def _apply_cluster_budget(self, selected: List[Path], plan: BitcodeScopePlan) -> List[Path]:
+        limit = self.config.max_cluster_bc_bytes
+        if limit is None:
+            return selected
+        size = sum(path.stat().st_size for path in set(selected))
+        if size <= limit:
+            return selected
+        plan.skipped_variants.append({
+            "group_name": plan.group_name, "entries": plan.entries,
+            "reason": "skipped_memory_budget", "input_bc_bytes": size,
+            "max_cluster_bc_bytes": limit,
+        })
+        return []
 
     def _entry_initial_bcs(
         self,
@@ -822,6 +843,8 @@ class EntryBitcodeSelector:
             return []
 
         bc_to_bit = {Path(bc).resolve(): idx for idx, bc in enumerate(all_bcs)}
+        byte_limit = self.config.max_cluster_bc_bytes
+        sizes = [p.stat().st_size for p in all_bcs] if byte_limit is not None else []
         clusters: Dict[int, Dict[str, Any]] = {}
         bit_to_clusters: Dict[int, List[int]] = {}
         selected_sizes: List[int] = []
@@ -866,6 +889,11 @@ class EntryBitcodeSelector:
             )
             if score is None:
                 reject_stats[reject_reason] += 1
+                return
+            if byte_limit is not None and sum(
+                sizes[bit] for bit in self._iter_bit_indices(left["selected_bits"] | right["selected_bits"])
+            ) > byte_limit:
+                reject_stats["byte_budget"] += 1
                 return
             gain, union_size = score
             heapq.heappush(

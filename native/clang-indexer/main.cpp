@@ -1,4 +1,4 @@
-// Z-SCOPE bulk facts protocol v1. One compile context per process.
+// Z-SCOPE bulk facts. One compile context per process.
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/DeclCXX.h"
 #include "clang/AST/ExprCXX.h"
@@ -41,6 +41,7 @@
 #include "ArgumentPolicy.h"
 #include "ArgumentCheck.h"
 #include "FunctionOwnership.h"
+#include "FactDictionary.h"
 
 using namespace clang;
 using namespace clang::tooling;
@@ -82,6 +83,7 @@ struct FunctionRange {
 
 struct State {
   llvm::raw_ostream &output;
+  zscope_facts::FactDictionary dictionary;
   std::string root;
   std::vector<std::string> includes, excludes;
   SourceManager *sm = nullptr;
@@ -300,7 +302,11 @@ struct State {
     const auto *found = &functions[position];
     return Object{{"name", found->name}, {"usr", found->usr}, {"file", found->file}, {"line", found->line}};
   }
-  void emit(Object object) { output << Value(std::move(object)) << '\n'; }
+  void emit(Object object) { dictionary.emit(output, std::move(object)); }
+  void emitProgramFunction(Object object) {
+    zscope_facts::FactDictionary::encodeFunctionValues(object);
+    emit(std::move(object));
+  }
 };
 
 class Declarations : public RecursiveASTVisitor<Declarations> {
@@ -965,7 +971,8 @@ int main(int argc, char **argv) {
   if (argc >= 2 && std::string(argv[1]) == "--check-arguments")
     return checkArguments(argc, argv);
   if (argc == 2 && std::string(argv[1]) == "--version") {
-    llvm::outs() << Value(Object{{"protocol", "zscope.clang-facts.v2"}, {"version", 4}, {"type_identity_version", 1},
+    llvm::outs() << Value(Object{{"protocol", zscope_facts::Protocol}, {"version", 4}, {"type_identity_version", 1},
+      {"compression", Array{"none", "gzip"}}, {"dictionary_version", 1},
       {"target_origin_version", 1},
       {"include_lookup_version", 1},
       {"memory_bounds_facts", "zscope.memory-bounds-facts.v1"},
@@ -975,8 +982,9 @@ int main(int argc, char **argv) {
       {"argument_policy_digest", ArgumentPolicySHA}}) << '\n';
     return 0;
   }
-  if (argc != 5 || std::string(argv[1]) != "--job" || std::string(argv[3]) != "--output") {
-    llvm::errs() << "usage: zscope-clang-indexer --job job.json --output facts.jsonl\n";
+  bool gzip = argc == 7 && std::string(argv[5]) == "--compress" && std::string(argv[6]) == "gzip";
+  if ((argc != 5 && !gzip) || std::string(argv[1]) != "--job" || std::string(argv[3]) != "--output") {
+    llvm::errs() << "usage: zscope-clang-indexer --job job.json --output facts.jsonl [--compress gzip]\n";
     return 2;
   }
   auto buffer = llvm::MemoryBuffer::getFile(argv[2]);
@@ -1001,9 +1009,16 @@ int main(int argc, char **argv) {
   for (unsigned attempt = 1; attempt <= static_cast<unsigned>(argumentMaxAttempts()); ++attempt) {
     // A retry owns a fresh state and truncates the failed attempt's facts.
     std::error_code error;
-    llvm::raw_fd_ostream output(argv[4], error);
-    if (error) return 2;
-    State state(output);
+    std::unique_ptr<llvm::raw_fd_ostream> plain;
+    std::unique_ptr<zscope_facts::GzipOutput> compressed;
+    if (gzip) {
+      compressed = std::make_unique<zscope_facts::GzipOutput>(argv[4]);
+      if (!compressed->opened()) return 2;
+    } else {
+      plain = std::make_unique<llvm::raw_fd_ostream>(argv[4], error);
+      if (error) return 2;
+    }
+    State state(gzip ? static_cast<llvm::raw_ostream &>(*compressed) : *plain);
     state.root = absolute(*job->getString("root"));
     for (const auto *key : {"includes", "excludes"}) {
       if (const auto *paths = job->getArray(key))
@@ -1018,7 +1033,7 @@ int main(int argc, char **argv) {
     BatchDiagnostics diagnostics;
     tool.setDiagnosticConsumer(&diagnostics);
     Factory factory(state);
-    state.emit(Object{{"kind", "header"}, {"protocol", "zscope.clang-facts.v2"},
+    state.emit(Object{{"kind", "header"}, {"protocol", zscope_facts::Protocol},
                 {"clang_version", CLANG_VERSION_STRING}, {"source", source}, {"position_encoding", "utf-8"}});
     auto attemptStarted = std::chrono::steady_clock::now();
     int result = tool.run(&factory);
@@ -1071,7 +1086,12 @@ int main(int argc, char **argv) {
                     {"removed_unknown_options", stringsJSON(removedUnknownOptions)},
                     {"effective_arguments", stringsJSON(arguments)},
                     {"attempts", std::move(attempts)}}}});
-    output.flush();
+    if (gzip) {
+      if (!compressed->finish()) return 2;
+    } else {
+      plain->flush();
+      if (plain->has_error()) return 2;
+    }
     return success ? 0 : (result ? result : 1);
   }
   return 1;

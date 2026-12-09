@@ -31,6 +31,7 @@ def assistant(tmp_path, monkeypatch):
     [
         {"maintain": True},
         {"diff_base": "release", "diff_paths": ["src/a.c", "module"]},
+        {"diff_base": "HEAD", "diff_head": "WORKTREE", "diff_paths": ["src/a.c"]},
     ],
 )
 def test_persistent_scan_options(assistant, tmp_path, monkeypatch, options):
@@ -56,13 +57,10 @@ def test_persistent_scan_options(assistant, tmp_path, monkeypatch, options):
         if mode == "maintain"
         else [
             "--diff-base",
-            "release",
+            options["diff_base"],
             "--diff-head",
-            "HEAD",
-            "--diff-path",
-            "src/a.c",
-            "--diff-path",
-            "module",
+            options.get("diff_head", "HEAD"),
+            *[part for path in options.get("diff_paths", []) for part in ("--diff-path", path)],
         ]
     )
     assert data["argv"][-len(expected) :] == expected
@@ -325,3 +323,103 @@ def test_lan_serve_prints_working_connection_settings(monkeypatch, capsys):
         serve.run("0.0.0.0", 0, "/mcp", "UNSET_TEST_TOKEN", ())
     serve.run("0.0.0.0", 0, "/mcp", "", ("127.0.0.1",))
     assert not received["auth_token"] and received["client_allowlist"] == ("127.0.0.1",)
+
+
+def test_indexing_phase_progress_and_scan_status_log_tail(assistant, tmp_path, monkeypatch):
+    from zscope.orchestration.jobs.scheduler_hook import (
+        JobWindowHook,
+        bind_active_job_hook,
+        report_job_phase,
+        report_job_progress,
+    )
+
+    call, _library, _pid, engine = assistant
+    monkeypatch.setattr(McpJobsAdapter, "_engine", lambda self: engine)
+    started = call("scan.run", request_id="progress-tail")
+    assert started["success"], started
+    job = started["data"]["job"]
+    store = engine._locate_store()
+    run_dir = tmp_path / ".zscope_jobs" / job["job_id"] / job["run_id"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = run_dir / "scanner.log"
+    log_path.write_text("line-0000\n" + ("x" * 200 + "\n") * 30 + "final-index-line\n", encoding="utf-8")
+    current = store.get_job(job["job_id"])
+    assert current is not None
+    store.update_job(
+        job["job_id"],
+        expected_revision=int(current["revision"]),
+        updates={
+            "artifacts_json": [
+                {"kind": "scanner_log", "path": str(log_path), "status": "available"}
+            ]
+        },
+    )
+
+    hook = JobWindowHook(
+        store.db_path,
+        job_id=job["job_id"],
+        run_id=job["run_id"],
+        owner_token=str(current["owner_token"]),
+        run_dir=run_dir,
+    )
+    stale_hook = JobWindowHook(
+        store.db_path,
+        job_id=job["job_id"],
+        run_id="run_stale",
+        owner_token=str(current["owner_token"]),
+        run_dir=run_dir,
+    )
+    with bind_active_job_hook(hook):
+        report_job_phase(
+            "indexing_clang", message="extracting 10 C/C++ translation unit(s)", total=10, unit="tus"
+        )
+        # Throttled intermediate progress should wait unless forced or completed.
+        report_job_progress(completed=3, total=10, active=2, unit="tus", min_interval=60.0)
+        assert store.get_job(job["job_id"])["progress_json"]["completed"] == 0
+        report_job_progress(completed=4, total=10, active=2, unit="tus", min_interval=0.0)
+        assert store.get_job(job["job_id"])["progress_json"] == {
+            "completed": 4,
+            "total": 10,
+            "active": 2,
+            "deferred": None,
+            "unit": "tus",
+        }
+        report_job_progress(completed=10, total=10, active=0, unit="tus", min_interval=60.0)
+        assert store.get_job(job["job_id"])["progress_json"]["completed"] == 10
+        report_job_phase("indexing_svf_wpa", message="running SVF ander on 2 bitcode group(s)")
+        assert store.get_job(job["job_id"])["progress_json"]["completed"] is None
+
+    with bind_active_job_hook(stale_hook):
+        report_job_phase("hijacked", total=1, unit="tus")
+    assert store.get_job(job["job_id"])["phase"] == "indexing_svf_wpa"
+
+    events = call("scan.events", job_id=job["job_id"])["data"]["events"]
+    phases = [e["data"]["phase"] for e in events if e["kind"] == "phase_changed"]
+    assert phases == ["indexing_clang", "indexing_svf_wpa"]
+
+    status = call("scan.status", job_id=job["job_id"], log_tail_bytes=256)
+    assert status["success"]
+    assert status["data"]["job"]["phase"] == "indexing_svf_wpa"
+    assert status["log_tail"].endswith("final-index-line\n")
+    assert "line-0000" not in status["log_tail"]
+    assert status["log_size_bytes"] == log_path.stat().st_size
+
+    no_tail = call("scan.status", job_id=job["job_id"], log_tail_bytes=0)
+    assert "log_tail" not in no_tail
+    with pytest.raises(ValueError, match="log_tail_bytes"):
+        call("scan.status", job_id=job["job_id"], log_tail_bytes=99999)
+
+    outside = tmp_path / "scanner.log"
+    outside.write_text("outside-secret\n", encoding="utf-8")
+    row = store.get_job(job["job_id"])
+    assert row is not None
+    store.update_job(
+        job["job_id"],
+        expected_revision=int(row["revision"]),
+        updates={
+            "artifacts_json": [
+                {"kind": "scanner_log", "path": str(outside), "status": "available"}
+            ]
+        },
+    )
+    assert "log_tail" not in call("scan.status", job_id=job["job_id"])

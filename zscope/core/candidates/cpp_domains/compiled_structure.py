@@ -6,12 +6,13 @@ import json
 from typing import Any, Mapping
 
 from ....semantics.build_scope import bind_build_scope
-from ....semantics.contracts import ObjectBinding, code_tokens
+from ....semantics.contracts import code_tokens
 
 
 def structure_body(facts: dict) -> dict:
     bodies = facts.get("functions") or []
-    if facts.get("build_context_id") and facts.get("complete") and len(bodies) == 1 and bodies[0].get("complete"):
+    if (facts.get("build_context_id") and facts.get("complete") is True and not facts.get("reason")
+            and len(bodies) == 1 and bodies[0].get("complete") is True):
         return dict(bodies[0])
     return {}
 
@@ -25,6 +26,8 @@ def waits_by_line(facts: dict) -> dict[int, dict]:
 def concurrent_accesses(facts: dict, contracts=None, *, managed: set | None = None):
     body = structure_body(facts)
     owner = body.get("owner", {}).get("usr")
+    if not owner:
+        return
     by_subject = {(a.get("target", {}).get("usr"), a.get("receiver", {}).get("usr"), a["location"]["offset"])
                   for a in facts.get("accesses", ()) if not a.get("atomic") and not a.get("const")
                   and a.get("storage_class") != "thread_local"}
@@ -34,9 +37,12 @@ def concurrent_accesses(facts: dict, contracts=None, *, managed: set | None = No
         if scope.get("link_target_ids"):
             rows = [dict(row, link_target_ids=scope["link_target_ids"]) for row in rows]
         scopes[(scope["object_usr"], scope.get("receiver_usr"))].extend(rows)
+    write_accesses = {"write", "read_write"}
     for (subject, receiver), sites in scopes.items():
         scope = {"object_usr": subject, "receiver_usr": receiver}
         windows = []
+        conflicts: dict[int, dict] = {}
+        candidates: list[tuple[int, int, dict, dict | None]] = []
         for row in sites:
             source = row.get("concurrency_window") or {}
             if (managed is not None and row["owner"]["usr"] == owner and not row.get("peer_build_context_id")
@@ -46,13 +52,18 @@ def concurrent_accesses(facts: dict, contracts=None, *, managed: set | None = No
             for window in _access_windows(row, contracts, build, facts.get("window_effects", {}).get(build)):
                 windows.append((row, window))
         for site, window in windows:
-            key = (subject, receiver, site["location"]["offset"])
+            location = site["location"]
+            offset = location["offset"]
+            key = (subject, receiver, offset)
             if site.get("peer_build_context_id") or site["owner"]["usr"] != owner or key not in by_subject:
                 continue
             if site["access"] == "unknown":
                 continue
+            writes = site["access"] in write_accesses
+            locked = bool(window["locks"])
+            witness = None
             for peer, other in windows:
-                if (peer["access"] == "unknown" or "write" not in (site["access"], peer["access"])
+                if (peer["access"] == "unknown" or not (writes or peer["access"] in write_accesses)
                         or set(window["locks"]).intersection(other["locks"])):
                     continue
                 peer_owner = peer["owner"]["usr"]
@@ -60,7 +71,8 @@ def concurrent_accesses(facts: dict, contracts=None, *, managed: set | None = No
                 if same_owner:
                     if (site["location"] == peer["location"] or peer.get("peer_build_context_id")
                             or window.get("joined") or other.get("joined")
-                            or set(window["locks"]) == set(other["locks"])):
+                            or (set(window["locks"]) == set(other["locks"])
+                                and window.get("possible_locks") == other.get("possible_locks"))):
                         continue
                 else:
                     roots = set(window.get("entry_roots", ()))
@@ -71,12 +83,36 @@ def concurrent_accesses(facts: dict, contracts=None, *, managed: set | None = No
                                or roots.intersection(other["workers"]) or peer_roots.intersection(window["workers"]))
                     if not (independent or overlap):
                         continue
-                yield scope, dict(site, concurrency_window=window), dict(peer, concurrency_window=other)
+                conflicts[offset] = location
+                # A local or link-verified peer can report the same pair from its unlocked side.
+                if locked and not other["locks"] and peer_owner and (
+                    (peer.get("link_target_ids") and peer.get("can_anchor"))
+                    or (not peer.get("peer_build_context_id")
+                        and peer["location"]["file"] == location["file"]
+                        and (not same_owner or (subject, receiver, peer["location"]["offset"]) in by_subject))
+                ):
+                    continue
+                witness = dict(peer, concurrency_window=other)
                 break
+            no_op_write = writes and not locked and window.get("no_op")
+            if witness is None and not (no_op_write and window.get("bracketed")
+                                        and (window.get("entry_roots") or window["workers"])):
+                continue
+            conflicts[offset] = location
+            if locked:
+                priority = 3 if writes else 4
+            elif no_op_write:
+                priority = 2
             else:
-                if (window.get("no_op") and window.get("bracketed") and not window["locks"]
-                        and site["access"] == "write" and (window.get("entry_roots") or window["workers"])):
-                    yield scope, dict(site, concurrency_window=window), None
+                priority = 0 if writes else 1
+            candidates.append((priority, offset, dict(site, concurrency_window=window), witness))
+
+        if managed is not None:
+            managed.update((subject, offset) for offset in conflicts)
+        if candidates:
+            _, offset, canonical, peer = min(candidates, key=lambda candidate: candidate[:2])
+            canonical["additional_accesses"] = [loc for pos, loc in sorted(conflicts.items()) if pos != offset]
+            yield scope, canonical, peer
 
 
 def _contract_signature(call: dict) -> str:
@@ -87,22 +123,41 @@ def _contract_lock_effect(step: dict, contracts, file_path: str, *, exact: bool 
     call = step["call"]
     if contracts is None:
         return None
-    args = call["arguments"]
+    args = list(call["arguments"])
+    # Macro spelling can be empty even though the AST bound an addressed slot.
+    facts = {}
+    for index, slot in step["slots"].items():
+        i = int(index)
+        if not (slot and 0 <= i < len(args)):
+            return None
+        if not args[i]:
+            args[i] = f"@slot{i}"
+        facts["".join(args[i].split())] = slot
     effects = set()
-    for match in contracts.match_call(call["name"], "", args, usr=call["usr"],
-                                      signature=_contract_signature(call), file_path=file_path):
-        if match.role not in {"lock", "unlock"} or match.applicability == "does_not_apply":
+    identity = dict(usr=call["usr"], signature=_contract_signature(call), file_path=file_path)
+    declared = contracts.find_for_call(call["name"], **identity)
+    if not any(contract.role in {"lock", "unlock"} for contract in declared):
+        return ("", "neutral") if _pure_log_call(call, contracts, file_path, exact=exact) else None
+    matches = contracts.match_call(call["name"], "", args, facts=facts, **identity)
+    for contract, match in zip(declared, matches, strict=True):
+        if contract.role not in {"lock", "unlock"}:
             continue
-        if (not match.effects_trusted or match.applicability != "applies"
-                or match.verification.get("effect_strength") == "may"
-                or (exact and match.symbol.usr != call["usr"])):
+        if not contract.effects_trusted or (exact and contract.symbol.usr != call["usr"]):
             return None
-        slots = {slot for i, slot in step["slots"].items()
-                 if ObjectBinding(kind="argument", argument_index=int(i)).resolve(args) == match.object}
-        action = "unlock" if match.role == "unlock" else match.lock_mode
-        if len(slots) != 1 or action not in {"exclusive", "shared", "unlock"}:
+        status = match.applicability
+        if status == "does_not_apply":
+            continue
+        carrier = contract.carrier
+        slot = step["slots"].get(str(carrier.argument_index))
+        action = "unlock" if contract.role == "unlock" else contract.lock_mode
+        if (carrier.kind != "argument" or carrier.member_path or carrier.address_of
+                or not slot or action not in {"exclusive", "shared", "unlock"}):
             return None
-        effects.add((slots.pop(), action))
+        if contract.verification.get("effect_strength") == "may":
+            action = "may_" + action
+        elif status != "applies":
+            return None
+        effects.add((slot, action))
     if len(effects) == 1:
         return effects.pop()
     if not effects and _pure_log_call(call, contracts, file_path, exact=exact):
@@ -144,7 +199,7 @@ def bind_window_effects(facts: Mapping, linked_scopes: list, callees: Any,
                                                    file_path=call["declaration_file"])
                     effect = _contract_lock_effect(step, registry, call["declaration_file"])
                 rows[key] = effect
-                if local:
+                if local and effect and not effect[1].startswith("may_"):
                     continue
                 target = callees.resolve(build, call["usr"])
                 if target is None:
@@ -155,29 +210,32 @@ def bind_window_effects(facts: Mapping, linked_scopes: list, callees: Any,
                 registry = registries[target.callee_build_context_id]
                 with bind_build_scope({"build_context_id": target.callee_build_context_id}):
                     declared = registry.find_for_call(call["name"], usr=call["usr"], signature=_contract_signature(call))
-                    if declared:
+                    if declared and all(c.symbol.usr == call["usr"] for c in declared):
                         # The verified definition USR and build select the implementation,
                         # including contracts whose file is the definition rather than the header.
-                        if all(c.symbol.usr == call["usr"] for c in declared):
-                            rows[key] = _contract_lock_effect(step, registry, "", exact=True)
-                        continue
+                        effect = _contract_lock_effect(step, registry, "", exact=True)
+                        rows[key] = effect
+                        if effect and not effect[1].startswith("may_"):
+                            continue
                 structure = structure_body(target.summary.program_facts).get("candidate_structure", {})
-                if structure.get("lock_neutral_body"):
-                    rows[key] = ("", "neutral")
                 forwarder = structure.get("lock_forwarder")
                 if forwarder:
                     slot = step["slots"].get(str(forwarder["argument"]))
-                    if slot:
+                    if slot and (not effect or effect == (slot, "may_" + forwarder["action"])):
                         rows[key] = (slot, forwarder["action"])
+                elif not declared and not local and structure.get("lock_neutral_body"):
+                    rows[key] = ("", "neutral")
     return bindings, targets
 
 
-def _replay_lock_steps(steps: list, held: dict, contracts, bindings: dict) -> bool:
+def _replay_lock_steps(steps: list, held: dict, possible: set, contracts, bindings: dict) -> bool:
     for step in steps:
         if "balanced" in step:
             after = held.copy()
-            if not _replay_lock_steps(step["balanced"], after, contracts, bindings) or after != held:
+            branch_possible = possible.copy()
+            if not _replay_lock_steps(step["balanced"], after, branch_possible, contracts, bindings) or after != held:
                 return False
+            possible.update(branch_possible)
             continue
         if "call" in step:
             call = step["call"]
@@ -190,14 +248,23 @@ def _replay_lock_steps(steps: list, held: dict, contracts, bindings: dict) -> bo
             slot, action = step["slot"], step["action"]
         if action == "neutral":
             continue
-        if action == "unlock":
-            if slot not in held:
+        if action.startswith("may_"):
+            if action == "may_unlock":
+                if slot in held:
+                    del held[slot]
+                    possible.add(slot)
+            elif slot not in held:
+                possible.add(slot)
+        elif action == "unlock":
+            if slot not in held and slot not in possible:
                 return False
-            del held[slot]
+            held.pop(slot, None)
+            possible.discard(slot)
         elif slot in held:
             return False
         else:
             held[slot] = action
+            possible.discard(slot)
     return True
 
 
@@ -212,13 +279,15 @@ def _access_windows(site: dict, contracts, build, bindings=None):
                 variants = set()
                 for path in window["prefixes"]:
                     held: dict[str, str] = {}
-                    if (_replay_lock_steps(path, held, contracts, bindings)
-                            and _replay_lock_steps(window["steps"], held, contracts, bindings)):
+                    possible: set[str] = set()
+                    if (_replay_lock_steps(path, held, possible, contracts, bindings)
+                            and _replay_lock_steps(window["steps"], held, possible, contracts, bindings)):
                         # A read lock cannot protect a write.
-                        variants.add(tuple(sorted(k for k, mode in held.items()
-                                                  if mode == "exclusive" or site["access"] == "read")))
-            for locks in sorted(variants):
-                yield dict(window, locks=list(locks))
+                        locks = tuple(sorted(k for k, mode in held.items()
+                                             if mode == "exclusive" or site["access"] == "read"))
+                        variants.add((locks, tuple(sorted(possible))))
+            for locks, possible_slots in sorted(variants):
+                yield dict(window, locks=list(locks), possible_locks=list(possible_slots))
             return
         if "locks" in window:
             yield window

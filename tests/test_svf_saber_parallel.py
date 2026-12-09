@@ -20,7 +20,7 @@ def deterministic_memory_budget(monkeypatch):
 
 from zscope.retrieval.knowledge_db import KnowledgeDB
 from zscope.retrieval.svf_analyzer import SvfAnalyzer
-from zscope.retrieval.svf_runner import SvfResult
+from zscope.retrieval.svf_runner import SvfResult, SvfRunner
 
 
 class FakeSaberRunner:
@@ -163,3 +163,41 @@ def test_saber_groups_empty_input(tmp_path: Path) -> None:
     runner = FakeSaberRunner({})
     assert analyzer._run_saber_groups(runner, {}, tmp_path) is False
     assert runner.calls == []
+
+
+def test_wpa_and_three_saber_checkers_share_the_same_pool(tmp_path: Path) -> None:
+    analyzer = make_analyzer(tmp_path, parallel_workers=4)
+    paths = make_paths(tmp_path, ["shared"])
+    wpa = tmp_path / "wpa.bc"
+    wpa.write_bytes(b"wpa")
+    barrier = threading.Barrier(4, timeout=5)
+    overlap = []
+
+    class Runner:
+        def saber_modes(self, output_dir):
+            return ["leak", "dfree", "fileck"]
+
+        def run_ander(self, bc_path, output_dir):
+            overlap.append("wpa")
+            barrier.wait()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            dot = output_dir / "callgraph_final.dot"
+            dot.write_text("digraph {}\n")
+            return SvfResult(tool="ander", success=True, output_file=dot)
+
+        def run_saber_checker(self, mode, bc_path, output_dir):
+            overlap.append(mode)
+            barrier.wait()
+            return SvfResult(tool="saber", success=True, metrics={"peak_rss_bytes": len(mode)})
+
+    runner = Runner()
+    assert not analyzer._run_split_svf(runner, {"pointer": wpa, **paths}, tmp_path)
+    assert set(overlap) == {"wpa", "leak", "dfree", "fileck"}
+    status = analyzer._load_tool_status("saber", "saber:shared")
+    serial = SvfRunner.assemble_saber(
+        {mode: SvfResult(tool="saber", success=True, metrics={"peak_rss_bytes": len(mode)})
+         for mode in ("leak", "dfree", "fileck")},
+        tmp_path / "serial",
+    )
+    assert status["status"] == "success"
+    assert status["metrics"] == serial.metrics

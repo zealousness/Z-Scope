@@ -392,7 +392,7 @@ class GraphCandidateGenerator(
         return {
             "func_name": view.name,
             "file_path": view.file_path,
-            "signature": view.signature,
+            "signature": view.canonical_signature or view.signature,
             "code": "\n".join(line.text for line in view.lines),
             "program_facts": self._program_facts_for_view(view),
         }
@@ -602,8 +602,16 @@ class GraphCandidateGenerator(
             file_path = str(impl.get("file") or "")
             direct_callees = [str(item) for item in impl.get("callees") or [] if item]
             edges = self._callee_records(func_name, file_path, lines, direct_callees, program_facts)
+            bodies = (program_facts or {}).get("functions") or []
+            parameters = None
+            if (program_facts and program_facts.get("complete") and not program_facts.get("reason")
+                    and len(bodies) == 1 and bodies[0].get("complete")
+                    and isinstance(bodies[0].get("parameters"), (tuple, list))):
+                parameters = tuple(str(row.get("name") or "") for row in bodies[0]["parameters"])
             return FunctionView(
                 name=func_name,
+                parameter_names=parameters,
+                canonical_signature=str(impl.get("signature") or ""),
                 file_path=file_path,
                 signature=self._signature_from_impl(func_name, impl),
                 lines=lines,
@@ -942,14 +950,19 @@ class GraphCandidateGenerator(
 
     @staticmethod
     def _signature_from_impl(func_name: str, impl: Dict[str, Any]) -> str:
+        from ...semantics.contract_compiler import closing, parameter_opening
+        from ...semantics.contracts import code_tokens
+
         signature = str(impl.get("signature") or "")
-        if signature and "..." not in signature:
-            return signature
-        code = str(impl.get("code") or "")
-        for raw in code.splitlines()[:8]:
-            clean = re.sub(r"^\s*\d+\s*\|\s*", "", raw).strip()
-            if func_name in clean and "(" in clean:
-                return clean.rstrip("{").strip()
+        name = func_name.rsplit("::", 1)[-1]
+        for source in (str(impl.get("code") or ""), signature):
+            tokens = code_tokens(source)
+            opening = parameter_opening(tokens, name)
+            if opening < 0 or any(t in {";", "{"} for t in tokens[:opening]):
+                continue
+            end = closing(tokens, opening)
+            if tokens[end] == ")" and tokens[opening:end + 1].count("(") == tokens[opening:end + 1].count(")"):
+                return " ".join(tokens[:end + 1])
         return signature or f"{func_name}(...)"
 
     @classmethod

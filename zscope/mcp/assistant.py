@@ -26,8 +26,9 @@ ARGUMENTS = {
     "workspace.read_files": "paths",
     "onboard.inspect": "",
     "llm.configure": "?profiles ?env",
+    "config.get": "?include_schema ?include_reference",
     "config.probe_llm": "?profile ?timeout_seconds",
-    "config.apply": "config",
+    "config.apply": "?config ?patch",
     "config.prepare": "",
     "entries.preview_patterns": "patterns ?search_root",
     "schedules.list": "",
@@ -39,7 +40,7 @@ ARGUMENTS = {
     "build.record_links": "?command ?cmake_link_file ?directory",
     "scan.plan": "?scan_depth ?diff_base ?diff_head ?diff_paths ?maintain",
     "scan.run": "request_id ?scan_depth ?stop_at ?diff_base ?diff_head ?diff_paths ?maintain",
-    "scan.status": "job_id",
+    "scan.status": "job_id ?log_tail_bytes",
     "scan.events": "job_id ?after_seq",
     "scan.result": "job_id",
     "findings.list": "?job_id ?view ?path_prefix ?function ?severity ?acceptance ?validation_status ?category ?query ?page ?limit",
@@ -83,7 +84,10 @@ ARGUMENTS = {
 TYPES = {
     "command": "array",
     "config": "object",
+    "patch": "object",
     "profiles": "object",
+    "include_schema": "boolean",
+    "include_reference": "boolean",
     "items": "array",
     "answers": "array",
     "limit": "integer",
@@ -98,7 +102,16 @@ TYPES = {
     "stop_running": "boolean",
     "timeout_seconds": "number",
     **dict.fromkeys(
-        ("page", "cursor", "argument", "dereference", "after_seq", "base_revision"), "integer"
+        (
+            "page",
+            "cursor",
+            "argument",
+            "dereference",
+            "after_seq",
+            "base_revision",
+            "log_tail_bytes",
+        ),
+        "integer",
     ),
 }
 SEMANTICS_GET = {
@@ -140,6 +153,35 @@ def _schema(name: str) -> dict[str, Any]:
         from ..wiki.ingestion.registry import DOC_KINDS
 
         props["doc_kind"]["enum"] = list(DOC_KINDS)
+    if "scan_depth" in props:
+        props["scan_depth"]["enum"] = ["fast", "balanced", "deep"]
+    if "diff_head" in props:
+        props["diff_head"]["description"] = (
+            "Target Git ref (default 'HEAD'). Pass 'WORKTREE' to compare diff_base against "
+            "uncommitted working-tree changes (staged, unstaged, and untracked source files)."
+        )
+    if name == "projects.create":
+        props["language"]["enum"] = ["c_cpp", "java"]
+        props["preset"]["enum"] = ["fast", "balanced", "deep"]
+    elif name == "build.preflight":
+        props["level"]["enum"] = ["quick", "deep"]
+    elif name == "schedules.create":
+        props["end_mode"]["enum"] = ["complete", "deadline"]
+    elif name == "semantics.run_task":
+        props["mode"]["enum"] = ["inventory", "discovery"]
+    elif name == "semantics.skip":
+        props["reason"].update(
+            enum=["user_declined_discovery"],
+            description="Pass 'user_declined_discovery' only after the user explicitly declines primitive discovery.",
+        )
+    elif name == "llm.configure":
+        props["profiles"]["description"] = (
+            "Map of profile name (e.g. 'default') to {base_urls, models, api_key, ...}. "
+            "Credentials are stored in ~/.zscope/envs/<project_id>.env and referenced as ${VAR} in zscope.yaml."
+        )
+        props["env"]["description"] = (
+            "Optional .env text or {VAR: value} map saved to ~/.zscope/envs/<project_id>.env."
+        )
     if name == "wiki.import_files":
         props["paths"]["minItems"] = 1
     if name == "findings.list":
@@ -165,6 +207,31 @@ def _schema(name: str) -> dict[str, Any]:
         props["destination"]["enum"] = ["wiki_constraint", "project_brief", "project_semantics"]
     elif name == "findings.disposition":
         props["action"]["enum"] = ["duplicate", "risk_accept", "followup", "clear"]
+    elif name == "config.get":
+        props["include_schema"].update(
+            default=True,
+            description="Include the single-source public config v3 JSON Schema (default true).",
+        )
+        props["include_reference"].update(
+            default=True,
+            description="Include a commented v3 reference YAML for this project's language (default true).",
+        )
+    elif name == "config.apply":
+        props["patch"]["description"] = (
+            "Preferred: partial v3 object deep-merged onto the saved zscope.yaml "
+            "(preserves llms, wiki, review_memory, targets; null removes an optional key). "
+            "Use zscope.llm.configure for API keys instead of writing plaintext secrets."
+        )
+        props["config"]["description"] = (
+            "Complete public v3 document replacing zscope.yaml atomically."
+        )
+    elif name == "scan.status":
+        props["log_tail_bytes"].update(
+            minimum=0,
+            maximum=32768,
+            default=4096,
+            description="Tail bytes to include from scanner.log (0 disables log_tail; default 4096).",
+        )
     elif name == "config.probe_llm":
         props["timeout_seconds"].update(
             minimum=MIN_PROBE_TIMEOUT_SECONDS,
@@ -175,11 +242,6 @@ def _schema(name: str) -> dict[str, Any]:
         "type": "object",
         "properties": props,
         "required": [a for a in args if not a.startswith("?")],
-        **(
-            {"anyOf": [{"required": ["profiles"]}, {"required": ["env"]}]}
-            if name == "llm.configure"
-            else {}
-        ),
         "additionalProperties": False,
     }
 
@@ -189,6 +251,38 @@ def _inside(root: Path, raw: str) -> Path:
     if not target.is_relative_to(root):
         raise ValueError("Path leaves the selected project")
     return target
+
+
+def _read_job_log_tail(
+    root: Path, job: dict[str, Any], max_bytes: int
+) -> tuple[str, int] | None:
+    if max_bytes <= 0:
+        return None
+    jobs_root = (root / ".zscope_jobs").resolve()
+    for artifact in job.get("artifacts") or ():
+        if not isinstance(artifact, dict) or artifact.get("kind") != "scanner_log":
+            continue
+        raw_path = artifact.get("path")
+        if not isinstance(raw_path, str) or not raw_path:
+            continue
+        candidate = Path(raw_path)
+        try:
+            if candidate.is_symlink() or candidate.name != "scanner.log":
+                continue
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_relative_to(jobs_root) or not resolved.is_file():
+                continue
+            with resolved.open("rb") as stream:
+                size = os.fstat(stream.fileno()).st_size
+                offset = max(0, size - max_bytes)
+                stream.seek(offset)
+                text = stream.read(max_bytes).decode("utf-8", errors="replace")
+            if offset > 0 and "\n" in text:
+                text = text.split("\n", 1)[1]
+            return text, size
+        except OSError:
+            return None
+    return None
 
 
 def _inspect(path: Path) -> dict[str, Any]:
@@ -227,9 +321,15 @@ def _inspect(path: Path) -> dict[str, Any]:
             actions.append("zscope.config.apply")
         questions.append(message)
         prepared = {}
+    from ..config.editor import read_structured_document
     from ..retrieval.indexing_runtime import resource_limits
 
+    try:
+        current_config = read_structured_document(path)["config"]
+    except (ValueError, OSError):
+        current_config = {}
     return {
+        "config": current_config,
         "preparation": prepared,
         "resources": resource_limits(),
         "readiness": {
@@ -396,9 +496,51 @@ class AssistantProvider:
             self._library.close()
 
     def list_resources(self) -> list[Any]:
-        return []
+        return [
+            {
+                "uri": "zscope://config/schema",
+                "name": "Z-SCOPE Config v3 JSON Schema",
+                "description": "Single-source JSON Schema for Z-SCOPE public configuration v3.",
+                "mimeType": "application/json",
+            },
+            {
+                "uri": "zscope://config/reference/c_cpp",
+                "name": "Z-SCOPE C/C++ Config v3 Reference",
+                "description": "Commented v3 reference YAML template for C/C++ projects.",
+                "mimeType": "text/yaml",
+            },
+            {
+                "uri": "zscope://config/reference/java",
+                "name": "Z-SCOPE Java Config v3 Reference",
+                "description": "Commented v3 reference YAML template for Java projects.",
+                "mimeType": "text/yaml",
+            },
+        ]
 
     def read_resource(self, uri: str) -> dict[str, Any]:
+        from ..config.v3 import public_json_schema, reference_config_yaml
+
+        if uri == "zscope://config/schema":
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "application/json",
+                        "text": json.dumps(public_json_schema(), ensure_ascii=False, indent=2),
+                    }
+                ]
+            }
+        if uri in {"zscope://config/reference/c_cpp", "zscope://config/reference/java"}:
+            language = uri.rsplit("/", 1)[-1]
+            return {
+                "contents": [
+                    {
+                        "uri": uri,
+                        "mimeType": "text/yaml",
+                        "text": reference_config_yaml(language),
+                    }
+                ]
+            }
         raise ValueError(f"Unknown resource: {uri}")
 
     def list_prompts(self) -> list[Any]:
@@ -418,8 +560,9 @@ class AssistantProvider:
 
     def list_tools(self, version: str = "") -> list[dict[str, Any]]:
         descriptions = {
-            "scan.plan": "Preview full, Git diff (diff_base, optional diff_head and diff_paths), or maintain mode.",
-            "scan.run": "Start the planned static job using a stable request_id. maintain and diff_base are mutually exclusive.",
+            "scan.plan": "Preview full, Git diff (diff_base, optional diff_head='HEAD'|'WORKTREE' and diff_paths), or maintain mode.",
+            "scan.run": "Start the planned static job using a stable request_id. Pass diff_head='WORKTREE' to scan uncommitted local changes. maintain and diff_base are mutually exclusive.",
+            "scan.status": "Check durable job status, live indexing/analysis phase and progress counts, and the latest scanner.log tail (log_tail).",
             "findings.list": "Page through a project or bound job report. path_prefix selects a module directory.",
             "findings.detail": "Read the finding's Markdown evidence, source excerpts, human review and writeback revisions.",
             "findings.feedback": "Save human decisions and explanations. confirmed and false_positive map to validated and rejected.",
@@ -433,7 +576,8 @@ class AssistantProvider:
             "review_memory.overturn": "Restore a suppressed finding using its exact report, issue and build identity.",
             "review_memory.promote": "After explicit human approval, promote the stored suggestion. C/C++ primitives enter human review as pending.",
             "llm.configure": "Save named LLM profiles in the Linux user environment. Pass profiles mapping names to base_urls, models and api_key, or paste env text for the configured variables.",
-            "config.apply": "Validate and atomically replace the complete public v3 document in config.",
+            "config.get": "Read the saved v3 configuration (preserving ${VAR} references), single-source v3 JSON Schema, and commented reference YAML for this project.",
+            "config.apply": "Validate and atomically update zscope.yaml. Prefer patch (deep-merged onto the saved v3 document, preserving llms/wiki/review_memory/targets) or pass config for full v3 document replacement. Call zscope.config.get first to check exact v3 field names.",
             "build.preflight": "quick checks compiler options and real includes. deep starts cached bitcode compilation/linking.",
             "build.run_compile_db": "Run the supplied build argv in the selected Linux project. Poll build.diagnostics for logs.",
             "build.diagnostics": "Read quick and deep checks, build log tails and per-target diagnostics.",
@@ -459,8 +603,18 @@ class AssistantProvider:
             raise ValueError("Tool arguments must be a JSON object")
         args = dict(arguments or {})
         schema = _schema(name)
-        if set(args) - schema["properties"].keys() or set(schema["required"]) - args.keys():
-            raise ValueError(f"Invalid arguments for {name}. Expected {ARGUMENTS[name]}")
+        missing = sorted(set(schema["required"]) - args.keys())
+        unknown = sorted(set(args) - schema["properties"].keys())
+        if missing or unknown:
+            parts = []
+            if missing:
+                parts.append("missing required: " + ", ".join(missing))
+            if unknown:
+                parts.append("unexpected: " + ", ".join(unknown))
+            raise ValueError(
+                f"Invalid arguments for {name} ({'; '.join(parts)}). "
+                f"Allowed: {', '.join(schema['properties'])}"
+            )
         types: dict[str, type | tuple[type, ...]] = {
             "string": str,
             "array": list,
@@ -591,11 +745,22 @@ class AssistantProvider:
             from .jobs_adapter import McpJobsAdapter
 
             action = name.split(".")[1]
+            log_tail_bytes = 4096
+            if action == "status":
+                log_tail_bytes = args.pop("log_tail_bytes", 4096)
+                if not 0 <= log_tail_bytes <= 32768:
+                    raise ValueError("log_tail_bytes must be between 0 and 32768")
             result = dict(
                 getattr(
                     McpJobsAdapter(path, static_only=True), "start" if action == "run" else action
                 )(args)
             )
+            if action == "status" and result.get("success"):
+                job_data = (result.get("data") or {}).get("job")
+                if isinstance(job_data, dict):
+                    tail = _read_job_log_tail(root, job_data, log_tail_bytes)
+                    if tail is not None:
+                        result["log_tail"], result["log_size_bytes"] = tail
             if result.get("success") and build is not None:
                 result["preflight"] = quick
             return result
@@ -665,23 +830,64 @@ class AssistantProvider:
         if name == "llm.configure":
             from ..config.project_env import configure
 
+            if "profiles" not in args and "env" not in args:
+                raise ValueError("Pass profiles and/or env to configure project LLMs")
             return configure(path, args.get("profiles"), args.get("env"))
+        if name == "config.get":
+            from ..config.editor import read_structured_document
+            from ..config.v3 import public_json_schema, reference_config_yaml
+
+            try:
+                structured = read_structured_document(path)
+                parse_error = None
+            except (ValueError, OSError) as exc:
+                structured = {"config": {}, "config_version": None, "language": None}
+                parse_error = str(exc)
+            language = structured.get("language") or "c_cpp"
+            payload: dict[str, Any] = {
+                "config_file": path.name,
+                "config_version": structured.get("config_version"),
+                "language": structured.get("language"),
+                "config": structured["config"],
+            }
+            if parse_error is not None:
+                payload["parse_error"] = parse_error
+            if args.get("include_schema", True):
+                payload["schema"] = public_json_schema()
+            if args.get("include_reference", True):
+                payload["reference_yaml"] = reference_config_yaml(
+                    language if language in {"c_cpp", "java"} else "c_cpp"
+                )
+            return payload
         if name == "config.probe_llm":
             return _probe(path, **args)
         if name == "config.apply":
-            from ..config.editor import save_document_data
+            from ..config.editor import patch_document_data, save_document_data
 
+            has_config = "config" in args
+            has_patch = "patch" in args
+            if has_config == has_patch:
+                raise ValueError(
+                    "Pass either patch (incremental deep-merge) or config (full v3 document), not both"
+                )
             try:
-                save_document_data(path, args["config"], expand_environment=False)
+                if has_patch:
+                    patch_document_data(path, args["patch"], expand_environment=False)
+                else:
+                    save_document_data(path, args["config"], expand_environment=False)
             except ValueError as exc:
                 return {
                     "success": False,
                     "error": str(exc),
+                    "hint": (
+                        "Call zscope.config.get to inspect the current config, v3 JSON Schema, "
+                        "and commented reference YAML. Prefer patch for incremental edits."
+                    ),
                     "readiness": {
                         "missing_required": [str(exc)],
                         "ambiguous_choices": [],
                         "suggested_questions": [str(exc)],
-                        "next_actions": ["zscope.config.apply"],
+                        "next_actions": ["zscope.config.get", "zscope.config.apply"],
                     },
                 }
         return _inspect(path)

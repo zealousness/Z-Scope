@@ -102,7 +102,10 @@ def __getattr__(name):
 )
 @click.option("--diff-base", default=None, help="Base git ref for diff impact mode.")
 @click.option(
-    "--diff-head", default="HEAD", show_default=True, help="Head git ref for diff impact mode."
+    "--diff-head",
+    default="HEAD",
+    show_default=True,
+    help="Head git ref for diff impact mode. Pass 'WORKTREE' to include uncommitted changes (staged, unstaged, and untracked).",
 )
 @click.option(
     "--diff-repo-root",

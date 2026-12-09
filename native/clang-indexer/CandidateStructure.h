@@ -922,19 +922,62 @@ public:
       {"no_op", current.noOp ? state.location(current.noOp->getBeginLoc()).json() : Object{}}};
   }
 
-  // Candidate-only summary for an unconditional one-call POSIX wrapper.
-  // Python binds it to a definition through the current observed link target.
+  bool lockDiagnostic(const Stmt *stmt) const {
+    if (auto *block = dyn_cast<CompoundStmt>(stmt))
+      return llvm::all_of(block->body(), [&](auto *child) { return lockDiagnostic(child); });
+    bool output = false;
+    return isa<CallExpr>(stmt) && diagnosticBody(stmt, output, 0) && output;
+  }
+
+  // Candidate windows model the ordinary blocking call on an addressed slot.
+  // This summary cannot prove that pthread returned success.
   Object lockForwarder(const FunctionDecl *fn) const {
     auto *body = dyn_cast_or_null<CompoundStmt>(fn->getBody());
-    if (!fn->getReturnType()->isVoidType() || !body || body->size() != 1) return {};
-    auto *expr = dyn_cast<Expr>(body->body_front());
-    auto *call = dyn_cast_or_null<CallExpr>(plain(expr));
+    if (!fn->getReturnType()->isVoidType() || !body || body->body_empty() || body->size() > 3)
+      return {};
+    auto it = body->body_begin(), end = body->body_end();
+    auto *guard = dyn_cast<IfStmt>(*it);
+    if (guard && ++it == end) return {};
+    const VarDecl *status = nullptr;
+    const Expr *expr = dyn_cast<Expr>(*it);
+    if (auto *ds = dyn_cast<DeclStmt>(*it)) {
+      status = ds->isSingleDecl() ? dyn_cast<VarDecl>(ds->getSingleDecl()) : nullptr;
+      if (!status || !status->hasLocalStorage() || status->hasAttrs() || status->getType().isVolatileQualified() ||
+          !state.context->hasSameUnqualifiedType(status->getType(), state.context->IntTy)) return {};
+      expr = status->getInit();
+    }
+    auto *call = expr ? dyn_cast<CallExpr>(expr->IgnoreParenImpCasts()) : nullptr;
+    if (!call || call->getNumArgs() != 1) return {};
     auto action = systemLock(api(call));
-    if (action.empty() || call->getNumArgs() != 1) return {};
-    auto *arg = call->getArg(0)->IgnoreParenImpCasts();
-    auto *ref = dyn_cast<DeclRefExpr>(arg);
+    if (action.empty()) return {};
+    auto *ref = dyn_cast<DeclRefExpr>(call->getArg(0)->IgnoreParenImpCasts());
     auto *formal = ref ? dyn_cast<ParmVarDecl>(ref->getDecl()) : nullptr;
     if (!formal || !lockPointer(formal->getType())) return {};
+    auto refersTo = [](const Expr *expr, const VarDecl *var) {
+      auto *ref = dyn_cast<DeclRefExpr>(expr->IgnoreParenImpCasts());
+      return ref && ref->getDecl() == var;
+    };
+    if (guard) {
+      auto *neg = dyn_cast<UnaryOperator>(guard->getCond()->IgnoreParenImpCasts());
+      if (guard->getElse() || guard->getInit() || guard->getConditionVariable() || !neg ||
+          neg->getOpcode() != UO_LNot || !refersTo(neg->getSubExpr(), formal)) return {};
+      const Stmt *last = guard->getThen();
+      if (auto *block = dyn_cast<CompoundStmt>(last)) {
+        if (block->body_empty()) return {};
+        last = block->body_back();
+        for (auto *stmt : block->body()) if (stmt != last && !lockDiagnostic(stmt)) return {};
+      }
+      auto *ret = dyn_cast<ReturnStmt>(last);
+      if (!ret || ret->getRetValue()) return {};
+    }
+    if (++it != end) {
+      auto *check = dyn_cast<IfStmt>(*it);
+      if (++it != end || !status || !check || check->getElse() || check->getInit() ||
+          check->getConditionVariable()) return {};
+      auto *test = dyn_cast<BinaryOperator>(check->getCond()->IgnoreParenImpCasts());
+      if (!test || test->getOpcode() != BO_NE || !refersTo(test->getLHS(), status) ||
+          !zeroConstant(test->getRHS()) || !lockDiagnostic(check->getThen())) return {};
+    }
     return Object{{"action", action.str()}, {"argument", formal->getFunctionScopeIndex()}};
   }
 

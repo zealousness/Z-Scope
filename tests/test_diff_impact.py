@@ -1479,3 +1479,82 @@ def test_saved_semantic_root_reason_overrides_legacy_lexical_exposure():
     assert not guessed["entry_is_external_root"]
     verified = entry_root_context("api + communication", {"mode": "diff_impact", "entry_reasons": ["declared_in_header"]})
     assert verified["entry_is_external_root"] and not verified["is_internal_diff_root"]
+
+
+def test_worktree_diff_head_detects_staged_unstaged_and_untracked_changes(tmp_path):
+    import subprocess
+    from zscope.orchestration.diff_impact import WORKTREE_DIFF_HEAD
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    git("init")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    (tmp_path / ".gitignore").write_text("ignored.c\n", encoding="utf-8")
+    (tmp_path / "mod_a").mkdir()
+    (tmp_path / "mod_b").mkdir()
+    (tmp_path / "mod_a" / "unstaged.c").write_text("int f_unstaged(void) {\n  return 1;\n}\n", encoding="utf-8")
+    (tmp_path / "mod_a" / "staged.c").write_text("int f_staged(void) {\n  return 1;\n}\n", encoding="utf-8")
+    (tmp_path / "mod_b" / "other.c").write_text("int f_other(void) {\n  return 1;\n}\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-m", "initial")
+
+    # Local uncommitted edits: unstaged, staged, untracked source, untracked non-source, gitignored, internal state
+    (tmp_path / "mod_a" / "unstaged.c").write_text("int f_unstaged(void) {\n  return 2;\n}\n", encoding="utf-8")
+    (tmp_path / "mod_a" / "staged.c").write_text("int f_staged(void) {\n  return 2;\n}\n", encoding="utf-8")
+    git("add", "mod_a/staged.c")
+    (tmp_path / "mod_a" / "new_untracked.c").write_text("int f_new(void) {\n  return 3;\n}\n", encoding="utf-8")
+    (tmp_path / "mod_a" / "notes.tmp").write_text("not a source file\n", encoding="utf-8")
+    (tmp_path / "ignored.c").write_text("int f_ignored(void) { return 0; }\n", encoding="utf-8")
+    (tmp_path / ".zscope_state").mkdir()
+    (tmp_path / ".zscope_state" / "scratch.c").write_text("int f_state(void) { return 0; }\n", encoding="utf-8")
+    (tmp_path / "mod_b" / "other.c").write_text("int f_other(void) {\n  return 9;\n}\n", encoding="utf-8")
+    (tmp_path / "mod_b" / "new_b.c").write_text("int f_new_b(void) {\n  return 9;\n}\n", encoding="utf-8")
+
+    index = FakeCodeIndex(
+        tmp_path,
+        {
+            "f_unstaged": {"file": "mod_a/unstaged.c", "start_line": 1, "end_line": 3},
+            "f_staged": {"file": "mod_a/staged.c", "start_line": 1, "end_line": 3},
+            "f_new": {"file": "mod_a/new_untracked.c", "start_line": 1, "end_line": 3},
+            "f_other": {"file": "mod_b/other.c", "start_line": 1, "end_line": 3},
+            "f_new_b": {"file": "mod_b/new_b.c", "start_line": 1, "end_line": 3},
+        },
+    )
+
+    # Default HEAD..HEAD does not see uncommitted edits.
+    committed_only = DiffImpactPlanner(index, repo_root=tmp_path, base_ref="HEAD", head_ref="HEAD").plan()
+    assert committed_only.changed_files == []
+
+    # WORKTREE sees unstaged, staged, and untracked source files (and skips ignored/non-source/.zscope_*).
+    all_wt = DiffImpactPlanner(index, repo_root=tmp_path, base_ref="HEAD", head_ref=WORKTREE_DIFF_HEAD).plan()
+    assert set(all_wt.changed_files) == {
+        "mod_a/unstaged.c",
+        "mod_a/staged.c",
+        "mod_a/new_untracked.c",
+        "mod_b/other.c",
+        "mod_b/new_b.c",
+    }
+    assert {cf.function_name for cf in all_wt.changed_functions} == {
+        "f_unstaged",
+        "f_staged",
+        "f_new",
+        "f_other",
+        "f_new_b",
+    }
+
+    # WORKTREE combined with diff_paths scopes both tracked and untracked changes to mod_a only.
+    scoped = DiffImpactPlanner(
+        index, repo_root=tmp_path, base_ref="HEAD", head_ref=WORKTREE_DIFF_HEAD, diff_paths=["mod_a"]
+    ).plan()
+    assert set(scoped.changed_files) == {
+        "mod_a/unstaged.c",
+        "mod_a/staged.c",
+        "mod_a/new_untracked.c",
+    }
+    assert {cf.function_name for cf in scoped.changed_functions} == {
+        "f_unstaged",
+        "f_staged",
+        "f_new",
+    }

@@ -63,7 +63,17 @@ STATUS_EFFECT_REQUIREMENT = (
 )
 
 # These conditions carry a source witness when a native flow alone is insufficient.
+_KEY_EFFECT = ("path_state_influences_key_or_registration", "concurrent_state_change_can_reach_use")
+PROTOCOL_EFFECT_CONDITIONS: Mapping[str, tuple[str, ...]] = {
+    "clang_cfg_path_state_key_generation_before_locked_registration": _KEY_EFFECT,
+    "path_state_checked_separately_from_key_generation": _KEY_EFFECT,
+    "callee_path_state_checked_separately_from_key_generation": _KEY_EFFECT,
+    "queued_local_event_without_scheduler_wakeup": ("consumer_requires_wakeup", "queued_work_without_notification"),
+    "signal_path_uses_locking_and_formatting": ("signal_handler_reaches_operation", "operation_not_async_signal_safe"),
+}
+
 RULE_EFFECT_CONDITIONS: Mapping[str, tuple[str, ...]] = {
+    **PROTOCOL_EFFECT_CONDITIONS,
     "error_probe_can_return_success": ("fallible_status", "failure_changes_output_or_success_contract"),
     "clang_cfg_external_size_allocation_without_limit": ("untrusted_size_origin", "size_reaches_allocation_without_cap"),
 }
@@ -479,6 +489,11 @@ _DEFECT_PROFILE_ALIASES: Mapping[str, str] = {
 # The exact canonical ids are deliberate: a new rule never inherits this
 # authority merely by using a similar name.
 _RULE_PROFILE_OVERRIDES: Mapping[str, str] = {
+    "clang_cfg_path_state_key_generation_before_locked_registration": "protocol",
+    "path_state_checked_separately_from_key_generation": "protocol",
+    "callee_path_state_checked_separately_from_key_generation": "protocol",
+    "queued_local_event_without_scheduler_wakeup": "state_transition",
+    "signal_path_uses_locking_and_formatting": "protocol",
     "clang_cfg_out_param_used_before_success_check": "unchecked_result",
     # The dedicated checker replays the concrete native path and separately
     # checks scoped business declarations. Generic caller/reachability facts

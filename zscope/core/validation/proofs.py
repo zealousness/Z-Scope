@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, Iterable, Mapping, Optional, cast
 
+from ...rules.validation_obligations import PROTOCOL_EFFECT_CONDITIONS
+
 
 @dataclass(frozen=True)
 class DecisionProof:
@@ -256,6 +258,7 @@ _PROCESS_ATTESTED_CONFIRMATION_KINDS = frozenset({"dynamic_witness_candidate_mat
 # no confirmation authority for the current rule revisions.
 _CFG_CONFIRMATION_REQUIRES_TYPED_REPLAY = frozenset(
     {
+        "clang_cfg_path_state_key_generation_before_locked_registration",
         "clang_cfg_pointer_may_be_uninitialized_before_use",
         "clang_cfg_size_addition_without_overflow_guard",
         "clang_cfg_unbounded_vla_or_stack_array",
@@ -354,6 +357,12 @@ def deterministic_decision_proof(
                 # compiler/data-flow certificates. Keep them as evidence but
                 # require Validator claim replay before promotion.
                 continue
+        if (expected == "reject" and (issue.get("rule_id") or issue.get("rule")) in PROTOCOL_EFFECT_CONDITIONS
+                and kind in {"lock_dominates_access", "source_lockset_dominates_access", "single_shared_access_not_race",
+                             "caller_lock_context_dominates", "balanced_lock_return_paths",
+                             "matching_lock_dominates_unlock", "happens_before_orders_access",
+                             "distinct_object_identity"}):
+            continue
         if expected == "reject" and requires_object_scope(issue) and kind in {
             "source_lockset_dominates_access", "lock_dominates_access", "single_shared_access_not_race",
             "caller_lock_context_dominates",

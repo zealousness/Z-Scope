@@ -272,7 +272,7 @@ class EntryDiscovery:
         self._active_translation_units = self._load_active_translation_units()
         self._discovery_progress: Dict[str, Any] = {}
 
-    def discover(self, max_candidates: int = 200) -> EntryDiscoveryResult:
+    def discover(self, max_candidates: int = 2000) -> EntryDiscoveryResult:
         started = time.monotonic()
         logger.info("[entry-discovery] phase=headers started")
         header_candidates = self._discover_header_api()
@@ -635,11 +635,12 @@ class EntryDiscovery:
             for name in self.thread_calls if name not in by_name
         }
 
-        def targets(caller: int) -> Dict[str, Tuple[int, ...]]:
+        def targets(caller: int, project_names: Iterable[str]) -> Dict[str, Tuple[int, ...]]:
             _, file_path, facts = records[caller]
             result = {name: indices for name, indices in builtins.items()
                       if name not in facts.parameters and name not in facts.local_variables}
-            for name, choices in by_name.items():
+            for name in project_names:
+                choices = by_name[name]
                 local = [i for i in choices if records[i][1] == file_path]
                 visible = local or choices
                 if len(visible) == 1 and derived[visible[0]]:
@@ -650,8 +651,9 @@ class EntryDiscovery:
         while changed:
             changed = False
             for ordinal, (_, _, facts) in enumerate(records):
-                known = targets(ordinal)
-                for call in [*facts.calls, *facts.opaque_calls]:
+                calls = [*facts.calls, *facts.opaque_calls]
+                known = targets(ordinal, dict.fromkeys(call.name for call in calls if call.name in by_name))
+                for call in calls:
                     for index in known.get(call.name, ()):
                         if index >= len(call.arguments):
                             continue
@@ -663,7 +665,10 @@ class EntryDiscovery:
                         if isinstance(parameter, int) and parameter not in derived[ordinal]:
                             derived[ordinal].add(parameter)
                             changed = True
-        return [targets(ordinal) for ordinal in range(len(records))]
+        derived_names = [
+            name for name, choices in by_name.items() if any(derived[index] for index in choices)
+        ]
+        return [targets(ordinal, derived_names) for ordinal in range(len(records))]
 
     def _list_functions_for_discovery(self) -> List[str]:
         if self.search_root:

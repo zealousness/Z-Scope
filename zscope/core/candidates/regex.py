@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, 
 
 from ...semantics.models import LocalPatternSemantics
 from .cpp_domains.models import CodeLine
-from .cpp_domains.resource_lifecycle import RegexResourceLifecycleRules
+from .cpp_domains.compiled_structure import structure_body
+from .cpp_domains.resource_lifecycle import ASSIGNMENT_CALL_LVALUE, RegexResourceLifecycleRules
 from .cpp_domains.memory_bounds_integer import RegexMemoryBoundsIntegerRules
 from .cpp_domains.concurrency_shared_state import RegexConcurrencySharedStateRules
 from .cpp_domains.protocol_ownership_logic import RegexProtocolOwnershipLogicRules
@@ -382,22 +383,30 @@ class RegexCandidateGenerator(
         )
 
     def _bound_api_calls(self, text: str, roles: set[str]) -> List[Tuple[str, str]]:
+        from ...semantics.contract_compiler import closing, split_tokens
+        from ...semantics.contracts import code_tokens
+
         names = {c.symbol.name for c in self.semantics.contracts.contracts if c.role in roles}
+        tokens = code_tokens(text)
         events: List[Tuple[str, str]] = []
-        for call in re.finditer(
-            rf"\b(?P<api>{self._names_pattern(names)})\s*\((?P<args>[^()]*)\)", text
-        ):
-            prefix = text[: call.start()]
+        lvalue = (ASSIGNMENT_CALL_LVALUE if structure_body(self.program_facts)
+                  else r"[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)?")
+        for i, api in enumerate(tokens[:-1]):
+            if api not in names or tokens[i + 1] != "(":
+                continue
+            end = closing(tokens, i + 1)
+            if tokens[end] != ")" or tokens[i + 1:end + 1].count("(") != tokens[i + 1:end + 1].count(")"):
+                continue
+            args = ["".join(group) for group in split_tokens(tokens[i + 2:end])]
+            prefix = " ".join(tokens[:i])
             assignment = re.search(
-                r"(?P<lhs>[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)?)\s*=\s*(?:\([^)]*\)\s*)?$", prefix
+                rf"(?P<lhs>{lvalue})\s*=\s*(?:\([^)]*\)\s*)?$", prefix
             )
-            returned = assignment["lhs"] if assignment else ""
+            returned = re.sub(r"\s+", "", assignment["lhs"]) if assignment else ""
             for role in roles:
-                obj = self.semantics.contracts.resolve_object(
-                    call["api"], role, call["args"].split(","), returned
-                )
+                obj = self.semantics.contracts.resolve_object(api, role, args, returned)
                 if obj:
-                    events.append((call["api"], obj))
+                    events.append((api, obj))
         return events
 
     _RESOURCE_BY_CLASS = {

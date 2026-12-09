@@ -5320,6 +5320,13 @@ class ClangExtractor:
                     if worker_count != 1:
                         executor.shutdown(wait=True, cancel_futures=False)
 
+            from ..orchestration.jobs.scheduler_hook import report_job_progress
+
+            report_job_progress(
+                completed=stats["success"] + stats["skipped"] + stats["failed"],
+                total=len(file_list),
+                unit="tus",
+            )
             logger.info(
                 "Batch complete. Progress: %d extracted, %d skipped, %d failed",
                 stats["success"],

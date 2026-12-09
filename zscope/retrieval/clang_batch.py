@@ -6,6 +6,7 @@ query tables are a compatible projection; raw packages are never name-keyed.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -13,9 +14,9 @@ import shutil
 import sqlite3
 import stat
 import subprocess
-import tempfile
 import time
 import threading
+import zlib
 from collections import Counter
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -43,29 +44,11 @@ from .compiler_compat import POLICY_VERSION as ARGUMENT_POLICY_VERSION, POLICY_D
 from .clang_derived_cache import DerivedCache, cache_key
 from .clang_source_snapshot import DerivedSourceSnapshots
 from .build_context import BuildContext
+from .clang_fact_storage import BLOB_ENCODING, PROTOCOL, read_blob_record, records, wire_records
 
 logger = logging.getLogger(__name__)
-PROTOCOL = "zscope.clang-facts.v2"
-PRODUCER = "zscope.batch.v3"
+PRODUCER = "zscope.batch.v4"
 FAILURE_LOG_SAMPLES = 3
-FACT_TABLES = (
-    "compilation_instances",
-    "compilation_facts",
-    "translation_units",
-    "functions",
-    "type_definitions",
-    "type_members",
-    "call_edges",
-    "macro_definitions",
-    "global_variables",
-    "function_symbol_refs",
-    "function_program_facts",
-    "function_macro_refs",
-    "function_type_refs",
-    "function_type_ref_state",
-    "include_edges",
-)
-
 
 def _diagnostic_preview(text: str, limit: int = 2000) -> str:
     text = text.strip()
@@ -86,27 +69,6 @@ class BatchExtractionError(RuntimeError):
         self.metrics = dict(metrics or {})
 
 
-def publish_staged_database(db: KnowledgeDB, path: Path) -> None:
-    """Publish compiler facts and their generation together, retaining old rows on failure."""
-    connection = db._conn
-    connection.execute("ATTACH DATABASE ? AS native_stage", (str(path),))
-    try:
-        connection.execute("BEGIN IMMEDIATE")
-        connection.execute("PRAGMA defer_foreign_keys=ON")
-        for table in reversed(FACT_TABLES):
-            connection.execute(f'DELETE FROM "{table}"')
-        for table in FACT_TABLES:
-            connection.execute(f'INSERT INTO "{table}" SELECT * FROM native_stage."{table}"')
-        connection.execute("INSERT OR REPLACE INTO metadata SELECT * FROM native_stage.metadata")
-        connection.commit()
-        db._invalidate_callgraph_query_cache()
-    except BaseException:
-        connection.rollback()
-        raise
-    finally:
-        connection.execute("DETACH DATABASE native_stage")
-
-
 def find_indexer(command: str) -> Optional[Tuple[str, Dict[str, Any]]]:
     executable = shutil.which(command)
     if not executable:
@@ -118,9 +80,17 @@ def find_indexer(command: str) -> Optional[Tuple[str, Dict[str, Any]]]:
         value = json.loads(response.stdout)
         if (
             response.returncode
+            or not isinstance(value, dict)
             or value.get("protocol") != PROTOCOL
+            or value.get("dictionary_version") != 1
+            or value.get("compression") != ["none", "gzip"]
             or value.get("position_encoding") != "utf-8"
         ):
+            logger.warning(
+                "Clang batch indexer lacks %s (dictionary v1, gzip); rebuild zscope-clang-indexer: %s",
+                PROTOCOL,
+                executable,
+            )
             return None
         if (
             value.get("argument_policy_version") != ARGUMENT_POLICY_VERSION
@@ -137,18 +107,14 @@ def find_indexer(command: str) -> Optional[Tuple[str, Dict[str, Any]]]:
         return None
 
 
-def records(path: Path) -> Iterator[Dict[str, Any]]:
-    with path.open(encoding="utf-8") as handle:
-        for line in handle:
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError("native fact must be a JSON object")
-            yield row
-
-
 def _file(row: Dict[str, Any]) -> str:
     location = row.get("owner") or row.get("location") or row.get("begin") or {}
     return str(location.get("file") or "")
+
+
+def _artifact_version(path: Path) -> List[int]:
+    observed = path.stat()
+    return [observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns, observed.st_ctime_ns]
 
 
 class BatchIndexer:
@@ -162,7 +128,11 @@ class BatchIndexer:
         self.executable = executable
         self.tool = {"binary": executable_identity(executable), "capability": capability}
         self.cache = Path(self.db._db_path).resolve().parent / "clang_batch_cache"
-        self.memory_mb = max(256, int(os.environ.get("Z_SCOPE_CLANG_BATCH_MEMORY_MB", "8192")))
+        legacy_memory = os.environ.get("Z_SCOPE_CLANG_BATCH_MEMORY_MB")
+        self.process_memory_limit_mb = max(256, int(legacy_memory or "8192"))
+        self.worker_reservation_mb = max(
+            256, int(os.environ.get("Z_SCOPE_CLANG_BATCH_RESERVATION_MB", legacy_memory or "2048"))
+        )
         self.cache.mkdir(parents=True, exist_ok=True)
         owner = Path(self.db._db_path).resolve()
         self.validation_excludes = [self.cache]
@@ -209,12 +179,13 @@ class BatchIndexer:
             "argument_retries": 0,
         }
 
-    def _jobs(self) -> List[Dict[str, Any]]:
+    def _jobs(self, allowed_sources: Optional[Set[str]] = None) -> List[Dict[str, Any]]:
         path = Path(self.backend._compile_commands_path)
         self.command_file_hash = file_digest(path)
         selected: Dict[str, Dict[str, Any]] = {}
         rows = load_commands(path)
-        allowed_sources = {str(p.resolve()) for p in self.backend._collect_source_files()}
+        if allowed_sources is None:
+            allowed_sources = {str(p.resolve()) for p in self.backend._collect_source_files()}
         for ordinal, row in enumerate(rows):
             identity = command_identity(row, path.parent)
             source = Path(identity["source"])
@@ -261,7 +232,7 @@ class BatchIndexer:
     def _cached(self, job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         try:
             manifest = json.loads((self.cache / (job["key"] + ".json")).read_text(encoding="utf-8"))
-            artifact = self.cache / (job["key"] + ".jsonl")
+            artifact = self.cache / (job["key"] + ".jsonl.gz")
             if (
                 manifest.get("key") == job["key"]
                 and manifest.get("dependencies_complete")
@@ -270,7 +241,10 @@ class BatchIndexer:
                 and include_probes_current(
                     manifest.get("include_probes"), manifest.get("include_lookups")
                 )
-                and file_digest(artifact) == manifest.get("artifact_sha256")
+                and (
+                    _artifact_version(artifact) == manifest.get("artifact_version")
+                    or file_digest(artifact) == manifest.get("artifact_sha256")
+                )
             ):
                 return {**manifest, "artifact": str(artifact), "reused": True}
         except (OSError, ValueError):
@@ -320,14 +294,17 @@ class BatchIndexer:
             raise BatchExtractionError(
                 "module_or_pch_context_requires_lsp", "module_or_pch_context_requires_lsp"
             )
-        temporary = self.cache / (job["key"] + ".partial.jsonl")
+        temporary = self.cache / (job["key"] + ".partial.jsonl.gz")
         try:
             process = run_process(
-                [self.executable, "--job", str(job_path), "--output", str(temporary)],
+                [self.executable, "--job", str(job_path), "--output", str(temporary), "--compress", "gzip"],
                 cwd=directory,
+                # LibTooling resolves paths frequently. Avoid testing a stale
+                # inherited PWD (which may be a Windows-mounted path in WSL).
+                env=dict(os.environ, PWD=str(directory)),
                 output_prefix=self.cache / job["key"],
                 timeout=1800,
-                memory_limit_mb=self.memory_mb,
+                memory_limit_mb=self.process_memory_limit_mb,
                 cancel=self.cancel,
                 label="clang-batch:" + job["source"],
                 log_level=logging.DEBUG,
@@ -343,7 +320,7 @@ class BatchIndexer:
         artifact_error = ""
         first = True
         try:
-            for row in records(temporary):
+            for row, _ in wire_records(temporary):
                 if first and row.get("protocol") != PROTOCOL:
                     raise ValueError("native artifact protocol mismatch")
                 first = False
@@ -358,7 +335,7 @@ class BatchIndexer:
                 footer = row
             if footer.get("kind") != "complete":
                 raise ValueError("native artifact missing complete footer")
-        except (OSError, ValueError) as exc:
+        except (EOFError, OSError, ValueError) as exc:
             artifact_error = f"{type(exc).__name__}: {exc}"
         adjustments = footer.get("argument_adjustments", {}) if not artifact_error else {}
         if not isinstance(adjustments, dict):
@@ -427,14 +404,19 @@ class BatchIndexer:
         search_roots = include_search_roots(job["arguments"], Path(job["directory"]), dependencies)
         search_roots.extend(Path(path) for path in footer.get("search_directories", []))
         searches = self.validator.directories(search_roots)
-        artifact = self.cache / (job["key"] + ".jsonl")
+        artifact = self.cache / (job["key"] + ".jsonl.gz")
         temporary.replace(artifact)
+        version = _artifact_version(artifact)
+        artifact_sha = file_digest(artifact)
+        if version != _artifact_version(artifact) or artifact_sha == "missing":
+            raise BatchExtractionError("artifact_changed", "native package changed after extraction", metrics)
         return {
             "key": job["key"],
             "context": job["context"],
             "source": job["source"],
             "artifact": str(artifact),
-            "artifact_sha256": file_digest(artifact),
+            "artifact_sha256": artifact_sha,
+            "artifact_version": version,
             "dependencies": dependencies,
             "dependencies_complete": complete,
             "include_probes": probes,
@@ -546,7 +528,7 @@ class BatchIndexer:
         interrupted publication recovery. Retain stderr for retry diagnostics.
         """
 
-        for suffix in (".job.json", ".stdout.log", ".partial.jsonl"):
+        for suffix in (".job.json", ".stdout.log", ".partial.jsonl", ".partial.jsonl.gz"):
             candidate = self.cache / (key + suffix)
             try:
                 candidate.unlink()
@@ -575,17 +557,31 @@ class BatchIndexer:
         self.stats["phase"] = "input_validation"
         files = self.backend._collect_source_files()
         hashes = {str(path.resolve()): file_digest(path) for path in files}
-        jobs = self._jobs()
+        jobs = self._jobs(set(hashes))
         packages: Dict[str, Dict[str, Any]] = {}
         failed: Set[str] = set()
-        workers = admitted_workers(self.backend._max_threads, len(jobs), self.memory_mb)
-        self.stats.update(workers=workers, remaining_tus=len(jobs))
+        workers = admitted_workers(self.backend._max_threads, len(jobs), self.worker_reservation_mb)
+        self.stats.update(
+            workers=workers,
+            remaining_tus=len(jobs),
+            worker_reservation_mb=self.worker_reservation_mb,
+            process_memory_limit_mb=self.process_memory_limit_mb,
+        )
         if jobs and not workers:
             raise RuntimeError(
-                f"insufficient memory for a batch worker reservation ({self.memory_mb} MiB)"
+                "insufficient memory for a batch worker reservation "
+                f"({self.worker_reservation_mb} MiB)"
             )
         if jobs:
+            from ..orchestration.jobs.scheduler_hook import report_job_phase, report_job_progress
+
             self.stats["phase"] = "extract"
+            report_job_phase(
+                "indexing_clang",
+                message=f"extracting {len(jobs)} C/C++ translation unit(s)",
+                total=len(jobs),
+                unit="tus",
+            )
             logger.info(
                 "[clang-batch] phase=extract total=%d workers=%d progress_interval=30s "
                 "failure_samples_per_reason=%d",
@@ -614,6 +610,12 @@ class BatchIndexer:
                             self._report_failure(job, exc)
                         self.stats["completed_tus"] = len(packages) + len(failed)
                         self.stats["remaining_tus"] = len(jobs) - self.stats["completed_tus"]
+                        report_job_progress(
+                            completed=self.stats["completed_tus"],
+                            total=len(jobs),
+                            active=min(workers, self.stats["remaining_tus"]),
+                            unit="tus",
+                        )
                         logger.debug(
                             "[clang-batch] done=%d/%d compiled=%d reused=%d failed=%d",
                             len(packages) + len(failed),
@@ -627,6 +629,13 @@ class BatchIndexer:
                     for future in futures:
                         future.cancel()
                     raise
+            report_job_progress(
+                completed=self.stats["completed_tus"],
+                total=len(jobs),
+                active=0,
+                unit="tus",
+                force=True,
+            )
             logger.info(
                 "[clang-batch] phase=extract_complete done=%d/%d compiled=%d reused=%d failed=%d",
                 self.stats["completed_tus"],
@@ -640,8 +649,21 @@ class BatchIndexer:
             set().union(*(set(p["dependencies"]) for p in packages.values())) if packages else set()
         )
         failed_sources = {job["source"] for job in jobs if job["key"] in failed}
-        fallback = (set(hashes) - covered) | failed_sources
+        selected_sources = {job["source"] for job in jobs}
+        uncompiled = set(hashes) - covered - selected_sources
+        self.stats.update(
+            uncompiled_files_count=len(uncompiled),
+            uncompiled_files_sample=sorted(uncompiled)[:20],
+        )
+        hashes = {path: digest for path, digest in hashes.items() if path not in uncompiled}
+        fallback = failed_sources
         self.stats["fallback_files"] = sorted(fallback)
+        from ..orchestration.jobs.scheduler_hook import report_job_phase as _report_finalize_phase
+
+        _report_finalize_phase(
+            "indexing_clang_finalize",
+            message="publishing Clang symbol and derived indexes",
+        )
         batch_only = self.backend._frontend == "batch"
         if failed:
             # Persist the failing commands even when other builds remain usable.
@@ -696,125 +718,163 @@ class BatchIndexer:
                 "[clang-batch] unchanged query-ready input; type_refs_complete=%s", complete
             )
             return True
-        with tempfile.TemporaryDirectory(prefix="clang-publish-", dir=str(self.cache)) as directory:
-            import_started = time.monotonic()
-            self.stats["phase"] = "import"
-            path = Path(directory) / "stage.sqlite3"
-            with sqlite3.connect(str(path)) as target:
-                self.db._conn.backup(target)
-            stage = KnowledgeDB(str(path))
-            setattr(stage, "_derived_cache_owner_path", self.db._db_path)
-            try:
-                stage._conn.execute("PRAGMA temp_store=FILE")
-                stage._conn.execute(
-                    "CREATE TEMP TABLE native_facts (context TEXT, sequence INTEGER, kind TEXT, file TEXT, data TEXT)"
-                )
-                stage._conn.execute("CREATE INDEX native_fact_file ON native_facts(file,kind)")
-                projection: Dict[str, str] = {}
-                projected_sources: Set[str] = set()
-                for job in jobs:
-                    selected_package = packages.get(job["key"])
-                    if selected_package:
-                        for dependency in selected_package["dependencies"]:
-                            projection.setdefault(dependency, job["key"])
-                        # A main file always uses its own selected command.
-                        # The old name/file tables remain a navigation projection.
-                        # All instances live in compilation_facts; proof queries
-                        # require an explicit context when this projection is lossy.
-                        if job["source"] not in projected_sources:
-                            projection[job["source"]] = job["key"]
-                            projected_sources.add(job["source"])
-                for key, package in packages.items():
-                    batch = []
-                    for sequence, row in enumerate(records(Path(package["artifact"]))):
-                        batch.append(
-                            (key, sequence, row.get("kind", ""), _file(row), json.dumps(row))
-                        )
-                        if len(batch) >= 1000:
-                            stage._conn.executemany(
-                                "INSERT INTO native_facts VALUES (?,?,?,?,?)", batch
-                            )
-                            batch.clear()
-                    if batch:
-                        stage._conn.executemany(
-                            "INSERT INTO native_facts VALUES (?,?,?,?,?)", batch
-                        )
-                stage._conn.execute(
-                    "CREATE TEMP TABLE native_projection(file TEXT PRIMARY KEY, context TEXT)"
-                )
-                stage._conn.executemany(
-                    "INSERT INTO native_projection VALUES (?,?)", projection.items()
-                )
-                stage._conn.commit()
-                if batch_only:
-                    # Clear old navigation for uncovered files. A successful variant
-                    # still owns the projection even if another command for it failed.
-                    visible = {p: h for p, h in hashes.items() if p in covered}
-                    self._publish_base(stage, visible, set())
-                    self._publish_references(stage, set())
-                else:
-                    self._publish_base(stage, hashes, fallback)
-                    self._publish_references(stage, fallback)
-                self._publish_program_facts(stage)
-                self._publish_compilation_instances(stage, jobs, packages)
-                from .clang_type_state import initialize_states, counts
-
-                contexts = {
-                    self._relative(p): digest_json(
-                        [
-                            p,
-                            [job["context"] for job in jobs if job["source"] == p]
-                            or [job["context"] for job in jobs],
-                        ]
-                    )
-                    for p in fallback
-                }
-                initialize_states(stage, digest_json([input_key, "function-types-v7"]), contexts)
-                coverage = counts(stage)
-                type_complete = not any(coverage[k] for k in ("pending", "in_progress", "failed"))
-                self.stats.update(
-                    ready_for_queries=True,
-                    type_refs_complete=type_complete,
-                    type_refs_functions=coverage,
-                    complete=type_complete and self.stats["projection_complete"] and not failed,
-                )
-                for path_value, expected in hashes.items():
-                    if file_digest(Path(path_value)) != expected:
-                        raise RuntimeError("source changed before publication: " + path_value)
-                if self._native_sources is not None:
-                    self._native_sources.validate_all()
-                if file_digest(Path(self.backend._compile_commands_path)) != self.command_file_hash:
-                    raise RuntimeError("compilation database changed before publication")
-                final_validator = InputValidator(self.validation_excludes)
-                if any(
-                    not final_validator.dependencies(p["dependencies"])
-                    or not final_validator.searches(p["search_directories"])
-                    or (
-                        p["dependencies_complete"]
-                        and not include_probes_current(
-                            p.get("include_probes"), p.get("include_lookups")
-                        )
-                    )
-                    for p in packages.values()
-                ):
-                    raise RuntimeError("dependency changed before publication")
-                self.stats["wall_seconds"] = time.monotonic() - started
-                self.stats["import_seconds"] = time.monotonic() - import_started
-                stage.set_metadata("clang_batch_input", input_key)
-                stage.set_metadata("clang_batch_stats", json.dumps(self.stats))
-                stage.set_metadata("clang_fact_frontend", "batch")
-                self.backend._mark_base_indexes_current(stage)
-                receipt = getattr(self.backend, "_compile_preparation", None)
-                if receipt is not None:
-                    receipt.validate()
-                stage.commit()
-                self._commit(stage, path)
-                self.stats["import_seconds"] = time.monotonic() - import_started
-                self.stats["wall_seconds"] = time.monotonic() - started
-                self.stats["phase"] = "complete"
-            finally:
-                stage.close()
+        visible = {p: h for p, h in hashes.items() if p in covered} if batch_only else hashes
+        self._publish_incremental(jobs, packages, visible, set() if batch_only else fallback, input_key, started)
         return True
+
+    def _publish_incremental(
+        self, jobs: List[Dict[str, Any]], packages: Dict[str, Dict[str, Any]],
+        hashes: Dict[str, str], fallback: Set[str], input_key: str, started: float,
+    ) -> None:
+        from .clang_type_state import GENERATION_KEY, counts, initialize_states
+
+        import_started = time.monotonic()
+        self.stats["phase"] = "import"
+        db = self.db
+        conn = db._conn
+        with db.replace_tu_facts_batch_transaction(native_publication=True):
+            generation = db.get_metadata(GENERATION_KEY) or digest_json([input_key, "function-types-v7"])
+            old = {
+                row["context_id"]: (row["artifact_sha"], row["manifest"])
+                for row in conn.execute("SELECT context_id,artifact_sha,manifest FROM compilation_instances")
+            }
+            instances = self._compilation_plan(jobs, packages)
+            removed = old.keys() - instances.keys()
+            changed = {
+                key for key, item in instances.items()
+                if key not in old or old[key][0] != item[2]
+            }
+            unchanged = instances.keys() - changed
+            projection: Dict[str, str] = {}
+            main_files: Set[str] = set()
+            for key, (_, manifest, _, package) in instances.items():
+                if package is None:
+                    continue
+                for path in package["dependencies"]:
+                    if path in hashes and path not in fallback:
+                        projection.setdefault(path, key)
+                main = manifest["command"]["source"]
+                if main in hashes and main not in fallback and main not in main_files:
+                    projection[main] = key
+                    main_files.add(main)
+            previous = json.loads(db.get_metadata("clang_projection_map") or "{}")
+            dirty = {
+                path for path in previous.keys() | projection.keys()
+                if previous.get(path) != projection.get(path) or projection.get(path) in changed
+            }
+            dirty.update(fallback)
+            dirty_relative = {self._relative(path) for path in dirty}
+            for key in removed | changed:
+                conn.execute("DELETE FROM compilation_facts WHERE context_id=?", (key,))
+                conn.execute("DELETE FROM compilation_instances WHERE context_id=?", (key,))
+            refreshed = 0
+            for key in unchanged:
+                receipt_json = json.dumps(instances[key][1], sort_keys=True, separators=(",", ":"))
+                if receipt_json != old[key][1]:
+                    conn.execute("UPDATE compilation_instances SET manifest=? WHERE context_id=?", (receipt_json, key))
+                    refreshed += 1
+
+            cold = not old
+            if cold:
+                for name in db.COMPILATION_FACT_INDEXES:
+                    conn.execute(f"DROP INDEX IF EXISTS {name}")
+            self._import_compilation_facts(conn, instances, changed)
+            if cold:
+                db.create_compilation_fact_indexes()
+
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS native_projection(file TEXT PRIMARY KEY, context TEXT)")
+            conn.execute("DELETE FROM native_projection")
+            conn.executemany(
+                "INSERT INTO native_projection VALUES (?,?)",
+                ((self._relative(path), key) for path, key in projection.items()),
+            )
+            definitions, changed_names = self._update_definitions(db, dirty_relative)
+            reference_dirty = set(dirty_relative)
+            if previous and dirty_relative:
+                related = db.compute_derived_affected_files(
+                    dirty_relative, (self._relative(path) for path in projection), max_affected_ratio=1.0
+                )
+                reference_dirty.update(related or ())
+            self._publish_base(db, hashes, fallback, dirty_files=dirty, definitions=definitions)
+            self._refresh_call_targets(db, changed_names, definitions, dirty_relative)
+            if reference_dirty or cold:
+                self._publish_references(db, fallback, dirty_files=reference_dirty if previous else None)
+            self._publish_program_facts(db, dirty_relative)
+            contexts = {
+                self._relative(p): digest_json([p, [job["context"] for job in jobs if job["source"] == p]])
+                for p in fallback
+            }
+            initialize_states(db, generation, contexts, files=dirty_relative if previous else None)
+            coverage = counts(db)
+            type_complete = not any(coverage[k] for k in ("pending", "in_progress", "failed"))
+            self._gc_fact_blobs(db, len(old), len(removed) + len(changed & old.keys()))
+            self.stats.update(
+                ready_for_queries=True, type_refs_complete=type_complete, type_refs_functions=coverage,
+                complete=type_complete and self.stats["projection_complete"] and not self.stats["failed_tus"],
+                changed_contexts=len(changed), removed_contexts=len(removed),
+                reused_compilation_facts=len(unchanged), refreshed_manifests=refreshed, dirty_files=len(dirty),
+                wall_seconds=time.monotonic() - started, import_seconds=time.monotonic() - import_started,
+            )
+            db.set_metadata("clang_projection_map", json.dumps(projection, sort_keys=True), commit=False)
+            db.set_metadata("clang_batch_input", input_key, commit=False)
+            db.set_metadata("clang_batch_stats", json.dumps(self.stats), commit=False)
+            db.set_metadata("clang_fact_frontend", "batch", commit=False)
+            self.backend._mark_base_indexes_current(db, commit=False)
+            self._validate_publication(hashes, packages)
+        db._invalidate_callgraph_query_cache()
+        self.stats.update(
+            phase="complete", import_seconds=time.monotonic() - import_started,
+            wall_seconds=time.monotonic() - started,
+        )
+
+    def _validate_publication(self, hashes: Dict[str, str], packages: Dict[str, Dict[str, Any]]) -> None:
+        dependencies = dict(hashes)
+        database = str(Path(self.backend._compile_commands_path).resolve())
+        dependencies[database] = self.command_file_hash
+        directories: Dict[str, str] = {}
+        for package in packages.values():
+            for expected, snapshot in (
+                (dependencies, package["dependencies"]), (directories, package["search_directories"]),
+            ):
+                for path, digest in snapshot.items():
+                    if expected.setdefault(path, digest) != digest:
+                        raise RuntimeError("conflicting inputs before publication: " + path)
+
+        final_validator = InputValidator(self.validation_excludes)
+        with ThreadPoolExecutor(max_workers=min(os.cpu_count() or 1, 8)) as pool:
+            pending = [
+                pool.submit(final_validator.dependencies, {path: digest})
+                for path, digest in dependencies.items()
+            ]
+            pending.extend(
+                pool.submit(final_validator.searches, {path: digest})
+                for path, digest in directories.items()
+            )
+            if not all(future.result() for future in pending):
+                raise RuntimeError("source or dependency changed before publication")
+            probes = [
+                pool.submit(include_probes_current, p.get("include_probes"), p.get("include_lookups"))
+                for p in packages.values() if p["dependencies_complete"]
+            ]
+            if not all(future.result() for future in probes):
+                raise RuntimeError("include probe changed before publication")
+        if self._native_sources is not None:
+            self._native_sources.validate_all()
+        receipt = getattr(self.backend, "_compile_preparation", None)
+        if receipt is not None:
+            receipt.validate()
+
+    @staticmethod
+    def _gc_fact_blobs(db: KnowledgeDB, old_count: int, changed_count: int) -> None:
+        pending = int(db.get_metadata("clang_blob_gc_pending") or 0) + changed_count
+        if old_count and pending > max(1, old_count // 10):
+            db._conn.execute(
+                "DELETE FROM fact_blobs WHERE blob_id NOT IN (SELECT blob_id FROM compilation_facts "
+                "UNION SELECT blob_id FROM function_program_facts)"
+            )
+            pending = 0
+        if pending or changed_count:
+            db.set_metadata("clang_blob_gc_pending", str(pending), commit=False)
 
     def _relative(self, value: str) -> str:
         if not value:
@@ -913,32 +973,134 @@ class BatchIndexer:
             ),
         )
 
-    def _rows(
-        self, stage: KnowledgeDB, file: Optional[str] = None, kinds: Optional[Iterable[str]] = None
-    ) -> Iterator[Dict[str, Any]]:
-        terms, arguments = [], []
+    def _projected_rows(
+        self, db: KnowledgeDB, file: Optional[str] = None,
+        kinds: Optional[Iterable[str]] = None, files: Optional[Set[str]] = None,
+    ) -> Iterator[sqlite3.Row]:
+        conn = db._conn
+        terms, args = [], []
         if file is not None:
-            terms.append("file=?")
-            arguments.append(file)
+            terms.append("p.file=?")
+            args.append(self._relative(file))
         if kinds:
             values = list(kinds)
-            terms.append("kind IN (" + ",".join("?" for _ in values) + ")")
-            arguments.extend(values)
-        terms.append(
-            "context=(SELECT context FROM native_projection WHERE native_projection.file=native_facts.file)"
+            terms.append("f.kind IN (" + ",".join("?" for _ in values) + ")")
+            args.extend(values)
+        scope = "native_projection"
+        if files is not None:
+            if not files:
+                return
+            conn.execute("CREATE TEMP TABLE IF NOT EXISTS native_projection_scope(file TEXT PRIMARY KEY, context TEXT)")
+            conn.execute("DELETE FROM native_projection_scope")
+            conn.executemany(
+                "INSERT INTO native_projection_scope "
+                "SELECT file,context FROM native_projection WHERE file=?",
+                ((path,) for path in files),
+            )
+            scope = "native_projection_scope"
+        if file is None:
+            terms.append(f"f.context_id IN (SELECT DISTINCT context FROM {scope})")
+        yield from conn.execute(
+            "SELECT f.file_path,f.owner_usr,f.blob_id,f.data,b.encoding,b.raw_bytes,b.payload "
+            f"FROM compilation_facts f JOIN {scope} p ON p.file=f.file_path AND p.context=f.context_id "
+            "JOIN fact_blobs b ON b.blob_id=f.blob_id WHERE " + " AND ".join(terms)
+            + " ORDER BY f.context_id,f.sequence", args
         )
-        query = "SELECT data FROM native_facts" + (" WHERE " + " AND ".join(terms) if terms else "")
-        query += " ORDER BY context,sequence"
-        for row in stage._conn.execute(query, arguments):
-            yield json.loads(row[0])
 
-    def _publish_base(self, stage: KnowledgeDB, hashes: Dict[str, str], fallback: Set[str]) -> None:
+    def _rows(
+        self, stage: KnowledgeDB, file: Optional[str] = None,
+        kinds: Optional[Iterable[str]] = None, files: Optional[Set[str]] = None,
+    ) -> Iterator[Dict[str, Any]]:
+        for row in self._projected_rows(stage, file, kinds, files):
+            yield stage.hydrate_fact_row(row)
+
+    def _update_definitions(
+        self, db: KnowledgeDB, dirty: Set[str],
+    ) -> tuple[Dict[str, Dict[str, Any]], Set[str]]:
+        owners = json.loads(db.get_metadata("function_definitions_by_usr") or "{}")
+
+        def choose() -> Dict[str, Dict[str, Any]]:
+            return {
+                usr: next(iter(sorted(candidates.items())))[1]
+                for usr, candidates in owners.items() if candidates
+            }
+
+        previous = choose()
+        for usr, candidates in list(owners.items()):
+            for path in dirty.intersection(candidates):
+                del candidates[path]
+            if not candidates:
+                del owners[usr]
+        for row in self._rows(db, kinds=("function",), files=dirty):
+            if not row.get("is_declaration") and row.get("usr"):
+                file = row["begin"]["file"]
+                owners.setdefault(row["usr"], {})[self._relative(file)] = {
+                    "begin": {"file": file}, "name": row["name"], "signature": row["signature"],
+                }
+        chosen = choose()
+        changed = {key for key in previous.keys() | chosen.keys() if previous.get(key) != chosen.get(key)}
+        names = {items[key]["name"] for key in changed for items in (previous, chosen) if key in items}
+        if dirty:
+            db.set_metadata("function_definitions_by_usr", json.dumps(owners, sort_keys=True), commit=False)
+        return chosen, names
+
+    def _call_values(self, row: Dict[str, Any], source: str, definitions: Dict[str, Dict[str, Any]]) -> tuple:
+        target = row["target"]
+        definition = definitions.get(str(target.get("usr") or ""))
+        resolved_file = definition["begin"]["file"] if definition else target["location"]["file"]
+        signature = definition["signature"] if definition else target.get("signature", "")
+        if definition:
+            kind = "function"
+        elif target.get("is_system_header"):
+            kind = "system_function"
+        elif not target.get("has_definition", True):
+            kind = "external_function"
+        else:
+            kind = row.get("callee_kind", "function")
+        return (
+            row["owner"]["name"], source, target["qualified_name"],
+            self._relative(resolved_file), row["location"]["line"],
+            row.get("call_type", "direct"), kind, signature,
+        )
+
+    def _refresh_call_targets(
+        self, db: KnowledgeDB, names: Set[str], definitions: Dict[str, Dict[str, Any]], dirty: Set[str],
+    ) -> None:
+        if not names:
+            return
+        conn = db._conn
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS native_changed_callees(name TEXT PRIMARY KEY)")
+        conn.execute("DELETE FROM native_changed_callees")
+        conn.executemany("INSERT INTO native_changed_callees VALUES (?)", ((name,) for name in names))
+        callers = {
+            str(row[0]) for row in conn.execute(
+                "SELECT DISTINCT c.caller_file FROM native_changed_callees n "
+                "JOIN call_edges c ON c.callee_name=n.name "
+                "JOIN native_projection p ON p.file=c.caller_file"
+            )
+        } - dirty
+        if callers:
+            conn.executemany(
+                "DELETE FROM call_edges WHERE caller_file=? AND callee_name IN (SELECT name FROM native_changed_callees)",
+                ((path,) for path in callers),
+            )
+            for row in self._rows(db, kinds=("call",), files=callers):
+                if row["target"]["qualified_name"] in names:
+                    db.insert_call_edges_batch([
+                        self._call_values(row, self._relative(row["owner"]["file"]), definitions)
+                    ])
+
+    def _publish_base(
+        self, stage: KnowledgeDB, hashes: Dict[str, str], fallback: Set[str], *,
+        dirty_files: Optional[Set[str]] = None, definitions: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
         from .clang_extractor import ClangExtractor
 
-        definitions: Dict[str, Dict[str, Any]] = {}
-        for record in self._rows(stage, kinds=("function",)):
-            if not record.get("is_declaration") and record.get("usr"):
-                definitions[str(record["usr"])] = record
+        if definitions is None:
+            definitions = {
+                str(row["usr"]): row for row in self._rows(stage, kinds=("function",))
+                if not row.get("is_declaration") and row.get("usr")
+            }
         existing: Dict[str, List[Dict[str, Any]]] = {}
         for row in stage.get_all_tus():
             source = str((self.root / row["file_path"]).resolve())
@@ -975,6 +1137,8 @@ class BatchIndexer:
                     (relative, keeper["id"]),
                 )
         for source, digest in hashes.items():
+            if dirty_files is not None and source not in dirty_files:
+                continue
             if source in fallback:
                 continue
             relative = self._relative(source)
@@ -989,7 +1153,7 @@ class BatchIndexer:
                     "include_rows",
                 )
             }
-            tu_id, changed = stage.register_tu_hash(relative, digest)
+            tu_id, changed = stage.register_tu_hash(relative, digest, commit=False)
             seen: Set[str] = set()
             for row in self._rows(
                 stage,
@@ -1084,43 +1248,12 @@ class BatchIndexer:
                         )
                     )
                 elif kind == "call":
-                    target = row["target"]
-                    definition = definitions.get(str(target.get("usr") or ""))
-                    resolved_file = (
-                        definition["begin"]["file"] if definition else target["location"]["file"]
-                    )
-                    resolved_signature = (
-                        definition["signature"] if definition else target.get("signature", "")
-                    )
-                    values["call_rows"].append(
-                        (
-                            row["owner"]["name"],
-                            relative,
-                            target["qualified_name"],
-                            self._relative(resolved_file),
-                            row["location"]["line"],
-                            row.get("call_type", "direct"),
-                            (
-                                "function"
-                                if definition
-                                else (
-                                    "system_function"
-                                    if target.get("is_system_header")
-                                    else (
-                                        "external_function"
-                                        if not target.get("has_definition", True)
-                                        else row.get("callee_kind", "function")
-                                    )
-                                )
-                            ),
-                            resolved_signature,
-                        )
-                    )
+                    values["call_rows"].append(self._call_values(row, relative, definitions))
             fingerprint = digest_json([PRODUCER, values])
             if changed or stage.get_metadata("clang_batch_base:" + relative) != fingerprint:
                 ClangExtractor._publish_tu_facts(stage, tu_id, **values)
-                stage.mark_tu_indexed(tu_id)
-                stage.set_metadata("clang_batch_base:" + relative, fingerprint)
+                stage.mark_tu_indexed(tu_id, commit=False)
+                stage.set_metadata("clang_batch_base:" + relative, fingerprint, commit=False)
         if fallback:
             if not self.backend._ensure_extractor():
                 raise RuntimeError("clangd fallback could not start")
@@ -1134,27 +1267,17 @@ class BatchIndexer:
             if stats.get("failed"):
                 raise RuntimeError("clangd fallback base facts incomplete")
 
-    def _publish_compilation_instances(
-        self,
-        stage: KnowledgeDB,
-        jobs: List[Dict[str, Any]],
-        packages: Dict[str, Dict[str, Any]],
-    ) -> None:
-        """Publish the exact-context store in the same transaction as the projection."""
-        stage._conn.execute("DELETE FROM compilation_facts")
-        stage._conn.execute("DELETE FROM compilation_instances")
+    def _compilation_plan(
+        self, jobs: List[Dict[str, Any]], packages: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, Tuple[str, Dict[str, Any], str, Optional[Dict[str, Any]]]]:
         failures = {row["context"]: row for row in self.stats["failed_tus"]}
+        result = {}
+        database_path = str(Path(self.backend._compile_commands_path).resolve())
         for job in jobs:
             package = packages.get(job["key"])
-            dependencies = (
-                package["dependencies"]
-                if package
-                else {job["source"]: file_digest(Path(job["source"]))}
-            )
+            dependencies = package["dependencies"] if package else {job["source"]: file_digest(Path(job["source"]))}
             context = BuildContext.create(
-                job["command_identity"],
-                tool=self.tool,
-                dependencies=dependencies,
+                job["command_identity"], tool=self.tool, dependencies=dependencies,
                 dependencies_complete=bool(package and package["dependencies_complete"]),
                 target=package.get("target_values", {}) if package else {},
                 include_probes=package.get("include_probes") if package else None,
@@ -1162,81 +1285,107 @@ class BatchIndexer:
             )
             manifest = context.to_dict()
             manifest.update(
-                source=self._relative(job["source"]),
-                status="indexed" if package else "failed",
+                source=self._relative(job["source"]), status="indexed" if package else "failed",
                 failure=failures.get(job["context"]),
-                search_directories=package.get("search_directories", {}) if package else {},
+                argument_adjustments={"effective_arguments": list(package["argument_adjustments"].get("effective_arguments", []))} if package else {},
+                search_directories=package["search_directories"] if package else {},
                 search_excludes=[str(path) for path in self.validation_excludes],
-                compilation_database={
-                    "path": str(Path(self.backend._compile_commands_path).resolve()),
-                    "sha256": self.command_file_hash,
-                },
+                compilation_database={"path": database_path, "sha256": self.command_file_hash},
             )
-            stage._conn.execute(
-                "INSERT INTO compilation_instances VALUES (?,?,?,?)",
-                (context.context_id, context.command_id, manifest["source"], json.dumps(manifest)),
+            result[context.context_id] = (
+                context.command_id, manifest, package["artifact_sha256"] if package else "", package
             )
-            if not package:
-                continue
-            rows = []
-            for sequence, row in enumerate(records(Path(package["artifact"]))):
-                owner = row.get("owner") or {}
-                target = row.get("target") or {}
-                symbol = owner.get("name") or row.get("name") or target.get("qualified_name") or ""
-                owner_usr = str(owner.get("usr") or "") if isinstance(owner, dict) else ""
-                # Raw compiler identities remain intact. The surrounding context
-                # supplies their namespace, including file-local USRs in headers.
-                rows.append(
-                    (
-                        context.context_id,
-                        sequence,
-                        row.get("kind", ""),
-                        self._relative(_file(row)),
-                        symbol,
-                        owner_usr,
-                        json.dumps(row),
-                    )
-                )
-                if len(rows) >= 1000:
-                    stage._conn.executemany(
-                        "INSERT INTO compilation_facts "
-                        "(context_id, sequence, kind, file_path, symbol, owner_usr, data) "
-                        "VALUES (?,?,?,?,?,?,?)",
-                        rows,
-                    )
-                    rows.clear()
-            stage._conn.executemany(
+        return result
+
+    def _import_compilation_facts(
+        self, conn: sqlite3.Connection,
+        instances: Dict[str, Tuple[str, Dict[str, Any], str, Optional[Dict[str, Any]]]],
+        changed: Set[str],
+    ) -> None:
+        if not changed:
+            return
+        known = {row[0] for row in conn.execute("SELECT blob_id FROM fact_blobs")}
+        blob_rows: List[tuple] = []
+        fact_rows: List[tuple] = []
+        local_paths: Dict[str, str] = {"": ""}
+
+        def flush() -> None:
+            conn.executemany("INSERT OR IGNORE INTO fact_blobs VALUES (?,?,?,?)", blob_rows)
+            conn.executemany(
                 "INSERT INTO compilation_facts "
-                "(context_id, sequence, kind, file_path, symbol, owner_usr, data) "
-                "VALUES (?,?,?,?,?,?,?)",
-                rows,
+                "(context_id,sequence,kind,file_path,symbol,owner_usr,blob_id,data) VALUES (?,?,?,?,?,?,?,?)",
+                fact_rows,
             )
+            blob_rows.clear()
+            fact_rows.clear()
 
-    def _publish_program_facts(self, stage: KnowledgeDB) -> None:
-        # This stage contains the complete selected native projection. Replace
-        # it as a generation: changed/removed functions and newly unsupported
-        # fallback files must not inherit compiler evidence from an older TU.
-        stage._conn.execute("DELETE FROM function_program_facts")
-        for row in self._rows(stage, kinds=("program_function", "program_access")):
-            owner = row.get("owner") or {}
-            location = row.get("location") or {}
-            if not owner.get("name"):
+        for key, (command, manifest, artifact_sha, package) in instances.items():
+            if key not in changed:
                 continue
-            # Exact compiler owner and location, never a bare symbol name.
-            owner_file = owner.get("file") or location.get("file")
-            stage._conn.execute(
-                "INSERT OR REPLACE INTO function_program_facts VALUES(?,?,?,?,?,?)",
-                (
-                    owner["name"],
-                    self._relative(str(owner_file)),
-                    int(owner.get("line") or 0),
-                    row["kind"],
-                    digest_json(row),
-                    json.dumps(row),
-                ),
+            conn.execute(
+                "INSERT INTO compilation_instances (context_id,command_id,source,manifest,protocol,artifact_sha) "
+                "VALUES (?,?,?,?,?,?)",
+                (key, command, manifest["source"], json.dumps(manifest, sort_keys=True, separators=(",", ":")), PROTOCOL, artifact_sha),
             )
+            digest = hashlib.sha256()
+            if package:
+                artifact = Path(package["artifact"])
+                version = _artifact_version(artifact)
+                if version != package.get("artifact_version") and file_digest(artifact) != artifact_sha:
+                    raise ValueError("native package changed before import: " + str(artifact))
+                for sequence, (row, dictionary) in enumerate(wire_records(artifact)):
+                    if dictionary is None:
+                        raise ValueError("v3 compilation package is missing its dictionary")
+                    absolute, symbol, usr = dictionary.route(row)
+                    relative = local_paths.get(absolute)
+                    if relative is None:
+                        relative = local_paths[absolute] = self._relative(absolute)
+                    raw = dictionary.pack(row)
+                    blob_id = hashlib.sha256(raw).hexdigest()
+                    if blob_id not in known:
+                        known.add(blob_id)
+                        blob_rows.append((blob_id, BLOB_ENCODING, len(raw), zlib.compress(raw, 1)))
+                    route = (sequence, row["kind"], relative, symbol, usr, blob_id)
+                    self.db.update_compilation_fact_digest(digest, route)
+                    fact_rows.append((key, *route, ""))
+                    if len(fact_rows) >= 1000:
+                        flush()
+                if version != _artifact_version(artifact):
+                    raise ValueError("native package changed during import: " + str(artifact))
+            flush()
+            conn.execute("UPDATE compilation_instances SET facts_digest=? WHERE context_id=?", (digest.hexdigest(), key))
 
-    def _publish_references(self, stage: KnowledgeDB, fallback: Set[str]) -> None:
+    def _publish_program_facts(self, stage: KnowledgeDB, dirty_files: Set[str]) -> None:
+        if not dirty_files:
+            return
+        stage._conn.executemany("DELETE FROM function_program_facts WHERE file_path=?", ((file,) for file in dirty_files))
+        rows = []
+        for fact in self._projected_rows(stage, kinds=("program_function", "program_access"), files=dirty_files):
+            row = read_blob_record(
+                fact["blob_id"], fact["encoding"], fact["raw_bytes"], fact["payload"]
+            )["row"]
+            owner = row.get("owner") or {}
+            if owner.get("name"):
+                rows.append((
+                    owner["name"], fact["file_path"], int(owner.get("line") or 0), row["kind"],
+                    fact["blob_id"], "", fact["blob_id"], fact["owner_usr"],
+                ))
+            if len(rows) >= 1000:
+                self._write_program_rows(stage, rows)
+                rows.clear()
+        self._write_program_rows(stage, rows)
+
+    @staticmethod
+    def _write_program_rows(stage: KnowledgeDB, rows: List[tuple]) -> None:
+        stage._conn.executemany(
+            "INSERT OR REPLACE INTO function_program_facts "
+            "(function,file_path,start_line,fact_kind,identity,data,blob_id,owner_usr) VALUES (?,?,?,?,?,?,?,?)",
+            rows,
+        )
+
+    def _publish_references(
+        self, stage: KnowledgeDB, fallback: Set[str], *, dirty_files: Optional[Set[str]] = None
+    ) -> None:
         symbol_index, type_index = (
             self.backend.FUNCTION_SYMBOL_CONTEXT_INDEX,
             self.backend.FUNCTION_TYPE_REFS_INDEX,
@@ -1246,7 +1395,7 @@ class BatchIndexer:
             type_index: self.backend.FUNCTION_TYPE_REF_EXTRACTOR_VERSION,
         }
         for name, version in versions.items():
-            stage.begin_derived_index_rebuild(name, version)
+            stage.begin_derived_index_rebuild(name, version, commit=False)
             stage.prepare_derived_index_staging(name)
         if fallback:
             logger.info(
@@ -1285,8 +1434,9 @@ class BatchIndexer:
             for row in stage._conn.execute("SELECT * FROM type_definitions")
         }
         # Compiler identity, never (file, name), connects declarations across TUs.
-        stage._conn.execute("CREATE TEMP TABLE native_identities(usr TEXT, kind TEXT, data TEXT)")
-        stage._conn.execute("CREATE INDEX native_identity_usr ON native_identities(usr,kind)")
+        stage._conn.execute("CREATE TEMP TABLE IF NOT EXISTS native_identities(usr TEXT, kind TEXT, data TEXT)")
+        stage._conn.execute("DELETE FROM native_identities")
+        stage._conn.execute("CREATE INDEX IF NOT EXISTS native_identity_usr ON native_identities(usr,kind)")
         identities = []
         for declaration in self._rows(stage, kinds=("global", "type")):
             identity = declaration["target"]["usr"]
@@ -1299,7 +1449,7 @@ class BatchIndexer:
         symbols, macro_refs, type_refs = [], [], []
         reasons: Counter[str] = Counter()
         for row in self._rows(
-            stage, kinds=("symbol_reference", "type_reference", "macro_reference")
+            stage, kinds=("symbol_reference", "type_reference", "macro_reference"), files=dirty_files,
         ):
             source = row["owner"]["file"]
             if source in fallback:
@@ -1368,7 +1518,6 @@ class BatchIndexer:
         stage.stage_function_type_refs_batch(type_refs)
         self.stats["unresolved_reasons"] = dict(reasons)
         for name, version in versions.items():
-            stage.finalize_derived_index_rebuild(name, version, self.stats)
-
-    def _commit(self, stage: KnowledgeDB, path: Path) -> None:
-        publish_staged_database(self.db, path)
+            stage.finalize_derived_index_rebuild(
+                name, version, self.stats, merge_files=sorted(dirty_files) if dirty_files is not None else None, commit=False
+            )

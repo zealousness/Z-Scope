@@ -205,16 +205,59 @@ def test_plan_uses_clusters_when_auto(tmp_path: Path, monkeypatch) -> None:
 
     selector = FakeSelector.instances[0]
     assert selector.cluster_calls == ["plan_default"]
+    assert not selector.config.symbol_closure
     assert plan == {resolved_src(tmp_path, "a.c"), resolved_src(tmp_path, "b.c")}
 
 
 def test_lazy_env_gate(monkeypatch) -> None:
     monkeypatch.delenv("Z_SCOPE_SVF_LAZY_BITCODE", raising=False)
     assert SvfAnalyzer._lazy_bitcode_enabled() is False
+    assert SvfAnalyzer._lazy_bitcode_enabled(True) is True
     monkeypatch.setenv("Z_SCOPE_SVF_LAZY_BITCODE", "1")
     assert SvfAnalyzer._lazy_bitcode_enabled() is True
     monkeypatch.setenv("Z_SCOPE_SVF_LAZY_BITCODE", "0")
     assert SvfAnalyzer._lazy_bitcode_enabled() is False
+    assert SvfAnalyzer._lazy_bitcode_enabled(True) is False
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+def test_lazy_audits_and_supplements_project_symbols_within_budget(tmp_path: Path, limit) -> None:
+    llvm_link = Path("/usr/lib/llvm-18/bin/llvm-link")
+    if not llvm_link.is_file():
+        pytest.skip("requires system LLVM 18")
+    builder = make_builder(tmp_path, ["a.c", "b.c", "c.c"])
+    builder.llvm_link = str(llvm_link)
+    (tmp_path / "src/a.c").write_text(
+        "extern int callback(void); extern int counter;\n"
+        "int (*target)(void) = callback; int main(void) { return target() + counter; }\n"
+    )
+    (tmp_path / "src/b.c").write_text(
+        "extern int unresolved(void); int counter = 1; int callback(void) { return unresolved(); }\n"
+    )
+    (tmp_path / "src/c.c").write_text("int unresolved(void) { return 4; }\n")
+    db = KnowledgeDB(str(tmp_path / "facts.db"))
+    db.insert_function("main", "src/a.c", 2, 2)
+    db.insert_function("callback", "src/b.c", 1, 1)
+    db.insert_function("unresolved", "src/c.c", 1, 1)
+    db.insert_global_variable("counter", "int", "src/b.c", 1, definition_kind="definition")
+
+    paths = builder.build(
+        scope_config=BitcodeScopeConfig(mode="entry", max_cluster_bc_bytes=limit),
+        entry_functions=["main"], knowledge_db=db,
+        only_sources={resolved_src(tmp_path, "a.c")},
+    )
+    coverage = json.loads(builder._manifest_path.read_bytes())["symbol_coverage"]
+    assert coverage["lazy"] and coverage["initial_tus"] == 1
+    assert set(coverage["groups"]["default"]["initial_missing"]) == {"callback", "counter"}
+    if limit is None:
+        assert paths
+        assert coverage["supplemented_sources"] == [resolved_src(tmp_path, "b.c")]
+        assert coverage["groups"]["default"]["remaining_missing"] == ["unresolved"]
+    else:
+        assert not paths
+        assert coverage["supplemented_sources"] == []
+        assert coverage["groups"]["default"]["remaining_missing"] == ["callback", "counter"]
+        assert builder._manifest["memory_budget_skips"][0]["reason"] == "skipped_memory_budget"
 
 
 def test_build_bitcode_passes_only_sources_to_capable_builders(tmp_path: Path) -> None:
@@ -254,3 +297,36 @@ def test_build_bitcode_passes_only_sources_to_capable_builders(tmp_path: Path) -
         only_sources={resolved_src(tmp_path, "a.c")},
     )
     assert captured == {"groups": {"default": []}}
+
+
+def test_linked_group_fingerprint_caches_llvm_link_identity_and_batches_functions(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import zscope.retrieval.build_llvm as build_llvm_mod
+
+    builder = make_builder(tmp_path, ["a.c", "b.c"])
+    bc_a = tmp_path / "a.bc"
+    bc_b = tmp_path / "b.bc"
+    bc_a.write_bytes(b"bc-a")
+    bc_b.write_bytes(b"bc-b")
+    calls: list[str] = []
+
+    def fake_identity(command: str):
+        calls.append(command)
+        return {"path": command, "sha256": "fixed"}
+
+    monkeypatch.setattr(build_llvm_mod, "executable_identity", fake_identity)
+    fp1 = builder._linked_group_fingerprint([bc_a])
+    fp2 = builder._linked_group_fingerprint([bc_b])
+    assert fp1 != fp2
+    assert calls == [builder.llvm_link]
+
+    db = KnowledgeDB(str(tmp_path / "batch.db"))
+    try:
+        db.insert_function("alpha", "src/a.c", 1, 2)
+        db.insert_function("alpha", "src/b.c", 1, 2)
+        db.insert_function("beta", "src/b.c", 3, 4, is_declaration=True)
+        files = db.get_function_files_batch(["alpha", "beta", "missing"])
+        assert files == {"alpha": {"src/a.c", "src/b.c"}, "beta": set(), "missing": set()}
+    finally:
+        db.close()

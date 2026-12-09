@@ -2131,7 +2131,7 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 8
+  revision: 9
   status: stable
   title: Path State Key Generation Before Locked Registration
   summary: Built-in cpp_clang_cfg detector for key generation race.
@@ -2897,7 +2897,7 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Callee Path State Checked Separately From Key Generation
   summary: Built-in cpp_graph detector for key generation race.
@@ -3393,7 +3393,7 @@ rules:
   cwe: CWE-362
   skill: shared_state_race
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Path State Checked Separately From Key Generation
   summary: Built-in cpp_graph detector for key generation race.
@@ -3457,7 +3457,7 @@ rules:
   cwe: CWE-366
   skill: shared_state_race
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Queued Local Event Without Scheduler Wakeup
   summary: Built-in cpp_graph detector for lost wakeup.
@@ -3569,7 +3569,7 @@ rules:
   cwe: CWE-833
   skill: concurrency_lock_order
   default_severity: high
-  revision: 8
+  revision: 9
   status: stable
   title: Signal Path Uses Locking And Formatting
   summary: Built-in cpp_graph detector for signal deadlock.

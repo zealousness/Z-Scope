@@ -313,13 +313,16 @@ def _native_inputs_current(context: Mapping[str, Any]) -> bool:
     execute a recorded command, query a loader, or cache a previous digest here.
     The accepted S01 verifier remains the sole physical glibc trust policy.
     """
+    from ..retrieval.clang_fact_storage import PROTOCOL
+
     tool = context.get("tool")
     if not isinstance(tool, Mapping):
         return False
     capability, binary = tool.get("capability"), tool.get("binary")
     if (
         not isinstance(capability, Mapping)
-        or capability.get("protocol") != "zscope.clang-facts.v2"
+        or capability.get("protocol") not in {"zscope.clang-facts.v2", PROTOCOL}
+        or (capability.get("protocol") == PROTOCOL and capability.get("dictionary_version") != 1)
         or capability.get("target_origin_version") != 1
         or not isinstance(binary, Mapping)
         or "unverified_loader_run" in binary

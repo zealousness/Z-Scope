@@ -909,7 +909,7 @@ class GraphConcurrencySharedStateRules:
             view,
             re.compile(
                 self._literal_api_pattern(
-                    r"\b(?:pthread_mutex_trylock )\s*\([^;]*(?:sem|signal|exception)"
+                    r"\b(?:pthread_mutex_trylock)\s*\([^;]*(?:sem|signal|exception)"
                 ),
                 re.I,
             ),
@@ -2128,8 +2128,6 @@ class ClangConcurrencySharedStateRules:
     ) -> None:
         compiled_anchors: set[tuple[int, str]] = set()
         if "candidate_structure" in structure_body(self.program_facts):
-            expressions = {(a["location"]["offset"], a["target"]["usr"]): a.get("expression", "")
-                           for a in self.program_facts.get("accesses", ()) if a.get("target", {}).get("usr")}
             anchors = {line.number: line for line in lines}
             managed: set[tuple[str, int]] = set()
             for scope, site, peer in concurrent_accesses(self.program_facts, self.semantics.contracts, managed=managed):
@@ -2148,9 +2146,6 @@ class ClangConcurrencySharedStateRules:
                                     f"held locks {peer['concurrency_window']['locks']}")
                 if site["concurrency_window"].get("no_op"):
                     evidence.append(f"compiled no-op {site['concurrency_window']['no_op']}")
-                if rule == "clang_cfg_global_state_written_with_and_without_lock":
-                    expression = expressions.get((site["location"]["offset"], scope["object_usr"]), "")
-                    compiled_anchors.add((anchor.number, re.sub(r"\s+", "", expression)))
                 issue = self._emit_shared_state_candidate(
                     issues, func_name, file_path, lines, allowed_skills,
                     rule=rule, line=anchor, defect_class=("unsynchronized_shared_state" if
@@ -2164,15 +2159,21 @@ class ClangConcurrencySharedStateRules:
                 if issue is not None:
                     witness = {"object_usr": scope["object_usr"], "receiver_usr": scope.get("receiver_usr"),
                                "access": site["location"], "locks": site["concurrency_window"]["locks"]}
+                    if site["additional_accesses"]:
+                        witness["additional_accesses"] = site["additional_accesses"]
+                    if possible := site["concurrency_window"].get("possible_locks"):
+                        witness["possible_locks"] = possible
                     if peer:
+                        if possible := peer["concurrency_window"].get("possible_locks"):
+                            witness["peer_possible_locks"] = possible
                         witness.update(peer=peer["location"], peer_locks=peer["concurrency_window"]["locks"],
                                        peer_owner=peer["owner"]["usr"])
                         if peer.get("peer_build_context_id"):
                             witness.update(peer_build_context_id=peer["peer_build_context_id"],
                                            link_target_ids=peer["link_target_ids"])
                     issue["evidence_pack"]["concurrent_access"] = witness
-            # A lexical fallback must not reinterpret an inherited, wrapped or
-            # unresolved lock window as evidence of an unlocked access.
+            # Keep compiled conflicts (including deferred or merged sites) and
+            # inherited, wrapped or unresolved lock windows out of lexical fallback.
             for access in self.program_facts.get("accesses", ()):
                 loc = access["location"]
                 if (access.get("target", {}).get("usr"), loc["offset"]) in managed:

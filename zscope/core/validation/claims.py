@@ -16,7 +16,7 @@ from typing import Any, Dict, Mapping, Sequence, Tuple
 
 from ...common.issue_identity import issue_build_context_id
 from ...common.validator_protocol import VALIDATOR_RESULT_VERSION
-from ...rules.validation_obligations import binding_for_issue
+from ...rules.validation_obligations import PROTOCOL_EFFECT_CONDITIONS, binding_for_issue
 from .evidence import normalize_missing_fact_kinds, validation_verdict
 from .indexed_evidence import UNLINK_RULES, current_local_premises, current_scope, requires_object_scope
 
@@ -328,9 +328,51 @@ def _remaining_assumptions(issue: Mapping[str, Any], verdict: Mapping[str, Any])
     return remaining
 
 
+def _current_rule_witness(fact: Mapping, catalog: Mapping, build: str) -> tuple[str, tuple[str, str]] | None:
+    from ...tools.read_code import current_read_line
+
+    witness = _mapping(fact.get("rule_witness"))
+    ref = str(witness.get("source_ref") or "")
+    observation = _mapping(catalog.get(ref))
+    revision = str(observation.get("source_revision") or "")
+    line = str(witness.get("source_line_hash") or "")
+    quote = str(witness.get("source_quote") or "").strip()
+    if (ref in (fact.get("evidence_refs") or ()) and observation.get("tool_name") == "read_code"
+            and quote and hashlib.sha256(quote.encode()).hexdigest() == line
+            and current_read_line(str(observation.get("read_receipt") or ""), build, revision, line)):
+        return str(witness.get("condition") or ""), (revision, line)
+    return None
+
+
+def _protocol_counter_at_candidate(issue: Mapping, fact: Mapping, catalog: Mapping) -> bool:
+    """Tie a semantic refutation to a source line or function on the cited candidate path."""
+    witness = _mapping(fact.get("rule_witness"))
+    read = _mapping(catalog.get(witness.get("source_ref")))
+    location = _mapping(read.get("location"))
+    owner = str(issue.get("function") or "")
+    path = _mapping(_mapping(issue.get("evidence_pack")).get("path"))
+    functions = {owner, *(str(name) for name in path.get("call_path") or ())}
+    symbol = str(location.get("function") or "")
+    if symbol and symbol != owner and symbol in functions:
+        return True
+    candidate_file = str(issue.get("file_path") or str(issue.get("location") or "").rpartition(":")[0]).replace("\\", "/")
+    read_file = str(location.get("file") or "").replace("\\", "/")
+    if not read_file or not candidate_file or not (
+        read_file == candidate_file or candidate_file.endswith("/" + read_file)
+        or read_file.endswith("/" + candidate_file)
+    ):
+        return False
+    if symbol:
+        return symbol == owner
+    # Line-range reads may span several functions in the same file. Only the
+    # candidate's own excerpt can bind an otherwise unscoped quote to its site.
+    quote = str(witness.get("source_quote") or "").strip()
+    return any(re.sub(r"^\s*\d+\s*\|\s?", "", line).strip() == quote
+               for line in str(issue.get("code_snippet") or "").splitlines())
+
+
 def _missing_rule_conditions(issue: Mapping[str, Any], refs: Sequence[str]) -> set[str]:
     from ...rules.validation_obligations import RULE_EFFECT_CONDITIONS
-    from ...tools.read_code import current_read_line
 
     rule = str(issue.get("rule_id") or issue.get("rule") or "")
     missing = set(RULE_EFFECT_CONDITIONS.get(rule, ()))
@@ -360,25 +402,10 @@ def _missing_rule_conditions(issue: Mapping[str, Any], refs: Sequence[str]) -> s
             or fact.get("condition_outcome") == "refuted"
         ):
             continue
-        w = _mapping(fact.get("rule_witness"))
-        source_ref = str(w.get("source_ref") or "")
-        observation = _mapping(catalog.get(source_ref))
-        if (
-            source_ref in (fact.get("evidence_refs") or ())
-            and observation.get("tool_name") == "read_code"
-            and w.get("source_quote")
-            and w.get("source_line_hash")
-            and current_read_line(
-                str(observation.get("read_receipt") or ""),
-                build,
-                str(observation.get("source_revision") or ""),
-                str(w["source_line_hash"]),
-            )
-        ):
-            condition = str(w.get("condition"))
-            witness_lines.setdefault(condition, set()).add(
-                (str(observation.get("source_revision")), str(w["source_line_hash"]))
-            )
+        witness = _current_rule_witness(fact, catalog, build)
+        if witness:
+            condition, line = witness
+            witness_lines.setdefault(condition, set()).add(line)
     if not missing:
         return set()
     # A partial native receipt (for example, a callee returning -1) cannot
@@ -529,7 +556,22 @@ def replay_semantic_counter_claim(
         for f in counters
     ):
         failures.append("counterclaim_object_or_build_mismatch")
-    if requires_object_scope(issue) and not covered_scopes:
+    rule = str(issue.get("rule_id") or issue.get("rule") or "")
+    if rule in PROTOCOL_EFFECT_CONDITIONS:
+        # Lock coverage remains available as context. Only a contradiction of
+        # a mechanism-specific premise can justify this semantic rejection.
+        covered_scopes.clear()
+        catalog = _mapping(issue.get("v3_tool_fact_catalog"))
+        if not any(
+            f.get("condition_outcome") == "refuted"
+            and (witness := _current_rule_witness(f, catalog, issue_build_context_id(issue)))
+            and witness[0] in PROTOCOL_EFFECT_CONDITIONS[rule]
+            and witness[0] in (f.get("condition_ids") or ())
+            and _protocol_counter_at_candidate(issue, f, catalog)
+            for f in counters
+        ):
+            failures.append("protocol_premise_not_refuted")
+    elif requires_object_scope(issue) and not covered_scopes:
         local = current_local_premises(issue)
         if not counters or any(f.get("claim_scope") != "candidate_premise"
                                or not local.intersection(f.get("evidence_refs") or ()) for f in counters):
@@ -788,7 +830,9 @@ def replay_local_semantic_counter_claim(
         failures.append("validator_protocol_not_current")
     if validation_verdict(dict(val_data)) != "rejected":
         failures.append("validator_verdict_not_rejected")
-    if requires_object_scope(issue) and not any(
+    if (issue.get("rule_id") or issue.get("rule")) in PROTOCOL_EFFECT_CONDITIONS:
+        failures.append("protocol_premise_requires_replay")
+    elif requires_object_scope(issue) and not any(
         row.get("same_lock_covers_all_accesses") and row["fact_uid"] in refs for row in current_scope(issue)
     ):
         failures.append("shared_object_counterfact_incomplete")

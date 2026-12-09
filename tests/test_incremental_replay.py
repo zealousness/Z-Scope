@@ -95,7 +95,7 @@ def database(tmp_path, name, offset):
         (offset + 2, offset + 3, 3),
     )
     db._conn.execute(
-        "INSERT INTO function_program_facts VALUES (?,?,?,?,?,?)",
+        "INSERT INTO function_program_facts (function,file_path,start_line,fact_kind,identity,data) VALUES (?,?,?,?,?,?)",
         (
             "entry",
             "a.c",

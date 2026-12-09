@@ -7,6 +7,7 @@ from bisect import bisect_right
 import hashlib
 import json
 import re
+from ....semantics.contracts import code_tokens
 from .compiled_structure import allocator_forwarder
 from .source_events import (
     _TOKEN,
@@ -979,7 +980,7 @@ class GraphMemoryBoundsIntegerRules:
                                "sink_location": sink["location"], "buffer_usr": array["usr"],
                                "build_context_id": view.build_context_id, "capacity_bytes": array["byte_size"]}}))
         caller_text = "\n".join(line.text for line in view.lines)
-        caller_params = set(self._signature_param_names(view.signature))
+        caller_params = set(view.parameter_names if view.parameter_names is not None else self._signature_param_names(view.signature))
         for line in view.lines:
             for callee_name in self._called_names(line.text):
                 call = re.search(
@@ -1006,7 +1007,7 @@ class GraphMemoryBoundsIntegerRules:
                 callee = self._view_for(callee_name)
                 if callee is None:
                     continue
-                callee_params = self._signature_param_names(callee.signature)
+                callee_params = callee.parameter_names if callee.parameter_names is not None else self._signature_param_names(callee.signature)
                 if length_index >= len(callee_params) or destination_index >= len(callee_params):
                     continue
                 destination_param = callee_params[destination_index]
@@ -1298,7 +1299,7 @@ class GraphMemoryBoundsIntegerRules:
         view: FunctionView,
         issues: List[Dict[str, Any]],
     ) -> None:
-        params = set(self._signature_param_names(view.signature))
+        params = set(view.parameter_names if view.parameter_names is not None else self._signature_param_names(view.signature))
         if not params:
             return
         for line in view.lines:
@@ -1311,6 +1312,14 @@ class GraphMemoryBoundsIntegerRules:
             array_name = match.group("array")
             idx_name = match.group("idx")
             guard_text = "\n".join(item.text for item in view.lines[: line.index + 1])
+            prefix = "\n".join([*(item.text for item in view.lines[:line.index]), line.text[:match.start()]])
+            tokens = [";", *code_tokens(prefix)]
+            # A bare assignment to the base itself rules out a C/C++ array.
+            if any(
+                previous in {";", "{", "}", "(", ")", ",", ":"} and name == array_name and op == "="
+                for previous, name, op in zip(tokens, tokens[1:], tokens[2:])
+            ):
+                continue
             if (
                 re.search(
                     self._literal_api_pattern(

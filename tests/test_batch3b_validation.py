@@ -666,25 +666,36 @@ void update(pthread_t *id) {
         backend.close()
 
 
-@pytest.mark.parametrize("linked", [True, False])
-def test_shared_symbol_in_linked_units(tmp_path, linked):
+@pytest.mark.parametrize("linked, locked_writer", [(False, False), (True, False), (True, True)])
+def test_shared_symbol_in_linked_units(tmp_path, linked, locked_writer):
     from test_fast_precision_optimization import _record_status, _scan_status_cache, _status_database
 
-    db = _status_database(tmp_path, caller="""
+    writer = """
 int channel_state;
 extern int observe(void);
 static void hidden(int v) { channel_state = v; }
 void publish(int v) { hidden(v); }
 int main(void) { publish(1); return observe(); }
-""", callee="""
+"""
+    if locked_writer:
+        writer = "#include <pthread.h>\nstatic pthread_mutex_t guard;\n" + writer.replace(
+            "hidden(v);", "pthread_mutex_lock(&guard); hidden(v); pthread_mutex_unlock(&guard);"
+        )
+    db = _status_database(tmp_path, caller=writer, callee="""
 extern int channel_state;
 int observe(void) { return channel_state; }
 """)
     if linked:
         _record_status(db)
-    state, _ = _scan_status_cache(db)
+    state, records = _scan_status_cache(db)
     assert state["activated"] and not state["failures"]
     assert bool(state["rule_execution"]["emitted_by_rule"].get(SHARED)) is linked
+    if locked_writer:
+        matches = [r["ticket"] for r in records if r["ticket"]["evidence"].get("rule") == SHARED]
+        assert len(matches) == 1
+        witness = matches[0]["evidence"]["concurrent_access"]
+        assert witness["peer_owner"] and witness["peer_build_context_id"] and witness["peer_locks"]
+        assert not witness["locks"] and witness["access"]["file"] == str(tmp_path / "b.c")
 
 
 def test_lock_wrappers_from_a_linked_translation_unit(tmp_path):
@@ -794,9 +805,14 @@ void drop_rw(pthread_rwlock_t *p) { pthread_rwlock_unlock(p); }
                              if impl["start_line"] <= n <= impl["end_line"])
             matches = [i for i in generator.generate_issues(fn, code, str(source)) if i["rule"] == SHARED]
             assert bool(matches) is expected, fn
-            if fn == "mixed_writer":
+            if fn in {"mixed_writer", "write_after_branch"}:
+                assert len(matches) == 1
                 pair = matches[0]["evidence_pack"]["concurrent_access"]
-                assert bool(pair["locks"]) != bool(pair["peer_locks"])
+                assert not pair["locks"] and pair["peer_locks"]
+                lines = source.read_text().splitlines()
+                expected_write = "mixed = 2;" if fn == "mixed_writer" else "after_branch = 1;"
+                assert lines[pair["access"]["line"] - 1].strip() == expected_write
+                assert pair["additional_accesses"] == [pair["peer"]]
 
     def scanned_objects():
         state, records = _scan_status_cache(db)

@@ -5107,6 +5107,14 @@ class _JobRuntimeOutputs:
         self._scopes = tuple(instance_scope_from_entry_instance(item) for item in plan.instances)
         self._contexts: Dict[str, Dict[str, Any]] = {}
         self._native_rows: Dict[str, str] = {}
+        from .knowledge_db import KnowledgeDB
+
+        clang = getattr(index._backend, "_clang", None) or index._backend
+        native_db = getattr(clang, "db", None) or getattr(clang, "_db", None)
+        if not isinstance(native_db, KnowledgeDB):
+            raise ValueError("job_runtime_output_native_fact_database_required")
+        self._native_db = native_db
+        verified_blobs: set[str] = set()
         self._views: Dict[str, Any] = {}
         protected: set[Path] = set()
         provenance: set[Path] = set()
@@ -5137,8 +5145,7 @@ class _JobRuntimeOutputs:
                 or identity.get("build_context_id") != scope.build_context_id
             ):
                 raise ValueError("job_runtime_output_exact_native_owner_required")
-            native = index.get_compilation_facts(scope.build_context_id)
-            footer = [value for value in native if value.get("kind") == "complete"]
+            footer = index.get_compilation_facts(scope.build_context_id, kinds=("complete",))
             if (
                 len(footer) != 1
                 or footer[0].get("success") is not True
@@ -5147,7 +5154,9 @@ class _JobRuntimeOutputs:
             ):
                 raise ValueError("job_runtime_output_lookup_native_membership_required")
             self._contexts[scope.build_context_id] = row
-            self._native_rows[scope.build_context_id] = digest_json(native)
+            self._native_rows[scope.build_context_id] = self._native_db.verify_and_digest_compilation_facts(
+                scope.build_context_id, verified_blobs=verified_blobs
+            )
             candidates.update(_runtime_lookup_candidates(row))
             for lookup_root in (
                 row["include_lookups"]["search_directories"]
@@ -5357,18 +5366,21 @@ class _JobRuntimeOutputs:
             yield
 
     def native_current(self, builds: set[str] | None = None) -> bool:
-        from .indexing_identity import digest_json
-
         self._issued()
         current = {
             str(row.get("build_context_id")): row for row in self._index.get_build_contexts()
         }
-        return all(
-            current.get(key) == row
-            and digest_json(self._index.get_compilation_facts(key)) == self._native_rows[key]
-            for key, row in self._contexts.items()
-            if builds is None or key in builds
-        )
+        verified_blobs: set[str] = set()
+        try:
+            return all(
+                current.get(key) == row
+                and self._native_db.verify_and_digest_compilation_facts(key, verified_blobs=verified_blobs)
+                == self._native_rows[key]
+                for key, row in self._contexts.items()
+                if builds is None or key in builds
+            )
+        except ValueError:
+            return False
 
     def _namespace_current(self) -> bool:
         return all(

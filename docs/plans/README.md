@@ -11,7 +11,8 @@
 - [`fast` 模式低成本提精确率实施计划](2026-12-05-fast-precision-optimization-plan.md)
 - [Windows Coding Agent 副驾驶与自适应极速扫描方案（定稿 v4）](2026-12-05-zero-friction-adaptive-scan-and-agent-integration-design.md)
 - [LLM Wiki 与 Review Memory 深度增强开发规范](2026-12-07-wiki-review-memory-enhancement-plan.md)
-- [`deep` 档有界 Active Discovery 二期优化实施方案（v1）](2026-12-07-deep-active-discovery-optimization-plan.md)
+- [`deep` 档有界 Active Discovery 二期优化实施方案（v2）](2026-12-07-deep-active-discovery-optimization-plan.md)
+- [百万行级 C/C++ 仓库 `unified` 全仓索引性能优化技术方案（v2 评审修订版）](2026-12-08-large-repo-unified-indexing-optimization-plan.md)
 
 规划目标不代表已经实现；当前接口以[使用指南](../guides/README.md)、[模块文档](../modules/README.md)及源码为准。clangd 优化的剩余真实规模验收见[专题说明](../development/clangd-derived-index.md)。
 

@@ -20,6 +20,7 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
@@ -40,7 +41,10 @@ from .indexing_identity import (
     command_identity,
     digest_json,
     InputValidator,
+    include_probes_current,
 )
+from .bitcode_compile import BitcodeInputValidator
+from .knowledge_db import KnowledgeDB
 from .indexing_runtime import admitted_workers, run_process, observed
 from .llvm_toolchain import matching_clang
 
@@ -104,6 +108,8 @@ class BitcodeBuilder:
         self.compile_memory_mb = max(256, int(os.environ.get("Z_SCOPE_BITCODE_MEMORY_MB", "4096")))
         self._compilers: Dict[bool, Optional[str]] = {}
         self._tools_identity: Optional[Dict[str, Any]] = None
+        self._llvm_link_identity: Optional[Dict[str, Any]] = None
+        self._llvm_nm_identity: Optional[tuple[str, str]] = None
         self._group_inputs: Dict[str, List[Path]] = {}
         self._linked_inputs_by_path: Dict[str, List[Path]] = {}
         self._physical_link_inputs: Dict[str, List[Path]] = {}
@@ -112,7 +118,12 @@ class BitcodeBuilder:
         self.failed_links: List[str] = []
         self.cancel = threading.Event()
         self._compile_preparation: Any = None
-        self._input_validator = InputValidator([self.output_dir])
+        self._input_validator = BitcodeInputValidator([self.output_dir])
+        self._native_probe_receipts: Dict[str, Dict[str, Any]] = {}
+        self._fresh_probe_indexer: Optional[tuple[str, Dict[str, Any]]] = None
+        self._fresh_probe_path = ""
+        self._fresh_probe_checked = False
+        self._validation_receipts: Dict[Path, Dict[str, Any]] = {}
 
     def _matching_compiler(self, cxx: bool) -> Optional[str]:
         with self._state_lock:
@@ -139,6 +150,15 @@ class BitcodeBuilder:
                     }.items()
                 }
             return self._tools_identity
+
+    def _link_tool_identity(self) -> Dict[str, Any]:
+        with self._state_lock:
+            if self._llvm_link_identity is None:
+                if self._tools_identity is not None and "llvm-link" in self._tools_identity:
+                    self._llvm_link_identity = self._tools_identity["llvm-link"]
+                else:
+                    self._llvm_link_identity = executable_identity(self.llvm_link)
+            return self._llvm_link_identity
 
     @staticmethod
     def _make_gllvm_env() -> dict:
@@ -195,9 +215,29 @@ class BitcodeBuilder:
         self.failed_tus.clear()
         self._compilers.clear()
         self._tools_identity = None
+        self._llvm_link_identity = None
+        self._llvm_nm_identity = None
         self._env = self._make_gllvm_env()
         self.cancel.clear()
-        self._input_validator = InputValidator([self.output_dir])
+        self._input_validator = BitcodeInputValidator([self.output_dir])
+        self._native_probe_receipts = {}
+        self._validation_receipts.clear()
+        if (
+            isinstance(knowledge_db, KnowledgeDB)
+            and knowledge_db.get_metadata("clang_fact_frontend") == "batch"
+        ):
+            self._native_probe_receipts = {
+                row["command_id"]: row
+                for row in knowledge_db.get_build_contexts()
+                if row.get("status") == "indexed" and row.get("dependencies_complete")
+            }
+        self._fresh_probe_path = next(
+            (row["tool"]["path"] for row in self._native_probe_receipts.values()
+             if row.get("tool", {}).get("path")),
+            "zscope-clang-indexer",
+        )
+        self._fresh_probe_checked = False
+        self._fresh_probe_indexer = None
         self.failed_links.clear()
         self._group_inputs.clear()
         self._linked_inputs_by_path.clear()
@@ -216,6 +256,7 @@ class BitcodeBuilder:
             logger.error("No compile commands loaded")
             return {}
 
+        planned_commands = commands
         if only_sources is not None:
             commands = self._filter_commands_for_scope_plan(commands, only_sources)
             if not commands:
@@ -247,6 +288,24 @@ class BitcodeBuilder:
         }
         self._manifest["link_errors"] = {}
         self._manifest["analysis_tasks"] = []
+        self._manifest["memory_budget_skips"] = []
+        self._manifest["group_entries"] = {}
+        self._manifest["symbol_coverage"] = {
+            "lazy": only_sources is not None and len(commands) < len(planned_commands),
+            "initial_tus": len(commands),
+            "supplemented_sources": [],
+            "groups": {},
+        }
+        self._supplement_commands: Dict[Path, List[tuple[int, dict]]] = {}
+        self._supplement_attempted: Set[Path] = set()
+        self._supplement_definitions: Dict[str, Set[Path]] = {}
+        self._scope_db = knowledge_db
+        self._scope_exclusions: Sequence[str] = ()
+        self._scope_observed = False
+        if self._manifest["symbol_coverage"]["lazy"]:
+            for index, command in enumerate(planned_commands):
+                source = self._resolve_source_file(command["file"], command["directory"])
+                self._supplement_commands.setdefault(source, []).append((index, command))
         self._manifest_dirty = True
         self._save_manifest()
 
@@ -264,10 +323,26 @@ class BitcodeBuilder:
             self._manifest_dirty = True
             self._save_manifest()
             return {}
+        from ..orchestration.jobs.scheduler_hook import report_job_phase, report_job_progress
+
+        report_job_phase(
+            "indexing_bitcode",
+            message=f"compiling LLVM bitcode for {len(commands)} translation unit(s)",
+            total=len(commands),
+            unit="bitcode_tus",
+        )
+        compiled_done = 0
         if workers == 1:
             for idx, cmd in enumerate(commands):
                 self._compile_tu(cmd, idx)
                 self._checkpoint_context(cmd)
+                compiled_done += 1
+                report_job_progress(
+                    completed=compiled_done,
+                    total=len(commands),
+                    active=min(workers, len(commands) - compiled_done),
+                    unit="bitcode_tus",
+                )
         else:
             with ThreadPoolExecutor(
                 max_workers=workers, thread_name_prefix="zscope-gclang"
@@ -295,12 +370,26 @@ class BitcodeBuilder:
                                 command.get("file", ""), "worker_exception:" + str(exc)
                             )
                         self._checkpoint_context(futures[future])
+                        compiled_done += 1
+                        report_job_progress(
+                            completed=compiled_done,
+                            total=len(commands),
+                            active=min(workers, len(commands) - compiled_done),
+                            unit="bitcode_tus",
+                        )
 
                 except BaseException:
                     self.cancel.set()
                     for future in futures:
                         future.cancel()
                     raise
+        report_job_progress(
+            completed=compiled_done,
+            total=len(commands),
+            active=0,
+            unit="bitcode_tus",
+            force=True,
+        )
 
         if self._compile_preparation is not None:
             self._compile_preparation.validate()
@@ -332,6 +421,8 @@ class BitcodeBuilder:
             shared_pools=scope_config.shared_pools if scope_config else [],
         )
         symbol_reader = selector.symbol_reader if selector else LlvmNmSymbolReader()
+        if isinstance(symbol_reader, LlvmNmSymbolReader):
+            self._prepare_symbol_summaries(symbol_reader)
 
         results: Dict[str, Path] = {}
         # 为每组过滤并合并 bc 文件
@@ -341,7 +432,14 @@ class BitcodeBuilder:
             for name, excludes in groups.items()
             for target, members in target_parts.items()
         ]
-        for group_name, exclude_list, members in group_specs:
+        if group_specs:
+            report_job_phase(
+                "indexing_bitcode_link",
+                message=f"linking {len(group_specs)} LLVM bitcode group(s)",
+                total=len(group_specs),
+                unit="bitcode_groups",
+            )
+        for group_index, (group_name, exclude_list, members) in enumerate(group_specs, start=1):
             logger.info(
                 "Preparing bitcode group '%s' (excluding %d pattern(s))",
                 group_name,
@@ -367,6 +465,8 @@ class BitcodeBuilder:
                 logger.warning("No .bc files left for group '%s' after exclusions", group_name)
                 continue
             candidate_group_bcs = list(group_bcs)
+            self._scope_exclusions = exclude_list
+            self._scope_observed = members is not None
 
             selected_items: List[
                 tuple[str, List[Path], Optional[BitcodeScopePlan], Optional[set[str]], bool]
@@ -422,7 +522,7 @@ class BitcodeBuilder:
             else:
                 selected_items.append((group_name, group_bcs, None, previous_selected_bcs, False))
 
-            if build_saber_groups and selector:
+            if build_saber_groups and selector and scope_config:
                 self._build_saber_merge_groups(
                     results=results,
                     selector=selector,
@@ -432,6 +532,7 @@ class BitcodeBuilder:
                     entries=entry_functions or [],
                     pool_classifier=pool_classifier,
                     symbol_reader=symbol_reader,
+                    scope_config=scope_config,
                 )
 
             for (
@@ -442,9 +543,19 @@ class BitcodeBuilder:
                 direct_link,
             ) in selected_items:
                 if not selected_bcs:
+                    self._record_scope_skips(selected_group_name, selected_plan)
                     logger.warning("No .bc files selected for group '%s'", selected_group_name)
                     continue
                 if direct_link:
+                    selected_bcs = self._audit_and_supplement(
+                        selected_group_name, selected_bcs, pool_classifier, symbol_reader,
+                        scope_config.max_cluster_bc_bytes if scope_config else None,
+                    )
+                    if self._skip_oversized_group(
+                        selected_group_name, selected_bcs, selected_plan,
+                        scope_config.max_cluster_bc_bytes if scope_config else None,
+                    ):
+                        continue
                     merged = self._link_all(
                         selected_bcs,
                         selected_group_name,
@@ -453,6 +564,7 @@ class BitcodeBuilder:
                     )
                     if merged:
                         results[selected_group_name] = merged
+                        self._record_group_entries(selected_group_name, selected_plan)
                     if selected_plan:
                         duplicate_symbols = self._link_duplicate_symbols.get(
                             selected_group_name, []
@@ -482,7 +594,15 @@ class BitcodeBuilder:
 
                 for variant in link_variants:
                     variant_name = str(variant["group_name"])
-                    variant_bcs = list(variant["bc_files"])
+                    variant_bcs = self._audit_and_supplement(
+                        variant_name, list(variant["bc_files"]), pool_classifier, symbol_reader,
+                        scope_config.max_cluster_bc_bytes if scope_config else None,
+                    )
+                    if self._skip_oversized_group(
+                        variant_name, variant_bcs, selected_plan,
+                        scope_config.max_cluster_bc_bytes if scope_config else None,
+                    ):
+                        continue
                     if selected_plan:
                         selected_plan.link_variants.append(
                             {
@@ -509,6 +629,7 @@ class BitcodeBuilder:
                     )
                     if merged:
                         results[variant_name] = merged
+                        self._record_group_entries(variant_name, selected_plan)
                         continue
                     if selected_plan:
                         remaining_duplicates = self._link_duplicate_symbols.get(
@@ -532,6 +653,13 @@ class BitcodeBuilder:
 
                 if selected_plan:
                     self._write_scope_plan(selected_plan)
+            report_job_progress(
+                completed=group_index,
+                total=len(group_specs),
+                active=max(0, len(group_specs) - group_index),
+                unit="bitcode_groups",
+                force=True,
+            )
 
         completed_inputs = {
             str(path.resolve()): self._linked_inputs_by_path.get(str(path.resolve()), [])
@@ -560,19 +688,7 @@ class BitcodeBuilder:
             for name, path in results.items()
         ]
         self._manifest["wall_seconds"] = time.monotonic() - started
-        validator = InputValidator([self.output_dir])
-        for path in self._bc_to_src:
-            entry = self._bitcode_entry(path)
-            if entry.get("dependencies_complete") and (
-                not validator.dependencies(entry.get("dependencies"))
-                or not validator.searches(entry.get("search_directories"))
-            ):
-                self._record_tu_failure(
-                    str(self._bc_to_src[path]), "dependency_changed_before_analysis"
-                )
-                for attempt in self._manifest["attempts"].values():
-                    if attempt.get("bitcode") == str(path):
-                        attempt.update(status="failed", reason="dependency_changed_before_analysis")
+        self._revalidate_compile_inputs()
         from .link_targets import receipt_status
 
         for target in self._manifest.get("observed_link_groups", []):
@@ -595,6 +711,205 @@ class BitcodeBuilder:
             inventory(self.compile_commands_path, self.output_dir, self._manifest),
         )
         return results
+
+    def _remember_validation_receipt(self, path: Path, entry: Dict[str, Any]) -> None:
+        if entry.get("dependencies_complete"):
+            self._validation_receipts[path] = {
+                key: entry[key] for key in (
+                    "dependencies", "search_directories",
+                    "include_probes", "include_lookups",
+                ) if key in entry
+            }
+
+    def _native_probe_tool(self) -> Optional[tuple[str, Dict[str, Any]]]:
+        from .clang_batch import find_indexer
+
+        with self._state_lock:
+            if self._fresh_probe_path and not self._fresh_probe_checked:
+                self._fresh_probe_indexer = find_indexer(self._fresh_probe_path)
+                self._fresh_probe_checked = True
+            return self._fresh_probe_indexer
+
+    def _revalidate_compile_inputs(self) -> None:
+        validator = InputValidator([self.output_dir])
+        owners: Dict[tuple[str, str, str], Set[Path]] = {}
+        bad: Set[Path] = set()
+        for path, receipt in self._validation_receipts.items():
+            for kind in ("dependencies", "search_directories"):
+                for filename, sha in receipt.get(kind, {}).items():
+                    owners.setdefault((kind, filename, sha), set()).add(path)
+            if receipt.get("include_lookups") is not None and not include_probes_current(
+                receipt.get("include_probes"), receipt["include_lookups"]
+            ):
+                bad.add(path)
+
+        def check(key: tuple[str, str, str]) -> bool:
+            kind, filename, sha = key
+            if kind == "dependencies":
+                return validator.dependencies({filename: sha})
+            return validator.searches({filename: sha})
+
+        if owners:
+            workers = max(1, admitted_workers(8, len(owners), 128))
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="zscope-bitcode-audit") as pool:
+                for key, valid in zip(owners, pool.map(check, owners), strict=True):
+                    if not valid:
+                        bad.update(owners[key])
+        attempts = {attempt.get("bitcode"): attempt for attempt in self._manifest["attempts"].values()}
+        for path in sorted(bad):
+            reason = "dependency_changed_before_analysis"
+            self._record_tu_failure(str(self._bc_to_src[path]), reason)
+            attempt = attempts.get(str(path))
+            if attempt is not None:
+                attempt.update(status="failed", reason=reason)
+
+    def _record_group_entries(self, group: str, plan: Optional[BitcodeScopePlan]) -> None:
+        self._manifest["group_entries"][group] = plan.entries if plan else []
+
+    def _record_scope_skips(self, group: str, plan: Optional[BitcodeScopePlan]) -> None:
+        if plan:
+            self._manifest["memory_budget_skips"].extend(
+                {**row, "group_name": group} for row in plan.skipped_variants
+                if row["reason"] == "skipped_memory_budget"
+            )
+            self._write_scope_plan(plan)
+
+    def _missing_project_symbols(
+        self, bitcode: Sequence[Path], symbol_reader: Any,
+    ) -> Dict[str, Set[Path]]:
+        undefined: Set[str] = set()
+        defined: Set[str] = set()
+        for path in bitcode:
+            symbols = symbol_reader.read_symbols(path)
+            undefined.update(symbols.undefined)
+            defined.update(symbols.defined)
+        missing = undefined - defined
+        uncached = sorted(missing - self._supplement_definitions.keys())
+        names = {symbol: symbol for symbol in uncached}
+        mangled = [symbol for symbol in uncached if symbol.startswith("_Z")]
+        if mangled:
+            tool = shutil.which(str(Path(self.llvm_link).with_name("llvm-cxxfilt")))
+            if tool:
+                try:
+                    result = subprocess.run(
+                        [tool], input="\n".join(mangled), text=True,
+                        capture_output=True, check=True, timeout=10,
+                    )
+                    names.update({
+                        symbol: decoded.partition("(")[0]
+                        for symbol, decoded in zip(mangled, result.stdout.splitlines(), strict=True)
+                    })
+                except (OSError, subprocess.SubprocessError, ValueError):
+                    pass
+        definitions: Dict[str, Set[Path]] = {}
+        db = self._scope_db
+        unique_names = sorted(set(names.values()))
+        if unique_names:
+            function_files = db.get_function_files_batch(unique_names)
+            for name in unique_names:
+                definitions[name] = {
+                    self._resolve_source_file(file_path, str(self.source_root))
+                    for file_path in function_files.get(name, ())
+                }
+            for row in db.get_global_definitions_batch(unique_names):
+                if row.get("definition_kind") in {"definition", "tentative_definition"} and row.get("file_path"):
+                    definitions[row["name"]].add(
+                        self._resolve_source_file(row["file_path"], str(self.source_root))
+                    )
+        self._supplement_definitions.update({
+            symbol: definitions[name] for symbol, name in names.items()
+        })
+        return {symbol: self._supplement_definitions[symbol] for symbol in sorted(missing)
+                if self._supplement_definitions[symbol]}
+
+    def _audit_and_supplement(
+        self, group: str, selected: List[Path], classifier: ExclusivePoolClassifier,
+        symbol_reader: Any, byte_limit: Optional[int],
+    ) -> List[Path]:
+        coverage = self._manifest["symbol_coverage"]
+        if not coverage["lazy"] or not selected or not isinstance(self._scope_db, KnowledgeDB):
+            return selected
+        missing = self._missing_project_symbols(selected, symbol_reader)
+        additions: List[Path] = []
+        report = {"initial_missing": {name: self._format_paths(paths) for name, paths in missing.items()},
+                  "remaining_missing": sorted(missing), "supplemented_sources": []}
+        coverage["groups"][group] = report
+        if self._scope_observed or not missing:
+            return selected
+        size = sum(path.stat().st_size for path in selected)
+        selected_sources = {self._bc_to_src[path] for path in selected}
+        pools = {classifier.pool_for_source(source) for source in selected_sources} - {""}
+        candidates: Dict[Path, Set[str]] = {}
+        for symbol, providers in missing.items():
+            viable = {p for p in providers if p in self._supplement_commands}
+            if len(viable) == 1:
+                source = next(iter(viable))
+                candidates.setdefault(source, set()).add(symbol)
+        attempts = 0
+        for source, symbols in sorted(candidates.items()):
+            if byte_limit is not None and size >= byte_limit:
+                break
+            commands = self._supplement_commands[source]
+            if (
+                source in selected_sources or len(commands) != 1
+                or any(part in source.name for part in self._scope_exclusions)
+                or (classifier.pool_for_source(source) or "") not in pools | {""}
+                or classifier.shared_conflicts_for_source(source).intersection(pools)
+            ):
+                continue
+            existing = [path for path, owner in self._bc_to_src.items() if owner == source]
+            if not existing and source not in self._supplement_attempted:
+                if attempts >= 16 or len(self._supplement_attempted) >= 64:
+                    continue
+                self._supplement_attempted.add(source)
+                attempts += 1
+                index, command = commands[0]
+                self._compile_tu(command, index)
+                self._checkpoint_context(command)
+                existing = [path for path, owner in self._bc_to_src.items() if owner == source]
+                if existing:
+                    coverage["supplemented_sources"].append(self._format_path(source))
+            if len(existing) != 1:
+                continue
+            path = existing[0]
+            if isinstance(symbol_reader, LlvmNmSymbolReader) and path not in symbol_reader.verified_symbols:
+                self._prepare_symbol_summaries(symbol_reader, [path])
+            byte_count = path.stat().st_size
+            if byte_limit is not None and size + byte_count > byte_limit:
+                continue
+            if not symbols.intersection(symbol_reader.read_symbols(path).defined):
+                continue
+            if self._duplicate_external_symbols([*selected, *additions, path], symbol_reader):
+                continue
+            additions.append(path)
+            size += byte_count
+        if additions:
+            report["supplemented_sources"] = self._format_paths(self._bc_to_src[path] for path in additions)
+            report["remaining_missing"] = sorted(
+                self._missing_project_symbols([*selected, *additions], symbol_reader)
+            )
+        return [*selected, *additions]
+
+    def _skip_oversized_group(
+        self, group: str, paths: Sequence[Path], plan: Optional[BitcodeScopePlan],
+        byte_limit: Optional[int],
+    ) -> bool:
+        if byte_limit is None:
+            return False
+        size = sum(path.stat().st_size for path in set(paths))
+        if size <= byte_limit:
+            return False
+        record = {
+            "group_name": group, "reason": "skipped_memory_budget",
+            "input_bc_bytes": size, "max_cluster_bc_bytes": byte_limit,
+            "entries": plan.entries if plan else [],
+        }
+        self._manifest["memory_budget_skips"].append(record)
+        if plan:
+            plan.skipped_variants.append(record)
+            self._write_scope_plan(plan)
+        logger.info("Skipping SVF group %s: %d bytes of bitcode exceeds %d", group, size, byte_limit)
+        return True
 
     def _diagnostic_context(self, bitcode: Path, link_target: dict[str, Any] | None = None) -> dict[str, Any]:
         from .build_context import BuildContext
@@ -715,11 +1030,9 @@ class BitcodeBuilder:
     ) -> Optional[Set[str]]:
         """Return the union of scope-selected source files WITHOUT compiling.
 
-        Cluster and reachability planning are driven by KnowledgeDB facts and
-        path mappings only, so prospective bitcode paths (which do not exist
-        yet) are sufficient inputs.  llvm-nm symbol closure degrades to a
-        no-op on the missing files; it is re-applied on the real bitcode after
-        the lazy build and can then only pull in already-compiled TUs.
+        Prospective bitcode paths and KnowledgeDB facts are sufficient for
+        reachability planning. Symbol closure and byte budgets apply only
+        after the selected translation units have been compiled.
 
         Returns None whenever planning cannot bound the build (full mode, no
         selector inputs, empty plan) so the caller keeps the full compile.
@@ -734,7 +1047,7 @@ class BitcodeBuilder:
             db=knowledge_db,
             source_root=self.source_root,
             project_root=Path(project_root or self.source_root),
-            config=scope_config,
+            config=replace(scope_config, symbol_closure=False, max_cluster_bc_bytes=None),
         )
         bc_to_src: Dict[Path, Path] = {}
         all_sources: Set[Path] = set()
@@ -794,6 +1107,12 @@ class BitcodeBuilder:
         )
         return {str(src) for src in required}
 
+    def translation_unit_count(self) -> int:
+        return len({
+            digest_json(command_identity(row, self.compile_commands_path.parent))
+            for row in self._load_compile_commands()
+        })
+
     def _load_or_build_entry_clusters(
         self,
         *,
@@ -845,9 +1164,14 @@ class BitcodeBuilder:
             "entry_cluster_strategy": ENTRY_CLUSTER_STRATEGY_VERSION,
             "compile_commands_hash": self._file_hash(self.compile_commands_path),
             "source_aggregate_hash": self._source_aggregate_hash(candidate_bcs, bc_to_src),
+            "candidate_bitcode_hashes": [
+                self._manifest.get("bitcode", {}).get(str(path), {}).get("bitcode_hash")
+                for path in candidate_bcs
+            ],
             "scope": getattr(scope_config, "mode", ""),
             "entry_depth": getattr(scope_config, "entry_depth", 0),
             "max_selected_tus": getattr(scope_config, "max_selected_tus", 0),
+            "max_cluster_bc_bytes": getattr(scope_config, "max_cluster_bc_bytes", None),
             "fallback": getattr(scope_config, "fallback", ""),
             "always_include": list(getattr(scope_config, "always_include", []) or []),
             "symbol_closure": bool(getattr(scope_config, "symbol_closure", False)),
@@ -998,6 +1322,7 @@ class BitcodeBuilder:
         entries: Sequence[Any],
         pool_classifier: ExclusivePoolClassifier,
         symbol_reader: Any,
+        scope_config: BitcodeScopeConfig,
     ) -> None:
         selected_bcs, plan = selector.select(
             group_name=source_group_name,
@@ -1005,6 +1330,35 @@ class BitcodeBuilder:
             bc_to_src=bc_to_src,
             entries=entries,
         )
+        limit = scope_config.max_saber_cluster_bc_bytes
+        selections = [(source_group_name, selected_bcs, plan)]
+        if limit is not None and sum(bc.stat().st_size for bc in selected_bcs) > limit:
+            config = replace(scope_config, max_cluster_bc_bytes=limit)
+            saber_selector = EntryBitcodeSelector(
+                db=selector.db, source_root=selector.source_root,
+                project_root=selector.project_root, config=config,
+                symbol_reader=symbol_reader,
+            )
+            clusters = self._load_or_build_entry_clusters(
+                selector=saber_selector,
+                group_name=f"saber_{source_group_name}",
+                group_prefix=f"saber_cluster_{source_group_name}",
+                candidate_bcs=candidate_bcs, bc_to_src=bc_to_src,
+                entries=entries, scope_config=config,
+            )
+            if clusters:
+                selections = [(c.group_name, c.selected_bcs, c.plan) for c in clusters]
+        for name, selected, scope in selections:
+            self._link_saber_selection(
+                results, name, selected, scope, candidate_bcs, bc_to_src,
+                pool_classifier, symbol_reader, limit,
+            )
+
+    def _link_saber_selection(
+        self, results: Dict[str, Path], source_group_name: str, selected_bcs: List[Path],
+        plan: BitcodeScopePlan, candidate_bcs: Sequence[Path], bc_to_src: Dict[Path, Path],
+        pool_classifier: ExclusivePoolClassifier, symbol_reader: Any, limit: Optional[int],
+    ) -> None:
         logger.info(
             "SVF Saber scope for group '%s': %d/%d .bc selected%s",
             source_group_name,
@@ -1013,7 +1367,10 @@ class BitcodeBuilder:
             f" (fallback={plan.fallback_reason})" if plan.fallback_reason else "",
         )
         if not selected_bcs:
+            self._record_scope_skips(f"saber:{source_group_name}", plan)
             logger.warning("No .bc files selected for Saber group '%s'", source_group_name)
+            return
+        if self._skip_oversized_group(f"saber:{source_group_name}", selected_bcs, plan, limit):
             return
         link_variants, duplicate_symbols = self._exclusive_pool_link_variants(
             group_name=source_group_name,
@@ -1026,7 +1383,12 @@ class BitcodeBuilder:
         plan.duplicate_symbols = duplicate_symbols
         for variant in link_variants:
             variant_name = str(variant["group_name"])
-            variant_bcs = list(variant["bc_files"])
+            group = f"saber:{variant_name}"
+            variant_bcs = self._audit_and_supplement(
+                group, list(variant["bc_files"]), pool_classifier, symbol_reader, limit
+            )
+            if self._skip_oversized_group(group, variant_bcs, plan, limit):
+                continue
             plan.link_variants.append(
                 {
                     "group_name": variant_name,
@@ -1038,9 +1400,10 @@ class BitcodeBuilder:
                     "excluded_conflicting_bcs": list(variant.get("excluded_conflicting_bcs") or []),
                 }
             )
-            merged = self._link_all(variant_bcs, variant_name)
+            merged = self._link_all(variant_bcs, variant_name, symbol_reader=symbol_reader)
             if merged:
-                results[f"saber:{variant_name}"] = merged
+                results[group] = merged
+                self._record_group_entries(group, plan)
                 continue
             plan.skipped_variants.append(
                 {
@@ -1536,10 +1899,72 @@ class BitcodeBuilder:
         except (OSError, ValueError, TypeError, KeyError):
             return {}
 
+    def _prepare_symbol_summaries(
+        self, reader: LlvmNmSymbolReader, paths: Optional[Iterable[Path]] = None
+    ) -> None:
+        if self._llvm_nm_identity is not None and self._llvm_nm_identity[0] == reader.llvm_nm_path:
+            identity = self._llvm_nm_identity[1]
+        else:
+            identity = digest_json({"tool": executable_identity(reader.llvm_nm_path), "parser": 1})
+            self._llvm_nm_identity = (reader.llvm_nm_path, identity)
+        fields = ("defined", "undefined", "external_defined")
+        pending: Dict[Path, str] = {}
+        target_paths = self._bc_to_src if paths is None else paths
+        for path in target_paths:
+            stub = self._manifest["bitcode"].get(str(path), {})
+            bitcode_hash = stub.get("bitcode_hash")
+            if not bitcode_hash:
+                continue
+            summary = self._bitcode_entry(path).get("symbol_summary") or {}
+            if (
+                isinstance(summary, dict)
+                and summary.get("bitcode_hash") == bitcode_hash
+                and summary.get("llvm_nm_identity") == identity
+                and all(
+                    isinstance(summary.get(field), list)
+                    and all(isinstance(name, str) for name in summary[field])
+                    for field in fields
+                )
+            ):
+                reader.verified_symbols[path] = BitcodeSymbols(
+                    **{field: set(summary[field]) for field in fields}
+                )
+            else:
+                pending[path] = bitcode_hash
+
+        updated = False
+        for path, symbols in reader.read_symbols_batch(pending).items():
+            bitcode_hash = pending[path]
+            if self._file_hash(path) != bitcode_hash:
+                continue
+            reader.verified_symbols[path] = symbols
+            stub = self._manifest["bitcode"][str(path)]
+            if not stub.get("checkpoint"):
+                continue
+            checkpoint = Path(stub["checkpoint"])
+            contents = checkpoint.read_bytes()
+            if hashlib.sha256(contents).hexdigest() != stub["checkpoint_hash"]:
+                continue
+            value = json.loads(contents)
+            entry = value["entry"]
+            entry["symbol_summary"] = {
+                "bitcode_hash": bitcode_hash,
+                "llvm_nm_identity": identity,
+                **{field: sorted(getattr(symbols, field)) for field in fields},
+            }
+            atomic_json(checkpoint, value)
+            self._manifest["bitcode"][str(path)] = self._checkpoint_stub(
+                entry, checkpoint, self._file_hash(checkpoint)
+            )
+            updated = True
+        if updated:
+            self._manifest_dirty = True
+            self._save_manifest()
+
     def _linked_group_fingerprint(self, bc_files: Sequence[Path]) -> str:
         payload = {
             "version": self._LINK_MANIFEST_VERSION,
-            "llvm_link": executable_identity(self.llvm_link),
+            "llvm_link": self._link_tool_identity(),
             "inputs": [
                 {
                     "path": str(Path(path).resolve()),
@@ -1731,6 +2156,10 @@ class BitcodeBuilder:
             or not entry.get("dependencies_complete")
             or not self._input_validator.dependencies(entry.get("dependencies"))
             or not self._input_validator.searches(entry.get("search_directories"))
+            or (
+                entry.get("include_lookups") is not None
+                and not include_probes_current(entry.get("include_probes"), entry["include_lookups"])
+            )
             or not resolved_bc.exists()
             or entry.get("bitcode_hash") != self._file_hash(resolved_bc)
         ):
@@ -1738,6 +2167,7 @@ class BitcodeBuilder:
         with self._state_lock:
             self._bc_to_src[resolved_bc] = src_path
             self._bc_compile_index[resolved_bc] = idx
+            self._remember_validation_receipt(resolved_bc, entry)
         logger.info("Reusing unchanged bitcode %s", resolved_bc)
         return True
 
@@ -1746,6 +2176,12 @@ class BitcodeBuilder:
     ) -> None:
         bitcode_hash = self._file_hash(bc_path)
         with self._state_lock:
+            previous = self._manifest.get("bitcode", {}).get(str(bc_path), {})
+        if previous.get("bitcode_hash") == bitcode_hash:
+            symbols = self._bitcode_entry(bc_path).get("symbol_summary")
+            if symbols:
+                extra["symbol_summary"] = symbols
+        with self._state_lock:
             bitcode = self._manifest.setdefault("bitcode", {})
             bitcode[str(bc_path)] = {
                 "fingerprint": fingerprint,
@@ -1753,6 +2189,7 @@ class BitcodeBuilder:
                 "source": str(src_path),
                 **extra,
             }
+            self._remember_validation_receipt(bc_path, extra)
             self._manifest_dirty = True
 
     def _tu_fingerprint(
@@ -1835,6 +2272,15 @@ class BitcodeBuilder:
                 group_name,
                 len(duplicate_symbols),
             )
+            for conflict in duplicate_symbols:
+                paths = [str(row["source"]) for row in conflict["providers"]]
+                logger.error(
+                    "Duplicate strong symbol %s in %s. Record the actual targets with "
+                    "zscope-link-record or configure exclusive_pools with one path per provider: %s",
+                    conflict["symbol"], ", ".join(paths),
+                    [{"name": f"provider_{index + 1}", "paths": [path]}
+                     for index, path in enumerate(paths)],
+                )
             return None
         # Never overwrite the published artifact until the complete link succeeds.
         temporary = merged.with_suffix(".partial.bc")

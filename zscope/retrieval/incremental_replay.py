@@ -74,10 +74,12 @@ def canonical_database(connection: sqlite3.Connection) -> Dict[str, Any]:
     from the actual TU/type state rows and recorded separately by the runner.
     Unknown tables/columns are retained, so schema growth cannot hide facts.
     """
+    from .clang_fact_storage import hydrate_v3_fact
+
     names = sorted(
         str(row[0])
         for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
-        if row[0] != "metadata" and not str(row[0]).startswith("sqlite_")
+        if row[0] not in {"metadata", "fact_blobs"} and not str(row[0]).startswith("sqlite_")
     )
     raw: Dict[str, list[dict[str, Any]]] = {}
     storage_ids = set()
@@ -99,6 +101,20 @@ def canonical_database(connection: sqlite3.Connection) -> Dict[str, Any]:
     for table, rows in raw.items():
         canonical = []
         for row in rows:
+            if table in {"compilation_facts", "function_program_facts"}:
+                blob_id = row.pop("blob_id", "")
+                if blob_id:
+                    blob = connection.execute(
+                        "SELECT encoding,raw_bytes,payload FROM fact_blobs WHERE blob_id=?", (blob_id,)
+                    ).fetchone()
+                    if blob is None:
+                        raise ValueError(f"missing replay fact blob {blob_id}")
+                    row["data"] = hydrate_v3_fact(blob_id, *blob)
+                if table == "function_program_facts" and blob_id:
+                    row["identity"] = digest_json(row["data"])
+            if table == "compilation_instances":
+                row.pop("artifact_sha", None)
+                row.pop("facts_digest", None)
             item = {}
             ignored = IGNORED_COLUMNS.get(table, set()) | (
                 {"id"} if table in storage_ids else set()

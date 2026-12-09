@@ -388,6 +388,7 @@ def test_v3_composition_enables_entry_discovery_for_direct_scans(tmp_path: Path)
     assert config.project.entry_function is None
     assert config.project.entry_functions_list is None
     assert config.project.entry_discovery.enabled is True
+    assert config.project.entry_discovery.max_entries == 2000
 
 
 def test_multi_target_identities_are_retained_and_composition_refuses(
@@ -985,3 +986,34 @@ def test_worker_budget_resolves_only_unspecified_fields(tmp_path: Path) -> None:
         cfg.llm_max_inflight,
     ) == (8, 2, 4, 5)
     assert cfg.effective_hierarchical_workers == 1
+
+
+def test_schema_exposes_entry_discovery_and_reference_yaml_parses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zscope.config.support import ENTRY_DISCOVERY_KEYS, SVF_KEYS
+    from zscope.config.v3 import reference_config_yaml
+
+    schema = public_json_schema()
+    discovery = schema["properties"]["project"]["properties"]["entry_discovery"]
+    assert set(discovery["properties"]) == set(ENTRY_DISCOVERY_KEYS)
+    assert discovery["properties"]["max_entries"]["default"] == 2000
+    assert discovery["additionalProperties"] is False
+    assert schema["properties"]["indexing"]["properties"]["clang"]["properties"]["frontend"]["enum"] == [
+        "auto",
+        "batch",
+        "lsp",
+    ]
+    assert set(schema["properties"]["indexing"]["properties"]["svf"]["properties"]) == set(SVF_KEYS)
+
+    monkeypatch.setenv("Z_SCOPE_LLM_BASE_URL", "https://example.test/v1")
+    monkeypatch.setenv("Z_SCOPE_LLM_MODEL", "model-a")
+    monkeypatch.setenv("Z_SCOPE_API_KEY", "sk-test")
+    for language in ("c_cpp", "java"):
+        text = reference_config_yaml(language)
+        path = tmp_path / f"ref_{language}.yaml"
+        path.write_text(text, encoding="utf-8")
+        parsed = parse_user_config_v3(str(path))
+        assert parsed.project.language == language
+    with pytest.raises(ValueError, match="Unsupported language"):
+        reference_config_yaml("rust")

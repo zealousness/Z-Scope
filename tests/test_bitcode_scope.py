@@ -1,12 +1,61 @@
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from zscope.config.function_entry import FunctionEntry
 from zscope.retrieval.bitcode_scope import (
     BitcodeScopeConfig,
     BitcodeSymbols,
     EntryBitcodeSelector,
+    LlvmNmSymbolReader,
 )
 from zscope.retrieval.knowledge_db import KnowledgeDB
+
+
+def test_llvm_nm_batch_preserves_legacy_symbol_sets(tmp_path: Path) -> None:
+    llvm_as, llvm_nm = shutil.which("llvm-as"), shutil.which("llvm-nm")
+    if not llvm_as or not llvm_nm:
+        pytest.skip("requires LLVM tools")
+    path = tmp_path / "symbols.bc"
+    subprocess.run(
+        [llvm_as, "-o", str(path), "-"],
+        text=True,
+        input=(
+            "@weak_global = extern_weak global i32\n"
+            "@weak_ref = global ptr @weak_global\n"
+            "@weak_data = weak global i32 7\n"
+            "@common_data = common global i32 0\n"
+            "@local_data = internal global i32 3\n"
+            "declare extern_weak i32 @weak_func()\n"
+            "declare i32 @undefined_func()\n"
+            "define weak i32 @weak_def() {\n"
+            "  %local = load i32, ptr @local_data\n"
+            "  %weak = call i32 @weak_func()\n"
+            "  %regular = call i32 @undefined_func()\n"
+            "  ret i32 %regular\n"
+            "}\n"
+            "define i32 @strong_func() { ret i32 0 }\n"
+        ),
+        check=True,
+    )
+    symbols = LlvmNmSymbolReader(llvm_nm).read_symbols_batch([path])[path]
+    for actual, flags, external in (
+        (symbols.defined, ["--defined-only"], False),
+        (symbols.undefined, ["--undefined-only"], False),
+        (symbols.external_defined, ["--defined-only", "--extern-only"], True),
+    ):
+        output = subprocess.check_output([llvm_nm, *flags, str(path)], text=True)
+        expected = {
+            fields[-1] for line in output.splitlines() if (fields := line.split())
+            if not external or fields[-2] in {"T", "D", "B", "R", "S", "G"}
+        }
+        assert actual == expected
+    assert symbols.undefined == {"weak_global", "weak_func", "undefined_func"}
+    typed = LlvmNmSymbolReader._parse_symbols(" v weak_object\n-------- V weak_definition\n-------- u unique\n")
+    assert typed.undefined == {"weak_object"}
+    assert typed.defined == {"weak_definition", "unique"}
 
 
 def _touch(path: Path) -> Path:
@@ -513,6 +562,38 @@ def test_entry_clustering_precomputes_pool_maps_once_per_candidate(tmp_path: Pat
     assert len(clusters) == len(entries)
     assert counts == {"pool": len(candidate_bcs), "conflicts": len(candidate_bcs)}
     db.close()
+
+
+def test_entry_clustering_applies_the_byte_limit_to_merges_and_full_fallback(tmp_path: Path) -> None:
+    db = KnowledgeDB(str(tmp_path / "knowledge.db"))
+    for name in ("a", "b", "common"):
+        db.insert_function(name, f"{name}.c", 1, 2)
+    for name in ("a", "b"):
+        db.insert_call_edge(name, f"{name}.c", "common", "common.c", 1)
+    compiled = {}
+    for name in ("a", "b", "common"):
+        bc = tmp_path / f"{name}.bc"
+        bc.write_bytes(b"x" * 100)
+        compiled[bc] = tmp_path / f"{name}.c"
+    selector = EntryBitcodeSelector(
+        db=db, source_root=tmp_path, project_root=tmp_path,
+        config=BitcodeScopeConfig(
+            entry_depth=1, fallback="full", symbol_closure=False, max_cluster_bc_bytes=200,
+        ),
+    )
+    clusters = selector.cluster_entries(
+        group_prefix="entry", candidate_bcs=list(compiled), bc_to_src=compiled,
+        entries=["a", "b"], min_overlap=0.3,
+    )
+    assert len(clusters) == 2
+    assert all(sum(path.stat().st_size for path in c.selected_bcs) == 200 for c in clusters)
+    fallback = selector.cluster_entries(
+        group_prefix="entry", candidate_bcs=list(compiled), bc_to_src=compiled,
+        entries=["missing"],
+    )
+    assert len(fallback) == 1 and not fallback[0].selected_bcs
+    assert fallback[0].plan.skipped_variants[0]["reason"] == "skipped_memory_budget"
+    assert fallback[0].plan.skipped_variants[0]["input_bc_bytes"] == 300
 
 
 def test_entry_clustering_cost_merge_respects_exclusive_pool_boundaries(tmp_path: Path) -> None:

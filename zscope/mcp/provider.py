@@ -421,7 +421,7 @@ class ZScopeMcpProvider:
                 {
                     "type": "object",
                     "properties": {
-                        "max_candidates": {"type": "integer", "minimum": 1, "maximum": 1000}
+                        "max_candidates": {"type": "integer", "minimum": 1, "maximum": 10000}
                     },
                     "additionalProperties": False,
                 },
@@ -445,7 +445,10 @@ class ZScopeMcpProvider:
                             "description": "Optional depth override; omit to use the saved config",
                         },
                         "diff_base": {"type": "string"},
-                        "diff_head": {"type": "string"},
+                        "diff_head": {
+                            "type": "string",
+                            "description": "Head Git ref (default 'HEAD'); pass 'WORKTREE' to scan uncommitted working-tree changes.",
+                        },
                         "diff_paths": {"type": "array", "items": {"type": "string"}},
                         "maintain": {"type": "boolean"},
                         "stop_at": {
@@ -696,7 +699,7 @@ class ZScopeMcpProvider:
                 {
                     "success": True,
                     "data": discovery.discover(
-                        int(arguments.get("max_candidates") or 200)
+                        int(arguments.get("max_candidates") or 2000)
                     ).to_dict(),
                 },
             )

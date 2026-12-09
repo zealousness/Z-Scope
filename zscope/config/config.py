@@ -281,7 +281,7 @@ class EntryDiscoveryConfig:
     """Configuration for automatic entry-point discovery."""
 
     enabled: bool = False
-    max_entries: int = 200
+    max_entries: int = 2000
     max_functions: int = 10000
     interface_files: List[str] = field(default_factory=list)
     search_root: Optional[Path] = None

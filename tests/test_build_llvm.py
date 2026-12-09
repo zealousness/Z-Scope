@@ -1,9 +1,14 @@
 import json
+import os
 import subprocess
 import hashlib
 import shutil
 from collections import Counter
 from pathlib import Path
+
+import pytest
+
+from zscope.retrieval import bitcode_compile
 
 from zscope.retrieval.bitcode_scope import (
     BitcodeScopeConfig,
@@ -14,6 +19,212 @@ from zscope.retrieval.bitcode_scope import (
 )
 import zscope.retrieval.build_llvm as build_llvm_module
 from zscope.retrieval.build_llvm import BitcodeBuilder
+from zscope.retrieval.indexing_identity import file_digest
+
+
+def test_portable_resource_forwarder_requires_an_actual_dependency(tmp_path, monkeypatch):
+    resource = tmp_path / "portable" / "lib" / "clang" / "18"
+    include = resource / "include"
+    include.mkdir(parents=True)
+    forwarding = include / "stdint.h"
+    forwarding.write_text("#if __has_include_next(<stdint.h>)\n#include_next <stdint.h>\n#endif\n")
+    system_headers = tmp_path / "sysroot"
+    system_headers.mkdir()
+    target = system_headers / "stdint.h"
+    target.write_text("typedef unsigned char uint8_t;\n")
+    monkeypatch.setattr(
+        bitcode_compile.subprocess, "run",
+        lambda args, **kwargs: subprocess.CompletedProcess(args, 0, str(resource) + "\n", ""),
+    )
+    validator = bitcode_compile.BitcodeInputValidator([])
+    header_only = {str(forwarding): file_digest(forwarding)}
+    dependencies = {**header_only, str(target): file_digest(target)}
+
+    assert validator.forwarding_probes_current(dependencies, [include, system_headers], "clang", {})
+    assert not validator.forwarding_probes_current(header_only, [include, system_headers], "clang", {})
+    assert not validator.forwarding_probes_current(dependencies, [system_headers, include], "clang", {})
+    include.chmod(0o777)
+    assert not validator.forwarding_probes_current(dependencies, [include, system_headers], "clang", {})
+
+
+def test_compiled_dependency_receipt_rejects_rewrite_with_restored_mtime(tmp_path):
+    header = tmp_path / "shared.h"
+    header.write_text("int previous;\n")
+    before = header.stat()
+    started = bitcode_compile.time.time_ns()
+    validator = bitcode_compile.BitcodeInputValidator([])
+    digest = validator.compiled_dependency_digest(header, started)
+    assert digest == file_digest(header)
+    assert validator.compiled_dependency_digest(header, started) == digest
+    assert validator.stats["compiled_dependency_computations"] == 1
+    bitcode_compile.time.sleep(0.01)
+    header.write_text("int changed;\n")
+    os.utime(header, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert validator.compiled_dependency_digest(header, started) is None
+
+
+def test_portable_multiline_resource_forwarder_requires_positive_target(tmp_path, monkeypatch):
+    resource = tmp_path / "resource"
+    include = resource / "include"
+    include.mkdir(parents=True)
+    system = tmp_path / "system"
+    system.mkdir()
+    header = include / "float.h"
+    header.write_text(
+        "#if __STDC_HOSTED__ && " + chr(92) + "\n"
+        "    __has_include_next(<float.h>)\n#include_next <float.h>\n#endif\n"
+    )
+    monkeypatch.setattr(bitcode_compile.BitcodeInputValidator, "resource_directory",
+                        lambda self, compiler, environment: str(resource))
+    validator = bitcode_compile.BitcodeInputValidator([])
+    dependencies = {str(header): file_digest(header)}
+    assert not validator.forwarding_probes_current(dependencies, [include, system], "clang", {})
+    target = system / "float.h"
+    target.write_text("#define FLT_MAX 1.0F\n")
+    dependencies[str(target)] = file_digest(target)
+    assert validator.forwarding_probes_current(dependencies, [include, system], "clang", {})
+
+
+def test_bitcode_reuses_native_probes_with_an_exact_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from zscope.retrieval.clang_backend import ClangBackend
+
+    executable = os.environ.get("Z_SCOPE_TEST_CLANG_INDEXER")
+    llvm_link = Path("/usr/lib/llvm-18/bin/llvm-link")
+    clang = llvm_link.with_name("clang")
+    if not executable or not llvm_link.is_file() or not clang.is_file():
+        pytest.skip("requires the native indexer and system LLVM 18")
+    root = tmp_path / "project"
+    root.mkdir()
+    source = root / "unit.c"
+    source.write_text(
+        "#define EXACT_HAS_INCLUDE __has_include\n"
+        "#if EXACT_HAS_INCLUDE(<optional.lookup>)\n#endif\n"
+        "int unit(void) { return 0; }\n"
+    )
+    resource = subprocess.check_output([clang, "-print-resource-dir"], text=True).strip()
+    cdb = root / "compile_commands.json"
+    cdb.write_text(json.dumps([{
+        "directory": str(root),
+        "file": str(source),
+        "arguments": [
+            str(clang), "-g", "-O0", "-Wno-implicit-function-declaration",
+            "-resource-dir", resource, "-I", str(root),
+            "-c", str(source),
+        ],
+    }]))
+    backend = ClangBackend(frontend="batch", clang_indexer_path=executable)
+    try:
+        assert backend.initialize(str(root), compile_commands_path=str(cdb))
+        # Compile with exactly the preprocessing arguments exercised by Clang Batch.
+        monkeypatch.setattr(BitcodeBuilder, "_inject_flags", staticmethod(lambda args: list(args)))
+        builder = BitcodeBuilder(root, cdb, tmp_path / "bitcode", llvm_link_path=str(llvm_link))
+        assert builder.build(knowledge_db=backend.db)
+        entry = builder._bitcode_entry(next(iter(builder._bc_to_src)))
+        assert entry["dependencies_complete"]
+        assert any(query["name"] == "optional.lookup" for query in entry["include_probes"]["queries"])
+        assert entry["symbol_summary"]["external_defined"] == ["unit"]
+        assert builder.build(knowledge_db=backend.db)
+        assert next(iter(builder._manifest["attempts"].values()))["status"] == "reused"
+    finally:
+        backend.close()
+
+
+@pytest.mark.parametrize("directory_race", [False, True])
+def test_bitcode_records_a_fresh_native_probe_for_the_effective_command(
+    tmp_path, monkeypatch, directory_race,
+):
+    from zscope.retrieval.clang_batch import find_indexer
+
+    executable = os.environ.get("Z_SCOPE_TEST_CLANG_INDEXER", "")
+    clang = Path("/usr/lib/llvm-18/bin/clang")
+    if not clang.is_file() or not executable or not find_indexer(executable):
+        pytest.skip("requires the v3 native indexer and system LLVM 18")
+    monkeypatch.setenv("PATH", str(Path(executable).parent) + os.pathsep + os.environ["PATH"])
+    source_root = tmp_path / "project"
+    source_root.mkdir()
+    source = source_root / "unit.c"
+    source.write_text("#include <stdatomic.h>\nint unit(void) { return 0; }\n")
+    later_root = tmp_path / "later"
+    later_root.mkdir()
+    resource = subprocess.check_output([clang, "-print-resource-dir"], text=True).strip()
+    cdb = tmp_path / "compile_commands.json"
+    cdb.write_text(json.dumps([{
+        "file": str(source), "directory": str(source_root),
+        "arguments": [str(clang), "-O2", "-nostdinc", "-isystem",
+                      str(Path(resource) / "include"), "-isystem", str(later_root), "-c", str(source)],
+    }]))
+    if directory_race:
+        run_process = bitcode_compile.run_process
+
+        def change_search_membership(*args, **kwargs):
+            result = run_process(*args, **kwargs)
+            if kwargs["label"].startswith("bitcode-native-probes:"):
+                target = later_root / "stdatomic.h"
+                target.write_text("/* temporary shadow header */\n")
+                target.unlink()
+            return result
+
+        monkeypatch.setattr(bitcode_compile, "run_process", change_search_membership)
+    builder = BitcodeBuilder(source_root, cdb, tmp_path / "bitcode",
+                             llvm_link_path=str(clang.with_name("llvm-link")))
+    assert builder.build()
+    entry = builder._bitcode_entry(next(iter(builder._bc_to_src)))
+    if directory_race:
+        assert not entry["dependencies_complete"]
+        assert "native_probe_origin" not in entry
+        return
+    assert entry["native_probe_origin"] == "effective_bitcode_command"
+    assert any(row["name"] == "stdatomic.h" and not row["found"]
+               for row in entry["include_probes"]["queries"])
+    assert builder.build()
+    assert next(iter(builder._manifest["attempts"].values()))["status"] == "reused"
+
+
+@pytest.mark.parametrize("project_probe", [False, True])
+def test_bitcode_forwarding_headers_require_proven_positive_lookups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_probe: bool
+) -> None:
+    llvm_link = Path("/usr/lib/llvm-18/bin/llvm-link")
+    clang = llvm_link.with_name("clang")
+    if not llvm_link.is_file() or not clang.is_file():
+        pytest.skip("requires system LLVM 18")
+    out = tmp_path / "bitcode"
+    out.mkdir()
+    source = tmp_path / "unit.c"
+    header = tmp_path / "project.h"
+    header.write_text(
+        "#define EXACT_HAS_INCLUDE __has_include\n"
+        "#if EXACT_HAS_INCLUDE(<optional.lookup>)\n#endif\n"
+    )
+    source.write_text(
+        "#include <stdint.h>\n#include <limits.h>\n"
+        + ('#include "project.h"\n' if project_probe else "")
+        + "int unit(void) { return INT_MAX > sizeof(uint8_t); }\n"
+    )
+    row = {
+        "directory": str(tmp_path),
+        "file": str(source),
+        "arguments": [str(clang), "-O2", "-I", str(tmp_path), "-c", str(source)],
+    }
+    builder = BitcodeBuilder(tmp_path, tmp_path / "compile_commands.json", out, llvm_link_path=str(llvm_link))
+    # Even a possible native receipt must stay out of a rewritten -O2 command.
+    monkeypatch.setattr(
+        bitcode_compile,
+        "_matching_native_probes",
+        lambda *args, **kwargs: pytest.fail("attempted to reuse a changed preprocessing command"),
+    )
+    builder._compile_tu(row, 0)
+    assert not builder.failed_tus
+    path = next(iter(builder._bc_to_src))
+    entry = builder._bitcode_entry(path)
+    assert entry["dependencies_complete"] is not project_probe
+    assert any(dependency.endswith("/include/stdint.h") for dependency in entry["dependencies"])
+    builder._input_validator = bitcode_compile.BitcodeInputValidator([out])
+    builder._compile_tu(row, 0)
+    attempt = next(iter(builder._manifest["attempts"].values()))
+    assert attempt["status"] == ("compiled" if project_probe else "reused")
 
 
 def _write_compile_commands(tmp_path: Path) -> tuple[Path, Path]:
@@ -116,6 +327,8 @@ def _install_measured_tools(monkeypatch, fake_run):
 
 
 def _fake_bitcode_tools(monkeypatch, calls: list[str]) -> None:
+    original_which = shutil.which
+
     def fake_run(cmd, *args, **kwargs):
         # Linux validates loader provenance even when compilation is cached.
         # These assertions count build actions, not read-only identity probes.
@@ -144,6 +357,11 @@ def _fake_bitcode_tools(monkeypatch, calls: list[str]) -> None:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     _install_measured_tools(monkeypatch, fake_run)
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name, **kw: "llvm-nm" if name == "llvm-nm" else original_which(name, **kw),
+    )
 
 
 def _fake_exclusive_pool_tools(monkeypatch, calls: list[str]) -> None:
@@ -239,13 +457,24 @@ def test_bitcode_build_reuses_unchanged_tu_and_merged_bitcode(
 
     first = _build_once(source_root, compile_commands, output_dir)
     assert first["default"].exists()
-    assert calls == ["clang", "llvm-link"]
+    assert calls == ["clang", "llvm-nm", "llvm-link"]
 
     calls.clear()
     second = _build_once(source_root, compile_commands, output_dir)
 
     assert second == first
     assert calls == []
+
+    original_identity = build_llvm_module.executable_identity
+
+    def changed_nm(command):
+        if command == "llvm-nm":
+            return {"path": command, "sha256": "updated-tool"}
+        return original_identity(command)
+
+    monkeypatch.setattr(build_llvm_module, "executable_identity", changed_nm)
+    assert _build_once(source_root, compile_commands, output_dir) == first
+    assert calls == ["llvm-nm"]
 
 
 def test_bitcode_build_reuses_outputs_when_only_timeout_changes(
@@ -263,6 +492,19 @@ def test_bitcode_build_reuses_outputs_when_only_timeout_changes(
     assert calls == []
 
 
+def test_svf_extapi_change_preserves_compilation_and_link_caches(tmp_path, monkeypatch):
+    source_root, compile_commands = _write_compile_commands(tmp_path)
+    output_dir = tmp_path / ".zscope_bc"
+    calls: list[str] = []
+    _fake_bitcode_tools(monkeypatch, calls)
+    monkeypatch.setenv("SVF_EXTAPI", "/first/extapi.bc")
+    first = _build_once(source_root, compile_commands, output_dir)
+    calls.clear()
+    monkeypatch.setenv("SVF_EXTAPI", "/second/extapi.bc")
+    assert _build_once(source_root, compile_commands, output_dir) == first
+    assert calls == []
+
+
 def test_bitcode_build_rebuilds_when_source_changes(tmp_path: Path, monkeypatch) -> None:
     source_root, compile_commands = _write_compile_commands(tmp_path)
     output_dir = tmp_path / ".zscope_bc"
@@ -274,7 +516,7 @@ def test_bitcode_build_rebuilds_when_source_changes(tmp_path: Path, monkeypatch)
     (source_root / "main.c").write_text("int main(void) { return 1; }\n", encoding="utf-8")
     _build_once(source_root, compile_commands, output_dir)
 
-    assert calls == ["clang", "llvm-link"]
+    assert calls == ["clang", "llvm-nm", "llvm-link"]
 
 
 def test_link_rebuilds_without_content_manifest_despite_previous_scope_plan(

@@ -19,7 +19,7 @@ from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, NoReturn, Optional, Sequence, Tuple
 
-ENVIRONMENT_KEYS = (
+CLANG_ENVIRONMENT_KEYS = (
     "CPATH",
     "C_INCLUDE_PATH",
     "CPLUS_INCLUDE_PATH",
@@ -29,13 +29,14 @@ ENVIRONMENT_KEYS = (
     "MACOSX_DEPLOYMENT_TARGET",
     "GCC_EXEC_PREFIX",
     "COMPILER_PATH",
+)
+BITCODE_ENVIRONMENT_KEYS = (
     "LIBRARY_PATH",
     "LLVM_COMPILER_PATH",
     "LLVM_CC_NAME",
     "LLVM_CXX_NAME",
     "LLVM_COMPILER",
     "GLLVM_OPTIONS",
-    "SVF_EXTAPI",
 )
 
 
@@ -57,7 +58,11 @@ def file_digest(path: Path) -> str:
 
 
 def environment_identity() -> Dict[str, str]:
-    return {key: os.environ[key] for key in ENVIRONMENT_KEYS if key in os.environ}
+    return {key: os.environ[key] for key in CLANG_ENVIRONMENT_KEYS if key in os.environ}
+
+
+def bitcode_environment(environment: Mapping[str, str]) -> Dict[str, str]:
+    return {key: environment[key] for key in BITCODE_ENVIRONMENT_KEYS if key in environment}
 
 
 def executable_identity(
@@ -172,9 +177,11 @@ def dependency_snapshot(paths: Iterable[Path]) -> Dict[str, str]:
 
 
 def include_search_roots(
-    arguments: Sequence[str], directory: Path, dependencies: Iterable[str] = ()
+    arguments: Sequence[str], directory: Path, dependencies: Iterable[str] = (),
+    *, dependencies_resolved: bool = False,
 ) -> List[Path]:
-    roots = {Path(path).parent.resolve() for path in dependencies}
+    parents = {Path(path).parent for path in dependencies}
+    roots = parents if dependencies_resolved else {path.resolve() for path in parents}
     roots.add(directory.resolve())
     for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"):
         roots.update(
@@ -456,7 +463,7 @@ def dependencies_current(snapshot: Any) -> bool:
     )
 
 
-def parse_depfile(path: Path, directory: Path) -> List[Path]:
+def parse_depfile(path: Path, directory: Path, *, resolve: bool = True) -> List[Path]:
     """Parse Make dependencies including escaped spaces, #, :, and continuations."""
     text = Path(path).read_text(encoding="utf-8").replace("\\\r\n", " ").replace("\\\n", " ")
     # GCC/Clang escape drive colons in Make output; a rule separator is followed
@@ -484,9 +491,8 @@ def parse_depfile(path: Path, directory: Path) -> List[Path]:
         words.append("".join(word).replace("$$", "$"))
     if not words:
         raise ValueError("dependency file has no inputs")
-    return [
-        (Path(word) if Path(word).is_absolute() else directory / word).resolve() for word in words
-    ]
+    paths = [directory / word for word in words]
+    return [path.resolve() for path in paths] if resolve else paths
 
 
 def atomic_json(path: Path, value: Any) -> None:

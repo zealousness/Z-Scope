@@ -66,6 +66,20 @@ CONCURRENCY_KEYS = (
 RULES_KEYS = ("packs", "providers", "enabled_ids", "disabled_ids")
 COMPILE_FLAG_KEYS = ("strip_flags", "strip_flag_pairs", "replace_flags", "extra_flags")
 INDEXING_KEYS = ("backend", "clang", "svf", "java", "tools", "compile_flags")
+ENTRY_DISCOVERY_KEYS = ("enabled", "search_root", "interface_files", "max_entries", "max_functions")
+SVF_KEYS = (
+    "scope",
+    "entry_depth",
+    "max_selected_tus",
+    "fallback",
+    "groups_file",
+    "always_include",
+    "exclusive_pools",
+    "shared_pools",
+    "heap_limit_mb",
+    "timeout_seconds",
+)
+CPP_TOOL_KEYS = ("clangd", "clang_indexer", "svf_bin_dir", "gclang", "get_bc", "llvm_link")
 ENV_PATTERN = re.compile(r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 SCAN_DEPTHS = frozenset({"fast", "balanced", "deep"})
 # Shared LLM profile field table: consumed by _parse_llms and reused by the
@@ -842,23 +856,12 @@ def _parse_indexing(raw: Any, *, language: str, runtime: RuntimeSpec) -> Indexin
         raise ValueError("indexing.java is not valid for C/C++")
     _check_keys(
         tools,
-        {"clangd", "clang_indexer", "svf_bin_dir", "gclang", "get_bc", "llvm_link"},
+        CPP_TOOL_KEYS,
         "indexing.tools",
     )
     _check_keys(
         svf,
-        {
-            "scope",
-            "entry_depth",
-            "max_selected_tus",
-            "fallback",
-            "groups_file",
-            "always_include",
-            "exclusive_pools",
-            "shared_pools",
-            "heap_limit_mb",
-            "timeout_seconds",
-        },
+        SVF_KEYS,
         "indexing.svf",
     )
     scope = _string(svf.get("scope", "auto"), "indexing.svf.scope")
@@ -1069,7 +1072,7 @@ def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> Pro
     discovery_data = _mapping(data.get("entry_discovery"), "project.entry_discovery")
     _check_keys(
         discovery_data,
-        {"enabled", "search_root", "interface_files", "max_entries", "max_functions"},
+        ENTRY_DISCOVERY_KEYS,
         "project.entry_discovery",
     )
     search_root = discovery_data.get("search_root")
@@ -1083,7 +1086,7 @@ def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> Pro
             "project.entry_discovery.interface_files",
         ),
         max_entries=_positive_int(
-            discovery_data.get("max_entries", 200),
+            discovery_data.get("max_entries", 2000),
             "project.entry_discovery.max_entries",
         ),
         max_functions=_positive_int(

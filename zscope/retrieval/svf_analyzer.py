@@ -8,7 +8,9 @@ import json
 from contextvars import copy_context
 from ..common.scan_profile import current_profile, timed
 import logging
+import math
 import os
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,10 +29,27 @@ from .llvm_toolchain import svf_identity
 
 logger = logging.getLogger(__name__)
 
-# Retain the existing optional input-size admission heuristic. This is not a
-# runtime estimate or evidence of coverage; actual RSS admission also applies.
-# Z_SCOPE_SVF_BC_MEMORY_FACTOR <= 0 disables this additional pre-check.
-_WPA_MEMORY_FACTOR_PER_BC_MB = 25.0
+_MIB = 1024 * 1024
+
+
+def _memory_factor(tool: str) -> float:
+    if tool == "saber":
+        default = 550.0
+        raw = os.environ.get("Z_SCOPE_SVF_SABER_MEMORY_FACTOR", "")
+    else:
+        default = 450.0
+        raw = os.environ.get("Z_SCOPE_SVF_WPA_MEMORY_FACTOR",
+                             os.environ.get("Z_SCOPE_SVF_BC_MEMORY_FACTOR", ""))
+    try:
+        factor = float(raw) if raw.strip() else default
+    except ValueError:
+        return default
+    return max(0.0, factor) if math.isfinite(factor) else default
+
+
+def _cluster_byte_limit(heap_limit_mb: int, tool: str) -> Optional[int]:
+    factor = _memory_factor(tool)
+    return int(max(2.0, heap_limit_mb * 0.75 / factor) * _MIB) if factor else None
 
 
 class SvfAnalyzer:
@@ -80,6 +99,8 @@ class SvfAnalyzer:
             symbol_closure=symbol_closure,
             exclusive_pools=list(exclusive_pools or []),
             shared_pools=list(shared_pools or []),
+            max_cluster_bc_bytes=_cluster_byte_limit(heap_limit_mb, "ander"),
+            max_saber_cluster_bc_bytes=_cluster_byte_limit(heap_limit_mb, "saber"),
         )
         self._parallel_workers = max(1, int(parallel_workers or 1))
         self._project_root: Optional[Path] = None
@@ -149,7 +170,12 @@ class SvfAnalyzer:
             builder._compile_preparation = self._compile_preparation
             builder.max_compile_workers = self.compile_workers
             only_sources: Optional[Set[str]] = None
-            if self.lazy_bitcode or self._lazy_bitcode_enabled():
+            if self._scope_config.mode in {"auto", "entry"} and scope_entries:
+                count_commands = getattr(builder, "translation_unit_count", lambda: 0)
+                lazy = self._lazy_bitcode_enabled(self.lazy_bitcode or count_commands() > 300)
+            else:
+                lazy = False
+            if lazy:
                 only_sources = self._plan_lazy_bitcode(
                     builder=builder,
                     groups=groups,
@@ -164,6 +190,8 @@ class SvfAnalyzer:
                 explicit_groups_config=bool(svf_groups_config),
                 only_sources=only_sources,
             )
+            manifest = getattr(builder, "_manifest", {})
+            budget_skips = manifest.get("memory_budget_skips", [])
             failed_tus = list(getattr(builder, "failed_tus", []))
             bitcode_complete = not failed_tus and not getattr(builder, "failed_links", [])
             self._group_identities = {}
@@ -185,6 +213,8 @@ class SvfAnalyzer:
 
             if not bc_paths or not bitcode_complete:
                 logger.warning("SVF inputs incomplete; preserving published analysis facts")
+                self._record_budget_skips(budget_skips)
+                self._save_run_report(builder, bc_paths)
                 return False
 
             artifact_fingerprint = self._compute_artifact_hash(
@@ -198,6 +228,7 @@ class SvfAnalyzer:
                 artifact_fingerprint
                 and artifact_fingerprint == old_artifact_hash
                 and materialization_current
+                and not budget_skips
             ):
                 logger.info(
                     "SVF incremental: merged bitcode fingerprint unchanged; "
@@ -213,9 +244,10 @@ class SvfAnalyzer:
                 self._save_run_report(builder, bc_paths, cache_hit=True)
                 return True
             had_timeout = self._run_split_svf(runner, bc_paths, project_root)
+            self._record_budget_skips(budget_skips)
             self._save_run_report(builder, bc_paths)
 
-            if had_timeout:
+            if had_timeout or budget_skips:
                 logger.warning(
                     "SVF analysis or materialization failed; cache fingerprint will not be updated"
                 )
@@ -237,12 +269,33 @@ class SvfAnalyzer:
             logger.error("SVF analysis failed: %s", exc)
             return False
 
+    def _record_budget_skips(self, skips: Sequence[Dict[str, Any]]) -> None:
+        by_tool: Dict[str, int] = {}
+        for record in skips:
+            group = record["group_name"]
+            tool = "saber" if self._is_saber_group(group) else "ander"
+            self._write_tool_status(
+                tool, group, "", status="skipped_memory_budget", timed_out=False,
+                metrics={
+                    "input_bc_bytes": record["input_bc_bytes"],
+                    "max_cluster_bc_bytes": record["max_cluster_bc_bytes"],
+                },
+            )
+            by_tool[tool] = by_tool.get(tool, 0) + 1
+        for tool, count in by_tool.items():
+            key = "svf_run_stats:" + tool
+            stats = json.loads(self._db.get_metadata(key) or "{}")
+            stats.update(complete=False, prelink_skipped_memory_budget=count)
+            self._db.set_metadata(key, json.dumps(stats, sort_keys=True))
+
     def _save_run_report(
         self, builder: Any, paths: Dict[str, Path], *, cache_hit: bool = False
     ) -> None:
         output = getattr(builder, "output_dir", None)
         if output is None:
             return
+        build_manifest = getattr(builder, "_manifest", {})
+        group_entries = build_manifest.get("group_entries", {})
         stages = {}
         for tool in ("ander", "saber"):
             groups = {
@@ -273,9 +326,17 @@ class SvfAnalyzer:
                         "group": group,
                         "bitcode": str(path),
                         "bitcode_sha256": self._file_hash(path),
+                        "entries": group_entries.get(group, []),
                         **self._load_tool_status(tool, group),
                     }
                     for group, path in groups.items()
+                ] + [
+                    {
+                        "group": record["group_name"], "entries": record["entries"],
+                        **self._load_tool_status(tool, record["group_name"]),
+                    }
+                    for record in build_manifest.get("memory_budget_skips", [])
+                    if self._is_saber_group(record["group_name"]) == (tool == "saber")
                 ],
             }
         atomic_json(
@@ -290,15 +351,18 @@ class SvfAnalyzer:
         )
 
     @staticmethod
-    def _lazy_bitcode_enabled() -> bool:
-        """Lazy scope-first bitcode builds are opt-in via environment flag."""
-        return os.environ.get("Z_SCOPE_SVF_LAZY_BITCODE", "").strip().lower() in {
+    def _lazy_bitcode_enabled(default: bool = False) -> bool:
+        value = os.environ.get("Z_SCOPE_SVF_LAZY_BITCODE", "").strip().lower()
+        if value in {"0", "false", "no", "off"}:
+            return False
+        return default or value in {
             "1",
             "true",
             "yes",
             "on",
         }
 
+    @timed("bitcode_build_s")
     def _plan_lazy_bitcode(
         self,
         *,
@@ -375,39 +439,24 @@ class SvfAnalyzer:
         if hasattr(self._db, "purge_svf_data_except"):
             self._db.purge_svf_data_except(set(wpa_paths) | set(saber_paths))
 
-        had_timeout = self._run_wpa_groups(runner, wpa_paths, project_root)
-        if self._run_saber_groups(runner, saber_paths, project_root):
-            had_timeout = True
-        return had_timeout
+        return self._run_tool_lanes(runner, {"ander": wpa_paths, "saber": saber_paths}, project_root)
 
     def _run_wpa_groups(self, runner: Any, wpa_paths: Dict[str, Path], project_root: Path) -> bool:
         return self._run_tool_groups("ander", runner, wpa_paths, project_root)
 
     @staticmethod
     def _wpa_memory_factor() -> float:
-        raw = os.environ.get("Z_SCOPE_SVF_BC_MEMORY_FACTOR", "")
-        try:
-            factor = float(raw) if raw.strip() else _WPA_MEMORY_FACTOR_PER_BC_MB
-        except ValueError:
-            factor = _WPA_MEMORY_FACTOR_PER_BC_MB
-        return max(factor, 0.0)
+        return _memory_factor("ander")
 
     def _wpa_memory_budget_exceeded(self, bc_path: Path) -> bool:
-        """Return whether whole-program Andersen likely exceeds the heap budget.
+        return self._memory_budget_exceeded("ander", bc_path)
 
-        The estimate is deliberately cheap (BC size times a conservative
-        factor).  Groups exceeding the budget are skipped before the tool can
-        burn its whole timeout on a doomed run; the recorded tool status keeps
-        the degraded-SVF semantics required by the formal benchmark gates.
-        """
-        factor = self._wpa_memory_factor()
-        if factor <= 0.0:
-            return False
+    def _memory_budget_exceeded(self, tool: str, bc_path: Path) -> bool:
+        factor = _memory_factor(tool)
         try:
-            bc_size_mb = max(0.0, Path(bc_path).stat().st_size / (1024.0 * 1024.0))
+            return Path(bc_path).stat().st_size * factor > self._heap_limit * _MIB
         except OSError:
             return False
-        return bc_size_mb * factor > float(self._heap_limit)
 
     def _saber_worker_count(self, group_count: int) -> int:
         return admitted_workers(self._parallel_workers, group_count, self._heap_limit)
@@ -420,153 +469,167 @@ class SvfAnalyzer:
     def _run_tool_groups(
         self, tool: str, runner: Any, paths: Dict[str, Path], project_root: Path
     ) -> bool:
-        pending: Dict[str, List[tuple[str, Path]]] = {}
-        had_failure = False
-        stats: Dict[str, Any] = {
-            "tool": tool,
-            "planned_tasks": len(paths),
-            "executed": 0,
-            "cache_reused": 0,
-            "deduplicated": 0,
-            "completed": 0,
-            "import_seconds": 0.0,
-        }
-        started = time.monotonic()
-        for group, path in paths.items():
-            if not path.is_file():
-                self._write_tool_status(tool, group, "", status="input_missing", timed_out=False)
-                had_failure = True
-                continue
-            fingerprint = self._tool_artifact_fingerprint(tool, group, path)
-            status = self._load_tool_status(tool, group)
-            artifact = self._validated_replay_artifact(
-                tool, group, fingerprint, status, project_root
-            )
-            if artifact is None:
-                status = self._content_artifact_status(project_root, fingerprint)
-                artifact = self._validated_replay_artifact(
-                    tool, group, fingerprint, status, project_root
-                )
-            if artifact:
-                if not self._materialization_marker_valid(tool, group, fingerprint, artifact[1]):
-                    import_started = time.monotonic()
-                    imported = self._materialize_group(tool, group, fingerprint, *artifact)
-                    stats["import_seconds"] += time.monotonic() - import_started
-                    if not imported:
-                        had_failure = True
-                        continue
-                self._write_tool_status(
-                    tool,
-                    group,
-                    fingerprint,
-                    status="success",
-                    timed_out=False,
-                    artifact_path=artifact[2],
-                    artifact_hash=artifact[1],
-                    metrics=status.get("metrics", {}),
-                )
-                if profile := current_profile():
-                    profile.tool("wpa" if tool == "ander" else "saber", 0.0, hit=True)
-                stats["cache_reused"] += 1
-                stats["completed"] += 1
-                continue
-            if tool == "ander" and self._wpa_memory_budget_exceeded(path):
-                self._write_tool_status(
-                    tool, group, fingerprint, status="skipped_memory_budget", timed_out=False
-                )
-                had_failure = True
-                continue
-            pending.setdefault(fingerprint, []).append((group, path))
-        workers = admitted_workers(self._parallel_workers, len(pending), self._heap_limit)
-        if pending and not workers:
-            for fingerprint, aliases in pending.items():
-                for group, _path in aliases:
-                    self._write_tool_status(
-                        tool, group, fingerprint, status="insufficient_memory", timed_out=False
-                    )
-            logger.error("SVF %s has no worker within the available-memory budget", tool)
-            stats.update(workers=0, complete=False, wall_seconds=time.monotonic() - started)
-            self._db.set_metadata("svf_run_stats:" + tool, json.dumps(stats, sort_keys=True))
-            return True
-        # Largest real input first supplies useful calibration; group contents
-        # and algorithms are unchanged. File size is scheduling, not a time model.
-        ordered = sorted(
-            pending.items(), key=lambda pair: pair[1][0][1].stat().st_size, reverse=True
-        )
-        stats["workers"] = workers
+        return self._run_tool_lanes(runner, {tool: paths}, project_root)
 
-        def execute(fingerprint: str, aliases: List[tuple[str, Path]]) -> SvfResult:
-            group, path = aliases[0]
+    def _run_tool_lanes(
+        self, runner: Any, lanes: Dict[str, Dict[str, Path]], project_root: Path,
+    ) -> bool:
+        from ..orchestration.jobs.scheduler_hook import report_job_phase, report_job_progress
+
+        started = time.monotonic()
+        stats: Dict[str, Dict[str, Any]] = {
+            tool: {"tool": tool, "planned_tasks": len(paths), "executed": 0,
+                   "cache_reused": 0, "deduplicated": 0, "completed": 0,
+                   "import_seconds": 0.0}
+            for tool, paths in lanes.items()
+        }
+        failed: Set[str] = set()
+        pending: Dict[tuple[str, str], List[tuple[str, Path]]] = {}
+        total = sum(map(len, lanes.values()))
+        if total:
+            report_job_phase(
+                "indexing_svf_wpa" if lanes.get("ander") else "indexing_svf_saber",
+                message=f"running SVF on {total} bitcode group(s)", total=total, unit="svf_groups",
+            )
+        for tool, paths in lanes.items():
+            for group, path in paths.items():
+                if not path.is_file():
+                    self._write_tool_status(tool, group, "", status="input_missing", timed_out=False)
+                    failed.add(tool)
+                    continue
+                fingerprint = self._tool_artifact_fingerprint(tool, group, path)
+                status = self._load_tool_status(tool, group)
+                artifact = self._validated_replay_artifact(tool, group, fingerprint, status, project_root)
+                if artifact is None:
+                    status = self._content_artifact_status(project_root, fingerprint)
+                    artifact = self._validated_replay_artifact(tool, group, fingerprint, status, project_root)
+                if artifact:
+                    if not self._materialization_marker_valid(tool, group, fingerprint, artifact[1]):
+                        import_started = time.monotonic()
+                        imported = self._materialize_group(tool, group, fingerprint, *artifact)
+                        stats[tool]["import_seconds"] += time.monotonic() - import_started
+                        if not imported:
+                            failed.add(tool)
+                            continue
+                    self._write_tool_status(
+                        tool, group, fingerprint, status="success", timed_out=False,
+                        artifact_path=artifact[2], artifact_hash=artifact[1], metrics=status.get("metrics", {}),
+                    )
+                    if profile := current_profile():
+                        profile.tool("wpa" if tool == "ander" else "saber", 0.0, hit=True)
+                    stats[tool]["cache_reused"] += 1
+                    stats[tool]["completed"] += 1
+                    continue
+                if self._memory_budget_exceeded(tool, path):
+                    self._write_tool_status(
+                        tool, group, fingerprint, status="skipped_memory_budget", timed_out=False
+                    )
+                    failed.add(tool)
+                    continue
+                pending.setdefault((tool, fingerprint), []).append((group, path))
+
+        ordered = sorted(pending, key=lambda key: pending[key][0][1].stat().st_size, reverse=True)
+        modes: Dict[tuple[str, str], List[str]] = {}
+        for key in ordered:
+            tool, fingerprint = key
+            if tool == "saber" and callable(getattr(runner, "run_saber_checker", None)):
+                try:
+                    modes[key] = runner.saber_modes(project_root / ".zscope_svf_cache" / fingerprint)
+                except (OSError, subprocess.TimeoutExpired):
+                    modes[key] = [""]
+            else:
+                modes[key] = [""]
+        # Checker processes and WPA share a single reservation in the global
+        # admission calculation. Only this coordinator publishes DB rows.
+        workers = admitted_workers(self._parallel_workers, sum(map(len, modes.values())), self._heap_limit)
+        if pending and not workers:
+            for (tool, fingerprint), aliases in pending.items():
+                for group, _ in aliases:
+                    self._write_tool_status(tool, group, fingerprint,
+                                            status="insufficient_memory", timed_out=False)
+                failed.add(tool)
+            logger.error("SVF has no worker within the available-memory budget")
+
+        def execute(key: tuple[str, str], mode: str) -> SvfResult:
+            tool, fingerprint = key
+            _, path = pending[key][0]
             output = project_root / ".zscope_svf_cache" / fingerprint
             if tool == "ander":
                 return cast(SvfResult, runner.run_ander(path, output))
+            if mode:
+                return cast(SvfResult, runner.run_saber_checker(mode, path, output))
             return cast(SvfResult, runner.run_saber(path, output))
 
-        if ordered:
-            with (
-                heartbeat("svf-" + tool, stats),
-                ThreadPoolExecutor(
-                    max_workers=workers, thread_name_prefix="zscope-" + tool
-                ) as pool,
-            ):
+        def publish(key: tuple[str, str], result: SvfResult) -> None:
+            tool, fingerprint = key
+            aliases = pending[key]
+            stage = stats[tool]
+            stage["executed"] += 1
+            stage["deduplicated"] += len(aliases) - 1
+            artifact_path = None
+            if result.success and not result.timed_out:
+                if tool == "saber":
+                    artifact_path = self._write_saber_artifact(
+                        project_root / ".zscope_svf_cache" / fingerprint, result.bugs
+                    )
+                elif result.output_file and Path(result.output_file).is_file():
+                    artifact_path = Path(result.output_file)
+            if artifact_path is None:
+                failed.add(tool)
+                for group, _ in aliases:
+                    self._write_tool_status(
+                        tool, group, fingerprint, status="timed_out" if result.timed_out else "failed",
+                        timed_out=result.timed_out, result=result,
+                    )
+                return
+            artifact_hash = self._file_hash(artifact_path)
+            relative = self._relative_artifact_path(artifact_path, project_root)
+            self._save_content_artifact_status(project_root, fingerprint, relative, artifact_hash, result)
+            for group, _ in aliases:
+                self._write_tool_status(
+                    tool, group, fingerprint, status="success", timed_out=False, result=result,
+                    artifact_path=relative, artifact_hash=artifact_hash,
+                )
+                import_started = time.monotonic()
+                imported = self._materialize_group(tool, group, fingerprint, artifact_path, artifact_hash, relative)
+                stage["import_seconds"] += time.monotonic() - import_started
+                if not imported:
+                    failed.add(tool)
+                stage["completed"] += int(imported)
+
+        if workers:
+            with heartbeat("svf-tools", stats), ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="zscope-svf"
+            ) as pool:
+                # Submit the first checker of each group alongside WPA, then
+                # the rest so small groups can make progress across both tools.
                 futures = {
-                    pool.submit(copy_context().run, execute, key, aliases): (key, aliases)
-                    for key, aliases in ordered
+                    pool.submit(copy_context().run, execute, key, modes[key][ordinal]): (key, modes[key][ordinal])
+                    for ordinal in range(max(map(len, modes.values()))) for key in ordered
+                    if ordinal < len(modes[key])
                 }
+                collected: Dict[tuple[str, str], Dict[str, SvfResult]] = {}
                 try:
                     for future in as_completed(futures):
-                        fingerprint, aliases = futures[future]
-                        stats["executed"] += 1
-                        stats["deduplicated"] += len(aliases) - 1
+                        key, mode = futures[future]
                         try:
                             result = future.result()
                         except Exception as exc:
-                            result = SvfResult(tool=tool, stderr=str(exc))
-                        artifact_path = None
-                        if result.success and not result.timed_out:
-                            if tool == "saber":
-                                artifact_path = self._write_saber_artifact(
-                                    project_root / ".zscope_svf_cache" / fingerprint, result.bugs
-                                )
-                            elif result.output_file and Path(result.output_file).is_file():
-                                artifact_path = Path(result.output_file)
-                        if artifact_path is None:
-                            had_failure = True
-                            for group, _path in aliases:
-                                self._write_tool_status(
-                                    tool,
-                                    group,
-                                    fingerprint,
-                                    status="timed_out" if result.timed_out else "failed",
-                                    timed_out=result.timed_out,
-                                    result=result,
-                                )
-                            continue
-                        artifact_hash = self._file_hash(artifact_path)
-                        relative = self._relative_artifact_path(artifact_path, project_root)
-                        # Only the coordinator writes checkpoints and KnowledgeDB.
-                        self._save_content_artifact_status(
-                            project_root, fingerprint, relative, artifact_hash, result
-                        )
-                        for group, _path in aliases:
-                            self._write_tool_status(
-                                tool,
-                                group,
-                                fingerprint,
-                                status="success",
-                                timed_out=False,
-                                result=result,
-                                artifact_path=relative,
-                                artifact_hash=artifact_hash,
+                            result = SvfResult(tool=key[0], stderr=str(exc))
+                        if mode:
+                            parts = collected.setdefault(key, {})
+                            parts[mode] = result
+                            if len(parts) != len(modes[key]):
+                                continue
+                            ordered_parts = {name: parts[name] for name in modes[key]}
+                            del collected[key]
+                            result = SvfRunner.assemble_saber(
+                                ordered_parts, project_root / ".zscope_svf_cache" / key[1]
                             )
-                            import_started = time.monotonic()
-                            imported = self._materialize_group(
-                                tool, group, fingerprint, artifact_path, artifact_hash, relative
-                            )
-                            stats["import_seconds"] += time.monotonic() - import_started
-                            had_failure = not imported or had_failure
-                            stats["completed"] += int(imported)
-                        logger.info("[svf-progress] %s", stats)
+                        publish(key, result)
+                        completed = sum(stage["completed"] for stage in stats.values())
+                        report_job_progress(completed=completed, total=total,
+                                            active=min(workers, total - completed), unit="svf_groups", force=True)
                 except BaseException:
                     cancel = getattr(runner, "cancel_event", None)
                     if cancel is not None:
@@ -574,10 +637,15 @@ class SvfAnalyzer:
                     for future in futures:
                         future.cancel()
                     raise
-        stats.update(complete=not had_failure, wall_seconds=time.monotonic() - started)
-        self._db.set_metadata("svf_run_stats:" + tool, json.dumps(stats, sort_keys=True))
-        logger.info("[svf-stage] %s", stats)
-        return had_failure
+        if total:
+            report_job_progress(completed=sum(stage["completed"] for stage in stats.values()),
+                                total=total, active=0, unit="svf_groups", force=True)
+        for tool, stage in stats.items():
+            stage.update(workers=workers if lanes[tool] else 0, complete=tool not in failed,
+                         wall_seconds=time.monotonic() - started)
+            self._db.set_metadata("svf_run_stats:" + tool, json.dumps(stage, sort_keys=True))
+            logger.info("[svf-stage] %s", stage)
+        return bool(failed)
 
     @staticmethod
     def _content_artifact_status(project_root: Path, fingerprint: str) -> Dict[str, Any]:
@@ -1002,8 +1070,12 @@ class SvfAnalyzer:
 
     def _cache_config(self) -> Dict[str, Any]:
         return {
-            "cache_schema_version": 6,
-            "lazy_bitcode": self.lazy_bitcode or self._lazy_bitcode_enabled(),
+            "cache_schema_version": 7,
+            "lazy_bitcode": self._lazy_bitcode_enabled(self.lazy_bitcode),
+            "lazy_bitcode_override": os.environ.get("Z_SCOPE_SVF_LAZY_BITCODE", ""),
+            "cluster_byte_budgets": [self._scope_config.max_cluster_bc_bytes,
+                                     self._scope_config.max_saber_cluster_bc_bytes],
+            "memory_factors": [_memory_factor("ander"), _memory_factor("saber")],
             "tool_identity": self._analysis_identity(),
             "svf_bin_dir": str(self._svf_bin_dir or ""),
             "gclang_path": str(self._gclang),
@@ -1017,7 +1089,7 @@ class SvfAnalyzer:
             "symbol_closure": self._scope_config.symbol_closure,
             "exclusive_pools": self._scope_config.exclusive_pools,
             "shared_pools": self._scope_config.shared_pools,
-            "execution_lanes": "parallel_wpa_resumable_saber_groups",
+            "execution_lanes": "shared_wpa_and_saber_checkers",
         }
 
     @staticmethod

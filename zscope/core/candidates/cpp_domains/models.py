@@ -89,11 +89,14 @@ class FunctionView:
         default_factory=dict, compare=False, repr=False
     )
 
+    canonical_signature: str = ""
+    parameter_names: tuple[str, ...] | None = None
+
     @property
     def identity(self) -> tuple[str, ...]:
         if self.build_context_id and self.usr:
             return self.build_context_id, self.usr
-        return self.build_context_id, self.usr, self.name, self.file_path, self.signature
+        return self.build_context_id, self.usr, self.name, self.file_path, self.canonical_signature or self.signature
 
 
 @dataclass(frozen=True)

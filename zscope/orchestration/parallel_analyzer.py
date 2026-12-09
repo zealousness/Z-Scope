@@ -149,8 +149,8 @@ _ENTRY_EXPOSURE_WEIGHTS = {
 }
 
 _PROJECT_KNOWLEDGE_UNSET = object()
-_FAST_STATIC_CACHE_SCHEMA = "zscope.fast-static-cache.v13"
-_FAST_STATIC_CACHE_DIRECTORY = (".zscope_knowledge", "fast-static", "v13")
+_FAST_STATIC_CACHE_SCHEMA = "zscope.fast-static-cache.v14"
+_FAST_STATIC_CACHE_DIRECTORY = (".zscope_knowledge", "fast-static", "v14")
 _FAST_STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 

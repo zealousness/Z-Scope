@@ -404,6 +404,30 @@ def test_knowledge_db_migrates_legacy_macro_identity_and_range(tmp_path: Path) -
         db.close()
 
 
+def test_knowledge_db_reopen_does_not_rewrite_migrated_macros(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = str(tmp_path / "knowledge.db")
+    db = KnowledgeDB(path)
+    db.insert_macro_definitions_batch([("READY", "ready.h", 1, "#define READY 1", False)])
+    db.commit()
+    db.close()
+    statements: list[str] = []
+    create_tables = KnowledgeDB._create_tables
+
+    def traced_create_tables(opened: KnowledgeDB) -> None:
+        opened._conn.set_trace_callback(statements.append)
+        create_tables(opened)
+
+    monkeypatch.setattr(KnowledgeDB, "_create_tables", traced_create_tables)
+    reopened = KnowledgeDB(path)
+    try:
+        assert reopened.get_macro_definitions("READY")[0]["start_line"] == 1
+        assert not any(sql.startswith("UPDATE macro_definitions") for sql in statements)
+    finally:
+        reopened.close()
+
+
 @pytest.mark.parametrize("legacy_schema_version", ["10", "11", "13"])
 def test_knowledge_db_migrates_complete_taint_identity_and_forces_reindex(
     tmp_path: Path,
@@ -829,7 +853,14 @@ def test_knowledge_db_v14_adds_purge_and_include_indexes(tmp_path: Path) -> None
             }
             assert required_indexes <= actual
         assert db.get_metadata("schema_version") == KnowledgeDB.SCHEMA_VERSION
-        assert KnowledgeDB.SCHEMA_VERSION == "19"
+        assert KnowledgeDB.SCHEMA_VERSION == "20"
+        assert "fact_blobs" in {
+            r["name"] for r in db._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "blob_id" in {r["name"] for r in db._conn.execute("PRAGMA table_info(compilation_facts)")}
+        assert "blob_id" in {
+            r["name"] for r in db._conn.execute("PRAGMA table_info(function_program_facts)")
+        }
         assert "backend_evidence" in {r["name"] for r in db._conn.execute("PRAGMA table_info(taint_signatures)")}
         assert KnowledgeDB.SUPPORTS_DEFERRED_TU_COMMITS is True
     finally:

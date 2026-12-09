@@ -228,6 +228,13 @@ class ClangExtractorPool:
             )
             stats["success"] += published
             stats["failed"] += failed
+            from ..orchestration.jobs.scheduler_hook import report_job_progress
+
+            report_job_progress(
+                completed=stats["success"] + stats["skipped"] + stats["failed"],
+                total=len(file_list),
+                unit="tus",
+            )
             logger.info(
                 "Batch complete. Progress: %d extracted, %d skipped, %d failed",
                 stats["success"],

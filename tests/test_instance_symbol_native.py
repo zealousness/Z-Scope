@@ -212,6 +212,10 @@ def _config(tmp_path: Path, cdb: Path):
         RulesConfig,
         ZScopeConfig,
     )
+    from zscope.config.project_semantics import render_empty_project_semantics
+
+    semantics_path = tmp_path / "zscope.semantics.yaml"
+    semantics_path.write_text(render_empty_project_semantics(), encoding="utf-8")
 
     return ZScopeConfig(
         llm=LLMConfig(),
@@ -225,6 +229,7 @@ def _config(tmp_path: Path, cdb: Path):
             project_root=tmp_path,
             language="c_cpp",
             compile_commands_path=cdb,
+            semantics_file=semantics_path,
             agents=[AgentConfig(name="vulnerability_analyzer", task="audit")],
         ),
         concurrency=ConcurrencyConfig(entry_workers=2),
@@ -303,7 +308,8 @@ def test_analyzer_and_validation_read_per_instance_symbols(tmp_path: Path, monke
     from zscope.orchestration import parallel_analyzer as parallel_module
     from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
 
-    backend, index, cdb = _build(tmp_path, DOUBLE_FREE_SOURCE, header=DOUBLE_FREE_HEADER)
+    config = _config(tmp_path, tmp_path / "compile_commands.json")
+    backend, index, _ = _build(tmp_path, DOUBLE_FREE_SOURCE, header=DOUBLE_FREE_HEADER)
     try:
         plan = plan_entry_instances(index, [FunctionEntry("f", file_path="unit.c")])
         assert plan.status == "planned" and len(plan.instances) == 2
@@ -331,7 +337,7 @@ def test_analyzer_and_validation_read_per_instance_symbols(tmp_path: Path, monke
 
         monkeypatch.setattr(parallel_module, "_InstanceEntryLookupIndex", RecordingLookup)
         parallel = ParallelAnalyzer(
-            _config(tmp_path, cdb), code_index=index, semantic_result=_semantic_stub()
+            config, code_index=index, semantic_result=_semantic_stub()
         )
         try:
             report = parallel.analyze_entry_instances(plan)
@@ -342,7 +348,7 @@ def test_analyzer_and_validation_read_per_instance_symbols(tmp_path: Path, monke
                 for name, count in facade.scope_report()["served_consumers"].items():
                     served[name] = served.get(name, 0) + count
             assert served.get("get_callees", 0) >= 1, served
-            assert served.get("list_functions", 0) >= 1, served
+            assert served.get("list_function_instances", 0) >= 1, served
             # The exact data is variant-correct for the double-free fixture.
             for facade in facades:
                 names = {record["name"] for record in facade.get_callees("f")}

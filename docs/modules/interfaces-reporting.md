@@ -289,7 +289,7 @@ Dashboard 从当前报告投影中的 `metadata.entry_instances` 展示精确 Bu
 
 `zscope-serve` 和 `zscope --serve` 共享监听器。WebUI 使用根路径，Assistant MCP 默认使用 `/mcp`。握手和工具发现可以在空目录完成。工程选择器返回的 `project_id` 绑定后续配置、文件、原语、预检和作业请求。工程内文件读取检查解析后的真实路径。工具发现及 Prompt 可从 [Assistant provider](../../zscope/mcp/assistant.py) 查看。
 
-`onboard.inspect` 与 `config.apply` 的 `readiness` 列出缺项、歧义、建议追问与下一步。配置就绪后，`scan.plan` 返回预计规格，扫描报告的 `metadata.adaptive_spec` 保存实际开扫时的规格。
+`onboard.inspect` 与 `config.apply` 的 `readiness` 列出缺项、歧义、建议追问与下一步，并附带保留 `${VAR}` 引用的当前配置对象。`config.get` 返回当前结构化配置、单一真源 v3 JSON Schema 与对应语言的注释参考模板（同时通过 MCP 资源 `zscope://config/schema`、`zscope://config/reference/c_cpp`、`zscope://config/reference/java` 暴露）。`config.apply` 同时支持增量深合并 `patch`（自动保留未改动的 `llms`/`wiki`/`review_memory`/`targets`，`null` 删除可选键，显式超时 `null` 保留）与全量 `config` 替换。配置就绪后，`scan.plan` 返回预计规格，扫描报告的 `metadata.adaptive_spec` 保存实际开扫时的规格。运行期间，会话通过绑定到当前尝试的 `JobWindowHook` 上报索引与准备阶段（如 `indexing_clang`、`indexing_bitcode`、`indexing_svf_wpa`、`compiling_wiki`、`discovering_entries`）、节流后的实测进度与 `phase_changed` 事件；`scan.status` 默认附带 `scanner.log` 尾部 `log_tail` 与 `log_size_bytes`（可通过 `log_tail_bytes` 控制，0 为关闭）。
 
 同端口的 Web 请求沿用客户端地址和密码校验。`PATCH /api/wiki/imports/<id>` 更新导入状态或标题，`PUT /api/wiki/brief` 保存钉选；对 MCP endpoint 使用这两种方法均返回 405。
 

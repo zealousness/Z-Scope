@@ -61,7 +61,7 @@ def test_budget_not_exceeded_for_small_bc(tmp_path: Path) -> None:
 def test_budget_exceeded_for_small_heap(tmp_path: Path) -> None:
     analyzer = make_analyzer(tmp_path, heap_limit_mb=8)
     bc = make_bc(tmp_path, size_mb=1)
-    # default factor 25 -> estimate 25 MB > 8 MB heap
+    # The default WPA estimate for 1 MiB of bitcode exceeds an 8 MiB heap.
     assert analyzer._wpa_memory_budget_exceeded(bc) is True
 
 
@@ -107,3 +107,20 @@ def test_missing_bc_file_is_not_budget_blocked(tmp_path: Path) -> None:
     analyzer = make_analyzer(tmp_path, heap_limit_mb=8)
     bc = tmp_path / "missing.bc"
     assert analyzer._wpa_memory_budget_exceeded(bc) is False
+
+
+def test_saber_budget_uses_its_own_factor_before_launch(tmp_path: Path, monkeypatch) -> None:
+    analyzer = make_analyzer(tmp_path, heap_limit_mb=500)
+    bc = make_bc(tmp_path, size_mb=1)
+    assert not analyzer._wpa_memory_budget_exceeded(bc)
+
+    class Runner:
+        def run_saber(self, *args):
+            pytest.fail("Saber ran above the memory budget")
+
+    assert analyzer._run_saber_groups(Runner(), {"saber:default": bc}, tmp_path)
+    status = analyzer._load_tool_status("saber", "saber:default")
+    assert status["status"] == "skipped_memory_budget"
+    assert status["timed_out"] is False
+    monkeypatch.setenv("Z_SCOPE_SVF_SABER_MEMORY_FACTOR", "400")
+    assert not analyzer._memory_budget_exceeded("saber", bc)

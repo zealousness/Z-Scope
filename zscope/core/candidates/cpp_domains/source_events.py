@@ -173,6 +173,55 @@ def overflow_rejection_condition(condition: str, operands: Iterable[str]) -> boo
     )
 
 
+def _ordered_expression(fragment: str) -> bool:
+    if re.search(r"\?|&&|\|\|", fragment):
+        return False
+    if "," not in fragment:
+        return True
+    # Commas separating plain arguments do not introduce another call.
+    # Inside a grouping expression the comma is an operator instead.
+    stack: list[bool] = []
+    previous = ""
+    calls = 0
+    for token in re.findall(r"[A-Za-z_]\w*|\S", fragment):
+        if token in {"(", "["}:
+            call = token == "(" and previous.isidentifier() and previous not in {
+                "if", "while", "for", "switch", "return", "sizeof", "_Alignof", "alignof", "typeof",
+            }
+            calls += int(call)
+            stack.append(call)
+        elif token in {")", "]"} and stack:
+            stack.pop()
+        elif token == "," and (not stack or not stack[-1]):
+            return False
+        previous = token
+    return calls <= 1
+
+
+def _distinct_call_events(events: Iterable[dict]) -> list[dict]:
+    result: list[dict] = []
+    seen: dict[tuple, int] = {}
+    for event in events:
+        loc = event.get("location") or {}
+        end = event.get("end") or {}
+        usr = (event.get("callee") or {}).get("usr")
+        if (event.get("event_kind") == "call" and event.get("ast_kind") == "CallExpr" and usr
+                and isinstance(event.get("block"), int) and event["block"] >= 0
+                and loc.get("file") and all(isinstance(loc.get(k), int) for k in ("line", "column", "offset"))
+                and isinstance(end.get("offset"), int)):
+            key = (event["block"], loc["file"], loc["line"], loc["column"], loc["offset"],
+                   end["offset"], usr, event["operation"], event.get("macro_expansion"))
+            if key in seen:
+                prior = result[seen[key]]
+                if not prior.get("object") or not event.get("object") or prior["object"] == event["object"]:
+                    if not prior.get("object") and event.get("object"):
+                        result[seen[key]] = event
+                    continue
+            seen[key] = len(result)
+        result.append(event)
+    return result
+
+
 def source_events(code: str) -> list[SourceEvent]:
     physical: list[int] = []
     clean_lines: list[str] = []
@@ -215,7 +264,7 @@ def source_events(code: str) -> list[SourceEvent]:
             number, col = positions[start]
             fragment = text[start:end].strip()
             # Expression sequencing/ternaries require compiler facts.
-            ordered = not bool(re.search(r"\?|&&|\|\||,(?![^()]*\))", masked[start:end]))
+            ordered = _ordered_expression(masked[start:end])
             raw = source[start:end].strip()
             result.append(
                 SourceEvent(number, col, byte_offsets[start], len(result), fragment, raw, ordered)
@@ -246,23 +295,23 @@ def ordered_lines(lines: Sequence[Any], line_type: Any, facts: Any = None) -> li
     )
     result = []
     block = 0
-    for event in source_events(source):
-        if re.match(r"(?:if|else|while|for|switch|case|default)\b|}", event.text):
+    for lexical in source_events(source):
+        if re.match(r"(?:if|else|while|for|switch|case|default)\b|}", lexical.text):
             block += 1
         args = dict(
-            number=event.number,
-            raw=event.raw,
-            text=event.text,
-            index=event.ordinal,
-            column=event.column,
-            offset=event.offset,
-            ordinal=event.ordinal,
-            ordered=event.ordered,
+            number=lexical.number,
+            raw=lexical.raw,
+            text=lexical.text,
+            index=lexical.ordinal,
+            column=lexical.column,
+            offset=lexical.offset,
+            ordinal=lexical.ordinal,
+            ordered=lexical.ordered,
         )
         if "block_id" in line_type.__dataclass_fields__:
             args["block_id"] = block
         result.append(line_type(**args))
-        if re.search(r"\breturn\b", event.text) or event.text.endswith(":"):
+        if re.search(r"\breturn\b", lexical.text) or lexical.text.endswith(":"):
             block += 1
     if not facts or not facts.get("complete"):
         return result
@@ -270,7 +319,7 @@ def ordered_lines(lines: Sequence[Any], line_type: Any, facts: Any = None) -> li
     # operations. Keep lexical control statements as context; CFG order is
     # evidence, never a proof that operations from different paths coexecute.
     operations = sorted(
-        (event for event in facts.get("events", []) if event.get("operation")),
+        _distinct_call_events(event for event in facts.get("events", []) if event.get("operation")),
         key=lambda event: (
             event["location"]["line"],
             event["location"]["column"],

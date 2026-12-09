@@ -3,6 +3,7 @@ SQLite knowledge database for storing extracted code structure.
 Persists function signatures, type definitions, call graph, macros, etc.
 """
 
+import hashlib
 import json
 import logging
 import sqlite3
@@ -12,13 +13,20 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, cast
 
+from .clang_fact_storage import hydrate_v3_fact, verify_blob
+
 logger = logging.getLogger(__name__)
 
 
 class KnowledgeDB:
     """SQLite-backed code knowledge store."""
 
-    SCHEMA_VERSION = "19"
+    SCHEMA_VERSION = "20"
+    COMPILATION_FACT_INDEXES = {
+        "idx_cf_context_kind_seq": "context_id, kind, sequence",
+        "idx_cf_context_usr_kind": "context_id, owner_usr, kind, sequence",
+        "idx_cf_sym_kind_ctx": "symbol, kind, file_path, context_id",
+    }
     SUPPORTS_DEFERRED_TU_COMMITS = True
     DERIVED_INDEX_SYMBOL_CONTEXT = "function_symbol_context"
     DERIVED_INDEX_TYPE_REFS = "function_type_refs"
@@ -524,14 +532,10 @@ class KnowledgeDB:
                 data TEXT NOT NULL,
                 PRIMARY KEY(context_id, sequence)
             );
-            CREATE INDEX IF NOT EXISTS idx_compilation_fact_symbol
-                ON compilation_facts(symbol, file_path, kind, context_id);
-            CREATE INDEX IF NOT EXISTS idx_compilation_fact_file
-                ON compilation_facts(file_path, context_id);
-            CREATE INDEX IF NOT EXISTS idx_compilation_fact_context_kind
-                ON compilation_facts(context_id, kind, sequence);
-            CREATE INDEX IF NOT EXISTS idx_compilation_fact_context_sym_seq
-                ON compilation_facts(context_id, symbol, sequence, kind);
+            CREATE TABLE IF NOT EXISTS fact_blobs (
+                blob_id TEXT PRIMARY KEY, encoding TEXT NOT NULL,
+                raw_bytes INTEGER NOT NULL, payload BLOB NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS translation_units (
                 id          INTEGER PRIMARY KEY,
                 file_path   TEXT NOT NULL UNIQUE,
@@ -1043,11 +1047,13 @@ class KnowledgeDB:
 
         macro_rows = c.execute(
             "SELECT id, name, file_path, line, start_line, end_line, definition, "
-            "macro_index_name FROM macro_definitions"
+            "macro_index_name FROM macro_definitions WHERE macro_index_name = '' OR start_line <= 0"
         ).fetchall()
         migrated_macros = 0
         for row in macro_rows:
-            start_line = int(row["start_line"] or row["line"] or 1)
+            start_line = int(row["start_line"])
+            if start_line <= 0:
+                start_line = max(1, int(row["line"] or 1))
             definition_lines = str(row["definition"] or "").splitlines()
             end_line = int(row["end_line"] or 0)
             if end_line < start_line:
@@ -1152,15 +1158,27 @@ class KnowledgeDB:
                     "UPDATE compilation_facts SET owner_usr=? WHERE context_id=? AND sequence=?",
                     updates,
                 )
-        c.execute(
-            "CREATE INDEX IF NOT EXISTS idx_compilation_fact_context_usr_seq "
-            "ON compilation_facts(context_id, owner_usr, sequence, kind)"
-        )
+        for table, additions in (
+            ("compilation_instances", ("protocol", "artifact_sha", "facts_digest")),
+            ("compilation_facts", ("blob_id",)),
+            ("function_program_facts", ("blob_id", "owner_usr")),
+        ):
+            columns = {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}
+            for name in additions:
+                if name not in columns:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+        for suffix in ("symbol", "file", "context_kind", "context_sym_seq", "context_usr_seq"):
+            c.execute(f"DROP INDEX IF EXISTS idx_compilation_fact_{suffix}")
+        self.create_compilation_fact_indexes()
         c.execute(
             "INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)",
             ("schema_version", self.SCHEMA_VERSION),
         )
         c.commit()
+
+    def create_compilation_fact_indexes(self) -> None:
+        for name, columns in self.COMPILATION_FACT_INDEXES.items():
+            self._conn.execute(f"CREATE INDEX IF NOT EXISTS {name} ON compilation_facts({columns})")
 
     # ── Translation Units ──
 
@@ -1184,6 +1202,7 @@ class KnowledgeDB:
         commit: bool = True,
     ) -> tuple:
         """注册 TU 并检查哈希。返回 (tu_id, changed: bool)。"""
+        commit = commit and not getattr(self._thread_local, "native_publication", False)
         row = self._conn.execute(
             "SELECT id, file_hash, status FROM translation_units WHERE file_path = ?",
             (file_path,),
@@ -1366,17 +1385,18 @@ class KnowledgeDB:
             fp = row["file_path"]
             path_variants = self._path_variants(fp)
             placeholders = ",".join("?" for _ in path_variants)
-            instance_ids = self._conn.execute(
-                "SELECT context_id FROM compilation_instances "
-                f"WHERE source IN ({placeholders}) UNION "
-                "SELECT context_id FROM compilation_facts "
-                f"WHERE file_path IN ({placeholders})",
-                (*path_variants, *path_variants),
-            ).fetchall()
-            self._conn.executemany("DELETE FROM compilation_facts WHERE context_id=?", instance_ids)
-            self._conn.executemany(
-                "DELETE FROM compilation_instances WHERE context_id=?", instance_ids
-            )
+            if not getattr(self._thread_local, "native_publication", False):
+                instance_ids = self._conn.execute(
+                    "SELECT context_id FROM compilation_instances "
+                    f"WHERE source IN ({placeholders}) UNION "
+                    "SELECT context_id FROM compilation_facts "
+                    f"WHERE file_path IN ({placeholders})",
+                    (*path_variants, *path_variants),
+                ).fetchall()
+                self._conn.executemany("DELETE FROM compilation_facts WHERE context_id=?", instance_ids)
+                self._conn.executemany(
+                    "DELETE FROM compilation_instances WHERE context_id=?", instance_ids
+                )
             stmt_id_stage = "zscope_purge_statement_ids"
             self._conn.execute(
                 f"CREATE TEMP TABLE IF NOT EXISTS {stmt_id_stage} ("
@@ -1551,7 +1571,7 @@ class KnowledgeDB:
             raise
 
     @contextmanager
-    def replace_tu_facts_batch_transaction(self) -> Iterator[None]:
+    def replace_tu_facts_batch_transaction(self, *, native_publication: bool = False) -> Iterator[None]:
         """Publish multiple TU replacements in one transaction.
 
         Each :meth:`replace_tu_facts_transaction` nested inside this context keeps
@@ -1560,23 +1580,27 @@ class KnowledgeDB:
         """
         conn = self._conn
         if bool(getattr(self._thread_local, "tu_facts_batch_active", False)):
+            if getattr(self._thread_local, "native_publication", False):
+                yield
+                return
             raise RuntimeError("nested TU facts batch transactions are not supported")
         if conn.in_transaction:
             raise RuntimeError("TU facts batch transaction requires a clean connection")
         self._thread_local.tu_facts_batch_active = True
+        self._thread_local.native_publication = native_publication
         self._thread_local.tu_facts_batch_derived_dirty = False
         self._thread_local.tu_facts_batch_callgraph_invalidated = False
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
+                conn.commit()
             except BaseException:
                 conn.rollback()
                 raise
-            else:
-                conn.commit()
         finally:
             self._thread_local.tu_facts_batch_active = False
+            self._thread_local.native_publication = False
             self._thread_local.tu_facts_batch_derived_dirty = False
             self._thread_local.tu_facts_batch_callgraph_invalidated = False
 
@@ -1991,6 +2015,7 @@ class KnowledgeDB:
         self,
         index_name: str,
         target_version: str,
+        *, commit: bool = True,
     ) -> Dict[str, Any]:
         """Durably mark a rebuild in progress before any staged work begins."""
         canonical = self._canonical_derived_index_name(index_name)
@@ -2006,7 +2031,8 @@ class KnowledgeDB:
                 "updated_at": time.time(),
             }
             self._write_derived_index_state_uncommitted(canonical, state)
-            self._conn.commit()
+            if commit:
+                self._conn.commit()
             return dict(state)
 
     def prepare_derived_index_staging(self, index_name: str) -> None:
@@ -2097,6 +2123,7 @@ class KnowledgeDB:
         last_stats: Optional[Dict[str, Any]] = None,
         *,
         merge_files: Optional[Sequence[str]] = None,
+        commit: bool = True,
     ) -> Dict[str, Any]:
         """Atomically publish staged rows and their matching current state.
 
@@ -2215,7 +2242,8 @@ class KnowledgeDB:
                 self._write_derived_index_state_uncommitted(canonical, state)
                 conn.execute(f"RELEASE SAVEPOINT {savepoint}")
                 savepoint_active = False
-                conn.commit()
+                if commit:
+                    conn.commit()
             except BaseException:
                 if savepoint_active:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
@@ -2225,9 +2253,12 @@ class KnowledgeDB:
             try:
                 for table_name in required_staging:
                     conn.execute(f"DELETE FROM {table_name}")
-                conn.commit()
+                if commit:
+                    conn.commit()
             except sqlite3.Error as exc:
                 conn.rollback()
+                if not commit:
+                    raise
                 logger.debug(
                     "Unable to clear published derived staging index=%s: %s",
                     canonical,
@@ -2410,6 +2441,21 @@ class KnowledgeDB:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def get_function_files_batch(self, names: Sequence[str]) -> Dict[str, Set[str]]:
+        unique = sorted({name for name in names if name})
+        result: Dict[str, Set[str]] = {name: set() for name in unique}
+        for offset in range(0, len(unique), 500):
+            chunk = unique[offset : offset + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in self._conn.execute(
+                "SELECT name, file_path FROM functions "
+                f"WHERE is_declaration = 0 AND name IN ({placeholders})",
+                chunk,
+            ):
+                if row["file_path"]:
+                    result[row["name"]].add(row["file_path"])
+        return result
+
     def get_build_contexts(self, file_path: str = "") -> List[Dict[str, Any]]:
         """List actual compilation instances, including repeated source paths."""
         query = "SELECT manifest FROM compilation_instances"
@@ -2445,10 +2491,68 @@ class KnowledgeDB:
         if kinds:
             terms.append("kind IN (" + ",".join("?" for _ in kinds) + ")")
             args.extend(kinds)
-        query = "SELECT data FROM compilation_facts WHERE " + " AND ".join(terms)
+        query = (
+            "SELECT f.data, f.blob_id, b.encoding, b.raw_bytes, b.payload FROM compilation_facts f "
+            "LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id WHERE " + " AND ".join(terms)
+        )
         return [
-            json.loads(row[0]) for row in self._conn.execute(query + " ORDER BY sequence", args)
+            self.hydrate_fact_row(row) for row in self._conn.execute(query + " ORDER BY sequence", args)
         ]
+
+    @staticmethod
+    def hydrate_fact_row(row: sqlite3.Row) -> Dict[str, Any]:
+        if not row["blob_id"]:
+            return cast(Dict[str, Any], json.loads(row["data"]))
+        return hydrate_v3_fact(row["blob_id"], row["encoding"], row["raw_bytes"], row["payload"])
+
+    def get_function_program_facts(self, name: str, file_path: str = "") -> List[Dict[str, Any]]:
+        by_usr = name.startswith("c:")
+        selector = "(f.owner_usr=? OR f.blob_id='')" if by_usr else "f.function=?"
+        args = [name]
+        if file_path:
+            selector += " AND f.file_path=?"
+            args.append(file_path)
+        records = self._conn.execute(
+            "SELECT f.data, f.blob_id, b.encoding, b.raw_bytes, b.payload "
+            "FROM function_program_facts f LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id WHERE "
+            + selector + " ORDER BY f.file_path, f.function, f.start_line, f.fact_kind, f.identity", args
+        )
+        values = [self.hydrate_fact_row(row) for row in records]
+        return [v for v in values if (v.get("owner") or {}).get("usr") == name] if by_usr else values
+
+    @staticmethod
+    def update_compilation_fact_digest(digest: Any, route: Sequence[Any]) -> None:
+        digest.update(json.dumps(list(route), ensure_ascii=True, separators=(",", ":")).encode())
+        digest.update(b"\n")
+
+    def verify_and_digest_compilation_facts(
+        self, context_id: str, *, verified_blobs: Optional[Set[str]] = None,
+    ) -> str:
+        verified = verified_blobs if verified_blobs is not None else set()
+        digest = hashlib.sha256()
+        conn = self._conn
+        for row in conn.execute(
+            "SELECT sequence,kind,file_path,symbol,owner_usr,blob_id,data FROM compilation_facts "
+            "WHERE context_id=? ORDER BY sequence", (context_id,)
+        ):
+            blob_id = row["blob_id"]
+            if blob_id and blob_id not in verified:
+                payload = conn.execute(
+                    "SELECT encoding,raw_bytes,payload FROM fact_blobs WHERE blob_id=?", (blob_id,)
+                ).fetchone()
+                if payload is None:
+                    raise ValueError(f"missing native fact blob {blob_id}")
+                verify_blob(blob_id, *payload)
+                verified.add(blob_id)
+            route = tuple(row)[:6] if blob_id else (*tuple(row)[:5], hashlib.sha256(row["data"].encode()).hexdigest())
+            self.update_compilation_fact_digest(digest, route)
+        observed = digest.hexdigest()
+        stored = conn.execute(
+            "SELECT facts_digest FROM compilation_instances WHERE context_id=?", (context_id,)
+        ).fetchone()
+        if stored and stored[0] and stored[0] != observed:
+            raise ValueError(f"native fact route digest mismatch: {context_id}")
+        return observed
 
     def get_function_build_contexts(self, name: str, file_path: str = "") -> List[Dict[str, Any]]:
         selector = "f.owner_usr=?" if name.startswith("c:") else "f.symbol=?"
@@ -4199,7 +4303,8 @@ class KnowledgeDB:
     # ── Utilities ──
 
     def commit(self):
-        self._conn.commit()
+        if not getattr(self._thread_local, "native_publication", False):
+            self._conn.commit()
 
     def rollback(self):
         self._conn.rollback()

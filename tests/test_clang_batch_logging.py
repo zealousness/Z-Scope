@@ -85,7 +85,7 @@ def test_many_failures_have_bounded_info_and_samples_but_complete_report(
         {**original, "key": str(i), "source": str(indexer.root / f"tu{i}.c")} for i in range(300)
     ]
     indexer.stats["selected_compile_contexts"] = len(jobs)
-    monkeypatch.setattr(indexer, "_jobs", lambda: jobs)
+    monkeypatch.setattr(indexer, "_jobs", lambda _allowed_sources: jobs)
 
     def fail(job):
         raise BatchExtractionError(
@@ -157,7 +157,7 @@ def test_missing_leaf_directory_fails_before_spawn_with_clear_reason(indexer, mo
     job = indexer._jobs()[0]
     leaf = Path(job["directory"]) / "removed" / "module"
     job["directory"] = str(leaf)
-    monkeypatch.setattr(indexer, "_jobs", lambda: [job])
+    monkeypatch.setattr(indexer, "_jobs", lambda _allowed_sources: [job])
     monkeypatch.setattr(
         clang_batch, "run_process", lambda *a, **kw: pytest.fail("unexpected process")
     )
@@ -190,6 +190,7 @@ def test_native_failure_reports_preserve_metrics_and_full_stderr(
         # A valid build directory outside the source root reaches the process unchanged.
         assert kwargs["cwd"].parent == indexer.root.parent
         assert kwargs["cwd"] != indexer.root
+        assert kwargs["env"]["PWD"] == str(kwargs["cwd"])
         assert kwargs["log_level"] == logging.DEBUG
         stderr_path = kwargs["output_prefix"].with_suffix(".stderr.log")
         stderr_path.write_text(stderr, encoding="utf-8")
@@ -235,13 +236,20 @@ def test_success_exit_with_error_diagnostics_is_not_published(indexer, monkeypat
     }
 
     def run(command, **kwargs):
-        Path(command[-1]).write_text(
+        import gzip
+
+        output = Path(command[command.index("--output") + 1])
+        payload = (
             json.dumps({"kind": "header", "protocol": clang_batch.PROTOCOL})
             + "\n"
             + json.dumps({"kind": "complete", "success": True, "argument_adjustments": policy})
-            + "\n",
-            encoding="utf-8",
+            + "\n"
         )
+        if output.suffix == ".gz":
+            with gzip.open(output, "wt", encoding="utf-8") as handle:
+                handle.write(payload)
+        else:
+            output.write_text(payload, encoding="utf-8")
         return MeasuredProcess(0, stderr="error: driver error that did not affect exit status")
 
     monkeypatch.setattr(clang_batch, "run_process", run)

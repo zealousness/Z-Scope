@@ -346,3 +346,115 @@ def test_probe_total_timeout_includes_streaming_heartbeats(tmp_path, monkeypatch
             provider.close()
             server.shutdown()
             thread.join()
+
+
+def test_config_get_resources_and_incremental_patch_apply(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    provider = AssistantProvider(ProjectLibrary(tmp_path / "registry"))
+    try:
+        resources = {item["uri"] for item in provider.list_resources()}
+        assert resources == {
+            "zscope://config/schema",
+            "zscope://config/reference/c_cpp",
+            "zscope://config/reference/java",
+        }
+        schema_doc = json.loads(provider.read_resource("zscope://config/schema")["contents"][0]["text"])
+        assert "interface_files" in (
+            schema_doc["properties"]["project"]["properties"]["entry_discovery"]["properties"]
+        )
+        ref_cpp = provider.read_resource("zscope://config/reference/c_cpp")["contents"][0]["text"]
+        assert "interface_files" in ref_cpp and "config_version: 3" in ref_cpp
+
+        pid = provider.call_tool(
+            "zscope.projects.create", {"directory": str(tmp_path), "language": "c_cpp"}
+        )["project"]["project_id"]
+        params = {"project_id": pid}
+        provider.call_tool(
+            "zscope.llm.configure",
+            {
+                **params,
+                "profiles": {
+                    "default": {
+                        "base_urls": ["http://localhost:1/v1"],
+                        "models": ["model-a"],
+                        "api_key": "secret-token",
+                    }
+                },
+            },
+        )
+        fetched = provider.call_tool("zscope.config.get", params)
+        assert fetched["config_version"] == 3 and fetched["language"] == "c_cpp"
+        assert fetched["config"]["llms"]["default"]["api_key"].startswith("${")
+        assert "secret-token" not in json.dumps(fetched)
+        assert "interface_files" in (
+            fetched["schema"]["properties"]["project"]["properties"]["entry_discovery"]["properties"]
+        )
+        assert "compile_flags" in fetched["reference_yaml"]
+
+        minimal = provider.call_tool(
+            "zscope.config.get", {**params, "include_schema": False, "include_reference": False}
+        )
+        assert "schema" not in minimal and "reference_yaml" not in minimal
+
+        patched = provider.call_tool(
+            "zscope.config.apply",
+            {
+                **params,
+                "patch": {
+                    "project": {
+                        "entry_discovery": {"interface_files": ["include/*.h"]},
+                        "exclude_paths": ["third_party"],
+                    },
+                    "scan": {"preset": "balanced"},
+                    "execution": {"timezone": "Asia/Shanghai", "stop_at": "08:00"},
+                    "llms": {"default": {"timeout": None}},
+                },
+            },
+        )
+        saved = patched["config"]
+        assert saved["project"]["entry_discovery"]["interface_files"] == ["include/*.h"]
+        assert saved["project"]["exclude_paths"] == ["third_party"]
+        assert saved["project"]["wiki"]["mode"] == "active"
+        assert saved["project"]["review_memory"]["mode"] == "active"
+        assert saved["project"]["semantics_file"] == "zscope.semantics.yaml"
+        assert saved["llms"]["default"]["api_key"].startswith("${")
+        assert saved["llms"]["default"]["timeout"] is None
+        assert saved["scan"]["preset"] == "balanced"
+        assert saved["execution"] == {"timezone": "Asia/Shanghai", "stop_at": "08:00"}
+
+        cleared = provider.call_tool(
+            "zscope.config.apply",
+            {**params, "patch": {"execution": {"stop_at": None, "timezone": None}}},
+        )
+        assert cleared["config"]["execution"] == {}
+        assert cleared["config"]["llms"]["default"]["timeout"] is None
+
+        bad = provider.call_tool(
+            "zscope.config.apply",
+            {**params, "patch": {"project": {"interface_headers": ["include/*.h"]}}},
+        )
+        assert bad["success"] is False
+        assert "zscope.config.get" in bad["readiness"]["next_actions"]
+        assert "hint" in bad
+        # Failed patch must leave the saved document untouched.
+        assert yaml.safe_load((tmp_path / "zscope.yaml").read_text())["project"]["entry_discovery"][
+            "interface_files"
+        ] == ["include/*.h"]
+
+        with pytest.raises(ValueError, match="either patch"):
+            provider.call_tool("zscope.config.apply", params)
+        with pytest.raises(ValueError, match="either patch"):
+            provider.call_tool("zscope.config.apply", {**params, "config": saved, "patch": {}})
+        with pytest.raises(ValueError, match="missing required: project_id"):
+            provider.call_tool("zscope.llm.configure", {"profiles": {}})
+        # Keep top-level tool schemas free of anyOf/oneOf so MCP clients render typed signatures.
+        for tool in provider.list_tools():
+            assert "anyOf" not in tool["inputSchema"] and "oneOf" not in tool["inputSchema"]
+        diag_tool = next(t for t in provider.list_tools() if t["name"] == "zscope.build.diagnostics")
+        assert diag_tool["inputSchema"]["properties"]["scan_depth"]["enum"] == [
+            "fast",
+            "balanced",
+            "deep",
+        ]
+    finally:
+        provider.close()

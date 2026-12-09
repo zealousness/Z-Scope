@@ -6,8 +6,8 @@ Linux portable 发布按语言与宿主架构提供四个独立的 `tar.gz`：`z
 
 ```bash
 sha256sum -c SHA256SUMS
-tar -xzf zscope-1.3.5-linux-x86_64-cpp-portable.tar.gz
-export PATH="$PWD/zscope-1.3.5-linux-x86_64-cpp-portable/bin:$PATH"
+tar -xzf zscope-1.3.6-linux-x86_64-cpp-portable.tar.gz
+export PATH="$PWD/zscope-1.3.6-linux-x86_64-cpp-portable/bin:$PATH"
 cd /path/to/project
 zscope-init --help
 zscope-doctor --json-output

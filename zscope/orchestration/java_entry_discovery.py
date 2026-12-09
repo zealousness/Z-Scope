@@ -95,7 +95,7 @@ class JavaEntryDiscovery:
         self._method_impl_cache: Dict[str, Optional[Dict[str, Any]]] = {}
         self._context_cache: Dict[str, str] = {}
 
-    def discover(self, max_candidates: int = 200) -> EntryDiscoveryResult:
+    def discover(self, max_candidates: int = 2000) -> EntryDiscoveryResult:
         candidates: List[EntryCandidate] = []
         for name in self._list_methods_for_discovery():
             impl = self._get_method_impl(name)

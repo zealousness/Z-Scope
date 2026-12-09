@@ -1,19 +1,17 @@
-# Z-SCOPE v1.3.5
+# Z-SCOPE v1.3.6
 
 [文档总导航](docs/README.md) · [使用指南](docs/guides/README.md) · [开发专题](docs/development/README.md) · [开发规划](docs/plans/README.md) · [发布记录](docs/releases/README.md) · [历史归档](docs/archive/README.md)
 
 **Z-SCOPE** 是一款结合**静态程序事实**与**多智能体（Multi-Agent）验证**的本地化安全审计平台，主力面向 C/C++ 大型工程，并提供 Java Preview。它将代码索引、确定性规则、Clang/SVF 值流事实、项目知识库、人工误报记忆与大语言模型（LLM）分层验证串成一条可追溯、可恢复的审计流水线，让模型始终围绕真实代码证据做判断，而不是凭印象点评代码。
 
-### v1.3.5 重点更新
+### v1.3.6 重点更新
 
-- **`fast` 与 `balanced` 档位大幅强化**：重构项目级静态发现、同位点去重聚合、镜像规则共享验证与 V3 自主调查闭环（首轮预取、稳定前缀、内联事实登记与定向补证），在控制耗时的同时显著提升精确率与复杂缺陷的确认能力。
-- **`deep` 档位仍处于实验阶段**：`deep` 提供的分层契约摘要与主动发现能力仍在持续调优中，日常与生产审计请优先使用 `fast` 或 `balanced`。
-- **LLM Wiki 项目知识库完整落地**：支持 PDF、Word、Excel、HTML、Markdown 等多格式资料离线导入（扫描版 PDF 可选配视觉模型转写），通过「全局背景卡片 + 作用域约束 + Agent 主动查文档」三层机制让扫描真正理解项目文档。
-- **Review Memory 误报记忆库完整落地**：人工标误报时自动做理由质检与防污染分流，支持同点精确抑制、代码漂移自动复检与跨点核验折叠（独立展示、可随时推翻恢复），并可将成熟经验显式升级为 Wiki 约束或 C/C++ 待审原语。
-- **Web 仪表盘全面焕新与引导增强**：支持无配置直接启动、三步创建工程向导、八大一级工作区导航、新版问题工作台（含快捷键与双维度状态标签）、中文规则目录与定时/每日窗口扫描计划。
-- **新增 Coding Agent 副驾驶模式**：通过 `zscope-serve` 在单端口同时提供 WebUI 与多工程 HTTP `/mcp`，让本机 Claude Code、Codex、OpenCode 等 Coding Agent 全程引导完成 Linux 工程接入、编译预检、原语核对、扫描调度与修复复核。
+- **大仓 C/C++ `unified` 索引与存储全面重构**：原生批量前端升级为 **`zscope.clang-facts.v3`**（gzip JSONL + TU 级路径/结构布局/目标共享字典 + 函数级完整规范化值字典），KnowledgeDB 升级至 **schema v20**（内容寻址 `fact_blobs` 压缩共享存储 + 单遍流式原位原子增量发布），显著缓解大仓冷扫磁盘放大与单文件增量重导耗时；支持仅增删 `compile_commands.json` 时复用未变实例正文并刷新收据；`frontend: auto` 收敛回退边界，仅将失败/受限 TU 交给 LSP；解耦 Clang 并发预留与单进程 OOM 上限，并隔离 Clang 预处理环境与 gllvm/SVF 环境变量。
+- **Bitcode 缓存复用与 SVF 百万行内存治理**：修复 LLVM/Clang 系统资源头 `__has_include_next` 导致的 Bitcode 缓存大面积失效，`llvm-nm` 改为单遍并行并持久化 TU 符号摘要；重校 WPA/Saber 内存预检因子并按 `.bc` 字节预算动态分簇；超 300 TU 且存在明确入口时在 `auto`/`entry` 模式默认启用 `lazy_bitcode` 与一轮有界缺失符号补编，WPA 与 Saber 各 checker 共用统一内存准入池并发调度。
+- **C/C++ 静态候选精确率与协议验证增强**：增强跨 TU 阻塞锁转发与条件/尝试加锁识别、同函数共享访问主候选收敛（优先锚定无锁侧）、静态结构体持久槽位泄漏判定、固定全局数组重赋值过滤与 `error_probe_can_return_success` 跨 TU 绑定；为路径状态键竞争、事件队列漏唤醒与信号路径死锁规则补齐结构化协议验证义务与源码 witness 位置校验。
+- **未提交工作区 Diff 扫描与副驾驶体验提升**：`--diff-head` 与 MCP `diff_head` 支持传入 **`WORKTREE`**，无需先提交即可扫描当前工作区（含已暂存、未暂存与未跟踪源码/头文件）变更影响面；副驾驶新增 `zscope.config.get`（返回当前配置、v3 JSON Schema 与参考模板）及 `zscope.config.apply(patch=...)` 增量深合并补丁；`project.entry_discovery.max_entries` 默认上限提升至 `2000`；后台扫描新增细粒度索引/准备阶段事件上报，且 `zscope.scan.status` 默认附带 `scanner.log` 尾部日志。
 
-> 包内 `zscope._version.__version__`（当前为 `1.3.5`）是唯一产品版本真源，对应发布标签 `v1.3.5`；报告中的 `zscope.candidate.v3.5` 等标识仅代表内部数据协议版本。完整变更说明见 [v1.3.5 发布说明](docs/releases/v1.3.5.md)。
+> 包内 `zscope._version.__version__`（当前为 `1.3.6`）是唯一产品版本真源，对应发布标签 `v1.3.6`；报告中的 `zscope.candidate.v3.5` 等标识仅代表内部数据协议版本。完整变更说明见 [v1.3.6 发布说明](docs/releases/v1.3.6.md)（v1.3.5 重大特性见 [v1.3.5 发布说明](docs/releases/v1.3.5.md)）。
 
 ---
 
@@ -129,8 +127,8 @@ Z-SCOPE 基于 **Python 3.13** 开发、测试与交付：
 ```bash
 openssl dgst -sha256 -verify public-key.pem -signature SHA256SUMS.sig SHA256SUMS
 sha256sum -c SHA256SUMS
-tar -xzf zscope-1.3.5-linux-x86_64-cpp-portable.tar.gz
-export PATH="$PWD/zscope-1.3.5-linux-x86_64-cpp-portable/bin:$PATH"
+tar -xzf zscope-1.3.6-linux-x86_64-cpp-portable.tar.gz
+export PATH="$PWD/zscope-1.3.6-linux-x86_64-cpp-portable/bin:$PATH"
 zscope-doctor --json-output
 ```
 
@@ -227,13 +225,13 @@ zscope-serve --host 0.0.0.0 --port 8765
 
 连上 MCP 后，直接把你的工程路径、模型信息、对外头文件规律、编译方式和扫描需求发给 Coding Agent（可调用内置引导 Prompt `zscope.guided_setup_and_scan`，或加载随包的 [`zscope-assistant/SKILL.md`](zscope/mcp/skills/zscope-assistant/SKILL.md)），它会带你走完整个闭环：
 
-1. **定位工程与体检**：用 `zscope.projects.browse` / `open` / `create` 绑定工程，之后所有调用以返回的 `project_id` 隔离上下文；用 `zscope.onboard.inspect` 列出缺项与建议。
+1. **定位工程与体检**：用 `zscope.projects.browse` / `open` / `create` 绑定工程，之后所有调用以返回的 `project_id` 隔离上下文；用 `zscope.onboard.inspect` 列出缺项、建议与保留 `${VAR}` 引用的当前配置，用 `zscope.config.get` 读取结构化配置、v3 JSON Schema 与对应语言参考模板，并用 `zscope.config.apply(patch=...)` 做增量深合并更新（自动保留既有 `llms`/`wiki`/`review_memory`/`targets`）。
 2. **配置模型并测活**：用 `zscope.llm.configure` 配置一组或多组模型，凭据自动写入 Linux 当前用户的 `~/.zscope/envs/<project_id>.env`（权限 `0600`，不污染 Git 仓库），工程 YAML 仅存 `${VAR}` 引用；用 `zscope.config.probe_llm` 实测连通性、首 token 延迟与结构化输出能力。同一用户启动的后台扫描与定时任务会自动加载该 env（进程显式变量优先；测试隔离可设 `ZSCOPE_DISABLE_PROJECT_ENV=1`）。
 3. **核对入口与编译预检**：用 `zscope.entries.preview_patterns` 实测对外头文件匹配数；缺少编译库时用 `zscope.build.run_compile_db` 生成；C/C++ 先跑 `zscope.build.preflight(level="quick")` 分开核验编译参数与真实源文件头文件可达性，遇不兼容 GCC 选项可通过 `indexing.compile_flags` 适配，多可执行体强符号冲突可用 `zscope.build.record_links` 按真实链接目标拆分 SVF 组，用 `zscope.build.diagnostics` 查看诊断日志。
 4. **对话式确认项目原语（C/C++）**：如果工程尚未完成原语审阅，Agent 会主动询问是否运行原语发现，并将待审条目整理成通俗分组清单（内存、FD、锁、宏、分发器）供你直接拍板；如果你明确选择跳过，会显式登记为仅用内置目录与自动推导（报告会标注 `semantics_mode: builtin_only_skipped` 与 `formal_qualified: false`）。
 5. **导入文档与管理知识**：扫描前可用 `zscope.wiki.import_files`（Linux 工程内文件）或 `zscope.wiki.import_markdown`（本机整理文档或口述约定）导入资料，设置全局背景钉选（`wiki.set_brief_overrides`）并触发重编（`wiki.rebuild`）与检索验证（`wiki.search`）。
 6. **规划执行、定时预约与告警复核**：
-   - 用 `zscope.scan.plan` 预览自适应并发、后端和覆盖范围，再用 `zscope.scan.run` 立即运行或 `zscope.schedules.create` 创建单次/每日定时计划（副驾驶作业以静态扫描执行，即使工程配置了 `scan.reproduction: auto` 也能平滑兼容）。支持传入 `diff_base`/`diff_head`/`diff_paths` 做增量检查，或传 `maintain: true` 做维护扫描（二者互斥）。
+   - 用 `zscope.scan.plan` 预览自适应并发、后端和覆盖范围，再用 `zscope.scan.run` 立即运行或 `zscope.schedules.create` 创建单次/每日定时计划（副驾驶作业以静态扫描执行，即使工程配置了 `scan.reproduction: auto` 也能平滑兼容）。支持传入 `diff_base`/`diff_head`（传 `WORKTREE` 可直接对比未提交工作区变更）/`diff_paths` 做增量检查，或传 `maintain: true` 做维护扫描（二者互斥）；运行中通过 `zscope.scan.status` 实时查看索引/准备阶段与 `scanner.log` 尾部日志。
    - 扫描完成后，用 `zscope.findings.list` 按目录前缀 `path_prefix` 分页浏览告警，用 `zscope.findings.detail` 查看完整证据与源码，与你核实后通过 `findings.feedback`、`findings.disposition` 和 `findings.business_review` 保存结论、处置与业务前提回答。
    - 对已折叠误报，可用 `zscope.findings.list(view="suppressed")` 查看依据，用 `review_memory.records` / `clarify` 补全 `local_only` 理由，用 `review_memory.overturn` 一键恢复折叠项，并在确认后用 `review_memory.promote` 将成熟模式升级为 Wiki 约束或 C/C++ 待审原语。
 
@@ -366,6 +364,7 @@ zscope -c zscope.yaml --maintain
 
 # 差异影响扫描（Diff Impact）：只分析受 Git 变更影响的最小入口集，并区分增量与存量发现
 zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD
+zscope -c zscope.yaml --diff-base HEAD --diff-head WORKTREE    # 直接扫描未提交工作区变更（含暂存/未暂存/未跟踪文件）
 zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD --diff-path src/net --diff-path src/fs
 # 若工作区与 Git 根不同，可显式指定 --diff-repo-root /path/to/git/root
 
@@ -525,7 +524,7 @@ scan:
 | `enabled` | `true` | 开启自动发现（头文件公共 API、网络/IPC、线程与回调入口） |
 | `search_root` | `.` | 待扫模块目录（相对工程根，须在工程内） |
 | `interface_files` | `[]` | 相对 `search_root` 的 POSIX glob，限定视为公共接口的头文件 |
-| `max_entries` | `200` | 最多选出的入口数，其余标为 `deferred` |
+| `max_entries` | `2000` | 最多选出的入口数，其余标为 `deferred` |
 | `max_functions` | `10000` | 候选函数枚举上限 |
 
 **`project.wiki`**（LLM Wiki 项目知识库；旧 YAML 省略时默认 `off`，`zscope-init` / Web 新建工程默认写入 `active`）：
@@ -762,6 +761,15 @@ python scripts/agent_plan_evaluation.py --help
 ---
 
 ## 更新日志
+
+### v1.3.6
+
+完整说明见 [v1.3.6 发布说明](docs/releases/v1.3.6.md)。
+
+- **大仓 C/C++ `unified` 索引协议 v3、内容寻址压缩存储与真增量发布**：原生批量前端升级至 `zscope.clang-facts.v3`（gzip JSONL + TU 级路径/结构布局/目标共享字典 + 函数级完整规范化值字典），KnowledgeDB 升级至 schema v20，新增内容寻址表 `fact_blobs` 供 `compilation_facts` 与 `function_program_facts` 共享并读时验证正文 SHA-256；批量发布重构为单遍流式原位原子增量更新（仅替换变更实例与受影响导航文件，增删编译数据库条目时复用未变实例正文并刷新收据，提交前由独立校验器并行复核依赖）；`frontend: auto` 仅将失败/受限编译数据库 TU 回退 LSP；解耦 Clang Batch 并发预留（默认 2 GiB）与单进程 OOM 上限（默认 8 GiB）；隔离 Clang 预处理环境与 gllvm/Bitcode、`SVF_EXTAPI` 环境指纹，并跳过开库无条件全表宏迁移更新。
+- **Bitcode 增量缓存修复、单遍并行 `llvm-nm` 与 SVF 百万行内存治理**：修复系统 Clang 资源头 `__has_include_next` 导致的 Bitcode 缓存大面积失效（支持严格等价 native 探测复用、资源头正向转发核验与同版本原生探测采集）；`LlvmNmSymbolReader` 改为单遍并行（精确区分弱未定义 `w`/`v`）并持久化 TU 符号摘要；重校 WPA/Saber 内存预检因子（默认 450 / 550）并按 `.bc` 字节预算动态分簇；超 300 TU 且存在明确入口时在 `auto`/`entry` 模式默认启用 `lazy_bitcode` 及一轮有界缺失符号补编，并在 `bitcode_manifest.json` 输出 `memory_budget_skips` 与 `symbol_coverage`；WPA 与 Saber 各 checker 共用统一内存准入池并发调度。
+- **C/C++ 静态候选精确率与 Validator 协议验证增强**：增强带空指针守卫/诊断的跨 TU 阻塞锁转发与条件/尝试加锁（`possible_locks`）识别；同函数共享访问主候选规范收敛并优先锚定无锁侧（其余冲突归入 `additional_accesses`）；函数退出泄漏结合完整编译事实识别静态存储结构体成员等持久槽位；固定全局数组在索引前重赋值时跳过误报；`error_probe_can_return_success` 跨 TU 核验同一被调构建内同一对象 USR 并绑定被调缓存摘要；补齐路径状态键竞争（3 条规则）、事件队列漏唤醒与信号路径死锁规则的结构化协议验证义务与源码 witness 位置校验。
+- **未提交工作区 Diff 扫描、副驾驶配置补丁与阶段可观测性**：`--diff-head` / MCP `diff_head` 支持 `WORKTREE`（覆盖已暂存、未暂存与未跟踪源码/头文件）；副驾驶新增 `zscope.config.get` 与 `zscope://config/{schema,reference/c_cpp,reference/java}` 资源、`zscope.config.apply(patch=...)` 增量深合并补丁与 `readiness` 配置快照；`project.entry_discovery.max_entries` 默认上限提升至 `2000`；后台扫描实时上报 `indexing_clang` / `indexing_bitcode` / `indexing_svf_wpa` / `compiling_wiki` / `discovering_entries` 等阶段事件，`zscope.scan.status` 默认附带 `scanner.log` 尾部日志。
 
 ### v1.3.5
 

@@ -32,15 +32,17 @@ Wiring guide (for the coordinator, no behaviour change required here):
 
 from __future__ import annotations
 
+import contextvars
 import json
 import os
+import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional
 
-from .models import PENDING_SCHEMA_VERSION, TERMINAL_STATUSES
+from .models import JobError, PENDING_SCHEMA_VERSION, TERMINAL_STATUSES
 from .store import JobStore
 
 if TYPE_CHECKING:
@@ -152,6 +154,9 @@ class JobWindowHook:
         )
         self._runtime_outputs: Optional["_JobRuntimeOutputs"] = None
         self._cached_flags: tuple[float, bool, Optional[float]] = (0.0, False, None)
+        self._report_lock = threading.Lock()
+        self._last_reported_phase: Optional[str] = None
+        self._last_progress_at: float = 0.0
 
     def _bind_runtime_outputs(self, scope: "_JobRuntimeOutputs") -> None:
         from ...retrieval.code_index import _JobRuntimeOutputs
@@ -339,14 +344,45 @@ class JobWindowHook:
         phase = str(phase or "").strip()
         if not phase:
             return
+        for _ in range(3):
+            try:
+                job = self._store.get_job(self._job_id)
+                if job is None or job.get("run_id") != self._run_id:
+                    return
+                if job.get("phase") == phase:
+                    return
+                self._store.update_job(
+                    self._job_id,
+                    expected_revision=int(job["revision"]),
+                    updates={"phase": phase},
+                )
+                return
+            except JobError as exc:
+                if exc.code != "revision_conflict":
+                    return
+                time.sleep(0.05)
+            except Exception:
+                return
+
+    def note_event(
+        self, kind: str, message: str, data: Optional[Dict[str, Any]] = None
+    ) -> None:
+        """Append one structured progress event when this attempt is still current."""
+
+        kind = str(kind or "").strip()
+        message = str(message or "").strip()
+        if not kind or not message:
+            return
         try:
             job = self._store.get_job(self._job_id)
             if job is None or job.get("run_id") != self._run_id:
                 return
-            self._store.update_job(
+            self._store.append_event(
                 self._job_id,
-                expected_revision=int(job["revision"]),
-                updates={"phase": phase},
+                run_id=self._run_id,
+                kind=kind,
+                message=message,
+                data=data,
             )
         except Exception:
             return
@@ -369,14 +405,105 @@ class JobWindowHook:
             "deferred": deferred,
             "unit": unit,
         }
-        try:
-            job = self._store.get_job(self._job_id)
-            if job is None or job.get("run_id") != self._run_id:
+        for _ in range(3):
+            try:
+                job = self._store.get_job(self._job_id)
+                if job is None or job.get("run_id") != self._run_id:
+                    return
+                if job.get("progress_json") == progress:
+                    return
+                self._store.update_job(
+                    self._job_id,
+                    expected_revision=int(job["revision"]),
+                    updates={"progress_json": progress},
+                )
                 return
-            self._store.update_job(
-                self._job_id,
-                expected_revision=int(job["revision"]),
-                updates={"progress_json": progress},
-            )
-        except Exception:
+            except JobError as exc:
+                if exc.code != "revision_conflict":
+                    return
+                time.sleep(0.05)
+            except Exception:
+                return
+
+
+_ACTIVE_JOB_HOOK: contextvars.ContextVar[Optional[JobWindowHook]] = contextvars.ContextVar(
+    "zscope_active_job_hook", default=None
+)
+
+
+@contextmanager
+def bind_active_job_hook(hook: Optional[JobWindowHook]) -> Iterator[Optional[JobWindowHook]]:
+    """Bind a session's job hook for phase/progress telemetry in this context."""
+
+    token = _ACTIVE_JOB_HOOK.set(hook)
+    try:
+        yield hook
+    finally:
+        _ACTIVE_JOB_HOOK.reset(token)
+
+
+def active_job_hook() -> Optional[JobWindowHook]:
+    return _ACTIVE_JOB_HOOK.get()
+
+
+def report_job_phase(
+    phase: str,
+    *,
+    message: str = "",
+    total: Optional[int] = None,
+    unit: Optional[str] = None,
+) -> None:
+    """Publish a real indexing/session phase and event when running under a job owner."""
+
+    hook = _ACTIVE_JOB_HOOK.get()
+    if hook is None:
+        return
+    phase = str(phase or "").strip()
+    if not phase:
+        return
+    with hook._report_lock:
+        changed = hook._last_reported_phase != phase
+        hook._last_reported_phase = phase
+        hook._last_progress_at = time.monotonic()
+    hook.note_phase(phase)
+    if total is not None:
+        hook.note_progress(completed=0, total=total, active=None, deferred=None, unit=unit)
+    else:
+        hook.note_progress()
+    if changed:
+        data: Dict[str, Any] = {"phase": phase}
+        if total is not None:
+            data["total"] = total
+        if unit is not None:
+            data["unit"] = unit
+        hook.note_event("phase_changed", message or f"entered phase {phase}", data=data)
+
+
+def report_job_progress(
+    *,
+    completed: int,
+    total: Optional[int] = None,
+    active: Optional[int] = None,
+    deferred: Optional[int] = None,
+    unit: str,
+    min_interval: float = 2.0,
+    force: bool = False,
+) -> None:
+    """Publish throttled, measured progress when running under a job owner."""
+
+    hook = _ACTIVE_JOB_HOOK.get()
+    if hook is None:
+        return
+    now = time.monotonic()
+    should_emit = force or completed <= 0 or (total is not None and completed >= total)
+    with hook._report_lock:
+        if not should_emit and (now - hook._last_progress_at) < max(0.0, min_interval):
             return
+        hook._last_progress_at = now
+    hook.note_progress(
+        completed=completed,
+        total=total,
+        active=active,
+        deferred=deferred,
+        unit=unit,
+    )

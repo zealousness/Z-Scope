@@ -15,12 +15,14 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 from zscope.config.config import ConfigLoader
 from zscope.retrieval.clang_backend import ClangBackend
 from zscope.retrieval.clang_batch import BatchIndexer, find_indexer
 from zscope.retrieval.indexing_identity import InputValidator, atomic_json, digest_json
 from zscope.retrieval.indexing_runtime import admitted_workers, heartbeat, resource_limits
+from zscope.retrieval.knowledge_db import KnowledgeDB
 
 
 def main() -> None:
@@ -50,7 +52,7 @@ def main() -> None:
     backend._compile_commands_path = str(config.project.compile_commands_path)
     backend._include_paths = list(getattr(config.project, "include_paths", []))
     backend._exclude_paths = list(getattr(config.project, "exclude_paths", []))
-    report = {
+    report: dict[str, Any] = {
         "schema": "zscope.batch-profile.v1",
         "scope": "TU extraction and validation only",
         "resources": resource_limits(),
@@ -59,7 +61,9 @@ def main() -> None:
     # Persistent subdirectories allow interrupted runs to be inspected/resumed.
     cache_root = output.parent / (output.stem + "-artifacts")
     for requested in args.workers:
-        backend._db = SimpleNamespace(_db_path=cache_root / str(requested) / "unused.db")
+        backend._db = cast(
+            KnowledgeDB, SimpleNamespace(_db_path=cache_root / str(requested) / "unused.db")
+        )
         indexer = BatchIndexer(backend, *native)
         jobs = sorted(
             indexer._jobs(), key=lambda job: (Path(job["source"]).stat().st_size, job["source"])
@@ -70,13 +74,13 @@ def main() -> None:
         elif 0 < args.sample_tus < len(jobs):
             jobs = [jobs[index * len(jobs) // args.sample_tus] for index in range(args.sample_tus)]
         report["sources"] = [job["source"] for job in jobs]
-        workers = admitted_workers(requested, len(jobs), indexer.memory_mb)
+        workers = admitted_workers(requested, len(jobs), indexer.worker_reservation_mb)
         if not workers:
             raise RuntimeError("no TU worker fits the available memory budget")
         for repeat in range(max(1, args.repeats)):
             indexer.validator = InputValidator([indexer.cache.parent])
             started = time.monotonic()
-            row = {
+            row: dict[str, Any] = {
                 "requested_workers": requested,
                 "admitted_workers": workers,
                 "repeat": repeat,

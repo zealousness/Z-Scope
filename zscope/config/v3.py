@@ -47,12 +47,15 @@ from .config import (
     ScanConfig,
 )
 from .support import (
+    CPP_TOOL_KEYS,
+    ENTRY_DISCOVERY_KEYS,
     LLM_PROFILE_KEYS,
     PROJECT_OPTION_KEYS,
     CONCURRENCY_KEYS,
     RULES_KEYS,
     COMPILE_FLAG_KEYS,
     INDEXING_KEYS,
+    SVF_KEYS,
     _parse_project_options,
     WIKI_KEYS,
     REVIEW_MEMORY_KEYS,
@@ -1087,7 +1090,54 @@ def public_json_schema() -> Dict[str, Any]:
     option_objects = {"entry_discovery", "wiki", "review_memory"}
     for key in PROJECT_OPTION_KEYS:
         if key in {"include_paths", "exclude_paths"}:
-            project_fields[key] = {"type": "array", "items": {"type": "string"}}
+            project_fields[key] = {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": (
+                    "Project-relative paths to include (non-empty replaces full tree)"
+                    if key == "include_paths"
+                    else "Project-relative paths to exclude from scanning"
+                ),
+            }
+        elif key == "entry_discovery":
+            project_fields[key] = _section_schema(
+                ENTRY_DISCOVERY_KEYS,
+                {
+                    "enabled": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Automatically discover entry functions from public interfaces",
+                    },
+                    "search_root": {
+                        "type": ["string", "null"],
+                        "default": None,
+                        "description": "Optional project-relative directory limiting entry discovery",
+                    },
+                    "interface_files": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "default": [],
+                        "description": (
+                            "POSIX glob patterns for public interface headers/files, "
+                            "e.g. ['include/*.h', 'include/**/*.hpp']"
+                        ),
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 2000,
+                        "description": "Maximum number of discovered entry functions",
+                    },
+                    "max_functions": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 10000,
+                        "description": "Maximum indexed functions inspected during discovery",
+                    },
+                },
+                required=(),
+                description="Public entry discovery settings (use interface_files for header globs)",
+            )
         elif key in option_objects:
             project_fields[key] = {
                 "type": "object",
@@ -1097,12 +1147,20 @@ def public_json_schema() -> Dict[str, Any]:
             project_fields[key] = {"type": ["string", "null"]}
     for section, keys, additions in (
         ("wiki", WIKI_KEYS, {
+            "mode": _enum_schema(("off", "shadow", "active"), "Project Wiki mode"),
+            "auto_maintain": {"type": "boolean", "default": False},
+            "state_dir": {"type": "string", "default": ".zscope_knowledge/wiki"},
+            "compiler_enabled": {"type": "boolean", "default": False},
             "imports_dir": {"type": "string", "default": ".zscope_knowledge/imports"},
             "project_brief_enabled": {"type": "boolean", "default": True},
             "vision_llm_ref": {"type": ["string", "null"], "minLength": 1, "default": None},
             "vision_max_pages_per_doc": {"type": "integer", "minimum": 1, "default": 50},
         }),
         ("review_memory", REVIEW_MEMORY_KEYS, {
+            "mode": _enum_schema(("off", "archive", "extract", "active"), "Review Memory mode"),
+            "state_dir": {"type": "string", "default": ".zscope/review-memory"},
+            "extraction": _enum_schema(("manual", "auto_extract"), "Feedback extraction mode"),
+            "llm_enabled": {"type": "boolean", "default": True},
             "auto_fold_verified_matches": {"type": "boolean", "default": True},
         }),
     ):
@@ -1179,8 +1237,54 @@ def public_json_schema() -> Dict[str, Any]:
             "indexing": _section_schema(
                 INDEXING_KEYS,
                 {
-                    key: {"type": "string" if key == "backend" else "object"}
-                    for key in INDEXING_KEYS
+                    "backend": {
+                        "type": "string",
+                        "description": (
+                            "Indexing backend. C/C++: unified (default), clang, regex. "
+                            "Java: java_unified (default), java_source, joern."
+                        ),
+                    },
+                    "clang": _section_schema(
+                        ("frontend",),
+                        {
+                            "frontend": _enum_schema(
+                                ("auto", "batch", "lsp"),
+                                "C/C++ Clang extraction frontend",
+                            )
+                        },
+                        required=(),
+                        description="C/C++ Clang extractor settings",
+                    ),
+                    "svf": _section_schema(
+                        SVF_KEYS,
+                        {
+                            "scope": _enum_schema(("full", "auto", "entry"), "SVF bitcode scope"),
+                            "entry_depth": {"type": "integer", "minimum": 0, "default": 4},
+                            "max_selected_tus": {"type": "integer", "minimum": 1, "default": 200},
+                            "fallback": _enum_schema(("full", "skip"), "SVF fallback mode"),
+                            "groups_file": {"type": "string"},
+                            "always_include": {"type": "array", "items": {"type": "string"}},
+                            "exclusive_pools": {"type": "array", "items": {"type": "object"}},
+                            "shared_pools": {"type": "array", "items": {"type": "object"}},
+                            "heap_limit_mb": {"type": "integer", "minimum": 1, "default": V3_SVF_HEAP_LIMIT_MB},
+                            "timeout_seconds": {"type": ["number", "null"], "exclusiveMinimum": 0},
+                        },
+                        required=(),
+                        description="C/C++ SVF value-flow analysis settings",
+                    ),
+                    "java": {
+                        "type": "object",
+                        "description": "Java-only structure/signal frontend settings",
+                    },
+                    "tools": {
+                        "type": "object",
+                        "description": (
+                            "Optional tool overrides. C/C++ keys: "
+                            + ", ".join(CPP_TOOL_KEYS)
+                            + ". Java key: joern."
+                        ),
+                    },
+                    "compile_flags": {"type": "object"},
                 },
                 required=(),
                 description="Optional language-specific backend/tool settings; validated by loader",
@@ -1210,3 +1314,125 @@ def public_json_schema() -> Dict[str, Any]:
     if root_all_of:
         schema["allOf"] = root_all_of
     return schema
+
+
+def reference_config_yaml(language: str = "c_cpp") -> str:
+    """Return a commented, schema-valid v3 reference YAML for the requested language."""
+
+    if language not in PROJECT_LANGUAGES:
+        raise ValueError(f"Unsupported language {language!r}; expected one of: {', '.join(PROJECT_LANGUAGES)}")
+    if language == "java":
+        return (
+            "# Z-SCOPE Java 配置 v3 参考模板\n"
+            "# YAML 所在目录即为唯一工程根，禁止 project.root / source_root。\n"
+            "# 所有相对路径基于 YAML 所在目录；密钥请使用 ${VAR} 环境变量引用。\n"
+            "config_version: 3\n\n"
+            "llms:\n"
+            "  default:\n"
+            '    base_urls: ["${Z_SCOPE_LLM_BASE_URL}"]\n'
+            '    models: ["${Z_SCOPE_LLM_MODEL}"]\n'
+            '    api_key: "${Z_SCOPE_API_KEY}"\n'
+            "    max_tokens: 8192\n"
+            "    base_url_max_concurrent_requests: 4\n"
+            "    # supports_structured_output: true\n"
+            "    # supports_vision: false\n\n"
+            "project:\n"
+            "  language: java\n"
+            "  platform: linux_user\n"
+            "  # include_paths: [\"src/main/java\"]\n"
+            "  # exclude_paths: [\"src/test\"]\n"
+            "  # entry_discovery:\n"
+            "  #   enabled: true\n"
+            "  #   interface_files: [\"src/main/java/**/*Controller.java\"]\n"
+            "  #   max_entries: 2000\n"
+            "  wiki:\n"
+            "    mode: active\n"
+            "    auto_maintain: true\n"
+            "    compiler_enabled: true\n"
+            "    project_brief_enabled: true\n"
+            "  review_memory:\n"
+            "    mode: active\n"
+            "    extraction: auto_extract\n"
+            "    auto_fold_verified_matches: true\n"
+            "  targets:\n"
+            "    - id: main\n\n"
+            "scan:\n"
+            "  preset: fast # Java 当前仅支持 fast\n"
+            "  # llm_profiles:\n"
+            "  #   modeling: default\n"
+            "  #   analysis: default\n"
+            "  #   validation: default\n\n"
+            "# execution:\n"
+            "#   timezone: Asia/Shanghai # stop_at 必须与 timezone 同时配置\n"
+            "#   stop_at: \"08:00\"\n"
+            "#   max_workers: 4\n\n"
+            "# indexing:\n"
+            "#   backend: java_unified # java_unified | java_source | joern\n"
+        )
+    return (
+        "# Z-SCOPE C/C++ 配置 v3 参考模板\n"
+        "# YAML 所在目录即为唯一工程根，禁止 project.root / source_root。\n"
+        "# 所有相对路径基于 YAML 所在目录；密钥请使用 ${VAR} 环境变量引用。\n"
+        "config_version: 3\n\n"
+        "llms:\n"
+        "  default:\n"
+        '    base_urls: ["${Z_SCOPE_LLM_BASE_URL}"]\n'
+        '    models: ["${Z_SCOPE_LLM_MODEL}"]\n'
+        '    api_key: "${Z_SCOPE_API_KEY}"\n'
+        "    max_tokens: 8192\n"
+        "    base_url_max_concurrent_requests: 4\n"
+        "    # supports_structured_output: true\n"
+        "    # supports_vision: false\n\n"
+        "project:\n"
+        "  language: c_cpp\n"
+        "  platform: linux_user\n"
+        "  semantics_file: zscope.semantics.yaml\n"
+        "  # include_paths: [\"src\", \"include\"] # 非空时仅扫描这些相对路径\n"
+        "  # exclude_paths: [\"third_party\", \"tests\"]\n"
+        "  # entry_discovery:\n"
+        "  #   enabled: true\n"
+        "  #   search_root: null # 可选，工程内相对目录\n"
+        "  #   interface_files: [\"include/*.h\"] # 对外头文件 POSIX glob 规律\n"
+        "  #   max_entries: 2000\n"
+        "  #   max_functions: 10000\n"
+        "  wiki:\n"
+        "    mode: active\n"
+        "    auto_maintain: true\n"
+        "    compiler_enabled: true\n"
+        "    project_brief_enabled: true\n"
+        "    # vision_llm_ref: vision # 需指向 llms 中 supports_vision: true 的 profile\n"
+        "  review_memory:\n"
+        "    mode: active\n"
+        "    extraction: auto_extract\n"
+        "    auto_fold_verified_matches: true\n"
+        "  targets:\n"
+        "    - id: main\n"
+        "      compile_commands: build/compile_commands.json # 相对本 YAML 所在目录\n\n"
+        "scan:\n"
+        "  preset: fast # fast | balanced | deep\n"
+        "  # reproduction: off # off | auto\n"
+        "  # llm_profiles:\n"
+        "  #   modeling: default\n"
+        "  #   analysis: default\n"
+        "  #   validation: default\n\n"
+        "# execution:\n"
+        "#   timezone: Asia/Shanghai # stop_at 必须与 timezone 同时配置\n"
+        "#   stop_at: \"08:00\"\n"
+        "#   max_workers: 4\n\n"
+        "# indexing:\n"
+        "#   backend: unified # unified | clang | regex\n"
+        "#   clang:\n"
+        "#     frontend: auto # auto | batch | lsp\n"
+        "#   compile_flags:\n"
+        "#     strip_flags: [\"-mpreferred-stack-boundary=4\"]\n"
+        "#     strip_flag_pairs: [\"-falign-functions\"]\n"
+        "#     replace_flags: {\"-Og\": \"-O1\"}\n"
+        "#     extra_flags: [\"-Wno-error\"]\n"
+        "#   svf:\n"
+        "#     scope: auto # full | auto | entry\n"
+        "#     heap_limit_mb: 8192\n\n"
+        "# concurrency:\n"
+        "#   entry_workers: 4\n"
+        "#   validator_workers: 4\n"
+        "#   svf_workers: 1\n"
+    )

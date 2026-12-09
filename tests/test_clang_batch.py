@@ -25,6 +25,30 @@ def test_import_cleanup_retains_reusable_facts_and_failure_diagnostics(tmp_path)
     assert not any((tmp_path / name).exists() for name in disposable)
 
 
+@pytest.mark.parametrize(
+    "legacy,reservation,expected",
+    [(None, None, (2048, 8192)), ("3072", None, (3072, 3072)), ("8192", "1024", (1024, 8192))],
+)
+def test_batch_worker_reservation_is_independent_of_process_limit(
+    tmp_path, monkeypatch, legacy, reservation, expected
+):
+    for setting, value in (
+        ("Z_SCOPE_CLANG_BATCH_MEMORY_MB", legacy),
+        ("Z_SCOPE_CLANG_BATCH_RESERVATION_MB", reservation),
+    ):
+        if value is None:
+            monkeypatch.delenv(setting, raising=False)
+        else:
+            monkeypatch.setenv(setting, value)
+    backend = SimpleNamespace(
+        _source_path=tmp_path,
+        _compile_commands_path=None,
+        _db=SimpleNamespace(_db_path=str(tmp_path / "index.db")),
+    )
+    indexer = BatchIndexer(backend, str(tmp_path / "test-indexer"), {})
+    assert (indexer.worker_reservation_mb, indexer.process_memory_limit_mb) == expected
+
+
 def test_publish_base_coalesces_absolute_and_relative_tu_identities(tmp_path):
     source = tmp_path / "src" / "unit.c"
     source.parent.mkdir()
@@ -300,6 +324,34 @@ def test_native_facts_warm_cache_and_header_invalidation(project, caplog):
     assert json.loads(db.get_metadata("clang_batch_stats"))["compiled_tus"] == 2
 
 
+def test_svf_environment_does_not_invalidate_native_build_context(project, monkeypatch):
+    from zscope.retrieval.build_context import context_input_status
+    from zscope.retrieval.build_llvm import BitcodeBuilder
+    from zscope.retrieval.indexing_identity import command_identity
+
+    backend, root, cdb = project
+    assert build(project)
+    db = backend.db
+    contexts = db.get_build_contexts()
+    monkeypatch.setenv("LLVM_COMPILER", "clang")
+    monkeypatch.setenv("LLVM_CC_NAME", "another-clang")
+    monkeypatch.setenv("SVF_EXTAPI", "/another/extapi.bc")
+    assert build(project)
+    assert json.loads(db.get_metadata("clang_batch_stats"))["reused_tus"] == 2
+    assert contexts == db.get_build_contexts()
+    assert all(context_input_status(context) == "current" for context in contexts)
+
+    builder = BitcodeBuilder(root, cdb, output_dir=root / ".bitcode")
+    source = root / "a.c"
+    bitcode = builder.output_dir / "a.bc"
+    row = json.loads(cdb.read_text())[0]
+    builder._bc_to_src[bitcode] = source
+    builder._record_bitcode_manifest(bitcode, source, "test", command=command_identity(row, root))
+    assert builder.group_tu_identities("default", [bitcode])["command_ids"] == [
+        db.get_build_contexts("a.c")[0]["command_id"]
+    ]
+
+
 def test_macro_contexts_are_not_bound_to_another_tus_type_layout(project):
     backend, root, cdb = project
     (root / "shared.h").write_text(
@@ -321,15 +373,23 @@ def test_macro_contexts_are_not_bound_to_another_tus_type_layout(project):
     assert rows and all(row[0] is None and row[1] == "type_context_not_projected" for row in rows)
 
 
-def test_auto_falls_back_only_for_failed_tu(project, monkeypatch, caplog):
+@pytest.mark.parametrize("pch_restricted", [False, True])
+def test_auto_falls_back_only_for_failed_tu(project, monkeypatch, caplog, pch_restricted):
     assert build(project)
-    backend, root, _ = project
+    backend, root, cdb = project
+    stray = root / "platform.c"
+    stray.write_text("int unsupported(void) { return 0; }\n")
+    backend.db.register_tu(stray.name, stray.stat().st_mtime)
+    if pch_restricted:
+        commands = json.loads(cdb.read_text())
+        commands[1]["arguments"][1:1] = ["-include-pch", "missing.pch"]
+        cdb.write_text(json.dumps(commands))
     backend._frontend = "auto"
     calls = []
     original = BatchIndexer._extract
 
     def extract(indexer, job):
-        if Path(job["source"]).name == "b.c":
+        if not pch_restricted and Path(job["source"]).name == "b.c":
             raise RuntimeError("injected native TU failure")
         return original(indexer, job)
 
@@ -352,7 +412,9 @@ def test_auto_falls_back_only_for_failed_tu(project, monkeypatch, caplog):
         report = json.loads(
             (Path(self.db._db_path).parent / "clang_batch_cache" / "latest_run.json").read_text()
         )
-        assert report["failed_tus"][0]["reason"] == "injected native TU failure"
+        assert report["failed_tus"][0]["reason"] == (
+            "module_or_pch_context_requires_lsp" if pch_restricted else "injected native TU failure"
+        )
         assert not report["complete"]
         assert "[clang-batch-failed]" in caplog.text
         self._extractor = Fallback()
@@ -370,6 +432,9 @@ def test_auto_falls_back_only_for_failed_tu(project, monkeypatch, caplog):
     assert stats["ready_for_queries"] and stats["rpc_requests_native"] == 0
     assert not stats["type_refs_complete"]
     assert stats["fallback_files"] == [str(root / "b.c")]
+    assert stats["uncompiled_files_count"] == 1
+    assert stats["uncompiled_files_sample"] == [str(stray)]
+    assert all(tu["file_path"] != stray.name for tu in backend.db.get_all_tus())
 
 
 def test_deleted_tu_is_removed_and_compile_context_change_invalidates_package(project):
@@ -456,7 +521,7 @@ def test_publish_exception_rolls_back(project, monkeypatch):
     def fail(*args):
         raise RuntimeError("publication injected failure")
 
-    monkeypatch.setattr(BatchIndexer, "_commit", fail)
+    monkeypatch.setattr(BatchIndexer, "_validate_publication", fail)
     assert not build(project)
     assert backend.db.get_metadata("clang_batch_input") == before
     assert not backend.db._conn.execute("SELECT 1 FROM functions WHERE name='extra'").fetchone()
@@ -490,7 +555,7 @@ def test_compiler_binding_shadow_macro_redefinition_and_utf_columns(project):
 
     uses = [
         row
-        for path in (Path(db._db_path).parent / "clang_batch_cache").glob("*.jsonl")
+        for path in (Path(db._db_path).parent / "clang_batch_cache").glob("*.jsonl.gz")
         for row in records(path)
         if row.get("kind") == "symbol_reference" and row["owner"]["name"] == "utf"
     ]

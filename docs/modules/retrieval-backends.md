@@ -108,15 +108,18 @@ bitcode 编译以源码编译前后的文件身份、修改/变更时间及摘�
 - 函数查询的名称、限定名、模板变体和签名在内存索引构建时建立倒排索引；未命中及同名歧义查询只访问对应候选，不重新遍历全部函数。插入、替换、重建与关闭同步维护该索引；完整身份、候选排序、文件约束和歧义语义保持一致。该索引不属于可淘汰的查询缓存。
 - 头文件 API 枚举按名称检查是否存在实现，保留歧义候选；类作用域每文件计算一次，跨行声明通过行偏移查找坐标，重叠文件模式不重复扫描。函数名称索引构建及头文件发现阶段每 30 秒输出独立心跳，头文件进度包含当前文件、行和已检查声明数。
 - Clang extractor/backend 分阶段写入基础 TU 事实和可重建的函数 symbol/type 派生引用。
-- `indexing.clang.frontend` 支持 auto/batch/lsp。独立 LibTooling 工具按选定 TU 同次解析生成基础与派生事实；原始事实包保留编译上下文，公共文件视图不混合不同宏环境。成功批量 TU 不再通过 LSP 查询派生引用，失败/未覆盖文件在 auto 中显式回退。部署与验收见 [批量索引指南](../development/clang-batch-indexing.md)。
+- `indexing.clang.frontend` 支持 auto/batch/lsp。独立 LibTooling 工具按选定 TU 同次解析生成基础与派生事实；原始事实包保留编译上下文，公共文件视图不混合不同宏环境。批量工具与编译数据库齐备时，auto 只向 LSP 回退失败或受限 TU，继续索引成功 TU 及其实际包含的头文件。未覆盖文件单列数量与样例，旧库残留的导航行会清理。部署与验收见 [批量索引指南](../development/clang-batch-indexing.md)。
 - 批量 Clang 在 INFO 按 30 秒汇总进度并保留阶段结束日志；逐 TU 和逐进程指标在 DEBUG 查看。同类失败每轮仅展示前 3 个 WARNING 样例，全部失败和资源指标仍保存在缓存报告/清单中，回退前报告即落盘。编译工作目录允许位于源码范围外，但必须完整可达，不得替换 cwd 改变相对编译参数的含义。
 - 批量参数策略固定忽略 `-Werror` 的警告提升，并按 Clang 结构化诊断剔除未知选项后最多重试一次；原始参数和响应文件保持不变。成功必须通过驱动及前端的错误诊断校验，失败首轮事实不得混入重试结果。调整参数、尝试次数和失败原因随 TU 清单保存，缓存包含策略版本，旧能力工具不能绕过校验。详见批量索引指南。
 - auto 的 batch 回退只提前补齐基础事实及 symbol context；type refs 由统一后台调度器逐函数补齐，消费者提升同一个任务的优先级，不另开扫描。显式 lsp 保持提前构建；没有新增 YAML 配置。
 - `KnowledgeDB` 持久化代码事实和后端 IR，并维护版本化查询缓存。
+- 批量 Clang 使用 `zscope.clang-facts.v3` gzip 事实流。KnowledgeDB schema v20 将编译实例和程序事实导航投影的正文按内容共享存储。读取时校验解压正文的 SHA-256 并还原编译器字段。每次作业运行时校验重新核验该次所涉及的全部唯一正文。
+- 批量发布在主库事务中替换发生变化的实例与受影响的导航文件。编译数据库增删命令时，仍入选的未变化实例刷新收据并复用已有正文。协调器在提交前并行重新校验依赖、搜索目录与 include 探测。任一失配会保留上一代数据。
 - Java source backend 提供方法、注解和框架结构；java_unified 叠加 SootUp、WALA、Joern provider evidence。Java source、java_unified 与 Joern 同时提供可枚举的类型记录，保留完整限定名和定义起止行，供 `SymbolCatalog` 建立可读取的 type `symbol_id`。
 - C/C++ Joern 在 1.x 中仅为弃用兼容入口，不属于默认或离线 C 工具链。
 - Unified backend 组合 Clang 与 SVF；bitcode scope、LLVM 构建和 SVF runner 负责入口裁剪、链接与分析。
-- SVF 执行受三项性能机制约束：按组堆预算预检（超预算组跳过并保留降级语义）、saber 分组并行的堆上界 worker 池，以及可选的 scope-first 惰性位码构建（先按 KnowledgeDB 规划所需 TU，再只编译这些 TU）。
+- SVF 按组累计计算 bitcode 字节。WPA 与 Saber 分别以 `Z_SCOPE_SVF_WPA_MEMORY_FACTOR`（默认 450）和 `Z_SCOPE_SVF_SABER_MEMORY_FACTOR`（默认 550）估算内存。分组目标上限为 `max(2 MiB, heap_limit_mb × 0.75 / factor)`。入口及全量回退均受上限约束。过大的组会留下 `skipped_memory_budget` 状态和涉及的入口。
+- `auto` 或 `entry` 模式下，已有明确入口且编译数据库超过 300 个 TU 时，默认先用 KnowledgeDB 规划并编译所需 TU。设置 `Z_SCOPE_SVF_LAZY_BITCODE=0` 可关闭，计划为空时回退到全量编译。符号闭包后进行一轮有界补编，只把实际能装入分组且归属明确的产物补入链接。未闭合的项目符号记录在 `bitcode_manifest.json` 的 `symbol_coverage`。
 - Clang 基础抽取可通过 Z_SCOPE_CLANGD_SHARDS 选择多实例 clangd 分片池；派生索引部分重建按 include 闭包把重建范围缩小到受影响的函数文件。
 - LSP 基础抽取也在替换旧事实前检查已有非系统 include 闭包：已扫描头文件修改或删除时，将传递依赖的当前 TU 标为 pending，重新抽取函数和调用边等基础事实；无关 TU 保留热缓存。此机制依赖已记录的 include 边，不等同于 native 的完整依赖与否定查找收据。
 - 上层候选和 Tool runtime 只消费统一查询结果，不应依赖某个后端的私有输出文本。
@@ -158,8 +161,9 @@ bitcode 编译以源码编译前后的文件身份、修改/变更时间及摘�
 - KnowledgeDB 写入新事实后必须使相关查询缓存失效。
 - Unified 的 Clang 与 SVF 结果必须通过稳定的文件、函数和位置坐标缝合。
 - bitcode 裁剪、符号闭包、共享/互斥 pool 和回退原因必须保留 manifest 供审计。
-- WPA/Saber worker 只执行工具并返回结果；协调线程负责检查点、状态及 KnowledgeDB 导入。并发同时受 CPU、容器限制与当前可用内存 75% 的总预算约束；每进程预留完整 `heap_limit_mb`，不能把单进程堆预算当作所有 worker 共享额度。
+- WPA 和 Saber 的独立检查器共用一个准入池。每个进程预留完整的 `heap_limit_mb`，并发由 CPU、容器限制及当前可用内存的 75% 共同决定。协调线程汇总检查器结果、保存状态并写入 KnowledgeDB。Bitcode 交给这些进程前，用独立校验器并行复核本次构建涉及的唯一依赖。
 - bitcode 缓存必须校验源文件、实际头文件、搜索目录、编译参数及工具身份；无依赖证明不得持久复用，禁止仅按时间戳判断有效。普通 TU 由匹配 llvm-link 主版本的 Clang 直接生成 bitcode，包装器保留 gllvm 路径。WPA/Saber 成功产物按内容、工具、模型和分析参数复用，worker 数变化不使成功结果失效；每个组仍有独立的导入状态。
+- Clang 与 bitcode 的命令身份共享预处理相关环境。bitcode 指纹独立记录 gllvm 编译环境，`SVF_EXTAPI` 在 SVF 产物层核验。只有实际预处理参数与搜索顺序一致时，bitcode 才可复用当前 native include 探测收据。独立证明按文件版本共享依赖内容摘要，并逐字节检查探测。Clang 资源头的固定转发要求后序搜索实际命中的目标出现在依赖清单中。每个 TU 的符号检查点绑定 bitcode 内容和 `llvm-nm` 工具身份。
 - 创建 TU/bitcode 任务及启动 clangd 前，`compile_commands_prepare` 在真实数据库路径的进程间锁内备份并原子改写原始 `compile_commands.json`；三条后端共用有效命令及同代准备凭据。`directory/file/output`、条目顺序和变体不变，改写条目使用 `arguments`。同目录 `.zscope-compile-commands/` 保存按摘要寻址的不可覆盖备份、报告、预检缓存及兼容响应文件；原始响应文件不改动且继续参与失效校验。无变化不更新时间戳，策略、工具或响应文件变化从原始备份重新处理。
 - 参数策略 v3 消除命令行 warning 提升（含 pedantic、旧式 implicit-function 及汇编器/链接器转发），保留普通 warning。Linux x86_64 上下文移除选项位置的遗留 `-m32` 并补 `-m64`；显式冲突 target/x32 在改写前失败，其他架构不套用此修正。参数操作数、项目宏、sysroot 和真实源码错误不能当作不兼容选项删除。
 - `compile_preflight` 按实际工具、语言、目标、目录、环境和参数上下文合并检查，并发不超过 4。批量工具 `--check-arguments` 使用绑定 SDK 的 driver/CompilerInvocation/诊断选项解析，独立 SVF 使用配套 Clang 的 driver dry-run 和 cc1 help 参数检查；两者均不解析真实 TU、不生成 AST/对象/bitcode。每组每工具最多两轮，共享 10 秒；只能持久复用已验证的未知参数修正。扩展参数、超时及缺少检查能力记录 unverified；clangd 身份单独记录，不声称 Clang 18 的预检覆盖 clangd 22。

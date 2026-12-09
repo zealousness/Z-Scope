@@ -64,7 +64,7 @@ def _store_instance(
     manifest["build_context_id"] = context_id
     manifest["command_id"] = command_id
     db._conn.execute(
-        "INSERT INTO compilation_instances VALUES (?,?,?,?)",
+        "INSERT INTO compilation_instances (context_id,command_id,source,manifest) VALUES (?,?,?,?)",
         (context_id, command_id, source, json.dumps(manifest)),
     )
     return manifest

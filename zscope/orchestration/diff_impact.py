@@ -27,6 +27,9 @@ def _strip_change_comment(match: re.Match[str]) -> str:
 
 SOURCE_EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".ph", ".inc", ".inl"}
 HEADER_EXTENSIONS = {".h", ".hpp", ".ph", ".inc", ".inl"}
+WORKTREE_DIFF_HEAD = "WORKTREE"
+_UNTRACKED_MAX_BYTES = 2 * 1024 * 1024
+_UNTRACKED_HUNK_PREVIEW_LINES = 200
 HUNK_RE = re.compile(
     r"^@@\s+-(?P<old_start>\d+)(?:,(?P<old_count>\d+))?"
     r"\s+\+(?P<start>\d+)(?:,(?P<count>\d+))?\s+@@"
@@ -381,6 +384,7 @@ class DiffImpactPlanner:
         return Path(stdout).resolve() if stdout else None
 
     def _collect_changed_line_ranges(self) -> List[ChangedLineRange]:
+        worktree_mode = self.head_ref == WORKTREE_DIFF_HEAD
         cmd = [
             "git",
             "-C",
@@ -390,9 +394,10 @@ class DiffImpactPlanner:
             "--find-renames",
             "--no-ext-diff",
             self.base_ref,
-            self.head_ref,
-            "--",
         ]
+        if not worktree_mode:
+            cmd.append(self.head_ref)
+        cmd.append("--")
         cmd.extend(self.diff_pathspecs)
         try:
             proc = subprocess.run(
@@ -408,7 +413,76 @@ class DiffImpactPlanner:
         if proc.returncode != 0:
             stderr = proc.stderr.strip() or proc.stdout.strip()
             raise RuntimeError(f"git diff failed in {self.git_root}: {stderr}")
-        return self._parse_git_diff(proc.stdout)
+        ranges = self._parse_git_diff(proc.stdout)
+        if worktree_mode:
+            seen_files = {item.file_path for item in ranges}
+            ranges.extend(self._collect_untracked_line_ranges(seen_files))
+        return ranges
+
+    def _collect_untracked_line_ranges(self, seen_files: set[str]) -> List[ChangedLineRange]:
+        cmd = [
+            "git",
+            "-C",
+            str(self.git_root),
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ]
+        cmd.extend(self.diff_pathspecs)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"Failed to list untracked files in {self.git_root}: {exc}") from exc
+        if proc.returncode != 0:
+            stderr = (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"git ls-files failed in {self.git_root}: {stderr}")
+        ranges: List[ChangedLineRange] = []
+        for raw_entry in proc.stdout.split(b"\0"):
+            if not raw_entry:
+                continue
+            rel = raw_entry.decode("utf-8", errors="replace").replace("\\", "/")
+            if rel in seen_files:
+                continue
+            rel_path = Path(rel)
+            if rel_path.suffix.lower() not in SOURCE_EXTENSIONS:
+                continue
+            if any(
+                part == ".git" or part.startswith((".zscope_", ".zscope-"))
+                for part in rel_path.parts
+            ):
+                continue
+            full_path = self.git_root / rel_path
+            try:
+                stat_result = full_path.stat()
+                if not full_path.is_file() or stat_result.st_size > _UNTRACKED_MAX_BYTES:
+                    continue
+                file_lines = full_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            line_count = len(file_lines)
+            if line_count == 0:
+                continue
+            preview = file_lines[:_UNTRACKED_HUNK_PREVIEW_LINES]
+            hunk = "\n".join(
+                [f"@@ -0,0 +1,{line_count} @@", *(f"+{row}" for row in preview)]
+            )
+            ranges.append(
+                ChangedLineRange(
+                    file_path=rel,
+                    start_line=1,
+                    end_line=line_count,
+                    change_kind="implementation",
+                    diff_hunks=(hunk,),
+                )
+            )
+            seen_files.add(rel)
+        return ranges
 
     @staticmethod
     def _clean_diff_paths(paths: Sequence[str]) -> List[str]:

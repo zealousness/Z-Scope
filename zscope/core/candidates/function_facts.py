@@ -244,6 +244,12 @@ class LinkedAccessScopes:
         for summary in summaries:
             if summary.build_context_id not in self.targets:
                 continue
+            own_accesses = {
+                ((a.get("target") or {}).get("usr"), (a.get("receiver") or {}).get("usr") or "",
+                 a["location"]["offset"])
+                for a in summary.program_facts.get("accesses", ())
+                if not a.get("atomic") and not a.get("const") and a.get("storage_class") != "thread_local"
+            }
             for scope in summary.program_facts.get("object_scopes", ()):
                 key = (scope["object_usr"], scope.get("receiver_usr") or "")
                 if not re.fullmatch(r"c:@\w+", key[1] or key[0]):
@@ -251,41 +257,51 @@ class LinkedAccessScopes:
                 members = self.sites.setdefault(key, {})
                 for site in scope["sites"]:
                     if site["owner"]["usr"] == summary.usr and site["access"] in {"read", "write"}:
-                        members.setdefault(summary.build_context_id, []).append(site)
+                        can_anchor = (*key, site["location"]["offset"]) in own_accesses
+                        members.setdefault(summary.build_context_id, []).append(dict(site, can_anchor=can_anchor))
+
+    def _shared_members(self, build: str, symbol: str) -> tuple[set[str], set[str]]:
+        choices = self.targets.get(build, [])
+        if not choices or any(not set(t["members"]).issubset(self.healthy) for t in choices):
+            return set(), set()
+        # Every observed executable must bind the same strong data definition.
+        definitions = set()
+        for target in choices:
+            defining = [m for m, record in target["members"].items()
+                        if record.get("symbols", {}).get(symbol) in {"B", "D"}]
+            ambiguous = any(r.get("symbols", {}).get(symbol) in {"C", "W", "V", "u", "i", "I"}
+                            for r in target["members"].values())
+            if (ambiguous or len(defining) != 1
+                    or target["receipt"].get("symbols", {}).get(symbol) not in {"B", "D"}):
+                return set(), set()
+            definitions.add(defining[0])
+        if len(definitions) != 1:
+            return set(), set()
+        return (set.intersection(*(set(t["members"]) for t in choices)) - {build},
+                {t["receipt"]["target_id"] for t in choices})
 
     def for_function(self, caller: FunctionFactSummary) -> tuple[list[dict], set[str]]:
         build = caller.build_context_id
-        choices = self.targets.get(build, [])
-        if not choices or any(not set(t["members"]).issubset(self.healthy) for t in choices):
-            return [], set()
-        shared = set.intersection(*(set(t["members"]) for t in choices)) - {build}
         rows: list[dict] = []
-        ids = {t["receipt"]["target_id"] for t in choices}
+        used_targets: set[str] = set()
         for scope in caller.program_facts.get("object_scopes", ()):
             key = (scope["object_usr"], scope.get("receiver_usr") or "")
             members = self.sites.get(key, {})
-            if not shared.intersection(members):
+            if not members:
                 continue
             symbol = (key[1] or key[0])[3:]
-            # nm data/BSS and exactly one defining object in every observed
-            # executable. Static, weak, ambiguous and variant-only peers stay local.
-            definitions = set()
-            for target in choices:
-                defining = [m for m, record in target["members"].items()
-                            if record.get("symbols", {}).get(symbol) in {"B", "D"}]
-                ambiguous = any(r.get("symbols", {}).get(symbol) in {"C", "W", "V", "u", "i", "I"}
-                                for r in target["members"].values())
-                if (ambiguous or len(defining) != 1
-                        or target["receipt"].get("symbols", {}).get(symbol) not in {"B", "D"}):
-                    break
-                definitions.add(defining[0])
-            else:
-                if len(definitions) == 1:
-                    sites = [dict(site, peer_build_context_id=member) for member in sorted(shared.intersection(members))
-                             for site in members[member]]
-                    rows.append({"object_usr": key[0], "receiver_usr": scope.get("receiver_usr"),
-                                 "sites": sites, "link_target_ids": sorted(ids)})
-        return rows, ids if rows else set()
+            shared, ids = self._shared_members(build, symbol)
+            sites: list[dict] = []
+            for member in sorted(shared.intersection(members)):
+                reverse, reverse_ids = self._shared_members(member, symbol)
+                sites.extend(dict(site, peer_build_context_id=member, can_anchor=site["can_anchor"] and build in reverse)
+                             for site in members[member])
+                used_targets.update(reverse_ids)
+            if sites:
+                rows.append({"object_usr": key[0], "receiver_usr": scope.get("receiver_usr"),
+                             "sites": sites, "link_target_ids": sorted(ids)})
+                used_targets.update(ids)
+        return rows, used_targets
 
 
 @dataclass(frozen=True)
@@ -403,18 +419,34 @@ class StatusCalleeFacts:
             },
         }
 
-    def _discarded_callees(self, caller: FunctionFactSummary) -> Iterator[ResolvedStatusCallee]:
+    def _status_callees(self, caller: FunctionFactSummary) -> Iterator[ResolvedStatusCallee]:
+        # Compute the dependency envelope before looking up a disk cache entry.
+        # A currently unresolvable call becomes a new key when a definition appears.
+        usrs = set()
         for body in caller.program_facts.get("functions", ()):
-            for call in (body.get("memory_bounds") or {}).get("calls", ()):
-                if call.get("discarded_statement"):
-                    usr = str(call.get("callee_usr") or "")
-                    target = self.resolve(caller.build_context_id, usr)
-                    if target:
-                        yield target
+            memory = body.get("memory_bounds") or {}
+            starts: dict[int, int] = {}
+            assigned = {a["value"].get("offset") for a in memory.get("assignments", ())
+                        if (a.get("value") or {}).get("kind") == "CallExpr"}
+            calls = memory.get("calls", ())
+            for call in calls:
+                offset = (call.get("location") or {}).get("offset", -1)
+                if call.get("discarded_statement") or offset in assigned:
+                    block = call.get("block", -1)
+                    starts[block] = min(offset, starts.get(block, offset))
+                    usrs.add(call.get("callee_usr"))
+            for call in calls:
+                block = call.get("block", -1)
+                if block >= 0 and block in starts and call["location"]["offset"] > starts[block]:
+                    usrs.add(call.get("callee_usr"))
+        for usr in sorted(filter(None, usrs)):
+            target = self.resolve(caller.build_context_id, usr)
+            if target:
+                yield target
 
     def dependencies(self, caller: FunctionFactSummary) -> dict[str, Any]:
         deps = {}
-        for target in self._discarded_callees(caller):
+        for target in self._status_callees(caller):
             row: dict[str, Any] = {
                 "scope": target.scope,
                 "build_context_id": target.callee_build_context_id,
@@ -426,4 +458,4 @@ class StatusCalleeFacts:
         return deps
 
     def used_target_ids(self, caller: FunctionFactSummary) -> set[str]:
-        return {tid for target in self._discarded_callees(caller) for tid in target.target_ids}
+        return {tid for target in self._status_callees(caller) for tid in target.target_ids}

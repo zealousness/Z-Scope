@@ -17,6 +17,46 @@ from .knowledge_db import KnowledgeDB
 logger = logging.getLogger(__name__)
 
 
+_LSP_TRANSITION_TABLES = (
+    "fact_blobs",
+    "compilation_instances",
+    "compilation_facts",
+    "translation_units",
+    "functions",
+    "type_definitions",
+    "type_members",
+    "call_edges",
+    "macro_definitions",
+    "global_variables",
+    "function_symbol_refs",
+    "function_program_facts",
+    "function_macro_refs",
+    "function_type_refs",
+    "function_type_ref_state",
+    "include_edges",
+)
+
+
+def _publish_lsp_transition(db: KnowledgeDB, path: Path) -> None:
+    """Atomically replace the previous frontend generation with the LSP facts."""
+    connection = db._conn
+    connection.execute("ATTACH DATABASE ? AS lsp_stage", (str(path),))
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("PRAGMA defer_foreign_keys=ON")
+        for table in reversed(_LSP_TRANSITION_TABLES):
+            connection.execute(f'DELETE FROM "{table}"')
+        for table in _LSP_TRANSITION_TABLES:
+            connection.execute(f'INSERT INTO "{table}" SELECT * FROM lsp_stage."{table}"')
+        connection.execute("INSERT OR REPLACE INTO metadata SELECT * FROM lsp_stage.metadata")
+        connection.commit()
+        db._invalidate_callgraph_query_cache()
+    except BaseException:
+        connection.rollback()
+        raise
+    finally:
+        connection.execute("DETACH DATABASE lsp_stage")
+
 class ClangBackend(CodeBackend):
     """
     基于 clangd LSP + SQLite 的代码分析后端。
@@ -496,6 +536,14 @@ class ClangBackend(CodeBackend):
 
             if changed_count:
                 assert extractor is not None
+                from ..orchestration.jobs.scheduler_hook import report_job_phase
+
+                report_job_phase(
+                    "indexing_clang",
+                    message=f"extracting {changed_count}/{len(file_list)} C/C++ file(s) via clangd",
+                    total=len(file_list),
+                    unit="tus",
+                )
                 logger.info(
                     "Incremental: %d/%d TUs require base extraction",
                     changed_count,
@@ -773,7 +821,6 @@ class ClangBackend(CodeBackend):
         """Changing frontend must rebuild, including unchanged source files."""
         import sqlite3
         import tempfile
-        from .clang_batch import publish_staged_database
         from .indexing_runtime import heartbeat
 
         previous_frontend = self._frontend
@@ -802,7 +849,7 @@ class ClangBackend(CodeBackend):
                 self._db, self._frontend = stage, "lsp"
                 if not self._run_full_extraction():
                     return False
-                publish_staged_database(published, path)
+                _publish_lsp_transition(published, path)
                 return True
             finally:
                 self._db, self._frontend = published, previous_frontend
@@ -1205,16 +1252,7 @@ class ClangBackend(CodeBackend):
             )
             return program_facts_result(values, context=context)
 
-        selector = (
-            "json_extract(data, '$.owner.usr')=?" if func_name.startswith("c:") else "function=?"
-        )
-        query = "SELECT data FROM function_program_facts WHERE " + selector
-        args: list[Any] = [func_name]
-        if file_path:
-            query += " AND file_path=?"
-            args.append(file_path)
-        values = [json.loads(row[0]) for row in self._db._conn.execute(query, args)]
-        return program_facts_result(values)
+        return program_facts_result(self._db.get_function_program_facts(func_name, file_path))
 
     def get_function_symbol_context(
         self,

@@ -9,6 +9,7 @@ import logging
 import re
 from dataclasses import replace
 from ....semantics.object_flow import ObjectFlow
+from ....semantics.contracts import code_tokens
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .compiled_structure import compiled_close_handled, lifecycle_findings, structure_body
@@ -23,11 +24,40 @@ from .models import (
 )
 
 from .models import DetectorStage
-from .source_events import has_terminating_guard, ordered_lines
+from .source_events import has_terminating_guard, null_condition_value, ordered_lines
 
 # FILE*-style stdlib openers must not enter the int-fd leak state machine;
 # they were excluded before user-defined io_acquire wrappers were introduced.
 _FD_OPEN_EXCLUDED_NAMES = {"fopen", "fdopen", "freopen", "popen"}
+ASSIGNMENT_CALL_LVALUE = r"[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*"
+
+
+def persistent_call_assignment(body: dict, line: int, lvalue: str, callee: str) -> bool:
+    """Match a direct assignment into static storage in the current function's AST."""
+    memory = body.get("memory_bounds") or {}
+    offsets = {call["location"]["offset"] for call in memory.get("calls", ())
+               if call.get("callee") == callee}
+    if not offsets:
+        return False
+    lvalue = re.sub(r"\s+", "", lvalue)
+    for assignment in memory.get("assignments", ()):
+        value = assignment.get("value") or assignment.get("right") or {}
+        if (assignment["location"]["line"] != line or value.get("kind") != "CallExpr"
+                or value.get("offset") not in offsets):
+            continue
+        operand = assignment.get("left") or {}
+        members = []
+        while operand.get("kind") == "MemberExpr":
+            base = operand.get("base") or {}
+            if base.get("is_pointer") or operand.get("storage") == "local":
+                break
+            members.append(operand.get("name", ""))
+            operand = base
+        else:
+            if (operand.get("kind") in {None, "DeclRefExpr"} and operand.get("storage") == "persistent"
+                    and ".".join([operand.get("name", ""), *reversed(members)]) == lvalue):
+                return True
+    return False
 
 
 STAGES = (
@@ -195,11 +225,14 @@ class RegexResourceLifecycleRules:
         released: set[str] = set()
         uncertain_release: set[str] = set()
         escaped: set[str] = set()
+        body = structure_body(self.program_facts)
         for line in lines:
             flow.observe(line.text)
             for api, obj in self._bound_api_calls(
                 line.text, {"allocator", "calloc", "reallocator"}
             ):
+                if persistent_call_assignment(body, line.number, obj, api):
+                    continue
                 allocations[obj] = line
                 acquisition_apis[obj] = api
                 identities[obj] = flow.resolve(obj)
@@ -2209,7 +2242,7 @@ class ClangResourceLifecycleRules:
                 # this local acquisition to durable program ownership.  It may
                 # still be subject to a separate global-lifetime analysis, but
                 # it is not a leak on this function's return path.
-                if self._is_global_owner_lvalue(var):
+                if self._is_global_owner_lvalue(var, line=line, api=api):
                     freed.pop(var, None)
                     continue
                 domain, family = self.semantics.contracts.acquisition_domain(api, line.text)
@@ -2514,11 +2547,13 @@ class ClangResourceLifecycleRules:
                     continue
                 if self._is_null_guard(line.text, var):
                     continue
-                from .source_events import null_condition_value
-                if self._is_direct_deref(line.text, var) and not state.null_guarded and not has_terminating_guard(
-                    lines[state.line.index : line.index + 1], line.index - state.line.index,
+                if state.null_guarded or not self._is_direct_deref(line.text, var):
+                    continue
+                prior = lines[state.line.index : line.index + 1]
+                if not (self._within_member_null_guard(prior[:-1], var) or has_terminating_guard(
+                    prior, len(prior) - 1,
                     lambda condition: null_condition_value(condition, var, assigned_call=state.api) == "applies",
-                ):
+                )):
                     self._emit(
                         issues,
                         func_name,
@@ -3774,7 +3809,7 @@ class ClangResourceLifecycleRules:
                 rf"\b(?P<fd>[A-Za-z_]\w*)\s*=\s*(?P<api>{fd_open_pattern})\s*\(",
                 item.text,
             )
-            if not match:
+            if not match or self._is_global_owner_lvalue(match["fd"], line=item, api=match["api"]):
                 continue
             fd = match.group("fd")
             between = "\n".join(next_line.text for next_line in lines[item.index + 1 : line.index])
@@ -3795,7 +3830,7 @@ class ClangResourceLifecycleRules:
             return None
         prefix = text[: call.start()]
         assign = re.search(
-            r"(?P<lhs>[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)?)\s*=\s*(?:\([^)]*\)\s*)?$",
+            rf"(?P<lhs>{ASSIGNMENT_CALL_LVALUE})\s*=\s*(?:\([^)]*\)\s*)?$",
             prefix,
         )
         if not assign:
@@ -3866,6 +3901,25 @@ class ClangResourceLifecycleRules:
             return True
         if re.search(rf"\b{escaped}\s*\[", text):
             return True
+        return False
+
+    @staticmethod
+    def _within_member_null_guard(lines: Sequence[ClangCfgLine], var: str) -> bool:
+        """Recognize a braced truthiness check that encloses a member access."""
+        if "." not in var and "->" not in var:
+            return False
+        subject = code_tokens(var)
+        depth = 0
+        for line in reversed(lines):
+            tokens = code_tokens(line.text)
+            if any(tokens[i - len(subject):i] == subject for i, token in enumerate(tokens) if token == "="):
+                return False
+            depth += tokens.count("}") - tokens.count("{")
+            if depth >= 0:
+                continue
+            depth = 0
+            if tokens == ["if", "(", *subject, ")", "{"]:
+                return True
         return False
 
     def _return_excludes_resource(self, text: str, var: str) -> bool:
@@ -4027,10 +4081,10 @@ class ClangResourceLifecycleRules:
                 return True
         return False
 
-    def _is_global_owner_lvalue(self, value: str) -> bool:
+    def _is_global_owner_lvalue(self, value: str, *, line: ClangCfgLine, api: str) -> bool:
         """Identify explicit global storage, not a naming-only local alias."""
 
-        return any(
+        return persistent_call_assignment(structure_body(self.program_facts), line.number, value, api) or any(
             c.effects_trusted
             and c.carrier.kind == "global"
             and c.carrier.resolve([]) == re.sub(r"\s+", "", value)
