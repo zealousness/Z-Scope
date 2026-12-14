@@ -121,8 +121,10 @@ def null_rejection_condition(condition: str, variable: str) -> bool:
     return null_condition_value(condition, variable) == "applies"
 
 
-def null_condition_value(condition: str, variable: str, *, assigned_call: str = "") -> str:
-    """Evaluate the branch condition on the allocation-failure path."""
+def null_condition_value(
+    condition: str, variable: str, *, assigned_call: str = "", non_null: bool = False
+) -> str:
+    """Evaluate a branch with the resource known null or symbolically non-null."""
     from zscope.semantics.contract_compiler import source_predicate
     from zscope.semantics.contract_conditions import evaluate
     from zscope.semantics.contracts import code_tokens
@@ -144,7 +146,7 @@ def null_condition_value(condition: str, variable: str, *, assigned_call: str = 
         tokens[pos:end] = ["$object"]
         pos += 1
     predicate = source_predicate(tokens, ["$object"], {})
-    return evaluate(predicate, ["$object"], facts={"$object": None})
+    return evaluate(predicate, ["$object"], facts={"$object": object() if non_null else None})
 
 
 def overflow_rejection_condition(condition: str, operands: Iterable[str]) -> bool:

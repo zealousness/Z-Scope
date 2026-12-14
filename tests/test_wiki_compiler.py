@@ -60,6 +60,37 @@ def test_no_llm_compiler_returns_background_only_without_constraints(tmp_path: P
     assert validate_changeset(result, workset)["outcome"] == "background_only"
 
 
+def test_workset_filters_markdown_noise_and_respects_subject_lengths(tmp_path: Path) -> None:
+    contracts = [
+        "module:src/net", "topic:packet-life", "type:net::Packet", "config:queue.depth",
+        "project:alpha", "parse_byte(int x)", "reserve()", "EVP_MD_fetch", "std::vector",
+        "net::Packet::send", "queue.depth", "enable-fips", "crypto/evp/evp_enc.c", "Parser.java",
+    ]
+    noise = [
+        "$ANDROID_NDK_ROOT/bin:$PATH", "./Configure enable-fips && make", "*.cnf", "#", "*",
+        "--enable-foo", "Merge branch release", "foo\tbar", "/tmp/file.c", "../file.cpp",
+    ]
+    at_limit = "n" * 300
+    beyond_limit = "x" * 301
+    prefix_at_limit = "p" * 296
+    markdown = " ".join(f"`{value}`" for value in [*contracts, *noise, at_limit, beyond_limit, prefix_at_limit])
+    (tmp_path / "README.md").write_text(f"# Contract\n\n{markdown}\n", encoding="utf-8")
+    manifest = build_source_manifest(tmp_path, project_id="alpha")
+    with SourceIndex() as index:
+        index.rebuild(tmp_path, manifest=manifest)
+        workset = build_ingest_workset(manifest, source_index=index)
+        assert beyond_limit in next(iter(index.section_rows()))["symbols_json"]
+    subjects = set(workset["allowed_subject_ids"])
+    assert set(contracts) | {
+        "alpha", "api:parse_byte", "symbol:parse_byte", "api:reserve", "api:EVP_MD_fetch",
+        "api:std::vector", "api:net::Packet::send", "symbol:queue.depth", "api:enable-fips",
+        "path:crypto/evp/evp_enc.c", "path:Parser.java", at_limit, f"api:{prefix_at_limit}",
+    } <= subjects
+    assert not subjects.intersection(noise)
+    assert not {"api:crypto/evp/evp_enc.c", "api:Parser.java", beyond_limit} & subjects
+    assert all(1 <= len(value) <= 300 for value in subjects)
+
+
 def test_provider_runs_once_per_markdown_document_and_merges_atomically(
     tmp_path: Path,
 ) -> None:
@@ -358,3 +389,113 @@ def test_page_format_rejects_control_text_and_escapes_index_labels() -> None:
     assert "\\]" in rendered
     assert rendered.count("](pages/") == 1
     assert "../../outside" not in rendered
+
+
+def test_compiler_adaptively_splits_truncated_multi_section_chunk(tmp_path: Path) -> None:
+    from zscope.wiki.compiler.chunker import CompilerChunkBudgetExceeded
+
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "README.md").write_text(
+        "# Top\n\nIntro for `alpha_fn`.\n\n"
+        "## Part A\n\n`alpha_fn` must check bounds.\n\n"
+        "## Part B\n\n`beta_fn` must check null.\n\n"
+        "## Part C\n\n`gamma_fn` must free resources.\n",
+        encoding="utf-8",
+    )
+    manifest = build_source_manifest(project, project_id="split-test", created_at="2026-01-01T00:00:00Z")
+    with SourceIndex(tmp_path / "source.db") as index:
+        index.rebuild(project, manifest=manifest)
+        workset = build_ingest_workset(manifest, source_index=index)
+
+    seen_sizes = []
+
+    def provider(chunk_ws):
+        n = len(chunk_ws["source_sections"])
+        seen_sizes.append(n)
+        if n > 2:
+            raise CompilerChunkBudgetExceeded("Compiler did not submit a valid final tool payload: length")
+        source_id = chunk_ws["added_source_ids"][0]
+        ref_id = chunk_ws["allowed_source_refs"][0]
+        return {
+            "schema_version": "zscope.wiki-changeset.v1",
+            "workset_id": chunk_ws["workset_id"],
+            "base_revision_id": chunk_ws["base_revision_id"],
+            "outcome": "changed",
+            "source_results": [
+                {
+                    "source_ref": source_id,
+                    "extraction_status": "constraints_found",
+                    "source_refs_used": [ref_id],
+                    "reason": "compiled after split",
+                }
+            ],
+            "constraint_proposals": [
+                {
+                    "schema_version": "zscope.project-constraint-proposal.v1",
+                    "subject_id": "project:split-test",
+                    "subject_kind": "project",
+                    "kind": "caller_precondition",
+                    "statement": f"Contract from {ref_id}.",
+                    "normativity": "required",
+                    "source_refs": [ref_id],
+                }
+            ],
+        }
+
+    result = WikiCompiler(provider).compile(workset)
+
+    assert result["outcome"] == "changed"
+    assert seen_sizes[0] >= 3
+    assert all(size <= 2 for size in seen_sizes[1:])
+    assert len(result["constraint_proposals"]) == 2
+    assert validate_changeset(result, workset)["outcome"] == "changed"
+
+
+def test_compiler_executes_multiple_documents_concurrently(tmp_path: Path) -> None:
+    import threading
+
+    project = tmp_path / "project"
+    docs = project / "docs"
+    docs.mkdir(parents=True)
+    for i in range(4):
+        (docs / f"doc_{i}.md").write_text(f"# Doc {i}\n\n`fn_{i}` must return 0.\n", encoding="utf-8")
+    manifest = build_source_manifest(project, project_id="par-test", created_at="2026-01-01T00:00:00Z")
+    with SourceIndex(tmp_path / "source.db") as index:
+        index.rebuild(project, manifest=manifest)
+        workset = build_ingest_workset(manifest, source_index=index)
+
+    barrier = threading.Barrier(2, timeout=5.0)
+    entered_lock = threading.Lock()
+    entered = 0
+
+    def provider(doc_ws):
+        nonlocal entered
+        with entered_lock:
+            entered += 1
+            wait_here = entered <= 2
+        if wait_here:
+            barrier.wait()
+        source_id = doc_ws["added_source_ids"][0]
+        return {
+            "schema_version": "zscope.wiki-changeset.v1",
+            "workset_id": doc_ws["workset_id"],
+            "base_revision_id": doc_ws["base_revision_id"],
+            "outcome": "background_only",
+            "source_results": [
+                {
+                    "source_ref": source_id,
+                    "extraction_status": "no_constraints_found",
+                    "source_refs_used": [],
+                    "reason": "ok",
+                }
+            ],
+            "constraint_proposals": [],
+        }
+
+    result = WikiCompiler(provider, max_workers=4).compile(workset)
+
+    assert result["outcome"] == "background_only"
+    assert [item["source_ref"] for item in result["source_results"]] == sorted(
+        workset["added_source_ids"]
+    )

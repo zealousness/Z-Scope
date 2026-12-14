@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
+import re
 from typing import Any, Mapping
 
 from ...common.issue_identity import issue_build_context_id
@@ -205,6 +207,51 @@ def _local_counter_observation(issue: Mapping[str, Any], body: dict[str, Any], l
              "unlock_expression": unlock["expression"]}]
 
 
+def _arithmetic_layout(issue: Mapping, program: Mapping, body: Mapping, line: int) -> list[dict]:
+    """Bind promoted operand/result types to the exact reported arithmetic expression."""
+    memory = body.get("memory_bounds") or {}
+    filename = body["owner"].get("file")
+    if not filename or not body.get("complete") or memory.get("schema") != "zscope.memory-bounds-facts.v1":
+        return []
+    sites = [op for op in memory.get("arith_ops") or ()
+             if op.get("location", {}).get("file") == filename
+             and op["location"].get("line") == line and op.get("end", {}).get("file") == filename]
+    if not sites:
+        return []
+    dependency = (program.get("build_context") or {}).get("dependencies", {}).get(filename)
+    if not dependency:
+        return []
+    try:
+        content = Path(filename).read_bytes()
+    except OSError:
+        return []
+    if hashlib.sha256(content).hexdigest() != dependency:
+        return []
+    source = str(issue.get("source") or "").strip()
+    matches = []
+    for op in sites:
+        start, end = op["location"].get("offset"), op["end"].get("offset")
+        if not (type(start) is int and type(end) is int and 0 <= start <= end < len(content)):
+            continue
+        token = re.compile(rb"[A-Za-z_0-9]+|[^\s]").match(content, end)
+        if not token:
+            continue
+        expression = content[start:token.end()].decode("utf-8", errors="replace")
+        if expression.strip() != source and not (
+            len(sites) == 1 and source and source == op.get("left", {}).get("usr")
+            and any(event.get("location") == op["location"] and event.get("op") == op["op"]
+                    for event in (issue.get("evidence_pack") or {}).get("ast_cfg", {}).get("events", ()))
+        ):
+            continue
+        types = {role: {key: op.get(role, {}).get(key) for key in ("type", "bits", "is_unsigned")}
+                 for role in ("left", "right", "result")}
+        if all(t["type"] and type(t["bits"]) is int and t["bits"] > 0
+               and type(t["is_unsigned"]) is bool for t in types.values()):
+            matches.append({"location": op["location"], "expression": expression, **types,
+                            "satisfies_fact_kinds": ["type_layout"]})
+    return matches if len(matches) == 1 else []
+
+
 def indexed_facts(issue: Mapping[str, Any], index: Any, kind: str) -> list[dict[str, Any]]:
     """Return observations, never an absence proof inferred from an empty query."""
     location = str(issue.get("location") or "").rpartition(":")
@@ -226,7 +273,9 @@ def indexed_facts(issue: Mapping[str, Any], index: Any, kind: str) -> list[dict[
     anchor_blocks = {e["block"] for e in body.get("events", ())
                      if e.get("location", {}).get("line") == line and "block" in e}
     rows: list[dict[str, Any]] = []
-    if kind == "local_premise":
+    if kind == "type_layout":
+        rows = _arithmetic_layout(issue, program, body, line)
+    elif kind == "local_premise":
         rows = _local_counter_observation(issue, body, line)
     elif kind == "caller_contract":
         incoming = body.get("incoming_calls") or {}

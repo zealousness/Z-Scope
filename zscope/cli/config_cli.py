@@ -13,6 +13,7 @@ import click
 import yaml
 
 from ..config.config import ConfigLoader
+from ..config.api_directory import CATEGORIES, KINDS
 from ..config.support import (
     PUBLIC_CONFIG_VERSION,
     load_yaml_unique,
@@ -249,10 +250,23 @@ def _echo_v3_preparation(payload: Dict[str, Any], version3: Mapping[str, Any]) -
     if declared:
         click.echo("已声明未消费（仅解析与展示）：" + "、".join(declared))
     execution = version3["execution"]
+    if static := version3.get("fast_static"):
+        mode = "自动" if static["automatic"] else "配置"
+        click.echo(
+            f"独立静态检查（{mode}上限 {static['max_workers']} 个进程）"
+            f" 未链接编译单元不足 {static['min_builds']} 个时串行，实际并发受 CPU 和可用内存限制。"
+        )
+    if limits := version3.get("prevalidation_plan_limits"):
+        click.echo(
+            "后台作业验证前快速恢复计划（fast / balanced）"
+            f" 原始上限 {limits['raw_bytes'] / 1024**3:g} GiB，"
+            f"压缩后上限 {limits['compressed_bytes'] / 1024**3:g} GiB，超限时改用常规恢复。"
+        )
     if execution["resolved_stop_time"] is not None:
+        consumption = "本轮生效" if execution["scheduler_consumer_wired"] else "仅解析"
         click.echo(
             f"停止边界：{execution['timezone']} {execution['stop_at_local']} -> "
-            f"{execution['resolved_stop_time']}（本轮一次；调度消费未接线）"
+            f"{execution['resolved_stop_time']}（{consumption}）"
         )
     else:
         click.echo("停止边界：未配置")
@@ -284,7 +298,7 @@ def migrate_command(
     """Convert a legacy YAML file without changing the source file."""
 
     destination = output_path.expanduser()
-    if destination.resolve() == input_path.resolve():
+    if destination.exists() and destination.samefile(input_path):
         raise click.ClickException(
             "--output must differ from --input; migration never overwrites source"
         )
@@ -364,13 +378,25 @@ def migrate_command(
     help="Explicitly declare no known custom primitives; discovery is still required.",
 )
 @click.option("--json", "as_json", is_flag=True)
+@click.option(
+    "--catalog",
+    type=click.Choice(["all", "interfaces", "resources", "recommended", "optional"]),
+    help="List featured groups, all interfaces, verified APIs, advisory pairs or optional clues.",
+)
+@click.option("--category", type=click.Choice(list(CATEGORIES)), default=None)
+@click.option("--kind", type=click.Choice(list(KINDS)), default=None)
+@click.option("--query", default="", help="Find a public entry, file, or category.")
 def review_semantics_command(
-    config_path: Path, complete: bool, declare_none: bool, as_json: bool
+    config_path: Path, complete: bool, declare_none: bool, as_json: bool, catalog: str | None,
+    category: str | None = None, kind: str | None = None, query: str = "",
 ) -> None:
     from ..config.project_semantics import ProjectSemanticsStore
     from ..config.semantics_workflow import (
         workflow_status,
+        catalog_entries,
+        evidence_payload,
         complete_review,
+        resource_summary_text,
         revision,
         save_document,
     )
@@ -406,10 +432,131 @@ def review_semantics_command(
             )
             document = ProjectSemanticsStore(path).read()
         status = workflow_status(document, config.project.project_root, config_path.resolve())
+        listing = []
+        if not catalog and (category or kind or query):
+            catalog = "interfaces"
+        if catalog:
+            if not status["discovery_current"]:
+                raise ValueError("原语目录尚未生成或已过期，请先执行自动发现。")
+            receipt = evidence_payload(
+                config.project.project_root,
+                document["discovery_receipt"]["evidence_ref"],
+                copy=False,
+                include_fact_summaries=False,
+            )["receipt"]
+            from ..config.catalog_reviews import (
+                CatalogReviews, HANDLE_VALIDITY_KINDS, OWNERSHIP_KINDS,
+                PROTOCOLS, RECLAMATION_SCOPES, SUCCESS_CONDITIONS,
+            )
+
+            reviews = CatalogReviews(config_path.resolve(), receipt, document=document)
+            entries = catalog_entries(
+                receipt, "catalog" if catalog == "all" else catalog, category=category or "",
+                kind=kind or "", query=query, reviews=reviews,
+            )
+            status["catalog"] = entries
+            status.update(reviews.page(entries))
+            for entry in entries:
+                if "relations" in entry:
+                    section = entry.get("custom_label") or entry["category_label"]
+                    g_label = reviews.group_label(entry["id"])
+                    listing.append(
+                        f"{section} · {entry['name']} · 独立调用者 {entry['caller_count']} · "
+                        f"覆盖文件 {entry['file_count']} · {g_label}"
+                    )
+                    for rel in entry["relations"]:
+                        rel_rev = reviews.relations["api:" + rel["id"]]
+                        rel_sup = rel_rev["support"]
+                        promo_tag = (
+                            "已转正式契约（待同步）"
+                            if rel_sup["promoted"] and rel_sup["promoted_stale"]
+                            else "已转正式契约" if rel_sup["promoted"] else rel_sup["label"]
+                        )
+                        roles_text = " / ".join(
+                            str(v) for v in (rel_sup.get("executable_roles") or {}).values() if v
+                        )
+                        role_suffix = f"（{roles_text}）" if roles_text else ""
+                        listing.append(
+                            f"  - {rel['title']} · {rel['basis']} · {rel_rev['decision']} · {promo_tag}{role_suffix}"
+                        )
+                        if rel_sup["missing_capabilities"]:
+                            gaps = "；".join(
+                                f"[{'阻塞' if m['blocking'] else '受限'}]{m['label']}"
+                                for m in rel_sup["missing_capabilities"]
+                            )
+                            listing.append(f"    缺失/受限能力：{gaps}")
+                    continue
+                label = "可选线索" if catalog == "optional" else "已核验"
+                if entry.get("status") == "recommended":
+                    label = reviews.group_label(entry["id"])
+                names = (
+                    "、".join(
+                        f"{p['acquire']} {'→' if p['kind'].startswith('bulk_') else '↔'} {p['release']}"
+                        for p in entry.get("primary_pairs", [])
+                    )
+                    or entry.get("name")
+                    or entry.get("resource_family")
+                )
+                coverage = (
+                    f" · 独立调用者 {entry['caller_count']} · 成对调用者 {entry['paired_callers']}"
+                    f" · 覆盖文件 {entry['file_count']}"
+                    if "caller_count" in entry
+                    else ""
+                )
+                listing.append(f"{label} · {names}{coverage}")
+                if entry.get("status") == "recommended":
+                    for pair in (*entry.get("primary_pairs", []), *entry.get("other_pairs", [])):
+                        rev = reviews.by_group.get(entry["id"], {}).get(pair["id"])
+                        if not rev:
+                            continue
+                        sup = rev["support"]
+                        spec = rev["protocol_spec"]
+                        own = spec["ownership_domain"]
+                        own_text = OWNERSHIP_KINDS.get(own["kind"], own["kind"])
+                        if own["kind"] == "parameter":
+                            own_text += f"(arg[{own['acquire_param_index']}]/arg[{own['release_param_index']}])"
+                        elif own["kind"] == "global" and own.get("global_name"):
+                            own_text += f"({own['global_name']})"
+                        sc = spec["success_condition"]
+                        sc_text = SUCCESS_CONDITIONS.get(sc["kind"], sc["kind"])
+                        rs = spec["reclamation_scope"]
+                        rs_text = RECLAMATION_SCOPES.get(rs["kind"], rs["kind"])
+                        promo_tag = (
+                            "已转正式契约（待同步）"
+                            if sup["promoted"] and sup["promoted_stale"]
+                            else "已转正式契约" if sup["promoted"] else sup["label"]
+                        )
+                        sep = " → " if rev["protocol"].startswith("bulk_") else " ↔ "
+                        listing.append(
+                            f"  - {rev['acquire']}{sep}{rev['release']} · {PROTOCOLS[rev['protocol']]} · {promo_tag}"
+                        )
+                        spec_parts = [f"归属={own_text}", f"条件={sc_text}", f"回收={rs_text}"]
+                        if rev["protocol"] == "handle":
+                            hv = spec["handle_validity"]
+                            spec_parts.append(
+                                "句柄=" + HANDLE_VALIDITY_KINDS.get(hv["kind"], hv["kind"])
+                            )
+                        listing.append("    协议规格：" + " · ".join(spec_parts))
+                        if sup["missing_capabilities"]:
+                            gaps = "；".join(
+                                f"[{'阻塞' if m['blocking'] else '受限'}]{m['label']}"
+                                for m in sup["missing_capabilities"]
+                            )
+                            listing.append("    缺失/受限能力：" + gaps)
         click.echo(
             json.dumps(status, ensure_ascii=False, indent=2)
             if as_json
-            else f"项目原语：{status['stage']}\n" + "\n".join(status["reasons"])
+            else "\n".join(
+                filter(
+                    None,
+                    [
+                        f"项目原语：{status['stage']}",
+                        resource_summary_text(status),
+                        *listing,
+                        *status["reasons"],
+                    ],
+                )
+            )
         )
     except (ValueError, OSError) as exc:
         raise click.ClickException(str(exc)) from exc

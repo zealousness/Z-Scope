@@ -5,12 +5,13 @@ Configuration management for Z-SCOPE.
 from __future__ import annotations
 
 import os
+import hashlib
 import math
 import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Optional, Dict, Any, List, TYPE_CHECKING
+from typing import Optional, Dict, Any, List, Sequence, TYPE_CHECKING
 import logging
 
 from ..framework.context_window import (
@@ -117,9 +118,29 @@ def _normalize_llm_base_urls(value: Any, default: str = "https://api.openai.com/
         if isinstance(item, dict):
             item = item.get("url") or item.get("base_url")
         cleaned = str(item or "").strip().rstrip("/")
-        if cleaned and cleaned not in urls:
+        if cleaned:
             urls.append(cleaned)
     return urls or [default.rstrip("/")]
+
+
+def pair_llm_endpoints(urls: Sequence[str], keys: Sequence[str]) -> List[tuple[str, str]]:
+    """Broadcast one URL or key, otherwise pair by position before deduplication."""
+    if not urls or not keys:
+        raise ValueError("At least one LLM base URL and credential slot is required")
+    if len(urls) != len(keys) and min(len(urls), len(keys)) != 1:
+        raise ValueError("base_urls and api_keys must have equal lengths or one list must have one item")
+    count = max(len(urls), len(keys))
+    slots = list(dict.fromkeys(zip(
+        [url.strip().rstrip("/") for url in urls] * (count if len(urls) == 1 else 1),
+        list(keys) * (count if len(keys) == 1 else 1),
+    )))
+    if any(not url for url, _key in slots):
+        raise ValueError("LLM base URLs must not be empty")
+    return slots
+
+
+def llm_credential_fingerprint(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def _optional_positive_seconds(value: Any, default: Optional[float]) -> Optional[float]:
@@ -229,7 +250,7 @@ def _normalize_budget_exhaustion_policy(value: Any) -> str:
 class LLMConfig:
     """Configuration for LLM client."""
 
-    api_key: str = ""
+    api_key: str = field(default="", repr=False)
     base_url: str = "https://api.openai.com/v1"
     base_urls: List[str] = field(default_factory=list)
     base_url_rate_limit_per_minute: Optional[int] = None
@@ -243,12 +264,19 @@ class LLMConfig:
     context_window: int = DEFAULT_CONTEXT_WINDOW
     model_context_windows: Dict[str, int] = field(default_factory=dict)
     supports_vision: bool = False
+    api_keys: List[str] = field(default_factory=list, repr=False)
+    endpoint_slots: List[tuple[str, str]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.model_context_windows = validate_context_windows(
             self.context_window, self.model_context_windows
         )
-        self.base_urls = _normalize_llm_base_urls(self.base_urls or self.base_url)
+        if self.api_key and self.api_keys:
+            raise ValueError("Specify either api_key or api_keys")
+        urls = _normalize_llm_base_urls(self.base_urls or self.base_url)
+        self.endpoint_slots = pair_llm_endpoints(urls, self.api_keys or [self.api_key])
+        # Keep positional duplicates for dataclass copies of multi-key profiles.
+        self.base_urls = urls if len(self.api_keys) > 1 else list(dict.fromkeys(urls))
         self.base_url = self.base_urls[0]
         self.base_url_rate_limit_per_minute = _optional_positive_int(
             self.base_url_rate_limit_per_minute,
@@ -418,6 +446,7 @@ class ConcurrencyConfig:
     llm_max_inflight: int = 4
 
     hierarchical_workers: Optional[int] = None
+    fast_static_workers: Optional[int] = None
 
     @property
     def effective_hierarchical_workers(self) -> int:
@@ -437,6 +466,8 @@ class ConcurrencyConfig:
             values["hierarchical_workers"] = self.hierarchical_workers
         if self.svf_workers is not None:
             values["svf_workers"] = self.svf_workers
+        if self.fast_static_workers is not None:
+            values["fast_static_workers"] = self.fast_static_workers
         for name, value in values.items():
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"concurrency.{name} must be a positive integer")

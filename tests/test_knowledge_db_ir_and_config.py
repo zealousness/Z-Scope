@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sqlite3
+import threading
 
 import pytest
 
@@ -268,6 +269,189 @@ def test_knowledge_db_finalize_interrupt_rolls_back_before_close(
         assert state["target_version"] == "8"
     finally:
         reopened.close()
+
+
+def test_close_after_writer_thread_exits_does_not_publish_partial_transaction(tmp_path):
+    import sqlite3
+    import threading
+
+    path = tmp_path / "knowledge.db"
+    db = KnowledgeDB(str(path))
+    db._conn.execute("CREATE TABLE close_probe(value)")
+
+    def write_unfinished():
+        db._conn.execute("INSERT INTO close_probe VALUES ('unfinished')")
+
+    writer = threading.Thread(target=write_unfinished)
+    writer.start()
+    writer.join()
+    closer = threading.Thread(target=db.close)
+    closer.start()
+    closer.join()
+    with sqlite3.connect(path) as check:
+        assert check.execute("SELECT value FROM close_probe").fetchall() == []
+
+
+def test_close_rolls_back_idle_transaction_on_live_owner(tmp_path):
+    path = tmp_path / "live-writer.db"
+    db = KnowledgeDB(str(path))
+    db._conn.execute("CREATE TABLE close_probe(value)")
+    written = threading.Event()
+    done = threading.Event()
+
+    def writer():
+        connection = db._conn
+        connection.execute("INSERT INTO close_probe VALUES ('unfinished')")
+        written.set()
+        assert done.wait(5)
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(writer)
+        try:
+            assert written.wait(5)
+            db.close()
+            check = sqlite3.connect(path, timeout=0.1)
+            try:
+                check.execute("INSERT INTO close_probe VALUES ('new')")
+                assert check.execute("SELECT value FROM close_probe").fetchall() == [("new",)]
+            finally:
+                check.close()
+        finally:
+            done.set()
+        result.result()
+
+
+def test_close_waits_for_cursor_to_leave_sqlite(tmp_path, monkeypatch):
+    db = KnowledgeDB(str(tmp_path / "active-reader.db"))
+    reading = threading.Event()
+    release = threading.Event()
+    interrupted = threading.Event()
+    connection_type = type(db._conn)
+    interrupt = connection_type.interrupt
+
+    def observe_interrupt(conn):
+        interrupt(conn)
+        interrupted.set()
+
+    monkeypatch.setattr(connection_type, "interrupt", observe_interrupt)
+
+    def pause(value):
+        if value == 2:
+            reading.set()
+            assert release.wait(5)
+        return value
+
+    def reader():
+        conn = db._conn
+        conn.create_function("pause", 1, pause)
+        cursor = conn.execute("SELECT pause(1) UNION ALL SELECT pause(2)")
+        with pytest.raises(sqlite3.OperationalError, match="interrupt"):
+            cursor.fetchall()
+
+    with ThreadPoolExecutor(2) as pool:
+        read_result = pool.submit(reader)
+        try:
+            assert reading.wait(5)
+            close_result = pool.submit(db.close)
+            assert interrupted.wait(5)
+            assert not close_result.done()
+        finally:
+            release.set()
+        read_result.result()
+        close_result.result()
+
+
+def test_native_publication_returns_with_live_wal_reader(tmp_path):
+    path = tmp_path / "wal-reader.db"
+    db = KnowledgeDB(str(path))
+    db._conn.execute("CREATE TABLE checkpoint_probe(value)")
+    db._conn.execute("INSERT INTO checkpoint_probe VALUES (1)")
+    db.commit()
+    reader = sqlite3.connect(path)
+    reader.execute("BEGIN")
+    assert reader.execute("SELECT value FROM checkpoint_probe").fetchall() == [(1,)]
+    def publish():
+        with db.replace_tu_facts_batch_transaction(native_publication=True):
+            db._conn.execute("INSERT INTO checkpoint_probe VALUES (2)")
+
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            pool.submit(publish).result(timeout=3)
+            assert reader.execute("SELECT value FROM checkpoint_probe").fetchall() == [(1,)]
+        finally:
+            reader.close()
+    db.close()
+
+
+def test_native_publication_truncates_wal_when_no_reader_is_active(tmp_path):
+    path = tmp_path / "wal-truncate.db"
+    db = KnowledgeDB(str(path))
+    try:
+        db._conn.execute("CREATE TABLE checkpoint_probe(value TEXT)")
+        db.commit()
+        with db.replace_tu_facts_batch_transaction(native_publication=True):
+            db._conn.executemany(
+                "INSERT INTO checkpoint_probe VALUES (?)",
+                [("x" * 4096,) for _ in range(32)],
+            )
+        wal_path = Path(f"{path}-wal")
+        assert not wal_path.exists() or wal_path.stat().st_size == 0
+        assert db._conn.execute("SELECT COUNT(*) FROM checkpoint_probe").fetchone()[0] == 32
+    finally:
+        db.close()
+
+
+def test_cold_bulk_publication_uses_rollback_journal_and_restores_wal(tmp_path):
+    path = tmp_path / "cold-bulk.db"
+    db = KnowledgeDB(str(path))
+    try:
+        db._conn.execute("CREATE TABLE bulk_probe(value TEXT)")
+        db.commit()
+        observed_mode = ""
+        with db.replace_tu_facts_batch_transaction(
+            native_publication=True,
+            prefer_rollback_journal=True,
+        ):
+            observed_mode = str(db._conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            db._conn.executemany(
+                "INSERT INTO bulk_probe VALUES (?)",
+                [("y" * 4096,) for _ in range(32)],
+            )
+            assert not Path(f"{path}-wal").exists()
+        assert observed_mode == "delete"
+        assert str(db._conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+        assert db._conn.execute("SELECT COUNT(*) FROM bulk_probe").fetchone()[0] == 32
+
+        # Rollback must remain atomic and still restore WAL mode on failure.
+        with pytest.raises(RuntimeError, match="abort-cold"):
+            with db.replace_tu_facts_batch_transaction(
+                native_publication=True,
+                prefer_rollback_journal=True,
+            ):
+                db._conn.execute("INSERT INTO bulk_probe VALUES ('rolled-back')")
+                raise RuntimeError("abort-cold")
+        assert str(db._conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+        assert db._conn.execute("SELECT COUNT(*) FROM bulk_probe").fetchone()[0] == 32
+
+        # With an active external WAL reader, prefer_rollback_journal must not block.
+        reader = sqlite3.connect(path)
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM bulk_probe").fetchone()[0] == 32
+        try:
+            with db.replace_tu_facts_batch_transaction(
+                native_publication=True,
+                prefer_rollback_journal=True,
+            ):
+                fallback_mode = str(db._conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+                db._conn.execute("INSERT INTO bulk_probe VALUES ('with-reader')")
+            assert fallback_mode == "wal"
+            assert reader.execute("SELECT COUNT(*) FROM bulk_probe").fetchone()[0] == 32
+        finally:
+            reader.close()
+    finally:
+        db.close()
 
 
 def test_knowledge_db_in_progress_state_survives_reopen_without_staging(

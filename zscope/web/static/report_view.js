@@ -23,7 +23,7 @@
     if (markers.length !== 2 || markers[0][0] !== START || markers[1][0] !== END) throw new Error('人工说明边界损坏或重复');
     return {start: markers[0][2], end: markers[1][1], markerStart: markers[0][1], markerEnd: markers[1][2]};
   }
-  function parse(content) {
+  function parse(content, {allowPartial = false} = {}) {
     if (bytes(content).length > MAX_FILE) throw new Error('Markdown 文件超过 16 MiB');
     content = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
     const match = content.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
@@ -32,7 +32,11 @@
     const keys = ['schema_version','report_id','issue_id','base_revision','base_context','base_status','base_user_rebuttal','validation_status'];
     if (!meta || typeof meta !== 'object' || Object.keys(meta).length !== keys.length || keys.some(key => typeof meta[key] !== 'string')) throw new Error('Markdown 元数据字段无效');
     if (meta.schema_version !== 'zscope.issue-markdown.v1' || !STATES.includes(meta.validation_status)) throw new Error('不支持的报告版本或验证状态');
-    if (['report_id','issue_id','base_revision','base_context'].some(key => !/^[a-f0-9]{64}$/.test(meta[key]))) throw new Error('报告身份无效');
+    const ids = [meta.report_id, meta.issue_id];
+    const digest = /^[a-f0-9]{64}$/;
+    const validIds = ids.every(id => digest.test(id)) ||
+      (allowPartial && ids.every(id => /^partial:[a-f0-9]{64}$/.test(id)));
+    if (!validIds || !digest.test(meta.base_revision) || !digest.test(meta.base_context)) throw new Error('报告身份无效');
     const body = content.slice(match[0].length), bounds = region(body);
     return {metadata: meta, body, region: bounds, user_rebuttal: bounds ? body.slice(bounds.start, bounds.end).trim() : ''};
   }
@@ -119,13 +123,13 @@
     return `<section class="report-code"${id ? ` id="${id}"` : ''}><header><span>${esc(label)}</span><button type="button" data-copy-code>复制代码</button></header><div class="report-code-scroll"><table><tbody>${rows}</tbody></table></div><pre class="report-code-raw" hidden>${esc(token.content.replace(/\n$/, ''))}</pre></section>`;
   };
   function render(content) {
-    const parsed = parse(content);
+    const parsed = parse(content, {allowPartial: true});
     let body = parsed.body;
     if (parsed.region) body = body.slice(0, parsed.region.markerStart) + (parsed.user_rebuttal || '*本次尚未填写*') + '\n' + body.slice(parsed.region.markerEnd);
     return md.render(body);
   }
   function mount(element, content) {
-    const parsed = parse(content);
+    const parsed = parse(content, {allowPartial: true});
     element.innerHTML = render(content);
     const toc = [], seen = new Set();
     const sectionIds = {'代码证据与路径':'report-code-evidence', '正反证据':'report-positive-negative', 'Validator 验证结果':'report-validator', '结构化证据':'report-evidence', '结构化证据解读':'report-evidence'};

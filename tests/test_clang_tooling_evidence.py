@@ -9,7 +9,7 @@ from zscope.semantics.defaults import default_local_pattern_semantics
 from zscope.semantics.models import LocalPatternSemantics
 
 
-def _native_release_event(line: int, resource_usr: str, *, callee_usr: str = "c:@F@free"):
+def _native_release_event(line: int, resource_usr: str, *, system: bool = True):
     return {
         "event_id": f"release:{line}",
         "block": 1,
@@ -17,9 +17,10 @@ def _native_release_event(line: int, resource_usr: str, *, callee_usr: str = "c:
         "location": {"file": "demo.c", "line": line, "column": 5, "offset": line * 10},
         "callee": {
             "name": "free",
-            "usr": callee_usr,
-            "referenced_usr": callee_usr,
+            "usr": "c:@F@free",
+            "referenced_usr": "c:@F@free",
             "canonical_signature": "void (void *)",
+            "is_system_header": system,
         },
         "arguments": ["item"],
         "argument_objects": [
@@ -79,6 +80,16 @@ def test_native_matcher_rejects_unconfigured_same_name_release_and_distinct_obje
     }
     assert not clang_native_matcher_candidates_from_program_facts(
         "demo", "demo.c", same_object, LocalPatternSemantics()
+    )
+    project_release = {
+        "complete": True,
+        "functions": [{"events": [
+            _native_release_event(12, "c:demo.c@item", system=False),
+            _native_release_event(18, "c:demo.c@item", system=False),
+        ]}],
+    }
+    assert not clang_native_matcher_candidates_from_program_facts(
+        "demo", "demo.c", project_release, default_local_pattern_semantics()
     )
 
     distinct = {

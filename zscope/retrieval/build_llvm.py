@@ -54,11 +54,6 @@ logger = logging.getLogger(__name__)
 class BitcodeBuilder:
     """从 compile_commands.json 构建全程序 LLVM bitcode。"""
 
-    # compile_commands.json 中需要跳过的 -D 宏（通常含未展开的 Make 函数）
-    _SKIP_DEFINE_NAMES = {
-        "__FILENAME__",
-        "__VOSFILENAME__",
-    }
     _DEFAULT_EXCLUSIVE_POOL = "default"
     _MANIFEST_VERSION = 3
     _LINK_MANIFEST_VERSION = 3
@@ -124,6 +119,7 @@ class BitcodeBuilder:
         self._fresh_probe_path = ""
         self._fresh_probe_checked = False
         self._validation_receipts: Dict[Path, Dict[str, Any]] = {}
+        self._run_file_hash_cache: Dict[tuple[str, int, int], str] = {}
 
     def _matching_compiler(self, cxx: bool) -> Optional[str]:
         with self._state_lock:
@@ -1968,7 +1964,7 @@ class BitcodeBuilder:
             "inputs": [
                 {
                     "path": str(Path(path).resolve()),
-                    "hash": self._file_hash(path),
+                    "hash": self._cached_file_hash(path),
                 }
                 for path in bc_files
             ],
@@ -1992,7 +1988,7 @@ class BitcodeBuilder:
         if (
             entry.get("fingerprint") == fingerprint
             and resolved_merged.exists()
-            and entry.get("bitcode_hash") == self._file_hash(resolved_merged)
+            and entry.get("bitcode_hash") == self._cached_file_hash(resolved_merged)
         ):
             if profile := current_profile():
                 profile.tool("llvm_link", 0.0, hit=True)
@@ -2434,12 +2430,28 @@ class BitcodeBuilder:
             )
             return command_str.split()
 
+    def _cached_file_hash(self, path: Path) -> str:
+        resolved = Path(path)
+        try:
+            st = resolved.stat()
+            cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return self._file_hash(resolved)
+        with self._state_lock:
+            cached = self._run_file_hash_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        digest = self._file_hash(resolved)
+        with self._state_lock:
+            self._run_file_hash_cache[cache_key] = digest
+        return digest
+
     @staticmethod
     def _file_hash(path: Path) -> str:
         digest = hashlib.sha256()
         try:
             with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(8192), b""):
+                for chunk in iter(lambda: f.read(1024 * 1024), b""):
                     digest.update(chunk)
         except OSError:
             digest.update(b"__missing__")
@@ -2452,86 +2464,14 @@ class BitcodeBuilder:
             path = Path(directory) / path
         return path.resolve()
 
-    @classmethod
-    def _skipped_define_name(cls, arg: str) -> Optional[str]:
-        if not arg.startswith("-D"):
-            return None
-        name = arg[2:].split("=", 1)[0]
-        return name if name in cls._SKIP_DEFINE_NAMES else None
-
-    @classmethod
-    def _skipped_define_value_name(cls, arg: str) -> Optional[str]:
-        name = arg.split("=", 1)[0]
-        return name if name in cls._SKIP_DEFINE_NAMES else None
-
     @staticmethod
-    def _make_filename_define(name: str, src_file: str) -> str:
-        filename = Path(src_file).name or "unknown"
-        filename = filename.replace("\\", "\\\\").replace('"', '\\"')
-        return f'-D{name}="{filename}"'
+    def _sanitize_args(
+        args: List[str], src_file: str = "", directory: Optional[Path] = None
+    ) -> List[str]:
+        """Use the same Make argument rules for bitcode and database preparation."""
+        from .compile_commands_prepare import sanitize_make_arguments
 
-    @classmethod
-    def _sanitize_args(cls, args: List[str], src_file: str = "") -> List[str]:
-        """过滤 compile_commands.json 中无法被 clang 处理的参数。
-
-        处理两类问题：
-        1. 将坏的文件名 -D 宏（_SKIP_DEFINE_NAMES 中定义）改写为安全文件名
-        2. 含未展开 Make 函数的参数（检测 '$(' 语法）
-        """
-        cleaned = []
-        dropped = []
-        rewritten = []
-        skip_next = False
-        for idx, arg in enumerate(args):
-            if skip_next:
-                dropped.append(arg)
-                skip_next = False
-                continue
-            # 将未展开 Make 语法的文件名宏替换为当前源文件 basename，避免源码引用宏时报未声明。
-            define_name = cls._skipped_define_name(arg)
-            if define_name:
-                replacement = cls._make_filename_define(define_name, src_file)
-                cleaned.append(replacement)
-                rewritten.append((arg, replacement))
-                dropped.append(arg)
-                continue
-            split_define_name = (
-                cls._skipped_define_value_name(args[idx + 1])
-                if arg == "-D" and idx + 1 < len(args)
-                else None
-            )
-            if split_define_name:
-                replacement = cls._make_filename_define(split_define_name, src_file)
-                cleaned.append(replacement)
-                rewritten.append((f"{arg} {args[idx + 1]}", replacement))
-                dropped.append(arg)
-                skip_next = True
-                continue
-            # 检测未展开的 Make 函数 $(...) 或 ${...}
-            if "$(" in arg or "${" in arg:
-                dropped.append(arg)
-                continue
-            # 跳过 Make 展开残留碎片（不以 - 开头、不是源文件、含 % 或 )" 等特征）
-            if (
-                not arg.startswith("-")
-                and arg != args[0]
-                and ("%" in arg or arg.endswith(")\"'") or arg.endswith("))'"))
-            ):
-                dropped.append(arg)
-                continue
-            cleaned.append(arg)
-        if dropped:
-            logger.debug(
-                "Sanitized %d broken args for %s: %s",
-                len(dropped),
-                Path(src_file).name,
-                dropped,
-            )
-        if rewritten:
-            logger.debug(
-                "Rewrote %d filename define(s) for %s: %s",
-                len(rewritten),
-                Path(src_file).name,
-                rewritten,
-            )
+        cleaned, removed = sanitize_make_arguments(args, src_file, directory)
+        if removed:
+            logger.debug("Sanitized Make arguments for %s: %s", src_file, removed)
         return cleaned

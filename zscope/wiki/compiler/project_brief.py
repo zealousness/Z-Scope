@@ -43,7 +43,7 @@ def validate_overrides(items):
     return [text.strip() for text in items]
 
 
-def _model_entries(client, refs):
+def _model_entries(client, refs, max_tokens=None):
     """Only the cited text is sent. The model cannot set the pin, authority or overrides."""
     sources = {}
     remaining = 16000
@@ -74,7 +74,7 @@ def _model_entries(client, refs):
         response = client.chat_completion(
             messages=request,
             trace_agent="wiki_project_brief",
-            max_tokens=min(1000, getattr(client, "max_tokens", 1000)),
+            max_tokens=min(1000, getattr(client, "max_tokens", None) or 1000, max_tokens or 1000),
         )
         content = response["choices"][0]["message"]["content"].strip()
         fence = re.fullmatch(
@@ -123,7 +123,7 @@ def _source_entries(refs):
             yield field, {"text": text[:180], "source_refs": [ref["ref_id"]]}
 
 
-def compile_brief(rid, digest, refs, overrides, timestamp, *, client=None):
+def compile_brief(rid, digest, refs, overrides, timestamp, *, client=None, max_tokens=None):
     card = dict(
         schema_version="zscope.project-brief.v1",
         wiki_revision_id=rid,
@@ -145,7 +145,7 @@ def compile_brief(rid, digest, refs, overrides, timestamp, *, client=None):
             r.get("start_line", 0),
         ),
     )
-    entries = _model_entries(client, refs) if client is not None else []
+    entries = _model_entries(client, refs, max_tokens) if client is not None else []
     for field, entry in entries or _source_entries(refs):
         if field == "system_overview":
             if card[field] is not None:

@@ -10,7 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 
 from pathlib import Path
 
@@ -21,6 +21,7 @@ from .indexing_identity import (
     search_directories_current,
     InputValidator,
     include_probes_current,
+    validation_pass_cache,
 )
 
 
@@ -80,6 +81,21 @@ class BuildContext:
         }
 
 
+def conflicting_program_owners(rows: Iterable[Mapping[str, Any]]) -> set[str]:
+    """Older macro expansions sometimes assigned both functions the same access owner."""
+    pairs: list[tuple[str, str]] = []
+    access_owners: set[str] = set()
+    for row in rows:
+        owner = (row.get("owner") or {}).get("usr")
+        if row.get("kind") == "program_function":
+            callable_usr = (row.get("callable") or {}).get("usr")
+            if owner and callable_usr and owner != callable_usr:
+                pairs.append((owner, callable_usr))
+        elif row.get("kind") == "program_access" and owner:
+            access_owners.add(owner)
+    return {usr for pair in pairs if access_owners.intersection(pair) for usr in pair}
+
+
 def program_facts_result(
     values: list[dict[str, Any]], *, context: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -104,7 +120,11 @@ def program_facts_result(
         # A manifest field alone is not verified link membership. Exact linked
         # resolution validates observed artifacts through LinkedTargets.
         result["cross_tu_complete"] = False
-    if len(bodies) > 1:
+    if conflicting_program_owners(values):
+        result.pop("object_scopes", None)
+        result.update(complete=False, reason="ambiguous_program_access_owner",
+                      functions=[], events=[], accesses=[])
+    elif len(bodies) > 1:
         # A build can contain overloads or identically named namespace members.
         # Their event/CFG namespaces cannot be combined into one proof body.
         result.update(
@@ -119,7 +139,12 @@ def program_facts_result(
         if not bodies:
             result["reason"] = "function_identity_not_found"
         else:
-            usr = str((bodies[0].get("owner") or {}).get("usr") or "")
+            callable_row = bodies[0].get("callable") or {}
+            usr = str(
+                (callable_row.get("usr") if isinstance(callable_row, Mapping) else "")
+                or (bodies[0].get("owner") or {}).get("usr")
+                or ""
+            )
             if usr:
                 identity = {"build_context_id": context["build_context_id"], "usr": usr}
                 result["function_identity"] = {**identity, "key": digest_json(identity)}
@@ -139,7 +164,8 @@ def input_validation_pass() -> Iterator[None]:
         return
     token = _ACTIVE_VALIDATORS.set({})
     try:
-        yield
+        with validation_pass_cache():
+            yield
     finally:
         _ACTIVE_VALIDATORS.reset(token)
 
@@ -169,12 +195,19 @@ def context_input_status(
         return "incomplete_compilation_instance"
     if validator is None:
         validator = active_input_validator(context)
-    dependencies = validator.dependencies if validator else dependencies_current
-    if not dependencies(context.get("dependencies")):
-        return "stale_build_dependencies"
     database = context.get("compilation_database", {})
-    if not database.get("path") or not dependencies({database["path"]: database.get("sha256")}):
-        return "stale_compilation_database"
+    if validator is not None and type(validator).dependencies is InputValidator.dependencies:
+        dep_status = validator.dependencies_and_database(
+            context.get("dependencies"), database.get("path"), database.get("sha256")
+        )
+        if dep_status is not None:
+            return dep_status
+    else:
+        dependencies = validator.dependencies if validator else dependencies_current
+        if not dependencies(context.get("dependencies")):
+            return "stale_build_dependencies"
+        if not database.get("path") or not dependencies({database["path"]: database.get("sha256")}):
+            return "stale_compilation_database"
     command = context.get("command", {})
     try:
         observed = command_identity(

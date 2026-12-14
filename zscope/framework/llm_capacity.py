@@ -14,6 +14,7 @@ from pathlib import Path
 
 class ModelWindow:
     TTL_SECONDS = 24 * 3600
+    OVERLOAD_COALESCE_SECONDS = 5.0
 
     def __init__(self, endpoint: str, model: str, quota: str, ceiling: int):
         identifier = hashlib.sha256(json.dumps([endpoint, model, quota]).encode()).hexdigest()
@@ -34,6 +35,7 @@ class ModelWindow:
         self.baseline = 0.0
         self.rate = 0.0
         self.last_saved = 0
+        self._last_overload_at: float | None = None
 
     def _save(self, stable: int) -> None:
         if stable == self.last_saved:
@@ -54,7 +56,18 @@ class ModelWindow:
         except OSError:
             pass  # Capacity learning is optional on a read-only home directory.
 
-    def overload(self, ceiling: int) -> None:
+    def overload(self, ceiling: int, *, now: float | None = None) -> bool:
+        timestamp = time.monotonic() if now is None else float(now)
+        if (
+            self._last_overload_at is not None
+            and 0.0 <= (timestamp - self._last_overload_at) < self.OVERLOAD_COALESCE_SECONDS
+        ):
+            # Coalesce simultaneous failures from a single in-flight wave (e.g.,
+            # transient gateway blip or GIL/GC stall) so one burst halves the
+            # concurrency cap once instead of collapsing 16 -> 8 -> 4 -> 2 -> 1.
+            self.successes = self.peak = 0
+            return False
+        self._last_overload_at = timestamp
         self.limit = max(1, min(ceiling, self.limit) // 2)
         self.slow_start = False
         self.successes = self.peak = 0
@@ -65,6 +78,7 @@ class ModelWindow:
             self.path.unlink(missing_ok=True)
         except OSError:
             pass
+        return True
 
     def success(self, latency: float, inflight: int, ceiling: int, recovery: int) -> None:
         if latency <= 0:

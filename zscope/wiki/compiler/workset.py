@@ -5,13 +5,48 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple, Union
+from pathlib import PurePosixPath
+from types import MappingProxyType
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 from ..identity import stable_id
 from ..models import SourceManifest
+from ..schema import SchemaValidationError, validate_instance
 from ..source_index import SourceIndex
+
+
+@dataclass(frozen=True)
+class WikiIngestPlan:
+    """In-memory publication metadata for a batch of accepted documents."""
+
+    workset_id: str
+    project_id: str
+    base_revision_id: Optional[str]
+    source_manifest_digest: str
+    added_source_ids: Tuple[str, ...]
+    changed_source_ids: Tuple[str, ...]
+    removed_source_ids: Tuple[str, ...]
+    limits: Mapping[str, Optional[int]]
+    initial: Optional[bool]
+    created_at: str
+
+    def _metadata(self) -> Dict[str, Any]:
+        result: Dict[str, Any] = {
+            "workset_id": self.workset_id,
+            "project_id": self.project_id,
+            "base_revision_id": self.base_revision_id,
+            "source_manifest_digest": self.source_manifest_digest,
+            "added_source_ids": self.added_source_ids,
+            "changed_source_ids": self.changed_source_ids,
+            "removed_source_ids": self.removed_source_ids,
+            "limits": dict(self.limits),
+            "created_at": self.created_at,
+        }
+        if self.initial is not None:
+            result["initial"] = self.initial
+        return result
 
 
 def _now() -> str:
@@ -24,49 +59,44 @@ def _manifest(value: Union[SourceManifest, Mapping[str, Any]]) -> SourceManifest
     return SourceIndex._manifest(value)  # type: ignore[arg-type]
 
 
-def _refs_for_sources(index: SourceIndex, source_ids: Sequence[str]) -> Tuple[str, ...]:
-    if not source_ids:
-        return ()
-    placeholders = ",".join("?" for _ in source_ids)
-    rows = index.connection.execute(
-        f"SELECT section_id, source_id FROM sections WHERE source_id IN ({placeholders}) ORDER BY source_id, start_line, section_id",
-        tuple(source_ids),
-    ).fetchall()
-    return tuple(stable_id("docref", row["source_id"], row["section_id"]) for row in rows)
+def _section_ref_id(section: Mapping[str, Any]) -> str:
+    return stable_id("docref", str(section.get("source_id", "")), str(section.get("section_id", "")))
 
 
-def _ref_catalog_for_sources(
-    index: SourceIndex, source_ids: Sequence[str]
+def _ref_catalog_for_sections(
+    index: SourceIndex, sections: Sequence[Mapping[str, Any]]
 ) -> Tuple[Dict[str, Any], ...]:
+    source_ids = sorted({section["source_id"] for section in sections})
     if not source_ids:
         return ()
     placeholders = ",".join("?" for _ in source_ids)
-    rows = index.connection.execute(
-        f"SELECT s.section_id, s.source_id, s.heading_path_json, s.start_line, s.end_line, s.excerpt, "
-        f"s.fragment_index, s.fragment_count, s.char_start, s.char_end, d.relative_path, d.content_digest "
-        f"FROM sections s JOIN documents d ON d.source_id=s.source_id WHERE s.source_id IN ({placeholders}) "
-        "ORDER BY s.source_id, s.start_line, s.section_id",
-        tuple(source_ids),
-    ).fetchall()
+    documents = {
+        row["source_id"]: row
+        for row in index.connection.execute(
+            f"SELECT source_id, relative_path, content_digest FROM documents WHERE source_id IN ({placeholders})",
+            source_ids,
+        )
+    }
     result = []
-    for row in rows:
+    for section in sections:
+        document = documents[section["source_id"]]
+        excerpt = section["excerpt"]
         item = {
             "schema_version": "zscope.document-ref.v1",
-            "ref_id": stable_id("docref", row["source_id"], row["section_id"]),
-            "source_id": row["source_id"],
-            "relative_path": row["relative_path"],
-            "heading_path": json.loads(row["heading_path_json"]),
-            "start_line": int(row["start_line"]),
-            "end_line": int(row["end_line"]),
-            "source_digest": row["content_digest"],
-            "excerpt_digest": "sha256:"
-            + hashlib.sha256(str(row["excerpt"]).encode("utf-8")).hexdigest(),
+            "ref_id": _section_ref_id(section),
+            "source_id": section["source_id"],
+            "relative_path": document["relative_path"],
+            "heading_path": section["heading_path"],
+            "start_line": section["start_line"],
+            "end_line": section["end_line"],
+            "source_digest": document["content_digest"],
+            "excerpt_digest": "sha256:" + hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
             "resolvable": True,
-            "excerpt": str(row["excerpt"]),
+            "excerpt": excerpt,
         }
         for name in ("fragment_index", "fragment_count", "char_start", "char_end"):
-            if row[name] is not None:
-                item[name] = int(row[name])
+            if name in section:
+                item[name] = section[name]
         item.update(index.source_metadata(item["ref_id"]))
         result.append(item)
     return tuple(result)
@@ -78,36 +108,50 @@ _DECLARED_SUBJECT = re.compile(
     r"(?<![\w:/.-])(?:module|topic|type|config|project):"
     r"[A-Za-z0-9_]+(?:(?:::|[./-])[A-Za-z0-9_]+)*(?![\w:/-]|\.[\w./-])"
 )
+_SYMBOL_NOISE = re.compile(r"[\x00-\x1f\x7f-\x9f$|;&=<>\"'\\*?{}\[\]]")
+_SYMBOL_NAME = re.compile(r"[\w.:-]+")
+_SIGNATURE = re.compile(r"[^()]+\(.*\)")
+_SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".h", ".hpp", ".java")
 
 
 def _allowed_subject_ids(project_id: str, sections: Sequence[Mapping[str, Any]]) -> Tuple[str, ...]:
-    values = {f"project:{project_id}", project_id}
+    values: set[str] = set()
+
+    def add(*candidates: str) -> None:
+        values.update(value for value in candidates if 1 <= len(value) <= 300)
+
+    add(f"project:{project_id}", project_id)
     for section in sections:
         for match in _DECLARED_SUBJECT.finditer(str(section.get("excerpt", ""))):
-            if len(match[0]) <= 300:
-                values.add(match[0])
-        values.update(
-            item
-            for item in section.get("module_hints", ())
-            if isinstance(item, str) and _DECLARED_SUBJECT.fullmatch(item)
-        )
+            add(match[0])
+        for item in section.get("module_hints", ()):
+            if isinstance(item, str) and _DECLARED_SUBJECT.fullmatch(item):
+                add(item)
         for raw in section.get("symbols", ()):
-            symbol = str(raw).strip().strip("`")
-            if not symbol:
+            text = str(raw)
+            if _SYMBOL_NOISE.search(text):
+                continue
+            symbol = text.strip().strip("`")
+            if not any(char.isalnum() for char in symbol) or symbol.startswith("-"):
                 continue
             if (
                 symbol.partition(":")[0] in {"module", "topic", "type", "config", "project"}
                 and ":" in symbol
             ):
                 if _DECLARED_SUBJECT.fullmatch(symbol):
-                    values.add(symbol)
+                    add(symbol)
                 continue
-            values.add(symbol)
+            if "/" in symbol or symbol.endswith(_SOURCE_SUFFIXES):
+                if (
+                    not symbol.startswith("/") and ".." not in symbol and ":" not in symbol
+                    and not any(char.isspace() for char in symbol)
+                ):
+                    add(symbol, f"path:{symbol}")
+                continue
             name = symbol.split("(", 1)[0].strip()
-            if name:
-                values.update({name, f"api:{name}", f"symbol:{name}"})
-            if "/" in symbol or symbol.endswith((".c", ".cc", ".cpp", ".h", ".hpp")):
-                values.add(f"path:{symbol}")
+            if _SYMBOL_NAME.fullmatch(name) and any(char.isalnum() for char in name):
+                if name == symbol or _SIGNATURE.fullmatch(symbol):
+                    add(name, f"api:{name}", f"symbol:{name}", symbol)
     return tuple(sorted(values))
 
 
@@ -154,21 +198,18 @@ def _sections_for_sources(index: SourceIndex, source_ids: Sequence[str]) -> Tupl
     return tuple(selected)
 
 
-def build_ingest_workset(
+def build_ingest_plan(
     manifest: Union[SourceManifest, Mapping[str, Any]],
     *,
-    source_index: SourceIndex,
     base_revision_id: Optional[str] = None,
     added_source_ids: Sequence[str] = (),
     changed_source_ids: Sequence[str] = (),
     removed_source_ids: Sequence[str] = (),
-    target_page_ids: Optional[Sequence[str]] = None,
-    allowed_existing_pages: Sequence[str] = (),
     max_constraints: Optional[int] = None,
     max_wall_seconds: Optional[int] = None,
     initial: Optional[bool] = None,
-) -> Dict[str, Any]:
-    """Create a fixed-schema workset from accepted source IDs only."""
+) -> WikiIngestPlan:
+    """Plan a single publication without loading source sections."""
 
     source_manifest = _manifest(manifest)
     accepted = {item.source_id for item in source_manifest.accepted}
@@ -197,48 +238,110 @@ def build_ingest_workset(
         raise ValueError(
             "added_source_ids, changed_source_ids and removed_source_ids must be disjoint"
         )
-    # Page-target arguments remain accepted for configuration/API compatibility
-    # but are intentionally absent from the constraint-only compiler envelope.
-    _ = (target_page_ids, allowed_existing_pages)
-    active_source_ids = tuple(sorted(set(added) | set(changed)))
-    refs = _refs_for_sources(source_index, active_source_ids)
-    source_sections = _sections_for_sources(source_index, active_source_ids)
-    ref_catalog = _ref_catalog_for_sources(source_index, active_source_ids)
-    allowed_subject_ids = _allowed_subject_ids(source_manifest.project_id, source_sections)
-    result: Dict[str, Any] = {
-        "schema_version": "zscope.wiki-ingest-workset.v1",
-        "workset_id": stable_id(
+    limits = {"max_constraints": max_constraints, "max_wall_seconds": max_wall_seconds}
+    for name, limit in limits.items():
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError(f"invalid IngestWorkset: {name} must be a positive integer")
+    return WikiIngestPlan(
+        workset_id=stable_id(
             "workset",
             source_manifest.project_id,
             source_manifest.source_manifest_digest,
             base_revision_id or "none",
             *sorted(all_changed),
         ),
-        "project_id": source_manifest.project_id,
-        "base_revision_id": base_revision_id,
-        "source_manifest_digest": source_manifest.source_manifest_digest,
-        "added_source_ids": list(added),
-        "changed_source_ids": list(changed),
-        "removed_source_ids": list(removed),
-        "allowed_source_refs": list(refs),
-        "source_ref_catalog": list(ref_catalog),
-        "source_sections": list(source_sections),
-        "allowed_subject_ids": list(allowed_subject_ids),
-        "limits": {
-            "max_constraints": max_constraints,
-            "max_wall_seconds": max_wall_seconds,
-        },
-        "created_at": _now(),
+        project_id=source_manifest.project_id,
+        base_revision_id=base_revision_id,
+        source_manifest_digest=source_manifest.source_manifest_digest,
+        added_source_ids=added,
+        changed_source_ids=changed,
+        removed_source_ids=removed,
+        limits=MappingProxyType(limits),
+        initial=None if initial is None else bool(initial),
+        created_at=_now(),
+    )
+
+
+def _make_workset(
+    metadata: Mapping[str, Any],
+    index: SourceIndex,
+    sections: Sequence[Mapping[str, Any]],
+) -> Dict[str, Any]:
+    catalog = _ref_catalog_for_sections(index, sections)
+    result = {
+        **metadata,
+        "schema_version": "zscope.wiki-ingest-workset.v1",
+        "added_source_ids": list(metadata["added_source_ids"]),
+        "changed_source_ids": list(metadata["changed_source_ids"]),
+        "removed_source_ids": list(metadata["removed_source_ids"]),
+        "allowed_source_refs": [ref["ref_id"] for ref in catalog],
+        "source_ref_catalog": list(catalog),
+        # The wire field is a bounded projection. Compute the actual allowlist
+        # from indexed features before applying the section schema limits.
+        "source_sections": [
+            {**section, "symbols": [s for s in section["symbols"] if 1 <= len(s) <= 240][:128]}
+            for section in sections
+        ],
+        "allowed_subject_ids": list(_allowed_subject_ids(metadata["project_id"], sections)),
     }
-    if initial is not None:
-        result["initial"] = bool(initial)
-    from ..schema import SchemaValidationError, validate_instance
 
     try:
         validate_instance(result, "zscope.wiki-ingest-workset.v1")
     except SchemaValidationError as exc:
         raise ValueError("invalid IngestWorkset: " + "; ".join(exc.errors)) from exc
     return result
+
+
+def _document_metadata(plan: WikiIngestPlan, source_id: str) -> Dict[str, Any]:
+    if source_id not in plan.added_source_ids and source_id not in plan.changed_source_ids:
+        raise ValueError(f"document source is outside the ingest plan: {source_id}")
+    return {
+        **plan._metadata(),
+        "workset_id": stable_id("workset", plan.workset_id, source_id),
+        "added_source_ids": [source_id] if source_id in plan.added_source_ids else [],
+        "changed_source_ids": [source_id] if source_id in plan.changed_source_ids else [],
+        "removed_source_ids": [],
+    }
+
+
+def build_document_workset(
+    plan: WikiIngestPlan, *, source_index: SourceIndex, source_id: str
+) -> Dict[str, Any]:
+    """Build a bounded workset for one document that fits without chunking."""
+    if source_index.source_manifest_digest != plan.source_manifest_digest:
+        raise ValueError("source index belongs to a different manifest")
+    metadata = _document_metadata(plan, source_id)
+    return _make_workset(metadata, source_index, _sections_for_sources(source_index, (source_id,)))
+
+
+def build_ingest_workset(
+    manifest: Union[SourceManifest, Mapping[str, Any]],
+    *,
+    source_index: SourceIndex,
+    base_revision_id: Optional[str] = None,
+    added_source_ids: Sequence[str] = (),
+    changed_source_ids: Sequence[str] = (),
+    removed_source_ids: Sequence[str] = (),
+    target_page_ids: Optional[Sequence[str]] = None,
+    allowed_existing_pages: Sequence[str] = (),
+    max_constraints: Optional[int] = None,
+    max_wall_seconds: Optional[int] = None,
+    initial: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Create a fixed-schema workset from accepted source IDs only."""
+    plan = build_ingest_plan(
+        manifest,
+        base_revision_id=base_revision_id,
+        added_source_ids=added_source_ids,
+        changed_source_ids=changed_source_ids,
+        removed_source_ids=removed_source_ids,
+        max_constraints=max_constraints,
+        max_wall_seconds=max_wall_seconds,
+        initial=initial,
+    )
+    active = tuple(sorted((*plan.added_source_ids, *plan.changed_source_ids)))
+    sections = _sections_for_sources(source_index, active)
+    return _make_workset(plan._metadata(), source_index, sections)
 
 
 def build_llm_input_projection(workset: Mapping[str, Any]) -> Dict[str, Any]:

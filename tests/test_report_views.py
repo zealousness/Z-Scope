@@ -1,7 +1,30 @@
 from types import SimpleNamespace
 
+import pytest
+
 from zscope.orchestration.parallel_analyzer import ParallelAnalysisResult, ParallelAnalyzer
-from zscope.reporting.views import build_report_views, findings_for_view
+from zscope.reporting.views import build_report_views, findings_for_view, report_view_summary
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        {"function_results": [{"issues": [{"id": "one"}]}]},
+        {"results": {"entry": {"issues": [{"id": "one"}]}}},
+        {"issues": [], "findings": [{"id": "one"}]},
+    ],
+)
+def test_legacy_view_summary_uses_the_same_findings_as_the_list(report):
+    summary = report_view_summary(report)
+    for view in ("default", "with_needs_review"):
+        assert summary[view]["issue_count"] == len(findings_for_view(report, view)) == 1
+    assert summary["suppressed"]["issue_count"] == 0
+
+
+def test_legacy_default_summary_keeps_duplicate_rows():
+    report = {"issues": [{"id": "one"}, {"id": "one"}]}
+    summary = report_view_summary(report)
+    assert summary["default"]["issue_count"] == len(findings_for_view(report, "default")) == 2
 
 
 def test_build_report_views_includes_all_actionable_review_observations() -> None:

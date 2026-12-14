@@ -20,6 +20,21 @@ def _index(tmp_path: Path) -> SourceIndex:
     return index
 
 
+def test_search_all_unique_terms_with_and_without_fts(tmp_path: Path) -> None:
+    (tmp_path / "README.md").write_text("# Directory\n\nMeetingbook records.\n")
+    with SourceIndex() as index:
+        index.rebuild(tmp_path, project_id="search")
+        index.pin_sections()
+        for enabled in (index.fts_enabled, False):
+            index._fts_enabled = enabled
+            hits = index.search_sections("Meetingbook")
+            assert len(hits) == 1
+            for position in (24, 25, 80):
+                query = " ".join([*(f"z{i}" for i in range(position - 1)), "Meetingbook"])
+                assert index.search_sections(query) == hits
+            assert index.search_sections("ABC " * 120 + "Meetingbook") == hits
+
+
 def test_readme_value_range_is_returned_without_llm(tmp_path: Path) -> None:
     index = _index(tmp_path)
     try:

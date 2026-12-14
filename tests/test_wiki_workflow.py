@@ -1,6 +1,9 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from test_wiki_llm_compiler import FakeLLM
+from test_wiki_revision_store import write_large_wiki_corpus
 from zscope.config.config import (
     AnalysisConfig,
     IndexingConfig,
@@ -16,6 +19,7 @@ from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
 from zscope.orchestration.scan_session import ScanSessionResult, ScanSessionRunner
 from zscope.orchestration.specs import WorkflowSpec
 from zscope.rules.extensions import preflight_rules
+from zscope.wiki.lint import lint_revision
 
 
 def _config(tmp_path: Path) -> ZScopeConfig:
@@ -173,3 +177,37 @@ def test_analyzer_closes_only_owned_project_knowledge_service() -> None:
     analyzer._owns_project_knowledge_service = True
     analyzer.close()
     assert closed == ["closed", "closed"]
+
+
+def test_analyzer_preflight_publishes_large_wiki_corpus(tmp_path: Path) -> None:
+    write_large_wiki_corpus(tmp_path)
+    config = _config(tmp_path)
+    config.project.wiki.mode = "active"
+    config.project.wiki.compiler_enabled = True
+    config.project.wiki.project_brief_enabled = False
+    config.project.wiki.max_constraints = 1
+    calls = []
+
+    class Model(FakeLLM):
+        def run_conversation_with_tools(self, messages, **kwargs):
+            calls.append(json.loads(messages[-1]["content"]))
+            return super().run_conversation_with_tools(messages, **kwargs)
+
+    service = Analyzer.build_project_knowledge_service(config, {"wiki_compiler": Model()})
+    assert service is not None
+    try:
+        store = service.wiki_store
+        assert store is not None
+        active = store.active_revision()
+        assert active is not None and active["revision_id"] == service.revision_id
+        revision = store.revision_metadata(active["revision_id"])
+        assert revision["compiler"]["kind"] == "llm"
+        assert revision["parent_revision_id"] is not None
+        assert lint_revision(store).passed
+        assert len(calls) == 64
+        assert {call["file_path"] for call in calls} == {f"docs/guide-{i:02d}.md" for i in range(64)}
+        assert all(set(call) == {"file_path", "title", "change", "sections"} for call in calls)
+    finally:
+        service.source_index.close()
+        if service.wiki_store is not None:
+            service.wiki_store.close()

@@ -246,6 +246,7 @@ class ProjectKnowledgeService:
             return {
                 **{k: v for k, v in item.items() if k != "text"},
                 "snippet": snippet[:420],
+                "snippet_truncated": len(snippet) > 420,
                 "match_reasons": reasons,
                 "item_type": kind,
             }
@@ -256,11 +257,12 @@ class ProjectKnowledgeService:
             if matches(item)
         ]
         if include_constraints:
-            terms = query.casefold().split()
+            terms = tuple(dict.fromkeys(query.casefold().split()))
             for c in self._pinned_constraints:
                 statement = str(c.get("statement", ""))
+                folded = statement.casefold()
                 if c.get("status") not in {"active", "conflicted"} or not any(
-                    t in statement.casefold() for t in terms
+                    t in folded for t in terms
                 ):
                     continue
                 if any(

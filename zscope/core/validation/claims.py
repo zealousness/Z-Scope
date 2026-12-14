@@ -15,8 +15,13 @@ from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Sequence, Tuple
 
 from ...common.issue_identity import issue_build_context_id
-from ...common.validator_protocol import VALIDATOR_RESULT_VERSION
+from ...common.validator_protocol import (
+    VALIDATOR_RESULT_VERSION,
+    current_input_fact_records,
+    inconclusive_provider_result,
+)
 from ...rules.validation_obligations import PROTOCOL_EFFECT_CONDITIONS, binding_for_issue
+from .condition_tasks import supports_verified_fact
 from .evidence import normalize_missing_fact_kinds, validation_verdict
 from .indexed_evidence import UNLINK_RULES, current_local_premises, current_scope, requires_object_scope
 
@@ -89,21 +94,33 @@ def _strings(value: Any) -> Tuple[str, ...]:
 
 def _fact_kinds(issue: Mapping[str, Any]) -> set[str]:
     fact_slice = _mapping(issue.get("decision_fact_slice"))
+    build = issue_build_context_id(issue)
+    admitted = set(_mapping(issue.get("v3_evidence_closure")).get("fact_uids") or ())
     result: set[str] = set()
     for fact in fact_slice.get("facts") or []:
-        if not isinstance(fact, Mapping):
+        if not isinstance(fact, Mapping) or inconclusive_provider_result(fact, build):
             continue
-        if fact.get("provider_outcome") == "proven_absent" and fact.get("exhaustive") is True:
-            result.add("absent:" + str(fact.get("requested_fact_kind") or ""))
-        if (fact.get("condition_outcome") == "refuted" or fact.get("provider_outcome") == "proven_absent"
-                or fact.get("polarity") == "negative"):
+        if fact.get("provider_outcome") == "proven_absent":
+            result.add("absent:" + str(fact["requested_fact_kind"]))
+            continue
+        if fact.get("polarity") == "negative":
+            continue
+        if fact.get("condition_outcome") == "refuted":
+            kind = fact.get("fact_kind")
+            if (fact.get("fact_uid") in admitted
+                    and fact.get("producer_engine") == "validator_readonly_tool_session"
+                    and kind and kind in (fact.get("satisfies_fact_kinds") or ())
+                    and supports_verified_fact(fact, issue.get("obligation_positive_conditions") or (),
+                                               issue.get("obligation_counterfact_kinds") or ())):
+                result.add(kind)
             continue
         kind = str(fact.get("fact_kind") or fact.get("kind") or "").strip().lower()
-        if kind:
+        if kind and not kind.startswith("absent:"):
             result.add(kind)
         for value in fact.get("satisfies_fact_kinds") or []:
-            if str(value).strip():
-                result.add(str(value).strip().lower())
+            name = str(value).strip().lower()
+            if name and not name.startswith("absent:"):
+                result.add(name)
     return result
 
 
@@ -144,7 +161,13 @@ def _role_presence(issue: Mapping[str, Any]) -> set[str]:
     # negative evidence can represent the absence of the required guard.  The
     # claim replay still requires the cited facts below; this does not turn an
     # absent guard into a free-form model assertion.
-    if {"source", "sink"} <= roles and str(fact_slice.get("coverage") or "") == "complete":
+    build = issue_build_context_id(issue)
+    complete = fact_slice.get("coverage") == "complete" and not any(
+        inconclusive_provider_result(fact, build)
+        for fact in fact_slice.get("facts") or ()
+        if isinstance(fact, Mapping)
+    )
+    if {"source", "sink"} <= roles and complete:
         roles.add("guard")
     # Roles identify questions addressed by current evidence. An exhaustive negative
     # answer can support a claim when the Validator cites and explains the source path.
@@ -161,7 +184,7 @@ def _role_presence(issue: Mapping[str, Any]) -> set[str]:
     } & fact_kinds or (
         issue.get("resource_identity")
         and {"source", "sink"} <= roles
-        and fact_slice.get("coverage") == "complete"
+        and complete
     ):
         roles.add("ownership")
     if {
@@ -501,6 +524,70 @@ def replay_positive_claim(
     )
 
 
+def _site_local_refutation(issue: Mapping, fact: Mapping) -> bool:
+    """A partial investigation needs a self-contained contradiction at the reported site."""
+    contradicted = set(issue.get("obligation_positive_conditions") or ()).intersection(
+        fact.get("condition_ids") or ()
+    )
+    if not contradicted or fact.get("condition_outcome") != "refuted":
+        return False
+    binding = binding_for_issue(issue)
+    if (binding and binding.profile.mechanism_family == "protocol"
+            and contradicted.isdisjoint({"current_protocol_state", "current_state", "feasible_path"})):
+        # Source can contradict the starting state or path. Calling a transition
+        # harmless does not establish the caller's protocol or unit contract.
+        return False
+    absolute, _, number = str(issue.get("location") or "").rpartition(":")
+    filename = str(issue.get("file_path") or issue.get("file") or absolute).replace("\\", "/")
+    path_hash = hashlib.sha256(absolute.encode()).hexdigest() if absolute else ""
+    line = issue.get("line") or issue.get("start_line") or (int(number) if number.isdecimal() else 0)
+    catalog = _mapping(issue.get("v3_tool_fact_catalog"))
+    at_site = False
+    build = issue_build_context_id(issue)
+    ast = _mapping(_mapping(issue.get("evidence_pack")).get("ast_cfg"))
+    owner = _mapping(ast.get("clang_tooling"))
+    span = _mapping(owner.get("range")) if owner.get("function") == issue.get("function") else {}
+    if not span:
+        for read in catalog.values():
+            known = _mapping(_mapping(read).get("candidate_function_span"))
+            if known and issue.get("candidate_uid") and known.get("candidate_uid") == issue["candidate_uid"]:
+                span = known
+                break
+    lower, upper = span.get("start_line"), span.get("end_line")
+    backing = fact.get("evidence_refs") or ()
+    inputs = {}
+    if set(backing).difference(catalog):
+        inputs = current_input_fact_records(_mapping(issue.get("validator_evidence_ref_catalog")),
+                                            _mapping(issue.get("decision_fact_slice")), build)
+    obligation = _mapping(issue.get("security_obligation"))
+    for ref in backing:
+        endpoint = inputs.get(ref, {})
+        role = endpoint.get("fact_kind")
+        if role in ("source", "sink") and endpoint.get("subject_uid") and endpoint["subject_uid"] in (
+            issue.get(role + "_identity"), obligation.get(role + "_uid"), obligation.get("subject_uid")
+        ):
+            continue
+        observation = _mapping(catalog.get(ref))
+        if observation.get("tool_name") != "read_code" or not observation.get("dependency_code_hash"):
+            return False
+        if (issue.get("candidate_uid") and observation.get("local_dependency_of") == issue["candidate_uid"]
+                and observation.get("read_receipt")):
+            continue
+        loc = _mapping(observation.get("location"))
+        source = str(loc.get("file") or "").replace("\\", "/")
+        start, end = loc.get("start_line"), loc.get("end_line")
+        exact_file = source == filename or (path_hash and loc.get("absolute_path_hash") == path_hash)
+        if (not source or not exact_file or (build and build not in (observation.get("build_context_ids") or ()))
+                or not all(type(n) is int and n > 0 for n in (start, end, line))):
+            return False
+        within_function = (type(lower) is int and type(upper) is int
+                           and lower <= line <= upper and lower <= start <= end <= upper)
+        if not within_function and not (start == line == end):
+            return False
+        at_site |= start <= line <= end
+    return at_site
+
+
 def replay_semantic_counter_claim(
     issue: Mapping[str, Any], val_data: Mapping[str, Any]
 ) -> ClaimReplayResult:
@@ -542,8 +629,6 @@ def replay_semantic_counter_claim(
     covered_scopes = {row["fact_uid"] for row in current_scope(issue)
                       if row.get("complete") is True and row.get("same_lock_covers_all_accesses") and row["fact_uid"] in refs}
     admitted = set(closure.get("fact_uids") or [])
-    if closure.get("complete") is not True:
-        failures.append("investigation_evidence_closure_incomplete")
     facts = [f for f in issue.get("v3_investigation_facts") or [] if isinstance(f, Mapping)]
     counters = [f for f in facts if f.get("fact_kind") == "counterexample"
                 and f.get("fact_uid") in refs and f.get("fact_uid") in admitted
@@ -562,25 +647,43 @@ def replay_semantic_counter_claim(
         # a mechanism-specific premise can justify this semantic rejection.
         covered_scopes.clear()
         catalog = _mapping(issue.get("v3_tool_fact_catalog"))
-        if not any(
+        local_refuted = any(
             f.get("condition_outcome") == "refuted"
             and (witness := _current_rule_witness(f, catalog, issue_build_context_id(issue)))
             and witness[0] in PROTOCOL_EFFECT_CONDITIONS[rule]
             and witness[0] in (f.get("condition_ids") or ())
             and _protocol_counter_at_candidate(issue, f, catalog)
             for f in counters
-        ):
+        )
+        if not local_refuted:
             failures.append("protocol_premise_not_refuted")
-    elif requires_object_scope(issue) and not covered_scopes:
+    elif requires_object_scope(issue):
         local = current_local_premises(issue)
-        if not counters or any(f.get("claim_scope") != "candidate_premise"
-                               or not local.intersection(f.get("evidence_refs") or ()) for f in counters):
+        local_refuted = bool(counters) and all(
+            f.get("claim_scope") == "candidate_premise"
+            and local.intersection(f.get("evidence_refs") or ()) for f in counters
+        )
+        if not covered_scopes and not local_refuted:
             failures.append("shared_object_counterfact_incomplete")
+    else:
+        local_refuted = closure.get("complete") is True or any(
+            _site_local_refutation(issue, f) for f in counters
+        )
     allowed_scopes = {"candidate_premise"}
     if covered_scopes:
         allowed_scopes.add("all_accessors")
     if not counters or any(f.get("claim_scope") not in allowed_scopes for f in counters):
         failures.append("concrete_candidate_refutation_missing_or_universal_scope")
+    if closure.get("complete") is not True:
+        # Scope-specific rules above already have independent, current local witnesses.
+        # Global refutations and incomplete investigations for any other reason retain
+        # their full closure requirement.
+        if (closure.get("reason") != "required_facts_still_missing"
+                or not closure.get("remaining_fact_kinds")
+                or any(f.get("claim_scope") != "candidate_premise" for f in counters)):
+            failures.append("investigation_evidence_closure_incomplete")
+        elif not local_refuted:
+            failures.append("candidate_premise_not_refuted_at_site")
     return ClaimReplayResult(
         accepted=not failures, claim_kind="semantic_counter",
         checker="evidence_grounded_llm.v1", cited_refs=refs,

@@ -1,10 +1,51 @@
 /* Project binding is supplied by dashboard_projects.js for every same-origin API request. */
 window.ZScopeWiki = {
   wikiOverview: null, wikiBrief: null, wikiPins: '', wikiSavedPins: '', wikiConstraints: [], wikiResults: [],
-  wikiQuery: '', wikiPreview: null, wikiReceipts: [], wikiBusy: false, wikiError: '',
+  wikiQuery: '', wikiPage: null, wikiPreview: null, wikiReceipts: [], wikiBusy: false, wikiError: '',
   wikiKind: 'general', wikiDrop: false, wikiPoll: null,
-  wikiBadges: {attention:0, conflicts:0},
-  async loadWikiBadges() { this.wikiBadges = await this.managementRequest('wiki/badges'); },
+  wikiBadges: {attention:0, conflicts:0}, wikiConflicts: null, wikiLoadId: 0,
+  async loadWikiBadges() {
+    const id = this.wikiLoadId;
+    const badges = await this.managementRequest('wiki/badges');
+    if (id === this.wikiLoadId) this.wikiBadges = badges;
+  },
+  wikiBadgeText() {
+    const {attention, conflicts} = this.wikiBadges;
+    return [this.wikiOverview?.task.status === 'running' && '重编中',
+      attention && attention + ' 待处理', conflicts && conflicts + ' 条冲突'].filter(Boolean).join(' · ');
+  },
+  wikiTaskLabel() {
+    const {task, sources_current:current} = this.wikiOverview;
+    if (task.status === 'running') return task.stage === 'indexing' ? '正在索引文档' : '正在编译';
+    if (task.status === 'failed') return task.error;
+    if (current === false) return '文档有更新，待重编';
+    return current || task.status === 'completed' ? '编译完成' : '等待编译';
+  },
+  wikiCompilerLabel() {
+    const limits = this.wikiOverview?.task.compiler_limits;
+    if (!limits) return '';
+    return ['编译并发上限 ' + limits.wiki_compiler_workers,
+      '上下文窗口 ' + limits.context_window + ' token',
+      limits.max_tokens && '单次输出上限 ' + limits.max_tokens + ' token'].filter(Boolean).join(' · ');
+  },
+  wikiKindLabels: {
+    module_boundary:'模块边界', public_api:'公共接口', entry_exposure:'入口范围', input_range:'输入范围',
+    input_format:'输入格式', caller_precondition:'调用前提', return_contract:'返回值约定', error_contract:'错误处理',
+    nullability:'空值约定', size_contract:'大小限制', ownership_acquire:'取得所有权', ownership_release:'释放所有权',
+    ownership_transfer:'转移所有权', resource_lifecycle:'资源生命周期', requires_lock:'加锁要求', protects_state:'状态保护',
+    lock_order:'加锁顺序', threading_contract:'线程约定', configuration_constraint:'配置要求', sanitizer_or_guard:'检查与保护',
+    documented_exception:'文档例外', known_false_positive_pattern:'已知误报模式',
+  },
+  wikiConflictFiles(group) {
+    const refs = group.items.flatMap(item => item.source_refs).map(id => this.wikiConflicts.sources[id]);
+    return [...new Set(refs.map(ref => ref?.original_filename || ref?.relative_path).filter(Boolean))].join('、');
+  },
+  wikiSourceLabel(ref) {
+    if (!ref) return '上次编译未保留出处';
+    const {start_line:start, end_line:end} = ref;
+    const lines = start ? ' · 第 ' + start + (end && end !== start ? '–' + end : '') + ' 行' : '';
+    return this.wikiCitation(ref) + lines;
+  },
   briefLabels: {system_overview:'系统概览', trust_boundaries:'信任边界', concurrency_model:'并发模型',
     lifecycle_conventions:'生命周期', deployment_assumptions:'部署前提', key_terms:'关键术语'},
   managementRequest(path, method = 'GET', data) {
@@ -13,18 +54,37 @@ window.ZScopeWiki = {
     return this.projectFetch('/api/' + path, options);
   },
   async loadWiki() {
+    const id = ++this.wikiLoadId;
     this.wikiError = '';
     try {
-      this.wikiOverview = await this.managementRequest('wiki/overview');
-      await this.loadWikiBadges();
-      if (this.wikiOverview.mode === 'off') return;
-      const [brief, constraints] = await Promise.all(['brief','constraints'].map(part => this.managementRequest('wiki/' + part)));
-      this.wikiBrief = brief.project_brief;
-      if (this.wikiPins === this.wikiSavedPins) this.wikiPins = brief.human_overrides.join('\n');
-      this.wikiSavedPins = brief.human_overrides.join('\n');
-      this.wikiConstraints = constraints.constraints;
-      if (this.wikiOverview.task.status === 'running') this.pollWiki();
-    } catch (error) { this.wikiError = error.message; }
+      const overview = await this.managementRequest('wiki/overview');
+      if (id !== this.wikiLoadId) return;
+      this.wikiOverview = overview;
+      this.wikiConflicts = null;
+      this.wikiConstraints = [];
+      if (overview.mode === 'off') {
+        this.wikiBadges = {attention:0, conflicts:0};
+        return;
+      }
+      if (overview.task.status === 'running') this.pollWiki();
+      // Show the published conflicts independently of slower live knowledge lookups.
+      await Promise.all([
+        this.managementRequest('wiki/conflicts').then(result => {
+          if (id !== this.wikiLoadId) return;
+          this.wikiConflicts = result;
+          this.wikiBadges = {attention:overview.imports.filter(row => row.warnings?.length).length, conflicts:result.count};
+        }),
+        this.managementRequest('wiki/brief').then(brief => {
+          if (id !== this.wikiLoadId) return;
+          this.wikiBrief = brief.project_brief;
+          if (this.wikiPins === this.wikiSavedPins) this.wikiPins = brief.human_overrides.join('\n');
+          this.wikiSavedPins = brief.human_overrides.join('\n');
+        }),
+        overview.sources_current !== false && this.managementRequest('wiki/constraints').then(result => {
+          if (id === this.wikiLoadId) this.wikiConstraints = result.constraints;
+        }),
+      ]);
+    } catch (error) { if (id === this.wikiLoadId) this.wikiError = error.message; }
   },
   async wikiAction(fn) {
     if (this.wikiBusy) return;
@@ -34,8 +94,8 @@ window.ZScopeWiki = {
   },
   async enableWiki() {
     await this.wikiAction(async () => {
-      await this.managementRequest('wiki/enable','POST',{}); await this.loadWiki();
-      if (!this.configDirty) await this.loadStructuredConfig();
+      await this.enableKnowledgeSection('wiki');
+      await this.loadWiki();
     });
   },
   async uploadWikiFiles(files) {
@@ -93,9 +153,24 @@ window.ZScopeWiki = {
       } catch (error) { this.wikiError = error.message; }
     }, 750);
   },
-  async searchWiki() {
+  resetWikiSearch() {
+    this.wikiResults = [];
+    this.wikiPage = null;
+  },
+  async searchWiki(more = false) {
     await this.wikiAction(async () => {
-      this.wikiResults = (await this.managementRequest('wiki/search','POST',{query:this.wikiQuery})).results;
+      const query = this.wikiQuery.trim();
+      if (more && (this.wikiPage?.query !== query || this.wikiPage.next_offset == null)) return;
+      if (!more) this.resetWikiSearch();
+      const offset = more ? this.wikiPage.next_offset : 0;
+      const page = await this.managementRequest('wiki/search', 'POST', {query, offset});
+      if (query !== this.wikiQuery.trim()) return;
+      if (more && page.total !== this.wikiPage?.total) {
+        this.resetWikiSearch();
+        throw new Error('检索结果已变化，请重新检索。');
+      }
+      this.wikiPage = {query, total:page.total, next_offset:page.next_offset};
+      this.wikiResults = more ? this.wikiResults.concat(page.results) : page.results;
       if (!this.wikiResults.length) this.showToast('未找到匹配的章节','info');
     });
   },

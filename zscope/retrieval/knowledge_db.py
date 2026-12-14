@@ -6,16 +6,154 @@ Persists function signatures, type definitions, call graph, macros, etc.
 import hashlib
 import json
 import logging
+import ntpath
 import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple, cast
+from typing import (
+    Any, Callable, Concatenate, Dict, Iterable, Iterator, List, Optional, ParamSpec,
+    Sequence, Set, Tuple, TypeVar, cast, overload,
+)
 
 from .clang_fact_storage import hydrate_v3_fact, verify_blob
 
 logger = logging.getLogger(__name__)
+
+_SQLiteOwner = TypeVar("_SQLiteOwner", bound=sqlite3.Connection | sqlite3.Cursor)
+_SQLiteArgs = ParamSpec("_SQLiteArgs")
+_SQLiteResult = TypeVar("_SQLiteResult")
+_Cursor = TypeVar("_Cursor", bound=sqlite3.Cursor)
+
+
+def _during_sqlite_operation(
+    method: Callable[Concatenate[_SQLiteOwner, _SQLiteArgs], _SQLiteResult],
+) -> Callable[Concatenate[_SQLiteOwner, _SQLiteArgs], _SQLiteResult]:
+    @wraps(method)
+    def call(
+        owner: _SQLiteOwner, /, *args: _SQLiteArgs.args, **kwargs: _SQLiteArgs.kwargs
+    ) -> _SQLiteResult:
+        connection = cast(
+            _KnowledgeConnection, owner.connection if isinstance(owner, sqlite3.Cursor) else owner
+        )
+        with connection.operation_lock:
+            if connection.closing:
+                raise sqlite3.ProgrammingError("KnowledgeDB connection is closing")
+            # RELEASE of the outermost savepoint also commits, without a
+            # Connection.commit() call. Nested releases leave the transaction open.
+            notify = connection.on_callgraph_finish
+            was_writing = notify is not None and connection.in_transaction
+            result = method(owner, *args, **kwargs)
+            if was_writing and not connection.in_transaction and notify is not None:
+                connection.on_callgraph_finish = None
+                notify()
+            return result
+
+    return call
+
+
+class _KnowledgeCursor(sqlite3.Cursor):
+    # SQLite steps statements both on execute and on subsequent row reads.
+    execute = _during_sqlite_operation(sqlite3.Cursor.execute)
+    executemany = _during_sqlite_operation(sqlite3.Cursor.executemany)
+    executescript = _during_sqlite_operation(sqlite3.Cursor.executescript)
+    fetchone = _during_sqlite_operation(sqlite3.Cursor.fetchone)
+    fetchmany = _during_sqlite_operation(sqlite3.Cursor.fetchmany)
+    fetchall = _during_sqlite_operation(sqlite3.Cursor.fetchall)
+    __next__ = _during_sqlite_operation(sqlite3.Cursor.__next__)
+    close = _during_sqlite_operation(sqlite3.Cursor.close)
+
+
+class _KnowledgeConnection(sqlite3.Connection):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.operation_lock = threading.RLock()
+        self.closing = False
+        self.on_callgraph_finish: Callable[[], None] | None = None
+
+    @overload
+    def cursor(self, factory: None = None) -> _KnowledgeCursor: ...
+
+    @overload
+    def cursor(self, factory: Callable[[sqlite3.Connection], _Cursor]) -> _Cursor: ...
+
+    def cursor(
+        self, factory: Callable[[sqlite3.Connection], sqlite3.Cursor] | None = None
+    ) -> sqlite3.Cursor:
+        with self.operation_lock:
+            if self.closing:
+                raise sqlite3.ProgrammingError("KnowledgeDB connection is closing")
+            return super().cursor(factory or _KnowledgeCursor)
+
+    def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+        return self.cursor().execute(sql, parameters)
+
+    def executemany(self, sql: str, parameters: Any, /) -> sqlite3.Cursor:
+        return self.cursor().executemany(sql, parameters)
+
+    def executescript(self, sql_script: str, /) -> sqlite3.Cursor:
+        return self.cursor().executescript(sql_script)
+
+    backup = _during_sqlite_operation(sqlite3.Connection.backup)
+    commit = _during_sqlite_operation(sqlite3.Connection.commit)
+    rollback = _during_sqlite_operation(sqlite3.Connection.rollback)
+    create_function = _during_sqlite_operation(sqlite3.Connection.create_function)
+    set_progress_handler = _during_sqlite_operation(sqlite3.Connection.set_progress_handler)
+    __exit__ = _during_sqlite_operation(sqlite3.Connection.__exit__)
+
+
+_PRELOADED_BUILD_FACTS_KINDS = frozenset(
+    {"program_function", "program_access", "function", "macro_reference", "symbol_reference"}
+)
+
+
+class _BuildFactsCache:
+    """Ephemeral per-build compilation_facts cache active only within one preload block."""
+
+    __slots__ = (
+        "db_id",
+        "context_id",
+        "context_row",
+        "all_entries",
+        "by_owner_usr",
+        "by_symbol",
+        "by_file_kind",
+    )
+
+    def __init__(
+        self,
+        db_id: int,
+        context_id: str,
+        context_row: Optional[Dict[str, Any]],
+        entries: List[Tuple[str, str, str, str, Dict[str, Any]]],
+    ) -> None:
+        self.db_id = db_id
+        self.context_id = context_id
+        self.context_row = context_row
+        self.all_entries = entries
+        by_owner_usr: Dict[str, List[Tuple[str, str, str, str, Dict[str, Any]]]] = {}
+        by_symbol: Dict[str, List[Tuple[str, str, str, str, Dict[str, Any]]]] = {}
+        by_file_kind: Dict[Tuple[str, str], List[Tuple[str, str, str, str, Dict[str, Any]]]] = {}
+        for entry in entries:
+            kind, symbol, owner_usr, file_path, _value = entry
+            if owner_usr:
+                by_owner_usr.setdefault(owner_usr, []).append(entry)
+            if symbol:
+                by_symbol.setdefault(symbol, []).append(entry)
+            if file_path:
+                by_file_kind.setdefault((file_path, kind), []).append(entry)
+        self.by_owner_usr = by_owner_usr
+        self.by_symbol = by_symbol
+        self.by_file_kind = by_file_kind
+
+
+_ACTIVE_BUILD_FACTS_CACHE: ContextVar[Optional[_BuildFactsCache]] = ContextVar(
+    "zscope_active_build_facts_cache", default=None
+)
 
 
 class KnowledgeDB:
@@ -64,26 +202,37 @@ class KnowledgeDB:
     SIGNAL_ATTRIBUTION_EXACT = "exact"
     SIGNAL_ATTRIBUTION_AMBIGUOUS = "ambiguous"
     SIGNAL_ATTRIBUTION_UNATTRIBUTED = "unattributed"
+    CALLEE_CACHE_MAX_ENTRIES = 8192
 
-    def __init__(self, db_path: str):
+    def __init__(
+        self,
+        db_path: str,
+        *,
+        read_only: bool = False,
+        callee_cache_max_entries: int = CALLEE_CACHE_MAX_ENTRIES,
+    ):
         self._db_path = Path(db_path)
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._read_only = read_only
+        if not read_only:
+            self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._connections_lock = threading.RLock()
         self._query_cache_lock = threading.RLock()
         self._svf_materialization_lock = threading.RLock()
         self._derived_index_lock = threading.RLock()
         self._callgraph_read_semaphore = threading.BoundedSemaphore(self.CALLGRAPH_READ_CONCURRENCY)
         self._thread_local = threading.local()
-        self._connections: List[sqlite3.Connection] = []
-        self._callee_cache: Dict[Tuple[str, int, str], List[Dict[str, Any]]] = {}
-        self._indirect_callee_cache: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+        self._connections: List[Tuple[threading.Thread, _KnowledgeConnection]] = []
+        self._callee_cache_max_entries = max(1, int(callee_cache_max_entries or self.CALLEE_CACHE_MAX_ENTRIES))
+        self._callee_cache: "OrderedDict[Tuple[str, int, str], List[Dict[str, Any]]]" = OrderedDict()
+        self._indirect_callee_cache: "OrderedDict[Tuple[str, int], List[Dict[str, Any]]]" = OrderedDict()
         self._callgraph_cache_version = 0
         self._callee_cache_hits = 0
         self._callee_cache_misses = 0
         self._indirect_callee_cache_hits = 0
         self._indirect_callee_cache_misses = 0
         self._closed = False
-        self._create_tables()
+        if not read_only:
+            self._create_tables()
 
     @classmethod
     def _clone_query_rows(cls, rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -101,18 +250,16 @@ class KnowledgeDB:
             return tuple(cls._clone_query_value(item) for item in value)
         return value
 
+    def _mark_callgraph_write(self) -> None:
+        # Other connections still see the previous graph until this writer commits.
+        # A batch, including its nested savepoints, needs just one invalidation.
+        self._conn.on_callgraph_finish = self._invalidate_callgraph_query_cache
+
     def _invalidate_callgraph_query_cache(self) -> None:
-        batch_active = bool(getattr(self._thread_local, "tu_facts_batch_active", False))
-        if batch_active and bool(
-            getattr(self._thread_local, "tu_facts_batch_callgraph_invalidated", False)
-        ):
-            return
         with self._query_cache_lock:
             self._callgraph_cache_version += 1
             self._callee_cache.clear()
             self._indirect_callee_cache.clear()
-        if batch_active:
-            self._thread_local.tu_facts_batch_callgraph_invalidated = True
 
     def callgraph_cache_stats(self) -> Dict[str, int]:
         with self._query_cache_lock:
@@ -126,11 +273,22 @@ class KnowledgeDB:
                 "indirect_callee_size": len(self._indirect_callee_cache),
             }
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self) -> _KnowledgeConnection:
+        if self._read_only:
+            conn = sqlite3.connect(
+                self._db_path.resolve().as_uri() + "?mode=ro",
+                uri=True,
+                timeout=30.0,
+                check_same_thread=False,
+                factory=_KnowledgeConnection,
+            )
+            conn.row_factory = sqlite3.Row
+            return conn
         conn = sqlite3.connect(
             str(self._db_path),
             timeout=30.0,
             check_same_thread=False,
+            factory=_KnowledgeConnection,
         )
         conn.execute("PRAGMA busy_timeout=30000")
         try:
@@ -142,17 +300,51 @@ class KnowledgeDB:
         return conn
 
     @property
-    def _conn(self) -> sqlite3.Connection:
+    def _conn(self) -> _KnowledgeConnection:
         """Return the SQLite connection owned by the current worker thread."""
+        stale: List[_KnowledgeConnection] = []
         with self._connections_lock:
             if self._closed:
                 raise RuntimeError("KnowledgeDB is closed")
             conn = getattr(self._thread_local, "conn", None)
             if conn is None:
+                if self._connections:
+                    alive: List[Tuple[threading.Thread, _KnowledgeConnection]] = []
+                    for owner, old_conn in self._connections:
+                        if owner.is_alive():
+                            alive.append((owner, old_conn))
+                        else:
+                            old_conn.closing = True
+                            stale.append(old_conn)
+                    if stale:
+                        self._connections = alive
                 conn = self._connect()
                 self._thread_local.conn = conn
-                self._connections.append(conn)
-            return conn
+                self._connections.append((threading.current_thread(), conn))
+        for old_conn in stale:
+            with old_conn.operation_lock:
+                try:
+                    if old_conn.in_transaction:
+                        sqlite3.Connection.rollback(old_conn)
+                except sqlite3.Error:
+                    pass
+                finally:
+                    try:
+                        sqlite3.Connection.close(old_conn)
+                    except sqlite3.Error:
+                        pass
+        return conn
+
+    def interrupt_other_threads(self) -> None:
+        """Ask SQLite to cancel active queries on connections owned by other threads."""
+        current = threading.current_thread()
+        with self._connections_lock:
+            for owner, conn in self._connections:
+                if owner is not current:
+                    try:
+                        conn.interrupt()
+                    except sqlite3.Error as exc:
+                        logger.debug("KnowledgeDB interrupt failed: %s", exc)
 
     @classmethod
     def _taint_signature_identity_is_current(
@@ -1347,7 +1539,7 @@ class KnowledgeDB:
         commit: bool = True,
     ):
         """清除某 TU 关联的所有提取数据。"""
-        self._invalidate_callgraph_query_cache()
+        self._mark_callgraph_write()
         batch_active = bool(getattr(self._thread_local, "tu_facts_batch_active", False))
         batch_already_dirty = bool(
             getattr(self._thread_local, "tu_facts_batch_derived_dirty", False)
@@ -1571,12 +1763,23 @@ class KnowledgeDB:
             raise
 
     @contextmanager
-    def replace_tu_facts_batch_transaction(self, *, native_publication: bool = False) -> Iterator[None]:
+    def replace_tu_facts_batch_transaction(
+        self,
+        *,
+        native_publication: bool = False,
+        prefer_rollback_journal: bool = False,
+    ) -> Iterator[None]:
         """Publish multiple TU replacements in one transaction.
 
         Each :meth:`replace_tu_facts_transaction` nested inside this context keeps
         its own savepoint. A caller may catch one TU failure and continue; an
         exception escaping this outer context rolls the whole batch back.
+
+        When ``prefer_rollback_journal`` is True for a cold/empty bulk import and
+        no other connection holds the database open, temporarily switching from
+        WAL to SQLite's rollback journal avoids writing the entire multi-gigabyte
+        database twice (once to ``-wal`` and again during checkpointing), while
+        preserving full transactional rollback and restoring WAL mode on exit.
         """
         conn = self._conn
         if bool(getattr(self._thread_local, "tu_facts_batch_active", False)):
@@ -1586,15 +1789,57 @@ class KnowledgeDB:
             raise RuntimeError("nested TU facts batch transactions are not supported")
         if conn.in_transaction:
             raise RuntimeError("TU facts batch transaction requires a clean connection")
+        switched_from_wal = False
+        if prefer_rollback_journal and not self._read_only:
+            with self._connections_lock:
+                single_connection = len(self._connections) <= 1
+            if single_connection:
+                try:
+                    prev_mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+                    prev_mode = str(prev_mode_row[0]).lower() if prev_mode_row else ""
+                    if prev_mode == "wal":
+                        conn.execute("PRAGMA busy_timeout=0")
+                        try:
+                            new_mode_row = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+                            if new_mode_row and str(new_mode_row[0]).lower() == "delete":
+                                switched_from_wal = True
+                                logger.info(
+                                    "[knowledge-db] switched cold bulk publication to rollback journal for %s",
+                                    self._db_path,
+                                )
+                        finally:
+                            conn.execute("PRAGMA busy_timeout=30000")
+                except sqlite3.Error as exc:
+                    logger.debug(
+                        "Keeping WAL journal mode during bulk publication for %s: %s",
+                        self._db_path,
+                        exc,
+                    )
         self._thread_local.tu_facts_batch_active = True
         self._thread_local.native_publication = native_publication
         self._thread_local.tu_facts_batch_derived_dirty = False
-        self._thread_local.tu_facts_batch_callgraph_invalidated = False
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield
                 conn.commit()
+                if native_publication and not switched_from_wal:
+                    try:
+                        row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                        if row is not None and int(row[0]) == 0 and int(row[1]) > 0:
+                            # Non-blocking truncate reclaims multi-GB WAL space immediately
+                            # when no external reader pins an older WAL frame.
+                            conn.execute("PRAGMA busy_timeout=0")
+                            try:
+                                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                            finally:
+                                conn.execute("PRAGMA busy_timeout=30000")
+                    except sqlite3.Error as exc:
+                        logger.warning(
+                            "WAL checkpoint after native publication failed for %s: %s",
+                            self._db_path,
+                            exc,
+                        )
             except BaseException:
                 conn.rollback()
                 raise
@@ -1602,7 +1847,15 @@ class KnowledgeDB:
             self._thread_local.tu_facts_batch_active = False
             self._thread_local.native_publication = False
             self._thread_local.tu_facts_batch_derived_dirty = False
-            self._thread_local.tu_facts_batch_callgraph_invalidated = False
+            if switched_from_wal:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                except sqlite3.Error as exc:
+                    logger.warning(
+                        "Unable to restore WAL journal mode for %s: %s",
+                        self._db_path,
+                        exc,
+                    )
 
     def mark_tu_pending(self, tu_id: int, *, commit: bool = True):
         self._conn.execute(
@@ -2338,7 +2591,7 @@ class KnowledgeDB:
         delete_marker: bool = True,
     ):
         """清除 SVF 产生的间接调用和污点数据（按分组）。"""
-        self._invalidate_callgraph_query_cache()
+        self._mark_callgraph_write()
         self._conn.execute("DELETE FROM indirect_calls WHERE svf_group = ?", (group,))
         self._conn.execute("DELETE FROM taint_signatures WHERE svf_group = ?", (group,))
         if delete_marker:
@@ -2352,7 +2605,7 @@ class KnowledgeDB:
 
     def purge_svf_data_except(self, groups: set[str]):
         """Remove stale SVF rows whose group is not part of the current refresh."""
-        self._invalidate_callgraph_query_cache()
+        self._mark_callgraph_write()
         clean_groups = sorted(str(group) for group in groups if str(group))
         if not clean_groups:
             self._conn.execute("DELETE FROM indirect_calls")
@@ -2466,7 +2719,47 @@ class KnowledgeDB:
         query += " ORDER BY source,command_id,context_id"
         return [json.loads(row[0]) for row in self._conn.execute(query, args)]
 
+    @contextmanager
+    def preload_build_facts(self, context_id: str) -> Iterator[None]:
+        """Preload one build context's function/program facts for a single analysis pass."""
+        if not context_id:
+            yield
+            return
+        existing = _ACTIVE_BUILD_FACTS_CACHE.get()
+        if existing is not None and existing.db_id == id(self) and existing.context_id == context_id:
+            yield
+            return
+        context_row = self.get_build_context(context_id)
+        query = (
+            "SELECT f.kind, f.symbol, f.owner_usr, f.file_path, "
+            "f.data, f.blob_id, b.encoding, b.raw_bytes, b.payload "
+            "FROM compilation_facts f "
+            "LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id "
+            "WHERE f.context_id=? AND f.kind IN ("
+            "'program_function','program_access','function','macro_reference','symbol_reference') "
+            "ORDER BY f.sequence"
+        )
+        entries: List[Tuple[str, str, str, str, Dict[str, Any]]] = [
+            (
+                str(row["kind"] or ""),
+                str(row["symbol"] or ""),
+                str(row["owner_usr"] or ""),
+                str(row["file_path"] or ""),
+                self.hydrate_fact_row(row),
+            )
+            for row in self._conn.execute(query, (context_id,))
+        ]
+        cache = _BuildFactsCache(id(self), context_id, context_row, entries)
+        token = _ACTIVE_BUILD_FACTS_CACHE.set(cache)
+        try:
+            yield
+        finally:
+            _ACTIVE_BUILD_FACTS_CACHE.reset(token)
+
     def get_build_context(self, context_id: str) -> Optional[Dict[str, Any]]:
+        cache = _ACTIVE_BUILD_FACTS_CACHE.get()
+        if cache is not None and cache.db_id == id(self) and cache.context_id == context_id:
+            return dict(cache.context_row) if cache.context_row is not None else None
         row = self._conn.execute(
             "SELECT manifest FROM compilation_instances WHERE context_id=?", (context_id,)
         ).fetchone()
@@ -2481,6 +2774,30 @@ class KnowledgeDB:
         kinds: Sequence[str] = (),
     ) -> List[Dict[str, Any]]:
         """Exact context only: an unknown identity never falls back to another TU."""
+        cache = _ACTIVE_BUILD_FACTS_CACHE.get()
+        if (
+            cache is not None
+            and cache.db_id == id(self)
+            and cache.context_id == context_id
+            and kinds
+            and _PRELOADED_BUILD_FACTS_KINDS.issuperset(kinds)
+        ):
+            kinds_set = set(kinds)
+            if symbol:
+                pool = (
+                    cache.by_owner_usr.get(symbol, ())
+                    if symbol.startswith("c:")
+                    else cache.by_symbol.get(symbol, ())
+                )
+            elif file_path and len(kinds_set) == 1:
+                pool = cache.by_file_kind.get((file_path, next(iter(kinds_set))), ())
+            else:
+                pool = cache.all_entries
+            return [
+                entry[4]
+                for entry in pool
+                if entry[0] in kinds_set and (not file_path or entry[3] == file_path)
+            ]
         terms, args = ["context_id=?"], [context_id]
         if symbol:
             terms.append("owner_usr=?" if symbol.startswith("c:") else "symbol=?")
@@ -2506,19 +2823,68 @@ class KnowledgeDB:
         return hydrate_v3_fact(row["blob_id"], row["encoding"], row["raw_bytes"], row["payload"])
 
     def get_function_program_facts(self, name: str, file_path: str = "") -> List[Dict[str, Any]]:
+        from .build_context import conflicting_program_owners
+
         by_usr = name.startswith("c:")
         selector = "(f.owner_usr=? OR f.blob_id='')" if by_usr else "f.function=?"
         args = [name]
         if file_path:
             selector += " AND f.file_path=?"
             args.append(file_path)
-        records = self._conn.execute(
-            "SELECT f.data, f.blob_id, b.encoding, b.raw_bytes, b.payload "
+        query = (
+            "SELECT f.rowid AS projection_id, f.file_path, f.owner_usr, f.data, f.blob_id, "
+            "b.encoding, b.raw_bytes, b.payload "
             "FROM function_program_facts f LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id WHERE "
-            + selector + " ORDER BY f.file_path, f.function, f.start_line, f.fact_kind, f.identity", args
         )
-        values = [self.hydrate_fact_row(row) for row in records]
-        return [v for v in values if (v.get("owner") or {}).get("usr") == name] if by_usr else values
+        records = self._conn.execute(
+            query
+            + selector
+            + " ORDER BY f.file_path, f.function, f.start_line, f.fact_kind, f.identity",
+            args,
+        )
+        selected = {}
+        owner_groups = set()
+        for record in records:
+            value = self.hydrate_fact_row(record)
+            owner = (value.get("owner") or {}).get("usr")
+            callable_usr = (value.get("callable") or {}).get("usr")
+            if by_usr and name not in (owner, callable_usr):
+                continue
+            selected[record["projection_id"]] = value
+            if owner and (
+                value.get("kind") == "program_access" or (callable_usr and callable_usr != owner)
+            ):
+                owner_groups.add((record["file_path"], owner))
+        # Some older projections keyed bodies by callable name and accesses
+        # by owner name. Reunite siblings only to check for an ownership clash.
+        peers = []
+        for source, owner in sorted(owner_groups):
+            for record in self._conn.execute(
+                query + "f.file_path=? AND (f.owner_usr=? OR (f.owner_usr='' AND f.blob_id=''))",
+                (source, owner),
+            ):
+                if record["projection_id"] in selected:
+                    continue
+                # Legacy inline rows store the owner only in JSON. SQLite 3.8
+                # has no JSON functions, so check the decoded value here.
+                peer = self.hydrate_fact_row(record)
+                if record["owner_usr"] or (peer.get("owner") or {}).get("usr") == owner:
+                    peers.append(peer)
+        values = list(selected.values())
+        grouped = values + peers
+        if conflicting_program_owners(grouped):
+            return grouped
+        if by_usr:
+            # Without conflicting accesses the callable still identifies its
+            # own body, even when another body has the requested legacy owner.
+            return [
+                v
+                for v in values
+                if v.get("kind") != "program_function"
+                or ((v.get("callable") or {}).get("usr") or (v.get("owner") or {}).get("usr"))
+                == name
+            ]
+        return values
 
     @staticmethod
     def update_compilation_fact_digest(digest: Any, route: Sequence[Any]) -> None:
@@ -2555,18 +2921,50 @@ class KnowledgeDB:
         return observed
 
     def get_function_build_contexts(self, name: str, file_path: str = "") -> List[Dict[str, Any]]:
-        selector = "f.owner_usr=?" if name.startswith("c:") else "f.symbol=?"
+        by_usr = name.startswith("c:")
+        selector = "f.owner_usr=?" if by_usr else "f.symbol=?"
         terms, args = [selector, "f.kind='program_function'"], [name]
         if file_path:
             terms.append("f.file_path=?")
             args.append(file_path)
         query = (
-            "SELECT DISTINCT c.manifest FROM compilation_instances c "
-            "JOIN compilation_facts f ON c.context_id=f.context_id WHERE "
+            "SELECT DISTINCT f.context_id, f.symbol FROM compilation_facts f WHERE "
             + " AND ".join(terms)
-            + " ORDER BY c.context_id"
         )
-        return [json.loads(row[0]) for row in self._conn.execute(query, args)]
+        routes = self._conn.execute(query, args).fetchall()
+        found = {row["context_id"] for row in routes}
+        # A legacy macro can route both bodies under the getter. Its native
+        # definition still identifies the setter, even when another TU has
+        # already supplied a body under the correct owner.
+        names = {row["symbol"] for row in routes if row["symbol"]} if by_usr else {name}
+        if by_usr and not names:
+            definitions = json.loads(self.get_metadata("function_definitions_by_usr") or "{}")
+            names = {entry["name"] for entry in definitions.get(name, {}).values()}
+        if not names and not found:
+            return []
+        terms = ["f.kind='function'", "f.symbol IN (" + ",".join("?" for _ in names) + ")"]
+        args = list(names)
+        if file_path:
+            terms.append("f.file_path=?")
+            args.append(file_path)
+        for row in self._conn.execute(
+            "SELECT f.context_id, f.data, f.blob_id, b.encoding, b.raw_bytes, b.payload "
+            "FROM compilation_facts f LEFT JOIN fact_blobs b ON f.blob_id=b.blob_id WHERE "
+            + " AND ".join(terms),
+            args,
+        ):
+            if row["context_id"] in found:
+                continue
+            definition = self.hydrate_fact_row(row)
+            if definition.get("is_declaration") is False and (
+                not by_usr or definition.get("usr") == name
+            ):
+                found.add(row["context_id"])
+        return [
+            context
+            for build in sorted(found)
+            if (context := self.get_build_context(build)) is not None
+        ]
 
     def get_all_functions(self) -> Dict[str, Dict[str, Any]]:
         rows = self._conn.execute(
@@ -2773,13 +3171,24 @@ class KnowledgeDB:
                 if self._paths_match_hint(str(row["function_file"] or ""), function_file)
             ]
 
-        globals_by_key = {
-            (str(row["name"]), str(row["file_path"])): dict(row)
-            for row in self._conn.execute(
+        global_names = sorted(
+            {
+                str(row["symbol_name"] or "")
+                for row in rows
+                if row["symbol_kind"] == "global" and str(row["symbol_name"] or "")
+            }
+        )
+        globals_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        for offset in range(0, len(global_names), 400):
+            chunk = global_names[offset : offset + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            for g_row in self._conn.execute(
                 "SELECT name, type_str, file_path, line, is_extern, storage_class, "
-                "qualifiers, initializer, definition_kind FROM global_variables"
-            ).fetchall()
-        }
+                "qualifiers, initializer, definition_kind FROM global_variables "
+                f"WHERE name IN ({placeholders})",
+                chunk,
+            ).fetchall():
+                globals_by_key[(str(g_row["name"]), str(g_row["file_path"]))] = dict(g_row)
         global_groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for row in rows:
             name = str(row["symbol_name"] or "")
@@ -3521,7 +3930,7 @@ class KnowledgeDB:
         callee_kind: str = "unknown",
         callee_signature: str = "",
     ):
-        self._invalidate_callgraph_query_cache()
+        self._mark_callgraph_write()
         self._conn.execute(
             "INSERT OR IGNORE INTO call_edges "
             "(caller_name, caller_file, callee_name, callee_file, call_line, call_type, "
@@ -3539,7 +3948,7 @@ class KnowledgeDB:
         )
 
     def insert_call_edges_batch(self, rows: List[tuple]):
-        self._invalidate_callgraph_query_cache()
+        self._mark_callgraph_write()
         normalized_rows = []
         for row in rows:
             if len(row) == 6:
@@ -3567,11 +3976,7 @@ class KnowledgeDB:
                 "FROM call_edges WHERE callee_name = ?",
                 (func_name,),
             ).fetchall()
-            rows = [
-                row
-                for row in all_rows
-                if self._paths_match_hint(str(row["callee_file"] or ""), callee_file)
-            ][:limit]
+            rows = self._call_rows_at_path(all_rows, "callee_file", callee_file)[:limit]
         else:
             rows = self._conn.execute(
                 "SELECT DISTINCT caller_name, caller_file, callee_file, call_line "
@@ -3605,11 +4010,7 @@ class KnowledgeDB:
         finally:
             self._callgraph_read_semaphore.release()
         if callee_file:
-            rows = [
-                row
-                for row in rows
-                if self._paths_match_hint(str(row["callee_file"] or ""), callee_file)
-            ]
+            rows = self._call_rows_at_path(rows, "callee_file", callee_file)
         return [
             {
                 "name": row["caller_name"],
@@ -3628,13 +4029,17 @@ class KnowledgeDB:
         caller_file: str = "",
     ) -> List[Dict[str, Any]]:
         cache_key = (str(func_name), int(limit), str(caller_file or ""))
-        with self._query_cache_lock:
-            cached = self._callee_cache.get(cache_key)
-            if cached is not None:
-                self._callee_cache_hits += 1
-                return self._clone_query_rows(cached)
-            self._callee_cache_misses += 1
-            cache_version = self._callgraph_cache_version
+        # A transaction may see uncommitted rows or an older SQLite snapshot.
+        cache_version = None
+        if not self._conn.in_transaction:
+            with self._query_cache_lock:
+                cached = self._callee_cache.get(cache_key)
+                if cached is not None:
+                    self._callee_cache.move_to_end(cache_key)
+                    self._callee_cache_hits += 1
+                    return self._clone_query_rows(cached)
+                self._callee_cache_misses += 1
+                cache_version = self._callgraph_cache_version
 
         if caller_file:
             self._callgraph_read_semaphore.acquire()
@@ -3648,11 +4053,7 @@ class KnowledgeDB:
                 ).fetchall()
             finally:
                 self._callgraph_read_semaphore.release()
-            rows = [
-                row
-                for row in all_rows
-                if self._paths_match_hint(str(row["caller_file"] or ""), caller_file)
-            ][:limit]
+            rows = self._call_rows_at_path(all_rows, "caller_file", caller_file)[:limit]
         else:
             self._callgraph_read_semaphore.acquire()
             try:
@@ -3679,6 +4080,9 @@ class KnowledgeDB:
         with self._query_cache_lock:
             if cache_version == self._callgraph_cache_version:
                 self._callee_cache[cache_key] = self._clone_query_rows(result)
+                self._callee_cache.move_to_end(cache_key)
+                while len(self._callee_cache) > self._callee_cache_max_entries:
+                    self._callee_cache.popitem(last=False)
         return result
 
     def get_all_callees(
@@ -3699,11 +4103,7 @@ class KnowledgeDB:
         finally:
             self._callgraph_read_semaphore.release()
         if caller_file:
-            rows = [
-                row
-                for row in rows
-                if self._paths_match_hint(str(row["caller_file"] or ""), caller_file)
-            ]
+            rows = self._call_rows_at_path(rows, "caller_file", caller_file)
         return [
             {
                 "name": row["callee_name"],
@@ -3729,11 +4129,7 @@ class KnowledgeDB:
             (func_name,),
         ).fetchall()
         if caller_file:
-            rows = [
-                row
-                for row in rows
-                if self._paths_match_hint(str(row["caller_file"] or ""), caller_file)
-            ]
+            rows = self._call_rows_at_path(rows, "caller_file", caller_file)
         return [
             {
                 "name": row["callee_name"],
@@ -3746,6 +4142,34 @@ class KnowledgeDB:
             }
             for row in rows
         ]
+
+    @classmethod
+    def _call_rows_at_path(
+        cls, rows: List[sqlite3.Row], column: str, file_path: str
+    ) -> List[sqlite3.Row]:
+        """Match complete paths first. Only bridge absolute and relative spellings."""
+        hint = cls._normalize_include_graph_path(file_path)
+        if not hint:
+            return []
+        # On Python 3.13 ntpath.isabs no longer accepts a single leading slash.
+        absolute = hint.startswith("/") or ntpath.isabs(hint)
+        exact: List[sqlite3.Row] = []
+        alternatives: Dict[str, List[sqlite3.Row]] = {}
+        for row in rows:
+            stored = cls._normalize_include_graph_path(row[column])
+            if stored == hint:
+                exact.append(row)
+            elif stored and (stored.startswith("/") or ntpath.isabs(stored)) != absolute:
+                full, relative = (hint, stored) if absolute else (stored, hint)
+                if full.endswith("/" + relative):
+                    alternatives.setdefault(stored, []).append(row)
+        if exact or not alternatives:
+            return exact
+        if absolute:
+            # /root/sub/src/a.c matches sub/src/a.c more specifically than src/a.c.
+            return alternatives[max(alternatives, key=len)]
+        # With no source root, two absolute paths sharing a suffix are ambiguous.
+        return next(iter(alternatives.values())) if len(alternatives) == 1 else []
 
     @staticmethod
     def _paths_match_hint(stored_path: str, hint_path: str) -> bool:
@@ -3905,7 +4329,7 @@ class KnowledgeDB:
         command_id: str = "",
         attribution: str = "unattributed",
     ):
-        self._invalidate_callgraph_query_cache()
+        self._mark_callgraph_write()
         cursor = self._conn.execute(
             "INSERT OR IGNORE INTO indirect_calls "
             "(caller_name, callee_name, call_file, call_line, callsite_id, pointer_symbol, "
@@ -3948,16 +4372,14 @@ class KnowledgeDB:
                 "call_guard, source, confidence, svf_group FROM indirect_calls "
                 "WHERE caller_name = ? ORDER BY callee_name, call_file, call_line, "
                 "callsite_id, pointer_symbol, source, svf_group LIMIT ?",
-                (func_name, int(limit)),
+                (func_name, -1 if caller_file else int(limit)),
             ).fetchall()
         finally:
             self._callgraph_read_semaphore.release()
         if caller_file:
-            rows = [
-                row
-                for row in rows
-                if self._paths_match_hint(str(row["call_file"] or ""), caller_file)
-            ]
+            rows = self._call_rows_at_path(rows, "call_file", caller_file)
+            if limit >= 0:
+                rows = rows[:limit]
         return [
             {
                 "name": row["callee_name"],
@@ -3980,13 +4402,16 @@ class KnowledgeDB:
 
     def get_indirect_callees(self, func_name: str, limit: int = 30) -> List[Dict[str, Any]]:
         cache_key = (str(func_name), int(limit))
-        with self._query_cache_lock:
-            cached = self._indirect_callee_cache.get(cache_key)
-            if cached is not None:
-                self._indirect_callee_cache_hits += 1
-                return self._clone_query_rows(cached)
-            self._indirect_callee_cache_misses += 1
-            cache_version = self._callgraph_cache_version
+        cache_version = None
+        if not self._conn.in_transaction:
+            with self._query_cache_lock:
+                cached = self._indirect_callee_cache.get(cache_key)
+                if cached is not None:
+                    self._indirect_callee_cache.move_to_end(cache_key)
+                    self._indirect_callee_cache_hits += 1
+                    return self._clone_query_rows(cached)
+                self._indirect_callee_cache_misses += 1
+                cache_version = self._callgraph_cache_version
 
         self._callgraph_read_semaphore.acquire()
         try:
@@ -4018,6 +4443,9 @@ class KnowledgeDB:
         with self._query_cache_lock:
             if cache_version == self._callgraph_cache_version:
                 self._indirect_callee_cache[cache_key] = self._clone_query_rows(result)
+                self._indirect_callee_cache.move_to_end(cache_key)
+                while len(self._indirect_callee_cache) > self._callee_cache_max_entries:
+                    self._indirect_callee_cache.popitem(last=False)
         return result
 
     def get_indirect_callers(self, func_name: str, limit: int = 20) -> List[Dict[str, Any]]:
@@ -4335,22 +4763,41 @@ class KnowledgeDB:
         return result
 
     def close(self):
+        current = threading.current_thread()
         with self._connections_lock:
             if self._closed:
                 return
             self._closed = True
             connections = list(self._connections)
             self._connections.clear()
+            for owner, conn in connections:
+                conn.closing = True
+                if owner is not current and owner.is_alive():
+                    try:
+                        conn.interrupt()
+                    except sqlite3.Error as exc:
+                        logger.debug("KnowledgeDB interrupt during close failed: %s", exc)
 
-        for conn in connections:
-            try:
-                conn.commit()
-            except sqlite3.Error as exc:
-                logger.debug("KnowledgeDB commit during close failed: %s", exc)
-            try:
-                conn.close()
-            except sqlite3.Error as exc:
-                logger.debug("KnowledgeDB close failed: %s", exc)
+        # Release any writer owned by the closing thread before waiting for
+        # foreign calls to exit SQLite. Never publish a foreign transaction.
+        connections.sort(key=lambda item: item[0] is not current)
+        for owner, conn in connections:
+            with conn.operation_lock:
+                try:
+                    if conn.in_transaction:
+                        if owner is current and not getattr(
+                            self._thread_local, "tu_facts_batch_active", False
+                        ):
+                            sqlite3.Connection.commit(conn)
+                        else:
+                            sqlite3.Connection.rollback(conn)
+                except sqlite3.Error as exc:
+                    logger.debug("KnowledgeDB transaction during close failed: %s", exc)
+                finally:
+                    try:
+                        sqlite3.Connection.close(conn)
+                    except sqlite3.Error as exc:
+                        logger.debug("KnowledgeDB close failed: %s", exc)
 
         if hasattr(self._thread_local, "conn"):
             self._thread_local.conn = None

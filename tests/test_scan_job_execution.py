@@ -503,6 +503,31 @@ def test_cancel_stops_owner_and_reaps_scanner_group(job_env):
     assert attempts[-1]["exit_signal"] in (None, 9, 15)
 
 
+def test_stale_resume_cannot_reap_the_new_scanner(job_env):
+    setup = job_env["factory"](spawn_owner=False)
+    job = start_job(setup, request_id="start-before-resume")
+    job_id = job["job_id"]
+    cancelled = setup.cancel(
+        job_id, base_revision=job["revision"], request_id="cancel-before-resume"
+    ).payload["job"]
+    assert cancelled["status"] == "cancelled"
+
+    job_env["mode_box"][0] = "slow_report"
+    service = job_env["factory"]()
+    resumed = service.resume(job_id, base_revision=cancelled["revision"], request_id="resume")
+    assert resumed.status_code == 202
+    running = wait_running(service, job_id)
+    stale = setup.resume(job_id, base_revision=cancelled["revision"], request_id="late-resume")
+    assert stale.status_code == 409
+    assert stale.payload["code"] == "revision_conflict"
+    assert identity.probe_process(
+        running["scanner_pid"], expected_start_ticks=running["scanner_start_ticks"]
+    ) is True
+    terminal = wait_terminal(service, job_id, timeout=30.0)
+    assert terminal["run_id"] == running["run_id"]
+    assert terminal["status"] == "completed"
+
+
 def test_owner_crash_marks_lost_reaps_scanner_then_resume_recovers(job_env):
     job_env["mode_box"][0] = "sleep"
     service = job_env["factory"]()

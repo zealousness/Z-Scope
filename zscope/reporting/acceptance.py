@@ -278,7 +278,7 @@ def _is_protocol_candidate(issue: Mapping[str, Any]) -> bool:
     try:
         from ..core.validation.protocol_assessment import is_protocol_candidate
 
-        return bool(is_protocol_candidate(dict(issue)))
+        return bool(is_protocol_candidate(issue if isinstance(issue, dict) else dict(issue)))
     except Exception:
         return False
 
@@ -487,6 +487,8 @@ def _coverage_gaps(
 def _deferred_count(report: Mapping[str, Any], metadata: Mapping[str, Any]) -> Optional[int]:
     """Count real deferred work items; unmeasured collections stay ``None``."""
 
+    from .indexed_report import iter_report_rows
+
     collections = (report.get("candidate_terminal_states"), metadata.get("audit_observations"))
     if not any(isinstance(collection, list) for collection in collections):
         return None
@@ -495,7 +497,7 @@ def _deferred_count(report: Mapping[str, Any], metadata: Mapping[str, Any]) -> O
     for collection in collections:
         if not isinstance(collection, list):
             continue
-        for item in collection:
+        for item in iter_report_rows(collection):
             if not isinstance(item, Mapping):
                 continue
             disposition = str(

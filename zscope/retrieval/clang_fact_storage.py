@@ -15,8 +15,11 @@ _TABLES = ("files", "record_layouts", "targets")
 _VALUE_ARRAYS = ("defs", "uses", "argument_objects")
 
 
+_JSON_ENCODER = json.JSONEncoder(ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+
+
 def _canonical(value: Any) -> bytes:
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode()
+    return _JSON_ENCODER.encode(value).encode()
 
 
 class FactDictionary:
@@ -42,77 +45,170 @@ class FactDictionary:
         target = row.get("target") or {}
         if "target_ref" in target:
             target = self._reference("targets", target["target_ref"])
+        # Route bodies and accesses by the same native owner. A disagreeing
+        # callable on older macro records must remain visible to the reader.
         symbol = owner.get("name") or row.get("name") or target.get("qualified_name") or ""
         return str(path or ""), str(symbol), str(owner.get("usr") or "")
 
     def pack(self, row: dict[str, Any]) -> bytes:
-        local: dict[str, list[Any]] = {name: [] for name in _TABLES}
-        indices: dict[str, dict[int, int]] = {name: {} for name in _TABLES}
+        files_src = self.tables["files"]
+        layouts_src = self.tables["record_layouts"]
+        targets_src = self.tables["targets"]
+        local_files: list[Any] = []
+        local_layouts: list[Any] = []
+        local_targets: list[Any] = []
+        idx_files: dict[int, int] = {}
+        idx_layouts: dict[int, int] = {}
+        idx_targets: dict[int, int] = {}
 
-        def index(table: str, remote: int) -> int:
-            mapped = indices[table]
-            if remote not in mapped:
-                value = remap(self._reference(table, remote))
-                mapped[remote] = len(local[table])
-                local[table].append(value)
-            return mapped[remote]
+        def index_file(remote: Any) -> int:
+            if type(remote) is not int or not 0 <= remote < len(files_src):
+                raise ValueError(f"invalid native fact reference: files[{remote!r}]")
+            mapped = idx_files.get(remote)
+            if mapped is None:
+                val = files_src[remote]
+                if type(val) is dict or type(val) is list:
+                    val = remap(val)
+                mapped = len(local_files)
+                idx_files[remote] = mapped
+                local_files.append(val)
+            return mapped
+
+        def index_target(remote: Any) -> int:
+            if type(remote) is not int or not 0 <= remote < len(targets_src):
+                raise ValueError(f"invalid native fact reference: targets[{remote!r}]")
+            mapped = idx_targets.get(remote)
+            if mapped is None:
+                val = remap(targets_src[remote])
+                mapped = len(local_targets)
+                idx_targets[remote] = mapped
+                local_targets.append(val)
+            return mapped
+
+        def index_layout(remote: Any) -> int:
+            if type(remote) is not int or not 0 <= remote < len(layouts_src):
+                raise ValueError(f"invalid native fact reference: record_layouts[{remote!r}]")
+            mapped = idx_layouts.get(remote)
+            if mapped is None:
+                val = remap(layouts_src[remote])
+                mapped = len(local_layouts)
+                idx_layouts[remote] = mapped
+                local_layouts.append(val)
+            return mapped
 
         def remap(value: Any) -> Any:
-            if isinstance(value, list):
-                return [remap(item) for item in value]
-            if not isinstance(value, dict):
-                return value
-            result: dict[str, Any] = {}
-            for key in sorted(value):
-                item = value[key]
-                if key == "f":
-                    result[key] = index("files", item)
-                elif key == "target_ref":
-                    result[key] = index("targets", item)
-                elif key == "record_layout_refs":
-                    result[key] = {usr: index("record_layouts", item[usr]) for usr in sorted(item)}
-                else:
-                    result[key] = remap(item)
-            return result
+            t = type(value)
+            if t is dict:
+                result: dict[str, Any] = {}
+                for key in sorted(value):
+                    item = value[key]
+                    if key == "f":
+                        result[key] = index_file(item)
+                    elif key == "target_ref":
+                        result[key] = index_target(item)
+                    elif key == "record_layout_refs":
+                        result[key] = {usr: index_layout(item[usr]) for usr in sorted(item)}
+                    else:
+                        it = type(item)
+                        result[key] = remap(item) if (it is dict or it is list) else item
+                return result
+            if t is list:
+                return [
+                    remap(item) if (type(item) is dict or type(item) is list) else item
+                    for item in value
+                ]
+            return value
 
         compact = remap(row)
-        return _canonical({"row": compact, **{name: table for name, table in local.items() if table}})
+        payload: dict[str, Any] = {"row": compact}
+        if local_files:
+            payload["files"] = local_files
+        if local_layouts:
+            payload["record_layouts"] = local_layouts
+        if local_targets:
+            payload["targets"] = local_targets
+        return _canonical(payload)
+
+    def _make_expander(self) -> Any:
+        files_tbl = self.tables["files"]
+        targets_tbl = self.tables["targets"]
+        layouts_tbl = self.tables["record_layouts"]
+        files_len = len(files_tbl)
+        targets_len = len(targets_tbl)
+        layouts_len = len(layouts_tbl)
+
+        def expand(value: Any) -> Any:
+            t = type(value)
+            if t is list:
+                return [
+                    expand(item) if (type(item) is dict or type(item) is list) else item
+                    for item in value
+                ]
+            if t is not dict:
+                return value
+            if len(value) == 1 and "target_ref" in value:
+                idx = value["target_ref"]
+                if type(idx) is not int or not 0 <= idx < targets_len:
+                    raise ValueError(f"invalid native fact reference: targets[{idx!r}]")
+                return expand(targets_tbl[idx])
+            result: dict[str, Any] = {}
+            for key, item in value.items():
+                if key == "f":
+                    if type(item) is not int or not 0 <= item < files_len:
+                        raise ValueError(f"invalid native fact reference: files[{item!r}]")
+                    result["file"] = files_tbl[item]
+                elif key == "record_layout_refs":
+                    layouts: dict[str, Any] = {}
+                    for usr, idx in item.items():
+                        if type(idx) is not int or not 0 <= idx < layouts_len:
+                            raise ValueError(
+                                f"invalid native fact reference: record_layouts[{idx!r}]"
+                            )
+                        entry = layouts_tbl[idx]
+                        if entry["usr"] != usr:
+                            raise ValueError("native record layout reference has the wrong USR")
+                        layout = entry["layout"]
+                        lt = type(layout)
+                        layouts[usr] = expand(layout) if (lt is dict or lt is list) else layout
+                    result["record_layouts"] = layouts
+                else:
+                    it = type(item)
+                    result[key] = expand(item) if (it is dict or it is list) else item
+            return result
+
+        return expand
 
     def _expand(self, value: Any) -> Any:
-        if isinstance(value, list):
-            return [self._expand(item) for item in value]
-        if not isinstance(value, dict):
-            return value
-        if list(value) == ["target_ref"]:
-            return self._expand(self._reference("targets", value["target_ref"]))
-        result = {}
-        for key, item in value.items():
-            if key == "f":
-                result["file"] = self._reference("files", item)
-            elif key == "record_layout_refs":
-                layouts = {}
-                for usr, index in item.items():
-                    entry = self._reference("record_layouts", index)
-                    if entry["usr"] != usr:
-                        raise ValueError("native record layout reference has the wrong USR")
-                    layouts[usr] = self._expand(entry["layout"])
-                result["record_layouts"] = layouts
-            else:
-                result[key] = self._expand(item)
-        return result
+        return self._make_expander()(value)
 
     def hydrate(self, compact: dict[str, Any]) -> dict[str, Any]:
-        row: dict[str, Any] = self._expand(compact)
+        expand = self._make_expander()
+        row: dict[str, Any] = expand(compact)
         if row.get("kind") == "program_function":
             values = row.pop("value_table", [])
+            values_len = len(values)
+
+            def clone(val: Any) -> Any:
+                t = type(val)
+                if t is dict:
+                    return {
+                        k: clone(v) if (type(v) is dict or type(v) is list) else v
+                        for k, v in val.items()
+                    }
+                if t is list:
+                    return [
+                        clone(v) if (type(v) is dict or type(v) is list) else v
+                        for v in val
+                    ]
+                return val
 
             def value(item: Any) -> Any:
                 if type(item) is not int:
                     return item
-                if not 0 <= item < len(values):
+                if not 0 <= item < values_len:
                     raise ValueError(f"invalid native program value reference: {item}")
                 # Each consumer gets an independent v2-compatible object.
-                return self._expand(compact["value_table"][item])
+                return clone(values[item])
 
             for event in row["events"]:
                 if "object" in event:
@@ -122,7 +218,7 @@ class FactDictionary:
                         event[field] = [value(item) for item in event[field]]
                 if "argument_uses" in event:
                     event["argument_uses"] = [
-                        [value(item) for item in values] for values in event["argument_uses"]
+                        [value(item) for item in grp] for grp in event["argument_uses"]
                     ]
         return row
 

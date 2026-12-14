@@ -24,7 +24,9 @@ from .models import (
 )
 
 from .models import DetectorStage
-from .source_events import has_terminating_guard, null_condition_value, ordered_lines
+from .source_events import (
+    _if_condition_and_tail, has_terminating_guard, null_condition_value, ordered_lines,
+)
 
 # FILE*-style stdlib openers must not enter the int-fd leak state machine;
 # they were excluded before user-defined io_acquire wrappers were introduced.
@@ -698,7 +700,7 @@ class GraphResourceLifecycleRules:
             return False
         return any(
             release["call_ordinal"] > acquire["call_ordinal"]
-            and release["role"] in {"deallocator", "io_release"}
+            and release["role"] in {"deallocator", "io_release", "thread_release"}
             and release["guard"] in ({"op": "true"}, acquire["guard"])
             and registry.release_status(
                 contract.symbol.name,
@@ -2368,11 +2370,12 @@ class ClangResourceLifecycleRules:
                         object_resolver=flow.resolve,
                     )
                 else:
-                    role = (
-                        "io_release"
-                        if self.semantics.contracts.find(api, "io_release")
-                        else "deallocator"
-                    )
+                    if self.semantics.contracts.find(api, "io_release"):
+                        role = "io_release"
+                    elif api in getattr(self, "_user_thread_release_names", ()):
+                        role = "thread_release"
+                    else:
+                        role = "deallocator"
                     status = self.semantics.contracts.effect_status(
                         api, role, line.text, object_name=arg, acquired=True
                     )
@@ -2597,7 +2600,7 @@ class ClangResourceLifecycleRules:
                     if (
                         state.transferred
                         or self._return_excludes_resource(line.text, var)
-                        or self._return_exits_null_failure_path(lines, line, var)
+                        or self._return_exits_null_failure_path(lines, line, state)
                         or self._resource_released_in_terminal_branch_before_return(
                             lines, line, var, state.api
                         )
@@ -3305,6 +3308,13 @@ class ClangResourceLifecycleRules:
         if fd_data is None:
             return
         open_line, fd, api = fd_data
+        if api in getattr(self, "_user_io_acquire_names", ()) and any(
+            existing.get("rule") == "clang_cfg_acquire_without_release_on_exit"
+            and existing.get("location") == f"{file_path}:{line.number}"
+            and f"`{fd}`" in str(existing.get("description") or "")
+            for existing in issues
+        ):
+            return
         self._emit(
             issues,
             func_name,
@@ -3655,6 +3665,45 @@ class ClangResourceLifecycleRules:
         )
         return bool(element_allocated or (base_released and conventional_pointer_array))
 
+    def _loop_redefines_fd_before_use(
+        self,
+        lines: Sequence[ClangCfgLine],
+        close_line: ClangCfgLine,
+        fd: str,
+        io_use_pattern: str,
+    ) -> bool:
+        """Return true if the loop enclosing `close_line` reassigns `fd` before any I/O use."""
+        depth = 0
+        loop_index = -1
+        for pos in range(close_line.index - 1, -1, -1):
+            text = lines[pos].text
+            for ch in reversed(text):
+                if ch == "}":
+                    depth += 1
+                elif ch == "{":
+                    depth -= 1
+            if depth < 0:
+                if re.search(r"\b(?:for|while)\s*\(|\bdo\b", text):
+                    loop_index = pos
+                    break
+                # Check preceding line if `{` was placed on its own line.
+                if pos > 0 and re.search(r"\b(?:for|while)\s*\(|\bdo\b", lines[pos - 1].text):
+                    loop_index = pos - 1
+                    break
+                depth = 0
+        if loop_index < 0:
+            return False
+        escaped = re.escape(fd)
+        assign_re = re.compile(rf"(?<!->)(?<!\.)\b{escaped}\s*=\s*(?!=)")
+        io_re = re.compile(io_use_pattern)
+        for item in lines[loop_index + 1 : close_line.index]:
+            text = item.text
+            if assign_re.search(text):
+                return True
+            if io_re.search(text):
+                return False
+        return False
+
     def _fd_has_shared_owner_or_later_use(
         self,
         lines: Sequence[ClangCfgLine],
@@ -3673,25 +3722,35 @@ class ClangResourceLifecycleRules:
             re.I,
         ):
             return True
-        later_lines = []
-        for item in lines[line.index + 1 : line.index + 10]:
-            if self._is_return(item.text):
-                break
-            later_lines.append(item.text)
-        later = "\n".join(later_lines)
         user_io = self._names_pattern(
             set(getattr(self, "_user_io_release_names", set()) or set())
             | set(getattr(self, "_user_send_sink_names", set()) or set())
             | set(getattr(self, "_user_recv_source_names", set()) or set())
         )
+        io_use_pattern = self._literal_api_pattern(
+            rf"\b(?:read|recv|write|send|close|dup|fcntl|ioctl|mmap|munmap|{user_io})\s*"
+            rf"\([^;]*\b{re.escape(fd)}\b"
+        )
+        assign_re = re.compile(rf"(?<!->)(?<!\.)\b{re.escape(fd)}\s*=\s*(?!=)")
+        later_lines = []
+        for item in lines[line.index + 1 : line.index + 10]:
+            stripped = item.text.strip()
+            if self._is_return(stripped):
+                break
+            if re.match(r"continue\s*;", stripped):
+                # Control jumps back to loop header without falling through to labels below.
+                # Only treat as a later use if the enclosing loop does not redefine `fd` first.
+                if not self._loop_redefines_fd_before_use(lines, line, fd, io_use_pattern):
+                    return True
+                break
+            if re.match(r"break\s*;", stripped):
+                break
+            if assign_re.search(stripped) and not re.search(io_use_pattern, stripped):
+                break
+            later_lines.append(item.text)
+        later = "\n".join(later_lines)
         return bool(
-            re.search(
-                self._literal_api_pattern(
-                    rf"\b(?:read|recv|write|send|close|dup|fcntl|ioctl|mmap|munmap|{user_io})\s*"
-                    rf"\([^;]*\b{re.escape(fd)}\b"
-                ),
-                later,
-            )
+            re.search(io_use_pattern, later)
             or re.search(rf"\bg_[A-Za-z_0-9]*fd\b", later)
         )
 
@@ -3812,14 +3871,44 @@ class ClangResourceLifecycleRules:
             if not match or self._is_global_owner_lvalue(match["fd"], line=item, api=match["api"]):
                 continue
             fd = match.group("fd")
+            api_name = match.group("api")
             between = "\n".join(next_line.text for next_line in lines[item.index + 1 : line.index])
             if re.search(rf"\b{re.escape(fd)}\s*(?:<\s*0|==\s*-1)\b[^;]*\breturn\b", line.text):
                 continue
-            if re.search(rf"\b(?:{fd_close_pattern})\s*\(\s*{re.escape(fd)}\s*\)", between):
+            is_int_fd_api = api_name in {
+                "open",
+                "openat",
+                "socket",
+                "accept",
+                "accept4",
+                "dup",
+                "dup2",
+                "dup3",
+                "creat",
+                "epoll_create",
+                "epoll_create1",
+                "eventfd",
+                "signalfd",
+                "timerfd_create",
+                "inotify_init",
+                "inotify_init1",
+                "shm_open",
+                "mq_open",
+            } or any(
+                isinstance(c.protocol, Mapping)
+                and isinstance(c.protocol.get("handle_validity"), Mapping)
+                and c.protocol["handle_validity"].get("kind") == "nonnegative"
+                for c in self.semantics.contracts.find(api_name, "io_acquire")
+            )
+            if not is_int_fd_api and self._return_exits_null_failure_path(
+                lines, line, ResourceState(var=fd, api=api_name, line=item, carrier="return_value")
+            ):
+                continue
+            if re.search(rf"\b(?:{fd_close_pattern})\s*\([^;]*\b{re.escape(fd)}\b", between):
                 return None
             # A callee's spelling does not prove ownership transfer. The
             # object-sensitive checker resolves contract and exit obligations.
-            return item, fd, match.group("api")
+            return item, fd, api_name
         return None
 
     def _match_assignment_call(
@@ -3839,7 +3928,7 @@ class ClangResourceLifecycleRules:
         contracts = [
             c
             for c in self.semantics.contracts.find(call.group("api"))
-            if c.role in {"allocator", "calloc", "reallocator", "io_acquire"}
+            if c.role in {"allocator", "calloc", "reallocator", "io_acquire", "thread_create"}
             and c.carrier.kind == "return"
             and not c.conditions
         ]
@@ -3934,16 +4023,51 @@ class ClangResourceLifecycleRules:
         self,
         lines: Sequence[ClangCfgLine],
         line: ClangCfgLine,
-        var: str,
+        state: ResourceState,
     ) -> bool:
-        if not re.search(r"\breturn\s+(?:NULL|nullptr|0|-1)\s*;", line.text):
+        branch = self._enclosing_branch_start(lines, line)
+        if branch is None or branch.index <= state.line.index:
             return False
-        escaped = re.escape(var)
-        null_guard = rf"\bif\s*\([^)]*(?:!\s*{escaped}|{escaped}\s*==\s*(?:NULL|nullptr|0)|(?:NULL|nullptr|0)\s*==\s*{escaped})"
-        if re.search(null_guard, line.text):
-            return True
-        branch_start = self._enclosing_branch_start(lines, line)
-        return bool(branch_start and re.search(null_guard, branch_start.text))
+        parsed = _if_condition_and_tail(branch.text)
+        if parsed is None:
+            return False
+        condition, tail = parsed
+        is_failure_guard = (
+            null_condition_value(condition, state.var, non_null=True) == "does_not_apply"
+        )
+        if not is_failure_guard:
+            escaped = re.escape(state.var)
+            for contract in self.semantics.contracts.find(state.api, "io_acquire"):
+                validity = (
+                    contract.protocol.get("handle_validity")
+                    if isinstance(contract.protocol, Mapping)
+                    else None
+                )
+                if not isinstance(validity, Mapping):
+                    continue
+                vkind = validity.get("kind")
+                invalid_val = validity.get("invalid_value")
+                if vkind == "nonnegative" and re.search(
+                    rf"(?:(?<![A-Za-z0-9_]){escaped}\s*<\s*0\b|\b0\s*>\s*{escaped}(?![A-Za-z0-9_])"
+                    rf"|(?<![A-Za-z0-9_]){escaped}\s*==\s*-1\b|-1\s*==\s*{escaped}(?![A-Za-z0-9_]))",
+                    condition,
+                ):
+                    is_failure_guard = True
+                    break
+                if vkind in {"nonzero", "not_equal"} and type(invalid_val) is int:
+                    lit = re.escape(str(invalid_val))
+                    if re.search(
+                        rf"(?:(?<![A-Za-z0-9_]){escaped}\s*==\s*{lit}\b|{lit}\s*==\s*{escaped}(?![A-Za-z0-9_]))",
+                        condition,
+                    ):
+                        is_failure_guard = True
+                        break
+        if not is_failure_guard:
+            return False
+        returned = r"return(?:\s+(?:NULL|nullptr|0|-1))?\s*;"
+        if branch.index == line.index:
+            return re.fullmatch(rf"\{{?\s*{returned}\s*\}}?", tail) is not None
+        return tail in {"", "{"} and re.fullmatch(rf"{returned}\s*\}}?", line.text) is not None
 
     def _resource_released_in_terminal_branch_before_return(
         self,

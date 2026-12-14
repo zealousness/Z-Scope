@@ -1,46 +1,47 @@
-# Z-SCOPE C/C++ 配置 v3。复制为目标项目的 zscope.yaml 后修改。
-# 本 YAML 所在目录就是唯一工程根，不允许 project.root/source_root。
-# 所有项目相对路径基于该目录，从任意工作目录加载都指向同一工程。
-# 所有字符串支持 ${VAR} 环境变量展开；字段合法性以 zscope-config validate 为准。
+# Z-SCOPE C/C++ 配置 v3。复制到目标工程根目录，改名为 zscope.yaml。
+# 相对路径从这份文件所在的目录算起。请在运行工具前设置下面引用的环境变量。
 config_version: 3
 
 llms:
-  # profile 表：default 必需，可再定义命名 profile；v3 按原样保留全部 profile。
+  # 至少保留 default，也可以添加其他模型配置。
   default:
-    base_urls: ["${Z_SCOPE_LLM_BASE_URL}"] # OpenAI 兼容 endpoint；多个时最闲优先分流，故障端点自动冷却
-    models: ["${Z_SCOPE_LLM_MODEL}"] # 候选模型，按序回退
-    api_key: "${Z_SCOPE_API_KEY}" # 环境变量缺失时加载即报错
-    max_tokens: 8192 # 单次响应长度上限；不是 scan-wide token 预算。
-    base_url_max_concurrent_requests: 4 # 单个 endpoint 并发在途请求上限
+    base_urls: ["${Z_SCOPE_LLM_BASE_URL}"] # 兼容 OpenAI 接口的服务地址
+    models: ["${Z_SCOPE_LLM_MODEL}"] # 多个模型按顺序尝试
+    api_key: "${Z_SCOPE_API_KEY}"
+    # 多个密钥时，用下面一行替换 api_key。若地址也有多个，按顺序一一配对。
+    # api_keys: ["${Z_SCOPE_API_KEY_1}", "${Z_SCOPE_API_KEY_2}"]
+    max_tokens: 8192 # 单次回复的 token 上限
+    base_url_max_concurrent_requests: 4 # 每组地址和密钥最多同时处理 4 个请求
 
 project:
-  language: c_cpp # 只能是 c_cpp 或 java
-  platform: linux_user # 当前仅接受 linux_user；平台专属行为尚未接线
-  semantics_file: zscope.semantics.yaml # 唯一人工维护的项目原语/接口语义；扫描前须完成 discovery 与复核
-  # 项目知识库在扫描前增量编译说明文档，并提供带来源的全局背景卡片。
+  language: c_cpp
+  platform: linux_user
+  semantics_file: zscope.semantics.yaml # 第一次扫描前，请在「项目原语」页完成审阅。
+  # 项目知识库会在扫描前更新有变化的文档。
   wiki:
     mode: active
     auto_maintain: true
     compiler_enabled: true
     project_brief_enabled: true
-  # 自动抽取人工误报反馈。跨点折叠须由 Validator 用当前构建的源码证据核验。
+  # 保存误报原因。再次遇到类似问题时，工具会核对当前代码。
   review_memory:
     mode: active
     extraction: auto_extract
     auto_fold_verified_matches: true
   targets:
-    # 每个构建目标保留自身身份；当前执行链一次只消费一个目标：
-    # 多目标文档可以保存、校验和准备，但启动扫描会被明确拒绝。
+    # 一次扫描只支持一个构建目标。请核对编译数据库的实际位置。
     - id: main
-      compile_commands: build/compile_commands.json # 相对本 YAML 所在目录；C/C++ 必填
+      compile_commands: build/compile_commands.json
 
 scan:
-  preset: fast # 默认 fast；fast=快速；balanced=均衡；deep=深度（当前处于实验阶段）
-  # focus: [memory, resources, async_lifecycle] # 已校验保留；尚未驱动 Skill 领域选择
-  # reproduction: off # 默认 off；设为 auto 在 Linux C/C++ 目标启用受控动态复现（未复现不作安全反证）
+  preset: fast # fast 快速，balanced 均衡，deep 深度（实验中）
+  # reproduction: off # 动态复现默认关闭
 
 execution:
-  # stop_at 控制本轮停止窗口，max_workers 提供并发默认值。
-  # timezone: Asia/Taipei # stop_at 必须与 timezone 同时声明
-  # stop_at: "08:00" # 本地 HH:MM；夏令时歧义/不存在的时间会被拒绝
-  # max_workers: 4 # 统一并发预算，concurrency 中显式子项优先
+  # 如需限制本轮运行时间，请同时填写时区和停止时间。
+  # timezone: Asia/Taipei
+  # stop_at: "08:00"
+  # max_workers: 4 # 默认并发数，可在 concurrency 中单独调整
+
+# concurrency:
+#   fast_static_workers: 4 # 省略时继承 execution.max_workers，两者均省略时自动决定，最多 16 个进程。

@@ -8,6 +8,7 @@ from copy import deepcopy
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, cast
 
 from ...config.function_entry import entry_root_context
+from ...common.validator_protocol import inconclusive_provider_result
 from ...common.issue_identity import (
     canonical_issue_key,
     flatten_issue_text,
@@ -962,11 +963,14 @@ def build_validator_evidence_slice_v3(
     canonical = [fact for uid, fact in bound.items() if uid in wanted]
     fact_payloads = canonical + [
         indexed_receipt(f) if is_indexed_fact(f) else f for f in fact_payloads
+        if not (isinstance(f, Mapping) and inconclusive_provider_result(f, build))
         if not (is_indexed_fact(f) and f["fact_uid"] in wanted and f["fact_uid"] in bound)
     ]
     if isinstance(delta.get("facts"), list):
         projected_facts = []
         for fact in delta["facts"]:
+            if isinstance(fact, Mapping) and inconclusive_provider_result(fact, build):
+                continue
             if is_indexed_fact(fact):
                 canonical_fact = bound.get(fact["fact_uid"])
                 fact = indexed_ref(canonical_fact) if canonical_fact is not None else indexed_receipt(fact)
@@ -1084,6 +1088,8 @@ def build_validator_evidence_slice_v3(
         normalized = str(ref or "").strip()
         if not normalized or summary in (None, "", {}, []):
             return
+        if isinstance(summary, Mapping) and inconclusive_provider_result(summary, build):
+            return
         if is_indexed_fact(summary):
             if kind == "evidence_delta_fact" and set(summary) <= {"fact_uid", "fact_kind"}:
                 return  # A reference alone cannot register a missing or unbound fact.
@@ -1097,7 +1103,6 @@ def build_validator_evidence_slice_v3(
     def current_code_build(item: Mapping[str, Any], ref: Any, ids: Any) -> str:
         if (build and item.get("build_context_id") == build and ref in (ids or ())
                 and (item.get("dependency_code_hash") or item.get("code_hash")) in dependencies
-                and item.get("provider_outcome") not in {"unsupported", "failed"}
                 and item.get("completeness") != "failed"):
             return build
         return ""

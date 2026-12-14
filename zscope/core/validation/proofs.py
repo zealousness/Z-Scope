@@ -258,10 +258,15 @@ _PROCESS_ATTESTED_CONFIRMATION_KINDS = frozenset({"dynamic_witness_candidate_mat
 # no confirmation authority for the current rule revisions.
 _CFG_CONFIRMATION_REQUIRES_TYPED_REPLAY = frozenset(
     {
+        "clang_cfg_external_length_field_reaches_copy",
+        "clang_cfg_fd_closed_without_owner_invalidation",
+        "clang_cfg_partial_aggregate_sent_with_sizeof",
         "clang_cfg_path_state_key_generation_before_locked_registration",
         "clang_cfg_pointer_may_be_uninitialized_before_use",
         "clang_cfg_size_addition_without_overflow_guard",
         "clang_cfg_unbounded_vla_or_stack_array",
+        "clang_cfg_unchecked_pointer_backtrack",
+        "clang_cfg_unchecked_strchr_result",
     }
 )
 
@@ -349,7 +354,10 @@ def deterministic_decision_proof(
             continue
         kind = str(proof.get("proof_kind") or proof.get("kind") or "").lower()
         if expected == "confirm" and kind == "deterministic_cfg_obligation_path":
-            rule_id = str(issue.get("rule_id") or issue.get("rule") or "")
+            pack = _as_mapping(issue.get("evidence_pack"))
+            rule_id = str(
+                issue.get("rule_id") or issue.get("rule") or pack.get("rule_id") or pack.get("rule") or ""
+            ).lower()
             if rule_id == "clang_cfg_nonliteral_format_string" or (
                 rule_id in _CFG_CONFIRMATION_REQUIRES_TYPED_REPLAY
             ):

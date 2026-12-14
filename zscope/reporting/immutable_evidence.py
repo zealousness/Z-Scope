@@ -8,6 +8,15 @@ from .shared_objects import ObjectDecoder, ObjectEncoder, STORAGE_SCHEMA
 
 
 class _JsonEncoder(ObjectEncoder):
+    def __init__(self) -> None:
+        super().__init__()
+        self._fresh_uids: list[str] = []
+
+    def intern(self, node: Any) -> list[Any]:
+        ref = super().intern(node)
+        self._fresh_uids.append(ref[1])
+        return ref
+
     def encode(self, value: Any) -> list[Any]:
         # Internal callers may carry non-JSON values. Preserve their existing
         # deepcopy behavior instead of silently converting tuples or key types.
@@ -43,10 +52,15 @@ class ImmutableEvidencePool:
 
     def clone(self, value: Any) -> Any:
         with self._lock:
+            self._encoder._fresh_uids.clear()
             try:
                 node = self._encoder.encode(value)
-                # Validate only the new root: earlier committed immutable nodes
-                # remain checked, avoiding a full-table walk for every outcome.
+                # Nodes just interned by _JsonEncoder.intern() already computed
+                # node_digest(node) in this call; mark those verified uids so
+                # _decoder._validate() avoids a redundant second SHA-256 pass
+                # while still validating any external references.
+                if self._encoder._fresh_uids:
+                    self._decoder._checked.update(self._encoder._fresh_uids)
                 self._decoder._validate(node)
                 self.shared_clones += 1
                 return self._decoder.decode(node)
@@ -54,4 +68,5 @@ class ImmutableEvidencePool:
                 self.fallback_clones += 1
                 return deepcopy(value)
             finally:
+                self._encoder._fresh_uids.clear()
                 self._encoder._identities.clear()

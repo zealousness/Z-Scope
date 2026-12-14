@@ -847,12 +847,6 @@ def findings_for_view(
     issues = report.get("issues")
     if isinstance(issues, list):
         default_issues = [item for item in issues if isinstance(item, dict)]
-        if (
-            not default_issues
-            and isinstance(report.get("findings"), list)
-            and report.get("findings")
-        ):
-            default_issues = [item for item in report["findings"] if isinstance(item, dict)]
     else:
         default_issues = []
         results = report.get("results")
@@ -868,6 +862,9 @@ def findings_for_view(
                     default_issues.extend(
                         item for item in result["issues"] if isinstance(item, dict)
                     )
+
+    if not default_issues and isinstance(report.get("findings"), list):
+        default_issues = [item for item in report["findings"] if isinstance(item, dict)]
 
     if normalized_view == DEFAULT_REPORT_VIEW:
         return default_issues
@@ -886,14 +883,14 @@ def report_view_summary(report: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     """Return lightweight counts for UI/API consumers."""
     views = report.get("report_views")
     if not isinstance(views, dict):
+        legacy_issues = findings_for_view(report, DEFAULT_REPORT_VIEW)
+        metadata = report.get("metadata")
+        observations = metadata.get("audit_observations") if isinstance(metadata, dict) else None
         views = build_report_views(
-            report.get("issues", []),
-            (
-                (report.get("metadata") or {}).get("audit_observations", [])
-                if isinstance(report.get("metadata"), dict)
-                else []
-            ),
+            legacy_issues, observations if isinstance(observations, list) else []
         )
+        # The legacy default list preserves every row, including duplicates.
+        views[DEFAULT_REPORT_VIEW]["issues"] = legacy_issues
     summary: Dict[str, Dict[str, Any]] = {}
     for name in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW, SUPPRESSED_REPORT_VIEW):
         view = views.get(name) if isinstance(views, dict) else None

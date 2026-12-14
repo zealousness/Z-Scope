@@ -1,7 +1,14 @@
 window.ZScopeReviewMemory = {
-  memoryOverview: null, memoryRecords: [], memoryPatterns: [], memoryBaselines: [],
+  memoryOverview: null, memoryBadges: null, memoryRecords: [], memoryPatterns: [], memoryBaselines: [],
   memoryDrafts: {}, memoryBusy: false, memoryError: '', rebuttalQuality: null, rebuttalSequence: 0,
   pendingMemory(record) { return ['local_only','needs_clarification','proposal_failed'].includes(record.status); },
+  async loadMemoryBadges() {
+    this.memoryBadges = await this.managementRequest('review_memory/badges');
+  },
+  memoryBadgeText() {
+    const {pending_count = 0, conflict_count = 0} = this.memoryOverview || this.memoryBadges || {};
+    return pending_count || conflict_count ? `${pending_count} 待完善 · ${conflict_count} 冲突` : '';
+  },
   async loadMemoryOverview() {
     this.memoryOverview = await this.managementRequest('review_memory/overview');
   },
@@ -19,10 +26,13 @@ window.ZScopeReviewMemory = {
     if (this.memoryBusy) return;
     this.memoryError = ''; this.memoryBusy = true;
     try {
-      const result = await this.managementRequest('review_memory/' + path, method, data);
-      if (result.saved === false) throw new Error(result.warning_message);
+      if (path === 'enable') {
+        await this.enableKnowledgeSection('review_memory');
+      } else {
+        const result = await this.managementRequest('review_memory/' + path, method, data);
+        if (result.saved === false) throw new Error(result.warning_message);
+      }
       await this.loadMemory();
-      if (path === 'enable' && !this.configDirty) await this.loadStructuredConfig();
     } catch (error) { this.memoryError = error.message; }
     finally { this.memoryBusy = false; }
   },
@@ -77,9 +87,12 @@ window.ZScopeReviewMemory = {
   },
   async restoreSuppression(item) {
     if (this.memoryBusy) return;
+    const jobId = this.findingsJobId;
+    const reportId = this.currentReportId;
     this.memoryBusy = true;
     try {
       await this.managementRequest('review_memory/overturn','POST',this.findingBinding(item));
+      this.followEditedProjectReport(jobId, reportId);
       delete this.reportViewCache.with_needs_review;
       await this.fetchFindingsForView('suppressed',{force:true});
       await this.loadMemoryOverview();

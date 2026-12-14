@@ -6,8 +6,9 @@ Provides precise C/C++ code structure extraction without Joern dependency.
 from contextlib import ExitStack
 from ..common.scan_profile import bind_profile, current_profile, measure, timed
 import logging
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from .backend_base import CodeBackend
 from .clang_extractor import ClangExtractor
@@ -100,6 +101,35 @@ class ClangBackend(CodeBackend):
         self._compile_generation_started = False
         self._compile_flags: dict[str, Any] = {}
         self._compile_preparation_tools: Dict[str, Any] = {}
+        self._init_thread: Optional[threading.Thread] = None
+        self._cancel_event = threading.Event()
+        self._active_batch_indexer: Any = None
+        self._owns_db: bool = True
+
+    @classmethod
+    def attach_readonly(
+        cls,
+        db: KnowledgeDB,
+        *,
+        source_path: Union[str, Path],
+        compile_commands_path: Optional[str] = None,
+        include_paths: Optional[Sequence[Union[str, Path]]] = None,
+        exclude_paths: Optional[Sequence[Union[str, Path]]] = None,
+    ) -> "ClangBackend":
+        """Create a read-only ClangBackend attached to an already-open KnowledgeDB.
+
+        Unlike ``initialize()``, this never starts background extraction and does
+        not close the externally owned ``db`` when ``close()`` is called.
+        """
+        backend = cls(db_path=str(db._db_path))
+        backend._db = db
+        backend._owns_db = False
+        backend._source_path = Path(source_path).absolute()
+        backend._compile_commands_path = compile_commands_path
+        backend._include_paths = [Path(p).absolute() for p in (include_paths or [])]
+        backend._exclude_paths = [Path(p).absolute() for p in (exclude_paths or [])]
+        backend._status = "ready"
+        return backend
 
     @property
     def db(self) -> Optional[KnowledgeDB]:
@@ -126,20 +156,22 @@ class ClangBackend(CodeBackend):
         # 初始化 SQLite 知识库（存储在 project_root）
         db_full_path = project_root / self._db_path
         self._db = KnowledgeDB(str(db_full_path))
+        self._owns_db = True
+        self._cancel_event.clear()
 
         self._status = "building"
 
         if wait:
             return self._run_full_extraction()
         else:
-            import threading
-
             profile = current_profile()
+
             def extract() -> None:
                 with bind_profile(profile):
                     self._run_full_extraction()
 
-            t = threading.Thread(target=extract, daemon=True)
+            t = threading.Thread(target=extract, name="ClangBackendInit", daemon=True)
+            self._init_thread = t
             t.start()
             return True
 
@@ -274,7 +306,14 @@ class ClangBackend(CodeBackend):
                         + self._clang_indexer_path
                     )
                 if native and self._compile_commands_path and self._db is not None:
-                    complete = BatchIndexer(self, *native).run()
+                    if self._cancel_event.is_set():
+                        return False
+                    indexer = BatchIndexer(self, *native)
+                    self._active_batch_indexer = indexer
+                    try:
+                        complete = indexer.run()
+                    finally:
+                        self._active_batch_indexer = None
                     self._status = "ready" if complete else "error"
                     return complete
                 if self._frontend == "batch":
@@ -1141,12 +1180,27 @@ class ClangBackend(CodeBackend):
         return sorted(list(set(files)))
 
     def close(self) -> None:
+        self._cancel_event.set()
+        active_indexer = self._active_batch_indexer
+        if active_indexer is not None:
+            active_indexer.cancel.set()
         self._stop_type_ref_scheduler()
+        init_thread = self._init_thread
+        if init_thread is not None and init_thread.is_alive() and init_thread is not threading.current_thread():
+            if self._db is not None:
+                self._db.interrupt_other_threads()
+            init_thread.join(timeout=15.0)
+            if init_thread.is_alive():
+                logger.warning(
+                    "ClangBackend background initialization thread did not exit before close()"
+                )
+        self._init_thread = None
         if self._extractor:
             self._extractor.stop()
             self._extractor = None
         if self._db:
-            self._db.close()
+            if self._owns_db:
+                self._db.close()
             self._db = None
         self._status = "idle"
 
@@ -1197,6 +1251,60 @@ class ClangBackend(CodeBackend):
     def get_build_contexts(self, file_path: str = "") -> List[Dict[str, Any]]:
         return self._db.get_build_contexts(file_path) if self._db else []
 
+    def _filter_program_fact_values(
+        self,
+        build_context_id: str,
+        func_name: str,
+        file_path: str,
+        values: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        if not self._db:
+            return values
+        from .build_context import conflicting_program_owners
+
+        def matches(row: Dict[str, Any]) -> bool:
+            callable_row = row.get("callable")
+            callable_row = callable_row if isinstance(callable_row, dict) else {}
+            if func_name.startswith("c:"):
+                return func_name == (callable_row.get("usr") or (row.get("owner") or {}).get("usr"))
+            names = {
+                str(callable_row.get("name") or ""),
+                str(callable_row.get("qualified_name") or ""),
+            }
+            names.discard("")
+            if names:
+                return func_name in names
+            return str((row.get("owner") or {}).get("name") or "") == func_name
+
+        matched = [row for row in values if row.get("kind") == "program_function" and matches(row)]
+        if not matched:
+            candidates = self._db.get_compilation_facts(
+                build_context_id,
+                file_path=file_path,
+                kinds=("program_function",),
+            )
+            matched = [row for row in candidates if matches(row)]
+            if len(matched) != 1:
+                return matched
+            # A spelling lookup may find the body under its qualified owner
+            # name. Read the accesses from the same exact owner group.
+            usr = (matched[0].get("owner") or {}).get("usr")
+            if not usr:
+                return []
+            values = self._db.get_compilation_facts(
+                build_context_id, symbol=usr, file_path=file_path,
+                kinds=("program_function", "program_access"),
+            )
+        if conflicting_program_owners(values):
+            # Preserve the whole ambiguous group so the result exposes no
+            # accesses. Without access rows the callable still identifies its body.
+            return values
+        owners = {(row.get("owner") or {}).get("usr") for row in matched}
+        return matched + [
+            row for row in values if row.get("kind") == "program_access"
+            and (row.get("owner") or {}).get("usr") in owners
+        ]
+
     def get_function_program_facts(
         self, func_name: str, file_path: str = "", *, build_context_id: str = ""
     ) -> Dict[str, Any]:
@@ -1224,6 +1332,9 @@ class ClangBackend(CodeBackend):
                 file_path=file_path,
                 kinds=("program_function", "program_access"),
             )
+            values = self._filter_program_fact_values(
+                build_context_id, func_name, file_path, values
+            )
             return program_facts_result(values, context=selected_context)
         contexts = self._db.get_function_build_contexts(func_name, file_path)
         by_id = {context["build_context_id"]: context for context in contexts}
@@ -1249,6 +1360,9 @@ class ClangBackend(CodeBackend):
                 symbol=func_name,
                 file_path=file_path,
                 kinds=("program_function", "program_access"),
+            )
+            values = self._filter_program_fact_values(
+                context["build_context_id"], func_name, file_path, values
             )
             return program_facts_result(values, context=context)
 

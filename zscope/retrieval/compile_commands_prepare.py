@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shlex
 import stat
 import tempfile
@@ -227,6 +228,159 @@ def original_database(path: Path) -> Path:
     return backup
 
 
+_MAKE_FUNCTION_PATTERN = re.compile(
+    r"\$(?:[({](?:notdir|patsubst|subst|abspath|realpath|basename|dir|suffix|shell|strip|"
+    r"wildcard|firstword|lastword|word|filter|filter-out|foreach|call|eval|value|"
+    r"if|or|and|origin|flavor|join|addsuffix|addprefix|sort|info|warning|error)|notdir)(?=\s|$)"
+)
+_REWRITE_MAKE_FILENAME_DEFINES = frozenset({"__FILENAME__", "__VOSFILENAME__"})
+
+
+def _is_make_filename_define(name: str, value: str) -> bool:
+    return (name == "__FILE__" or name in _REWRITE_MAKE_FILENAME_DEFINES) and bool(
+        _MAKE_FUNCTION_PATTERN.search(value)
+    )
+
+
+def _make_filename_define(name: str, source: str) -> str:
+    filename = Path(source).name or "unknown"
+    filename = filename.replace("\\", "\\\\").replace('"', '\\"')
+    return f'-D{name}="{filename}"'
+
+
+def _matches_source_argument(token: str, source: str, directory: Path | None) -> bool:
+    if not source or not token:
+        return False
+    if directory is not None:
+        return os.path.normpath(os.path.join(str(directory), token)) == os.path.normpath(
+            os.path.join(str(directory), source)
+        )
+    return os.path.normpath(token) == os.path.normpath(source)
+
+
+def _consume_make_fragments(
+    arguments: list[str],
+    start: int,
+    initial_value: str,
+    source: str,
+    directory: Path | None,
+) -> tuple[int, list[str]]:
+    """Consume trailing non-option fragments split from one unexpanded Make expression."""
+    paren_depth = max(0, initial_value.count("(") - initial_value.count(")"))
+    brace_depth = max(0, initial_value.count("{") - initial_value.count("}"))
+    single_odd = (initial_value.count("'") % 2) == 1
+    double_odd = (initial_value.count('"') % 2) == 1
+    consumed: list[str] = []
+    index = start
+    while index < len(arguments):
+        token = arguments[index]
+        if (
+            not token
+            or token == "--"
+            or token.startswith("-")
+            or _matches_source_argument(token, source, directory)
+        ):
+            break
+        has_open = paren_depth > 0 or brace_depth > 0 or single_odd or double_odd
+        # A complete expression ends this operand. Only the legacy split
+        # "$notdir" spelling can start a nested function in the next token.
+        nested_after_notdir = (
+            index == start and initial_value.endswith("$notdir") and _MAKE_FUNCTION_PATTERN.search(token)
+        )
+        if not has_open and not nested_after_notdir:
+            break
+        consumed.append(token)
+        paren_depth = max(0, paren_depth + token.count("(") - token.count(")"))
+        brace_depth = max(0, brace_depth + token.count("{") - token.count("}"))
+        if token.count("'") % 2 == 1:
+            single_odd = not single_odd
+        if token.count('"') % 2 == 1:
+            double_odd = not double_odd
+        index += 1
+    return index, consumed
+
+
+def sanitize_make_arguments(
+    arguments: list[str], source: str = "", directory: Path | None = None
+) -> tuple[list[str], list[str]]:
+    """Clean unexpanded GNU Make macro syntax (e.g. ``-D__FILE__="$(notdir ...)"``).
+
+    Preserves forwarded linker/assembler arguments (such as ``-Wl,-rpath,${ORIGIN}``),
+    option operand boundaries, tokens after ``--`` and valid defines without Make syntax.
+    """
+    if len(arguments) <= 1:
+        return list(arguments), []
+    from .compiler_compat import POLICY
+
+    forwarded = set(POLICY["forwarded_options"])
+    operands = set(POLICY["operand_options"])
+    result = arguments[:1]
+    sanitized: list[str] = []
+    i = 1
+    while i < len(arguments):
+        token = arguments[i]
+        if token == "--":
+            result.extend(arguments[i:])
+            break
+        if token == "-D" and i + 1 < len(arguments) and arguments[i + 1] != "--":
+            definition = arguments[i + 1]
+            name, sep, value = definition.partition("=")
+            if sep and _is_make_filename_define(name, value):
+                next_i, fragments = _consume_make_fragments(
+                    arguments, i + 2, value, source, directory
+                )
+                removed = [token, definition, *fragments]
+                if name in _REWRITE_MAKE_FILENAME_DEFINES:
+                    result.append(_make_filename_define(name, source))
+                sanitized.append(" ".join(removed))
+                i = next_i
+                continue
+            result.extend((token, definition))
+            i += 2
+            continue
+        if token.startswith("-D") and len(token) > 2:
+            definition = token[2:]
+            name, sep, value = definition.partition("=")
+            if sep and _is_make_filename_define(name, value):
+                next_i, fragments = _consume_make_fragments(
+                    arguments, i + 1, value, source, directory
+                )
+                removed = [token, *fragments]
+                if name in _REWRITE_MAKE_FILENAME_DEFINES:
+                    result.append(_make_filename_define(name, source))
+                sanitized.append(" ".join(removed))
+                i = next_i
+                continue
+            result.append(token)
+            i += 1
+            continue
+        if token in forwarded or token.startswith(("-Xarch_", "-plugin-arg-")):
+            width = 2 if i + 1 < len(arguments) else 1
+            result.extend(arguments[i : i + width])
+            i += width
+            continue
+        if token.startswith(("-Wp,", "-Wa,", "-Wl,", "-Xclang=")):
+            result.append(token)
+            i += 1
+            continue
+        if token in operands:
+            width = 2 if i + 1 < len(arguments) else 1
+            result.extend(arguments[i : i + width])
+            i += width
+            continue
+        if (
+            not token.startswith("-")
+            and not _matches_source_argument(token, source, directory)
+            and _MAKE_FUNCTION_PATTERN.search(token)
+        ):
+            sanitized.append(token)
+            i += 1
+            continue
+        result.append(token)
+        i += 1
+    return result, sanitized
+
+
 def apply_compile_flags(arguments: list[str], rules: dict[str, Any]) -> list[str]:
     """Rewrite only direct driver options; preserve every forwarded token and operand."""
     if not rules:
@@ -235,6 +389,10 @@ def apply_compile_flags(arguments: list[str], rules: dict[str, Any]) -> list[str
 
     forwarded = set(POLICY["forwarded_options"])
     operands = set(POLICY["operand_options"])
+    strip_flags = set(rules.get("strip_flags", []))
+    strip_flag_pairs = set(rules.get("strip_flag_pairs", []))
+    replace_flags = rules.get("replace_flags", {})
+    joined_options = {"-D", "-U", "-I"}
     result = arguments[:1]
     i = 1
     while i < len(arguments):
@@ -242,17 +400,35 @@ def apply_compile_flags(arguments: list[str], rules: dict[str, Any]) -> list[str
         if token == "--":
             return result + list(rules.get("extra_flags", [])) + arguments[i:]
         forwarding = token in forwarded or token.startswith(("-Xarch_", "-plugin-arg-"))
-        pair = token in rules.get("strip_flag_pairs", [])
+        pair = token in strip_flag_pairs
         width = 2 if forwarding or token in operands or pair else 1
         if forwarding or token.startswith(("-Wp,", "-Wa,", "-Wl,", "-Xclang=")):
-            result.extend(arguments[i:i + width])
+            result.extend(arguments[i : i + width])
         elif pair:
             if i + 1 >= len(arguments) or arguments[i + 1] == "--":
                 raise ValueError(f"Missing operand for {token}")
         else:
-            if token not in rules.get("strip_flags", []):
-                result.append(rules.get("replace_flags", {}).get(token, token))
-            result.extend(arguments[i + 1:i + width])
+            if (
+                token in joined_options
+                and i + 1 < len(arguments)
+                and arguments[i + 1] != "--"
+            ):
+                joined = token + arguments[i + 1]
+                if joined in strip_flags:
+                    i += 2
+                    continue
+                if joined in replace_flags:
+                    result.append(replace_flags[joined])
+                    i += 2
+                    continue
+            if token in strip_flags:
+                if width > 1:
+                    raise ValueError(
+                        f"Option {token} requires an operand; use strip_flag_pairs instead of strip_flags"
+                    )
+            else:
+                result.append(replace_flags.get(token, token))
+                result.extend(arguments[i + 1 : i + width])
         i += width
     return result + list(rules.get("extra_flags", []))
 
@@ -266,7 +442,14 @@ def prepare_compile_commands(
     managed = real.parent / MANAGED_DIRECTORY
     started = time.monotonic()
     stats = dict(
-        entries=0, contexts=0, cache_hits=0, architecture=0, warnings=0, unknown=0, unverified=0
+        entries=0,
+        contexts=0,
+        cache_hits=0,
+        architecture=0,
+        warnings=0,
+        unknown=0,
+        unverified=0,
+        sanitized=0,
     )
     logger.info("[compile-prepare] start database=%s", path)
     with heartbeat("compile-prepare", stats), _lock(managed):
@@ -337,10 +520,16 @@ def prepare_compile_commands(
                 directory = path.parent / directory
             expanded, response = _expand(arguments, directory, dependencies, response_contents)
             offset = compiler_offset(expanded)
-            adjusted, changes = adjust_arguments(apply_compile_flags(expanded[offset:], compile_flags or {}))
+            source = str(row.get("file", ""))
+            sanitized_args, sanitized_make = sanitize_make_arguments(
+                expanded[offset:], source, directory
+            )
+            adjusted, changes = adjust_arguments(
+                apply_compile_flags(sanitized_args, compile_flags or {})
+            )
             adjusted, architecture = x86_64_arguments(adjusted, str(context_identity["host_arch"]))
             effective = expanded[:offset] + adjusted
-            probe, cxx = probe_arguments(effective, str(row.get("file", "")), directory)
+            probe, cxx = probe_arguments(effective, source, directory)
             keys = []
             for tool in tools:
                 if tool.kind == "identity" or (tool.cxx is not None and tool.cxx != cxx):
@@ -362,6 +551,7 @@ def prepare_compile_commands(
                     expanded_arguments=expanded,
                     effective_arguments=effective,
                     architecture=architecture,
+                    sanitized_make_arguments=sanitized_make,
                     response=response,
                     preflight_keys=keys,
                     **changes,
@@ -369,6 +559,7 @@ def prepare_compile_commands(
             )
             stats["architecture"] += len(architecture)
             stats["warnings"] += len(changes["ignored_warning_errors"])
+            stats["sanitized"] += len(sanitized_make)
         stats["contexts"] = len(groups)
         results = {}
         pending = {}

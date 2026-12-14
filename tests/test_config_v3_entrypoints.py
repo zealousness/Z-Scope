@@ -181,6 +181,9 @@ def test_cli_prepare_v3_text_output_names_every_target_and_refuses_start(
     assert "预设：deep" in output and "deep" in output
     assert "已声明未消费" in output
     assert "停止边界：Asia/Taipei 08:00 -> " in output
+    assert "独立静态检查（配置上限 4 个进程）" in output
+    assert "不足 8 个时串行" in output
+    assert "原始上限 4 GiB，压缩后上限 1 GiB" in output
     assert "启动：不可用" in output
     assert "multi_target_execution_unwired" in output
     assert "仅检查本地配置和文件" in output
@@ -213,6 +216,8 @@ def test_cli_prepare_v3_java_has_no_compile_database(
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     target = payload["version3"]["targets"][0]
+    assert payload["version3"]["fast_static"] is None
+    assert payload["version3"]["prevalidation_plan_limits"] is None
     assert target["compile_commands"] is None
     assert target["database_exists"] is None
     assert target["build"]["status"] == "not_applicable"
@@ -327,6 +332,75 @@ def test_init_round_trips_from_a_different_working_directory(
         == (project / "build" / "compile_commands.json").resolve()
     )
     assert config.user_config_version == 3
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_init_rejects_colliding_output_before_writing(tmp_path, force):
+    path = tmp_path / "zscope.semantics.yaml"
+    args = ["--project-root", str(tmp_path), "--language", "c_cpp", "--no-interactive"]
+    result = CliRunner().invoke(
+        init_main, args + ["--output", str(path)] + (["--force"] if force else [])
+    )
+    assert result.exit_code != 0 and "zscope.semantics.yaml" in result.output
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("kind", ["directory", "broken_link", "hard_link"])
+def test_init_force_preserves_config_if_semantics_target_is_invalid(tmp_path, kind):
+    output = tmp_path / "zscope.yaml"
+    output.write_bytes(b"original")
+    path = tmp_path / "zscope.semantics.yaml"
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "broken_link":
+        path.symlink_to(tmp_path / "missing.yaml")
+    else:
+        path.hardlink_to(output)
+    result = CliRunner().invoke(
+        init_main,
+        ["--project-root", str(tmp_path), "--language", "c_cpp", "--no-interactive", "--force"],
+    )
+    assert result.exit_code != 0 and path.name in result.output
+    assert output.read_bytes() == b"original"
+
+
+def test_init_force_preserves_reviewed_semantics(tmp_path):
+    path = tmp_path / "zscope.semantics.yaml"
+    original = b"discovery_receipt: {declaration: none_known}\n"
+    path.write_bytes(original)
+    output = tmp_path / "alternate.yaml"
+    args = ["--project-root", str(tmp_path), "--language", "c_cpp", "--no-interactive"]
+    result = CliRunner().invoke(init_main, args + ["--output", str(output), "--force"])
+    assert result.exit_code == 0, result.output
+    assert path.read_bytes() == original
+    assert yaml.safe_load(output.read_text())["project"]["semantics_file"] == path.name
+    assert "Preserved" in result.output
+
+
+def test_init_java_only_recommends_applicable_steps(tmp_path):
+    result = CliRunner().invoke(
+        init_main, ["--project-root", str(tmp_path), "--language", "java", "--no-interactive"]
+    )
+    assert result.exit_code == 0
+    assert "zscope-config prepare" in result.output
+    assert "discover-primitives" not in result.output
+    assert "zscope.semantics.yaml" not in result.output
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_prepare_stop_boundary_text_agrees_with_json(tmp_path, configured):
+    execution = {"timezone": "Asia/Taipei", "stop_at": "10:21"} if configured else {}
+    path = _write(tmp_path, _v3_document(language="java", execution=execution))
+    args = ["prepare", "--config", str(path)]
+    text = CliRunner().invoke(config_main, args)
+    machine = CliRunner().invoke(config_main, args + ["--json"])
+    assert text.exit_code == machine.exit_code == 0
+    window = json.loads(machine.output)["version3"]["execution"]
+    if configured:
+        assert window["scheduler_consumer_wired"]
+        assert "本轮生效" in text.output and "未接线" not in text.output
+    else:
+        assert window["resolved_stop_time"] is None and "停止边界：未配置" in text.output
 
 
 def test_init_refuses_when_only_the_semantics_target_already_exists(

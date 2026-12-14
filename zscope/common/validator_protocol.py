@@ -16,7 +16,7 @@ from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 VALIDATOR_RESULT_VERSION = "zscope.validator-result.v3"
 VALIDATOR_PROTOCOL_VERSION = "zscope.validator-protocol.v3"
 # 程序更改判断规则时，可以单独更新这个版本号。
-VALIDATION_POLICY_VERSION = "zscope.validation-policy.v3"
+VALIDATION_POLICY_VERSION = "zscope.validation-policy.v5"
 # 若一条告警被排除却缺少程序核实的证明，v2b_adjudication 表示再做一次独立复核。
 VALIDATOR_PASSES = frozenset(
     {"initial", "evidence_recheck", "investigation_synthesis", "v2b_adjudication"}
@@ -39,6 +39,26 @@ VALIDATOR_MISSING_FACT_KINDS = frozenset(
         "type_layout",
     }
 )
+
+
+def inconclusive_provider_result(fact: Mapping[str, Any], build_context_id: str) -> bool:
+    """Keep query diagnostics and legacy local misses out of the fact set."""
+    outcome = fact.get("provider_outcome")
+    if outcome in ("not_found", "failed", "unsupported"):
+        return True
+    if outcome == "proven_absent" or fact.get("fact_kind") == "provider_absence":
+        # Earlier versions marked every empty local result as exhaustive.
+        return (
+            outcome != "proven_absent"
+            or fact.get("exhaustive") is not True
+            or str(fact.get("requested_fact_kind") or "") not in VALIDATOR_MISSING_FACT_KINDS
+            or not fact.get("producer_engine")
+            or fact.get("producer_engine") == "local_deterministic_fact_provider"
+            or (fact.get("build_context_id") or "") != build_context_id
+        )
+    return False
+
+
 def current_input_fact_records(
     catalog: Mapping[str, Any],
     decision: Mapping[str, Any],
@@ -65,6 +85,7 @@ def current_input_fact_records(
         if (
             (fact.get("build_context_id") or "") != build_context_id
             or fact.get("completeness") == "failed"
+            or inconclusive_provider_result(fact, build_context_id)
             or fact.get("provider_outcome") == "proven_absent"
             or fact.get("polarity") == "negative"
             or fact.get("condition_outcome") == "refuted"
@@ -86,6 +107,7 @@ def current_input_fact_records(
             "dependency_code_hash": dependency,
             "location": location,
             "fact_kind": fact.get("fact_kind"),
+            "subject_uid": fact.get("subject_uid"),
             "build_context_ids": [build_context_id] if build_context_id else [],
         }
     return records

@@ -223,6 +223,14 @@ window.ZScopeNavigation = {
     if (key.startsWith('backend_capability_missing:')) return '当前后端缺少所需能力';
     return Object.hasOwn(ZSCOPE_UI_LABELS, key) ? ZSCOPE_UI_LABELS[key] : key.includes('_') ? custom : key;
   },
+  // Server diagnostics are English contract text; known shapes get a Chinese
+  // explanation while the original configuration path and names stay visible.
+  diagnosticText(value) {
+    const text = String(value ?? '').trim();
+    if (!text) return '';
+    return text.replace(/(\S+) references unset environment variable\(s\): ([^\n]+?)\.?$/m,
+      (_match, path, names) => `配置项 ${path} 引用的环境变量未设置：${names}。请在启动 Z-SCOPE 的环境中设置后重新检查。`);
+  },
   fullDisplayPath(path) {
     const value = String(path || '');
     if (!value || /^(?:[\\/]|[A-Za-z]:[\\/]|\$)/.test(value)) return value;
@@ -435,14 +443,25 @@ window.ZScopeNavigation = {
     if (!findings.length) return '';
     return `已验证 ${validated.length} 条中，${confirmed} 条可从报告复算证明，系统结论为“已确认”；其余 ${validated.length - confirmed} 条缺少可复算证明，仍为“待确认”。另有 ${review} 条需复核。`;
   },
-  navigate(tab) {
+  async navigate(tab) {
+    if (this.routeError && tab === 'findings' && this.findingsJobId && !this.dirtyValidationFindings?.().length) {
+      this.resetFindingsSource('');
+    }
     if (this.navigationRestoring) { this.navigationSequence++; this.jobRequest++; this.acceptanceRequest++; this.navigationRestoring = false; }
     if (!ZSCOPE_ROUTE_TABS.includes(tab)) tab = 'overview';
     if (tab === 'config' && this.semStatus?.applicable) tab = 'semantics';
     this.activeTab = tab; this.mobileNavigationOpen = false; this.routeError = '';
+    const setup = this.ensureProjectSetup?.(tab);
+    if (setup && ['config','semantics'].includes(tab)) {
+      const sequence = this.navigationSequence;
+      await setup;
+      if (this.activeTab !== tab || this.navigationSequence !== sequence) return;
+      if (tab === 'config' && this.semStatus?.applicable) this.activeTab = tab = 'semantics';
+    }
+    this.ensureAcceptance(tab);
     if (tab === 'wiki') this.loadWiki();
     if (tab === 'review_memory') this.loadMemory();
-    if (tab === 'semantics') { this.loadSemantics(); this.semLoadQueue(); }
+    if (tab === 'semantics') { if (!setup) this.loadSemantics(); this.semLoadQueue(); }
     if (tab === 'jobs') this.loadJobs();
     if (tab === 'rules') this.loadRules();
     if (tab === 'findings' && this.acceptanceSource !== 'current') {
@@ -454,6 +473,8 @@ window.ZScopeNavigation = {
     if (tab === 'findings' && this.reportView !== 'with_needs_review' && this.setReportView) {
       if (this.dirtyValidationFindings?.().length) this.showToast?.('已保留当前视图的复核草稿。保存后重新进入，可查看全部待验证问题。','info');
       else this.setReportView('with_needs_review');
+    } else if (['findings','warnings','stats'].includes(tab) && !this.currentReportId && !this.findingsLoading) {
+      this.refreshData?.();
     }
     this.writeNavigationRoute();
   },
@@ -469,6 +490,11 @@ window.ZScopeNavigation = {
     const report = snapshot ? this.acceptanceReportId : this.currentReportId;
     if (report && (snapshot || this.activeTab === 'findings')) params.set('report',report);
     if (this.activeTab === 'findings') {
+      if (this.findingsJobId) {
+        params.set('job', this.findingsJobId);
+        if (this.findingsRunId) params.set('run', this.findingsRunId);
+        params.delete('report');
+      }
       if (this.reportView) params.set('view',this.reportView);
       if (this.selectedFinding?.issue_id) params.set('issue',this.selectedFinding.issue_id);
       for (const [key,value] of [['q',this.filterQuery],['status',this.findingAcceptanceFilter],['file',this.findingFileFilter],['build',this.findingBuildFilter]]) if (value && value !== 'active') params.set(key,value);
@@ -478,8 +504,15 @@ window.ZScopeNavigation = {
   },
   writeNavigationRoute() {
     if (this.navigationRestoring || this.routeError || typeof window === 'undefined' || !window.history) return;
+    if (this.activeTab === 'findings' && this.findingsJobId && !this.findingsRunId) return;
     const hash = '#' + this.navigationParams();
     if (window.location.hash !== hash) window.history.pushState(null,'',hash);
+  },
+  linkedFinding(items, key, partial) {
+    const target = !partial && key.startsWith('partial:') ? key.slice('partial:'.length) : key;
+    const matches = items.filter(item => item.issue_id === target);
+    if (!target || matches.length !== 1) throw new Error('该报告中无法唯一定位链接指定的问题，请重新选择。');
+    return matches[0];
   },
   async restoreNavigationRoute() {
     const sequence = ++this.navigationSequence;
@@ -488,6 +521,13 @@ window.ZScopeNavigation = {
     this.navigationRestoring = true; this.routeError = '';
     try {
       this.activeTab = ZSCOPE_ROUTE_TABS.includes(tab) ? tab : 'overview';
+      const setup = this.ensureProjectSetup?.(this.activeTab);
+      if (setup && ['config','semantics'].includes(tab)) {
+        await setup;
+        if (sequence !== this.navigationSequence) return;
+      }
+      if (!params.has('job')) this.ensureAcceptance(this.activeTab);
+      if (['warnings','stats'].includes(tab) && !this.currentReportId) this.refreshData?.();
       if (tab === 'rules') this.loadRules();
       if (tab === 'wiki') await this.loadWiki();
       if (tab === 'review_memory') await this.loadMemory();
@@ -496,7 +536,7 @@ window.ZScopeNavigation = {
       this.filterQuery = params.get('q') || '';
       this.findingAcceptanceFilter = ['all','confirmed','pending','business_conditional','ruled_out'].includes(params.get('status')) ? params.get('status') : 'active';
       this.findingFileFilter = params.get('file') || ''; this.findingBuildFilter = params.get('build') || '';
-      if (params.has('job')) {
+      if (params.has('job') && tab !== 'findings') {
         await this.loadJob(params.get('job'));
         if (sequence !== this.navigationSequence) return;
         if (this.job?.job_id !== params.get('job') || (params.has('run') && this.job.run_id !== params.get('run'))) throw new Error('链接中的作业运行已变化，请重新选择本轮结果。');
@@ -514,21 +554,47 @@ window.ZScopeNavigation = {
         throw new Error('历史报告链接缺少作业与运行身份，请重新选择报告。');
       }
       if (sequence !== this.navigationSequence) return;
-      if (tab === 'findings' && params.has('report')) {
-        const view = ['default','with_needs_review','suppressed'].includes(params.get('view')) ? params.get('view') : (this.reportView || 'with_needs_review');
-        if (view !== this.reportView && this.dirtyValidationFindings?.().length) throw new Error('当前视图有未保存复核草稿。请保存后再打开另一视图。');
-        if ((!this.currentReportId || view !== this.reportView) && this.fetchFindingsForView) await this.fetchFindingsForView(view);
-        if (sequence !== this.navigationSequence) return;
-        if (this.currentReportId !== params.get('report')) { this.selectedFinding = null; throw new Error('链接属于另一份报告，请重新选择问题；不会自动绑定当前报告。'); }
-        if (params.has('issue')) {
-          const finding = this.findings.find(item => item.issue_id === params.get('issue'));
-          if (!finding) { this.selectedFinding = null; throw new Error('该报告中未找到链接指定的问题。'); }
-          this.selectFinding(finding);
+      if (tab === 'findings') {
+        const jobId = params.get('job') || '';
+        if (params.has('job') && (!jobId || !params.get('run'))) {
+          throw new Error('问题链接缺少作业运行身份，请重新选择本轮结果。');
         }
-      } else if (tab === 'findings' && params.has('issue')) {
-        this.selectedFinding = null; throw new Error('问题链接缺少报告身份，请重新选择问题。');
+        if (!jobId && params.has('issue') && !params.has('report')) {
+          this.selectedFinding = null; throw new Error('问题链接缺少报告身份，请重新选择问题。');
+        }
+        const view = ['default','with_needs_review','suppressed'].includes(params.get('view')) ? params.get('view') : 'with_needs_review';
+        const sourceChanged = jobId !== (this.findingsJobId || '') ||
+          (jobId && this.findingsRunId && this.findingsRunId !== params.get('run'));
+        if ((sourceChanged || view !== this.reportView) && this.dirtyValidationFindings?.().length) throw new Error('当前视图有未保存复核草稿。请保存后再打开另一视图。');
+        if (sourceChanged) this.resetFindingsSource(jobId);
+        if ((jobId || !this.currentReportId || view !== this.reportView) && this.fetchFindingsForView) {
+          if (!this.currentReportId) this.reportView = view;
+          const previousFinding = params.has('issue') ? {issue_id: params.get('issue')} : null;
+          const loaded = await this.fetchFindingsForView(view, {previousFinding, route:params, sequence});
+          if (!loaded) {
+            if (params.has('issue') || jobId) throw new Error(this.routeError || this.findingsJobError || '无法恢复问题链接，请重新选择。');
+            return;
+          }
+        }
+        if (sequence !== this.navigationSequence) return;
+        if (jobId && this.findingsRunId !== params.get('run')) throw new Error('链接中的作业运行已变化，请重新选择本轮结果。');
+        if (!jobId && params.has('report') && this.currentReportId !== params.get('report')) { this.selectedFinding = null; throw new Error('链接属于另一份报告，请重新选择问题；不会自动绑定当前报告。'); }
+        if (params.has('issue')) {
+          const finding = this.linkedFinding(this.findings, params.get('issue'), this.findingsPartial);
+          if (this.selectedFinding?.issue_id !== finding.issue_id) this.selectFinding(finding, {keepMobileView: !!jobId});
+          else if (!jobId) this.mobileFindingView = 'detail';
+        }
       }
-    } catch (error) { if (sequence === this.navigationSequence) this.routeError = error.message; }
+    } catch (error) {
+      if (sequence === this.navigationSequence) {
+        if (tab === 'findings') {
+          this.selectedFinding = null;
+          this.findingsRequestSeq++;
+          this.findingsLoading = false;
+        }
+        this.routeError = error.message;
+      }
+    }
     finally { if (sequence === this.navigationSequence) this.navigationRestoring = false; }
   },
   initNavigation() {
@@ -559,6 +625,8 @@ window.ZScopeNavigation = {
         for (const item of result.findings) {
           const draft = drafts.get(key(item));
           if (!draft) continue;
+          item._snapshot_sync_pending = draft._snapshot_sync_pending;
+          if (!draft._validation_dirty) continue;
           for (const field of ['validation_status','validation_reasoning','user_rebuttal','_validation_original_status','_validation_original_reasoning','_validation_original_rebuttal','_validation_dirty']) item[field] = draft[field];
         }
       }

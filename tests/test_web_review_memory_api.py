@@ -16,6 +16,19 @@ from zscope.core.validation.pipeline import ValidationPipeline
 from zscope.reporting.views import build_report_views
 
 
+def test_sidebar_counts_do_not_open_project_report(http, library, tmp_path, monkeypatch):
+    project = create(library, tmp_path / "badges")["project_id"]
+    context = library.context(project)
+
+    def unexpected_read():
+        pytest.fail("sidebar badge loaded the report")
+
+    monkeypatch.setattr(context._report_feedback_service, "load_report", unexpected_read)
+    status, counts = http("/api/review_memory/badges", project=project)
+    assert status == 200
+    assert counts == {"pending_count": 0, "conflict_count": 0}
+
+
 def test_soft_save_clarification_worker_and_overturn(http, library, tmp_path, monkeypatch):
     a, b = [create(library, tmp_path / name)["project_id"] for name in ("alpha", "beta")]
     path = tmp_path / "alpha/zscope.yaml"
@@ -59,6 +72,7 @@ def test_soft_save_clarification_worker_and_overturn(http, library, tmp_path, mo
     rid = records[0]["review_id"]
     assert records[0]["status"] == "local_only"
     assert http("/api/review_memory/overview", project=a)[1]["pending_count"] == 1
+    assert http("/api/review_memory/badges", project=a)[1]["pending_count"] == 1
     assert http("/api/review_memory/records", project=b)[1]["records"] == []
     url = "/api/review_memory/records/" + rid + "/clarify"
     body = {"rebuttal": "copy_checked() 在拷贝前验证 len 小于缓冲区上限。"}

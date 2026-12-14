@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
+from contextlib import nullcontext
 from contextvars import copy_context
+from ...common.io_timing import WindowTiming
 from ...common.scan_profile import bind_profile, current_profile, measure, timed
 import logging
 import sqlite3
@@ -57,6 +60,7 @@ from .evidence import (
 from ...common.validator_protocol import (
     VALIDATOR_PROTOCOL_VERSION as VALIDATOR_PROTOCOL_V3,
     VALIDATOR_RESULT_VERSION,
+    VALIDATION_POLICY_VERSION,
     ValidatorResultV3,
     current_input_fact_records,
 )
@@ -93,7 +97,7 @@ from .initial_reuse import (
     reusable_initial_response,
 )
 from . import investigation_reuse
-from .condition_tasks import refuted_positive_conditions
+from .condition_tasks import refuted_positive_conditions, supports_verified_fact
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +124,114 @@ class _ValidationWorkerResult:
     error: Any = None
     metadata: Dict[str, Any] = field(default_factory=dict)
     evidence_pack: Dict[str, Any] = field(default_factory=dict)
+
+
+_SCOPE_LIST_KEYS = frozenset(
+    {
+        "issues",
+        "observations",
+        "suppressed",
+        "notes",
+        "evidence_completion_requests",
+        "review_memory_matches",
+        "review_related_candidates",
+        "deep_investigation_leads",
+    }
+)
+_SCOPE_SHARED_KEYS = frozenset(
+    {
+        "candidate_ledger",
+        "_validation_checkpoint_stats",
+        "agent_context",
+        "entry_func",
+        "entry_identity",
+        "run_id",
+        "review_memory_scan_id",
+        "budget_exhaustion_policy",
+        "_validating_review_appendix",
+    }
+)
+
+
+def _make_scope_state(state: Dict[str, Any]) -> Dict[str, Any]:
+    """Create a lightweight per-scope staging state for deterministic streaming merge."""
+    scoped: Dict[str, Any] = {key: [] for key in _SCOPE_LIST_KEYS}
+    for key in _SCOPE_SHARED_KEYS:
+        if key in state:
+            scoped[key] = state[key]
+    if "_validation_checkpoint_stats" in state:
+        scoped["_validation_checkpoint_bucket_starts"] = {
+            "issues": 0,
+            "observations": 0,
+            "suppressed": 0,
+        }
+    return scoped
+
+
+def _merge_nested_numeric_dict(dest: Dict[str, Any], delta: Mapping[str, Any]) -> None:
+    for key, value in delta.items():
+        if isinstance(value, bool):
+            dest[key] = value
+        elif isinstance(value, (int, float)):
+            existing = dest.get(key, 0)
+            dest[key] = (existing if isinstance(existing, (int, float)) and not isinstance(existing, bool) else 0) + value
+        elif isinstance(value, Mapping):
+            child = dest.get(key)
+            if not isinstance(child, dict):
+                child = {}
+                dest[key] = child
+            _merge_nested_numeric_dict(child, value)
+        else:
+            dest[key] = value
+
+
+def _merge_scope_state(target: Dict[str, Any], scoped: Dict[str, Any]) -> None:
+    """Merge one completed scope's staged state into ``target`` in deterministic scope order."""
+    skip = _SCOPE_SHARED_KEYS | {
+        "_validation_checkpoint_bucket_starts",
+        "pending_new_issues",
+        "validation_queue_drained",
+    }
+    for key, value in scoped.items():
+        if key in skip:
+            continue
+        if key in _SCOPE_LIST_KEYS or isinstance(value, list):
+            if value:
+                target.setdefault(key, []).extend(value)
+        elif key == "validator_query_reuse" and isinstance(value, Mapping):
+            target[key] = investigation_reuse.merge_metrics([target.get(key, {}), dict(value)])
+        elif key == "validator_initial_reuse" and isinstance(value, Mapping):
+            merge_initial_reuse_metrics(target.setdefault(key, {}), dict(value))
+        elif key == "wiki_telemetry":
+            target[key] = value
+        elif isinstance(value, Mapping):
+            dest = target.get(key)
+            if not isinstance(dest, dict):
+                dest = {}
+                target[key] = dest
+            _merge_nested_numeric_dict(dest, value)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            existing = target.get(key, 0)
+            base = existing if isinstance(existing, (int, float)) and not isinstance(existing, bool) else 0
+            target[key] = base + value
+        else:
+            target[key] = value
+
+
+@dataclass
+class _ActiveStreamingScope:
+    index: int
+    runner: "ValidationRunner"
+    issues: List[Dict[str, Any]]
+    require_current: Callable[[], None]
+    primary: List[_PreparedValidation]
+    partners: Dict[int, List[_PreparedValidation]]
+    scope_state: Dict[str, Any]
+    wave1_results: Dict[int, _ValidationWorkerResult] = field(default_factory=dict)
+    wave2_items: List[_PreparedValidation] = field(default_factory=list)
+    wave2_results: Dict[int, _ValidationWorkerResult] = field(default_factory=dict)
+    phase: str = "wave1"
+    closed: bool = False
 
 
 # Explicit local rule equivalences. Proximity or an engine priority cannot create a pair.
@@ -376,6 +488,15 @@ class ValidationResultCache:
         if event is not None:
             event.set()
 
+    def clear(self) -> None:
+        """Release all cached values and wake any waiters."""
+        with self._lock:
+            self._values.clear()
+            events = list(self._inflight.values())
+            self._inflight.clear()
+        for event in events:
+            event.set()
+
 
 class ValidationRunner:
     """Owns validation-stage orchestration around ``ValidationPipeline``."""
@@ -463,17 +584,53 @@ class ValidationRunner:
         # scopes it to one immutable scan instead of leaking decisions between
         # projects, revisions, entries, or long-lived service requests.
         self._validator_result_cache_size = self._validation_cache_size()
+        self._owns_result_cache = result_cache is None
         self._validator_result_cache = result_cache or ValidationResultCache(
             self._validator_result_cache_size
         )
         self._validation_environment_fingerprint = self._build_validation_environment_fingerprint()
         self._decision_explanations_used = 0
+        self._closed = False
         self._evidence_completion_queue = EvidenceCompletionQueue(
+            code_index=code_index,
             enabled=True,
             max_workers=config.concurrency.evidence_completion_workers,
             enable_v11_providers=True,
             enable_v12_providers=True,
         )
+
+    def close(self) -> None:
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        queue = getattr(self, "_evidence_completion_queue", None)
+        if queue is not None:
+            queue.close(wait=False)
+            self._evidence_completion_queue = cast(Any, None)
+        if getattr(self, "_owns_result_cache", False):
+            cache = getattr(self, "_validator_result_cache", None)
+            clear_cache = getattr(cache, "clear", None)
+            if callable(clear_cache):
+                clear_cache()
+        index = getattr(self, "code_index", None)
+        if index is not None and callable(getattr(index, "base_index", None)):
+            clear_index = getattr(index, "clear_caches", None)
+            if callable(clear_index):
+                clear_index()
+        self._review_checker_instance = None
+        # Break Analyzer <-> ValidationRunner callback reference cycles so
+        # short-lived scoped helpers reclaim immediately without waiting for Gen-2 GC.
+        self.get_tools = cast(Any, None)
+        self.tool_policy_for_agent = cast(Any, None)
+        self.attach_agent_contract = cast(Any, None)
+        self.remember_validation_result = cast(Any, None)
+        self.issue_key_fn = cast(Any, None)
+        self.deduplicate_issues = cast(Any, None)
+        self.get_contract_registry = None
+        self._input_current_guard = None
+        self.__dict__.pop("input_current_guard", None)
+        self.validation_pipeline = cast(Any, None)
+        self.code_index = None
 
     @property
     def _scoped_build_id(self) -> str:
@@ -639,7 +796,14 @@ class ValidationRunner:
     def _finish_validation_group(
         self, state: Dict[str, Any], new_issues: List[Dict[str, Any]]
     ) -> None:
+        before = dict(state.get("decision_explanations") or {})
         self._supplement_decision_explanations(state)
+        checkpoint_stats = state.get("_validation_checkpoint_stats")
+        if checkpoint_stats is not None and new_issues and state.get("decision_explanations"):
+            checkpoint_stats.setdefault(id(new_issues[0]), {})["_decision_explanations"] = {
+                key: value - before.get(key, 0)
+                for key, value in state["decision_explanations"].items()
+            }
         if self._review_facts_enabled() and not state.get("_validating_review_appendix"):
             self._validate_related_candidates(state, new_issues)
         if self._review_enabled():
@@ -649,60 +813,468 @@ class ValidationRunner:
     @staticmethod
     def run_scheduled_scopes(
         state: Dict[str, Any],
-        scopes: Iterable[tuple[ValidationRunner, List[Dict[str, Any]], Callable[[], None]]],
+        scopes: Iterable[tuple[ValidationRunner, List[Dict[str, Any]], Callable[[], None]] | None],
         scheduler: ScanScheduler,
+        *,
+        require_window_current: Callable[[], None] | None = None,
+        on_window_committed: Callable[[], None] | None = None,
+        window_size: int = 32,
+        timing: WindowTiming | None = None,
+        streaming: bool = False,
+        max_active_scopes: Callable[[], int] | int | None = None,
+        max_active_obligations: Callable[[], int] | int | None = None,
+        require_admitted_current: Callable[[List[int]], None] | None = None,
+        on_scope_settled: Callable[[int, List[Dict[str, Any]], Dict[str, Any]], None] | None = None,
+        should_flush_commit: Callable[[], bool] | None = None,
+        on_flush_commit: Callable[[bool], None] | None = None,
+        on_scope_closed: Callable[[int], None] | None = None,
+        on_wave_elapsed: Callable[[str, float], None] | None = None,
     ) -> None:
-        """Run both waves across scopes. Commit results on the coordinator in scope order."""
+        """A None from a polling producer lets the coordinator service pending work."""
         token = CancellationToken(parent=current_cancellation_token())
-        batches = []
-        tasks: List[tuple[ValidationRunner, _PreparedValidation]] = []
-        for runner, issues, require_current in scopes:
-            token.raise_if_cancelled()
-            require_current()
-            runner._require_current_inputs()
-            with runner._bind_validation_scope():
-                issues, prepared = runner._prepare_validation_group(
-                    state, issues, fast=runner._fast_group()
-                )
-                if prepared is None:
-                    require_current()
-                    continue
-                primary, partners = runner._plan_validation_group(prepared)
-            batches.append((runner, issues, require_current, primary, partners))
-            tasks.extend((runner, item) for item in primary)
-
-        def collect(wave: List[tuple[ValidationRunner, _PreparedValidation]]):
-            return iter(
-                ValidationRunner._collect_validation_results(
-                    wave, token, scheduler=scheduler, longest_first=True
-                )
+        state["validation_queue_drained"] = False
+        if streaming:
+            ValidationRunner._run_streaming_scopes(
+                state,
+                scopes,
+                scheduler,
+                token,
+                max_active_scopes=max_active_scopes,
+                max_active_obligations=max_active_obligations,
+                require_admitted_current=require_admitted_current,
+                on_scope_settled=on_scope_settled,
+                should_flush_commit=should_flush_commit,
+                on_flush_commit=on_flush_commit,
+                on_scope_closed=on_scope_closed,
+                on_wave_elapsed=on_wave_elapsed,
             )
+            state["pending_new_issues"] = []
+            state["validation_queue_drained"] = True
+            return
 
-        results = collect(tasks)
-        retry_tasks: List[tuple[ValidationRunner, _PreparedValidation]] = []
-        retry_counts = []
-        for runner, issues, require_current, primary, partners in batches:
-            token.raise_if_cancelled()
-            require_current()
-            with runner._bind_validation_scope():
-                for _ in primary:
-                    runner._apply_validation_worker_result(state, next(results))
-                retries = runner._resolve_mirrors(state, primary, partners)
-                retry_tasks.extend((runner, item) for item in retries)
-                retry_counts.append(len(retries))
+        from itertools import islice
 
-        results = collect(retry_tasks)
-        for (runner, issues, require_current, _, _), count in zip(batches, retry_counts):
+        remaining = (scope for scope in scopes if scope is not None)
+        batch_limit = max(1, int(window_size))
+        while True:
             token.raise_if_cancelled()
-            require_current()
-            with runner._bind_validation_scope():
-                for _ in range(count):
-                    runner._apply_validation_worker_result(state, next(results))
-                runner._finish_validation_group(state, issues)
-                runner._require_current_inputs()
-            require_current()
+            window = list(islice(remaining, batch_limit))
+            if not window:
+                break
+            ValidationRunner._run_scheduled_scope_window(
+                state, window, scheduler, token, require_window_current, on_window_committed, timing
+            )
+            del window
         state["pending_new_issues"] = []
         state["validation_queue_drained"] = True
+
+    @staticmethod
+    def _run_streaming_scopes(
+        state: Dict[str, Any],
+        scopes: Iterable[tuple[ValidationRunner, List[Dict[str, Any]], Callable[[], None]] | None],
+        scheduler: ScanScheduler,
+        token: CancellationToken,
+        *,
+        max_active_scopes: Callable[[], int] | int | None = None,
+        max_active_obligations: Callable[[], int] | int | None = None,
+        require_admitted_current: Callable[[List[int]], None] | None = None,
+        on_scope_settled: Callable[[int, List[Dict[str, Any]], Dict[str, Any]], None] | None = None,
+        should_flush_commit: Callable[[], bool] | None = None,
+        on_flush_commit: Callable[[bool], None] | None = None,
+        on_scope_closed: Callable[[int], None] | None = None,
+        on_wave_elapsed: Callable[[str, float], None] | None = None,
+    ) -> None:
+        """Bounded streaming coordinator: decouples per-scope Wave 1 -> Wave 2 without cross-scope barriers.
+
+        Preserves all five fail-closed invariants:
+        1. Rechecks currentness before dispatch, before Wave 2 / scope settlement, and before WAL commit.
+        2. Never settles or commits incomplete/cancelled scopes.
+        3. Cancellation immediately cancels in-flight futures, stops dispatch, and skips uncommitted publication.
+        4. Releases per-scope runners/indexes immediately upon scope settlement while retaining commit
+           payloads until ``on_flush_commit`` succeeds.
+        5. Merges per-scope staged ``state`` mutations strictly in deterministic planned ``scope_index`` order.
+        """
+        remaining = iter(scopes)
+        exhausted = False
+        next_scope_index = 0
+        active_scopes: Dict[int, _ActiveStreamingScope] = {}
+        pending_futures: Dict[Future[Any], tuple[int, str, int]] = {}
+        # Keep unsent work as references into the active wave. Both waves share
+        # one priority queue and one budget for submitted, unfinished futures.
+        ready: list[tuple[int, tuple[int, ...], int, int]] = []
+        ordered_merge: Dict[int, Dict[str, Any]] = {}
+        next_merge_idx = 0
+
+        def scope_cap() -> int:
+            if callable(max_active_scopes):
+                return max(1, int(max_active_scopes()))
+            if isinstance(max_active_scopes, int):
+                return max(1, max_active_scopes)
+            return 32
+
+        def obligation_cap() -> int:
+            if callable(max_active_obligations):
+                return max(1, int(max_active_obligations()))
+            if isinstance(max_active_obligations, int):
+                return max(1, max_active_obligations)
+            return 192
+
+        def drain_ordered_merge() -> None:
+            nonlocal next_merge_idx
+            while next_merge_idx in ordered_merge:
+                _merge_scope_state(state, ordered_merge.pop(next_merge_idx))
+                next_merge_idx += 1
+
+        def close_scope(active: _ActiveStreamingScope) -> None:
+            if not active.closed:
+                active.closed = True
+                try:
+                    active.runner.close()
+                finally:
+                    if on_scope_closed is not None:
+                        on_scope_closed(active.index)
+
+        def queue_wave(active: _ActiveStreamingScope) -> None:
+            items = active.primary if active.phase == "wave1" else active.wave2_items
+            for slot, item in enumerate(items):
+                token.raise_if_cancelled()
+                priority = ValidationRunner._queue_score(item, getattr(active.runner, "config", None))
+                rank = ValidationRunner._validation_length_rank(item)
+                heapq.heappush(ready, (-priority, tuple(-v for v in rank), active.index, slot))
+
+        def submit_ready() -> None:
+            if not ready:
+                return
+            # When memory pressure lowers the cap, let existing futures drain.
+            free = obligation_cap() - len(pending_futures)
+            if free <= 0:
+                return
+            batch = [heapq.heappop(ready) for _ in range(min(free, len(ready)))]
+            token.raise_if_cancelled()
+            if require_admitted_current is not None:
+                require_admitted_current(list(dict.fromkeys(entry[2] for entry in batch)))
+            for neg_priority, _, scope_idx, slot in batch:
+                token.raise_if_cancelled()
+                active = active_scopes[scope_idx]
+                wave = active.phase
+                item = (active.primary if wave == "wave1" else active.wave2_items)[slot]
+                future = scheduler.submit(
+                    VALIDATOR_ROLE,
+                    active.runner._scoped_validate_with_deadline,
+                    item,
+                    parent_token=token,
+                    priority=-neg_priority,
+                )
+                pending_futures[future] = (scope_idx, wave, slot)
+
+        def flush_if_due() -> None:
+            if (
+                should_flush_commit is not None
+                and on_flush_commit is not None
+                and should_flush_commit()
+            ):
+                token.raise_if_cancelled()
+                on_flush_commit(False)
+                token.raise_if_cancelled()
+
+        def appendix_capacity() -> int:
+            # The coordinator is finishing a scope synchronously. Other scopes'
+            # futures can finish here, but their results are collected later.
+            token.raise_if_cancelled()
+            flush_if_due()
+            outstanding = [future for future in pending_futures if not future.done()]
+            free = obligation_cap() - len(outstanding)
+            if free <= 0:
+                wait(
+                    outstanding,
+                    timeout=ValidationRunner._cancellation_poll_seconds(token),
+                    return_when=FIRST_COMPLETED,
+                )
+            return max(0, free)
+
+        def collect_appendix(
+            runner: ValidationRunner, prepared: List[_PreparedValidation]
+        ) -> List[_ValidationWorkerResult]:
+            return ValidationRunner._collect_validation_results(
+                [(runner, item) for item in prepared],
+                token,
+                scheduler=scheduler,
+                capacity=appendix_capacity,
+            )
+
+        def settle_scope(active: _ActiveStreamingScope, *, already_finished: bool = False) -> None:
+            token.raise_if_cancelled()
+            if not already_finished:
+                active.require_current()
+                with active.runner._bind_validation_scope():
+                    active.scope_state["_collect_streaming_appendix"] = collect_appendix
+                    try:
+                        active.runner._finish_validation_group(active.scope_state, active.issues)
+                    finally:
+                        active.scope_state.pop("_collect_streaming_appendix", None)
+                    active.runner._require_current_inputs()
+            active.require_current()
+            active.phase = "settled"
+            active_scopes.pop(active.index, None)
+            close_scope(active)
+            if on_scope_settled is not None:
+                on_scope_settled(active.index, active.issues, active.scope_state)
+            ordered_merge[active.index] = active.scope_state
+            drain_ordered_merge()
+            flush_if_due()
+
+        def admit_burst() -> None:
+            nonlocal exhausted, next_scope_index
+            cur_scope_cap = scope_cap()
+            cur_obligation_cap = obligation_cap()
+            while (
+                not exhausted
+                and len(active_scopes) < cur_scope_cap
+                and len(pending_futures) + len(ready) < cur_obligation_cap
+            ):
+                token.raise_if_cancelled()
+                try:
+                    scope = next(remaining)
+                except StopIteration:
+                    exhausted = True
+                    break
+                if scope is None:
+                    break
+                runner, issues, require_current = scope
+                scope_idx = next_scope_index
+                next_scope_index += 1
+                scope_state = _make_scope_state(state)
+                active: Optional[_ActiveStreamingScope] = None
+                try:
+                    require_current()
+                    runner._require_current_inputs()
+                    with runner._bind_validation_scope():
+                        issues, prepared = runner._prepare_validation_group(
+                            scope_state, issues, fast=runner._fast_group()
+                        )
+                        if prepared is None:
+                            primary: List[_PreparedValidation] = []
+                            partners: Dict[int, List[_PreparedValidation]] = {}
+                        else:
+                            primary, partners = runner._plan_validation_group(prepared)
+                    active = _ActiveStreamingScope(
+                        index=scope_idx,
+                        runner=runner,
+                        issues=issues,
+                        require_current=require_current,
+                        primary=primary,
+                        partners=partners,
+                        scope_state=scope_state,
+                    )
+                    active_scopes[scope_idx] = active
+                    if prepared is None:
+                        settle_scope(active, already_finished=True)
+                        continue
+                    if not primary:
+                        # Zero primary obligations (e.g., all deterministic); settle immediately.
+                        with runner._bind_validation_scope():
+                            retries = runner._resolve_mirrors(scope_state, primary, partners)
+                        if retries:
+                            active.phase = "wave2"
+                            active.wave2_items = retries
+                        else:
+                            settle_scope(active)
+                            continue
+                    queue_wave(active)
+                except BaseException:
+                    if active is not None:
+                        active_scopes.pop(scope_idx, None)
+                        close_scope(active)
+                    else:
+                        try:
+                            runner.close()
+                        finally:
+                            if on_scope_closed is not None:
+                                on_scope_closed(scope_idx)
+                    raise
+
+        try:
+            while True:
+                token.raise_if_cancelled()
+                flush_if_due()
+                # Refill existing waves before waiting for another prewarmed group.
+                submit_ready()
+                admit_burst()
+                flush_if_due()
+                submit_ready()
+                if not pending_futures:
+                    if exhausted and not active_scopes:
+                        break
+                    continue
+                has_wave2 = any(wave == "wave2" for _idx, wave, _slot in pending_futures.values())
+                wait_started = time.monotonic()
+                completed, _ = wait(
+                    pending_futures.keys(),
+                    timeout=ValidationRunner._cancellation_poll_seconds(token),
+                    return_when=FIRST_COMPLETED,
+                )
+                if on_wave_elapsed is not None:
+                    on_wave_elapsed("wave2_s" if has_wave2 else "wave1_s", time.monotonic() - wait_started)
+                token.raise_if_cancelled()
+                for future in completed:
+                    scope_idx, wave, slot = pending_futures.pop(future)
+                    if future.cancelled():
+                        raise CancellationError("validation_task_cancelled")
+                    active = active_scopes[scope_idx]
+                    item_list = active.primary if wave == "wave1" else active.wave2_items
+                    try:
+                        worker_result = future.result()
+                    except CancellationError:
+                        raise
+                    except Exception as exc:
+                        item = item_list[slot]
+                        logger.exception(
+                            "Validation worker crashed for issue %s in function %s.",
+                            item.raw_issue.get("id"),
+                            item.issue_func,
+                        )
+                        worker_result = _ValidationWorkerResult(
+                            index=item.index,
+                            raw_issue=item.raw_issue,
+                            issue_func=item.issue_func,
+                            success=False,
+                            error=str(exc),
+                        )
+                    if wave == "wave1":
+                        active.wave1_results[slot] = worker_result
+                        if len(active.wave1_results) == len(active.primary):
+                            token.raise_if_cancelled()
+                            active.require_current()
+                            with active.runner._bind_validation_scope():
+                                for idx in range(len(active.primary)):
+                                    active.runner._apply_validation_worker_result(
+                                        active.scope_state, active.wave1_results[idx]
+                                    )
+                                retries = active.runner._resolve_mirrors(
+                                    active.scope_state, active.primary, active.partners
+                                )
+                            active.wave1_results.clear()
+                            if retries:
+                                active.require_current()
+                                active.phase = "wave2"
+                                active.wave2_items = retries
+                                queue_wave(active)
+                            else:
+                                settle_scope(active)
+                    else:
+                        active.wave2_results[slot] = worker_result
+                        if len(active.wave2_results) == len(active.wave2_items):
+                            token.raise_if_cancelled()
+                            active.require_current()
+                            with active.runner._bind_validation_scope():
+                                for idx in range(len(active.wave2_items)):
+                                    active.runner._apply_validation_worker_result(
+                                        active.scope_state, active.wave2_results[idx]
+                                    )
+                            active.wave2_results.clear()
+                            settle_scope(active)
+            drain_ordered_merge()
+            if on_flush_commit is not None:
+                token.raise_if_cancelled()
+                on_flush_commit(True)
+        except CancellationError as exc:
+            token.cancel(str(exc))
+            ValidationRunner._cancel_validation_futures(
+                {future: slot for future, (_idx, _wave, slot) in pending_futures.items()}
+            )
+            raise
+        except BaseException:
+            ValidationRunner._cancel_validation_futures(
+                {future: slot for future, (_idx, _wave, slot) in pending_futures.items()}
+            )
+            raise
+        finally:
+            for active in list(active_scopes.values()):
+                close_scope(active)
+            active_scopes.clear()
+            close_iter = getattr(remaining, "close", None)
+            if callable(close_iter):
+                close_iter()
+
+    @staticmethod
+    def _run_scheduled_scope_window(
+        state: Dict[str, Any],
+        scopes: list[tuple[ValidationRunner, List[Dict[str, Any]], Callable[[], None]]],
+        scheduler: ScanScheduler,
+        token: CancellationToken,
+        require_window_current: Callable[[], None] | None,
+        on_window_committed: Callable[[], None] | None = None,
+        timing: WindowTiming | None = None,
+    ) -> None:
+        """Commit both waves on the coordinator in the supplied scope order."""
+        batches = []
+        tasks: List[tuple[ValidationRunner, _PreparedValidation]] = []
+        try:
+            for runner, issues, require_current in scopes:
+                token.raise_if_cancelled()
+                require_current()
+                runner._require_current_inputs()
+                with runner._bind_validation_scope():
+                    issues, prepared = runner._prepare_validation_group(
+                        state, issues, fast=runner._fast_group()
+                    )
+                    if prepared is None:
+                        require_current()
+                        continue
+                    primary, partners = runner._plan_validation_group(prepared)
+                batches.append((runner, issues, require_current, primary, partners))
+                tasks.extend((runner, item) for item in primary)
+
+            def collect(wave: List[tuple[ValidationRunner, _PreparedValidation]]):
+                return iter(
+                    ValidationRunner._collect_validation_results(
+                        wave, token, scheduler=scheduler, longest_first=True
+                    )
+                )
+
+            if require_window_current is not None:
+                require_window_current()
+            if timing is not None:
+                timing.prepared()
+            with timing.phase("wave1_s") if timing is not None and tasks else nullcontext():
+                results = collect(tasks)
+            if require_window_current is not None:
+                require_window_current()
+            retry_tasks: List[tuple[ValidationRunner, _PreparedValidation]] = []
+            retry_counts = []
+            for runner, issues, require_current, primary, partners in batches:
+                token.raise_if_cancelled()
+                require_current()
+                with runner._bind_validation_scope():
+                    for _ in primary:
+                        runner._apply_validation_worker_result(state, next(results))
+                    retries = runner._resolve_mirrors(state, primary, partners)
+                    retry_tasks.extend((runner, item) for item in retries)
+                    retry_counts.append(len(retries))
+
+            if retry_tasks and require_window_current is not None:
+                require_window_current()
+            with timing.phase("wave2_s") if timing is not None and retry_tasks else nullcontext():
+                results = collect(retry_tasks)
+            if retry_tasks and require_window_current is not None:
+                require_window_current()
+            for (runner, issues, require_current, _, _), count in zip(batches, retry_counts):
+                token.raise_if_cancelled()
+                require_current()
+                with runner._bind_validation_scope():
+                    for _ in range(count):
+                        runner._apply_validation_worker_result(state, next(results))
+                    runner._finish_validation_group(state, issues)
+                    runner._require_current_inputs()
+                require_current()
+            if require_window_current is not None:
+                require_window_current()
+            if on_window_committed is not None:
+                token.raise_if_cancelled()
+                on_window_committed()
+        finally:
+            for runner, _issues, _require_current in scopes:
+                runner.close()
 
     @staticmethod
     def _validation_length_rank(item: _PreparedValidation) -> tuple[bool, int, bool, int]:
@@ -717,7 +1289,10 @@ class ValidationRunner:
 
     @staticmethod
     def _queue_score(item: _PreparedValidation, config: Any) -> int:
-        issue = item.raw_issue
+        return ValidationRunner._issue_queue_score(item.raw_issue, config)
+
+    @staticmethod
+    def _issue_queue_score(issue: Dict[str, Any], config: Any) -> int:
         severity = str(issue.get("impact_level") or issue.get("severity") or "").lower()
         impact = {"critical": 8, "high": 4, "medium": 2}.get(severity, 1)
         facts = issue.get("decision_fact_slice") or {}
@@ -735,6 +1310,11 @@ class ValidationRunner:
     def _validate_prepared_batch(
         self, state: Dict[str, Any], prepared: List[_PreparedValidation]
     ) -> None:
+        collect = state.get("_collect_streaming_appendix")
+        if collect is not None:
+            for result in collect(self, prepared):
+                self._apply_validation_worker_result(state, result)
+            return
         validation_workers = self._validation_worker_count(len(prepared))
         parent_token = current_cancellation_token()
         if parent_token is not None:
@@ -767,6 +1347,7 @@ class ValidationRunner:
         scheduler: Optional[ScanScheduler],
         workers: int = 1,
         longest_first: bool = False,
+        capacity: Callable[[], int] | None = None,
     ) -> List[_ValidationWorkerResult]:
         if not tasks:
             return []
@@ -785,10 +1366,16 @@ class ValidationRunner:
         )
         hard_cancelled = False
         future_to_slot: Dict[Future[Any], int] = {}
-        try:
-            for rank, slot in enumerate(order):
+        cursor = 0
+
+        def refill() -> None:
+            nonlocal cursor
+            limit = capacity() if capacity is not None else len(order)
+            while cursor < len(order) and len(future_to_slot) < limit:
                 if token is not None:
                     token.raise_if_cancelled()
+                slot = order[cursor]
+                cursor += 1
                 runner, item = tasks[slot]
                 if scheduler is not None:
                     priority = (
@@ -808,17 +1395,22 @@ class ValidationRunner:
                     )
                 future_to_slot[future] = slot
 
-            pending = set(future_to_slot)
-            while pending:
+        try:
+            while cursor < len(order) or future_to_slot:
                 if token is not None:
                     token.raise_if_cancelled()
-                completed, pending = wait(
-                    pending,
+                refill()
+                if not future_to_slot:
+                    continue
+                completed, _ = wait(
+                    future_to_slot.keys(),
                     timeout=ValidationRunner._cancellation_poll_seconds(token),
                     return_when=FIRST_COMPLETED,
                 )
                 for future in completed:
-                    slot = future_to_slot[future]
+                    slot = future_to_slot.pop(future)
+                    if future.cancelled():
+                        raise CancellationError("validation_task_cancelled")
                     try:
                         results[slot] = future.result()
                     except CancellationError:
@@ -843,6 +1435,9 @@ class ValidationRunner:
             hard_cancelled = True
             if longest_first and token is not None:
                 token.cancel(str(exc))
+            ValidationRunner._cancel_validation_futures(future_to_slot)
+            raise
+        except BaseException:
             ValidationRunner._cancel_validation_futures(future_to_slot)
             raise
         finally:
@@ -989,8 +1584,12 @@ class ValidationRunner:
         if llm_client is None:
             return
         try:
+            window = state.get("_validation_checkpoint_bucket_starts")
+            explanation_state = state if window is None else {
+                bucket: state.get(bucket, [])[window[bucket]:] for bucket in ("issues", "observations")
+            }
             stats = apply_decision_explanations(
-                state,
+                explanation_state,
                 llm_client=llm_client,
                 budget=budget,
                 used=self._decision_explanations_used,
@@ -1243,7 +1842,9 @@ class ValidationRunner:
 
     def _validation_worker_count(self, issue_count: int) -> int:
         from ...retrieval.indexing_runtime import local_workers
-        return local_workers(int(self.config.concurrency.validator_workers), max(1, issue_count))
+        return local_workers(
+            int(self.config.concurrency.validator_workers), max(1, issue_count), cpu_bound=False
+        )
 
     def _enable_investigation(
         self, item: _PreparedValidation, *, disputed: bool = False
@@ -1736,17 +2337,9 @@ class ValidationRunner:
                 validator_data={"verdict": "uncertain"},
                 validation_evidence=evidence_pack,
             )
-            statuses = [
-                {
-                    "fact_kind": value.fact_kind,
-                    "status": value.status,
-                    "evidence_delta_hash": value.evidence_delta_hash,
-                }
-                for value in batch.resolutions
-            ]
             raw_issue["validator_pre_llm_fact_resolution"] = {
                 "allowed_fact_kinds": list(allowed_fact_kinds),
-                "statuses": statuses,
+                "statuses": [value.audit_record() for value in batch.resolutions],
                 "evidence_delta_hash": batch.evidence_delta_hash,
                 "proof_added": batch.proof_added,
             }
@@ -2684,6 +3277,27 @@ class ValidationRunner:
         }
         return self._stable_hash(payload)
 
+    def checkpoint_model_identity(self) -> str:
+        """Bind recovery to the effective Validator contract and model routes."""
+        settings = next(
+            (agent for agent in self.config.project.agents if agent.name == "validator_agent"),
+            None,
+        )
+        client = self._validator_client(settings)
+        return self._stable_hash({
+            "validation_policy": VALIDATION_POLICY_VERSION,
+            "validator_protocol": VALIDATOR_PROTOCOL_V3,
+            "validator_result": VALIDATOR_RESULT_VERSION,
+            "environment": self._validation_environment_fingerprint,
+            "model": self._llm_identity(client),
+            "routes": getattr(client, "base_urls", None) or getattr(client, "base_url", None),
+            "context_window": getattr(client, "context_window", None),
+            "model_context_windows": getattr(client, "model_context_windows", None),
+            "enabled": self._validator_enabled(),
+            "wiki_revision": getattr(self.project_knowledge_service, "revision_id", None),
+            "review_memory": self._review_memory_cache_identity(),
+        })
+
     def _effective_rules_sha256(self) -> str:
         provenance = getattr(self.config, "rule_catalog_provenance", None)
         if provenance is None:
@@ -2834,6 +3448,9 @@ class ValidationRunner:
         self._require_current_inputs()
         self._accumulate_token_metadata(state, result.metadata)
         raw_issue = result.raw_issue
+        checkpoint_stats = state.get("_validation_checkpoint_stats")
+        if checkpoint_stats is not None:
+            checkpoint_stats.setdefault(id(raw_issue), {}).update(result.metadata)
         from .protocol_assessment import feedback_changed
 
         if feedback_changed(raw_issue):
@@ -2958,9 +3575,9 @@ class ValidationRunner:
         if coverage in {"complete", "partial"}:
             return coverage
         status = str(issue.get("evidence_completion_status") or "").strip().lower()
-        if status == "resolved":
+        if status in {"resolved", "completed", "completed_with_proof"}:
             return "complete"
-        if status == "proven_absent":
+        if status in {"not_found", "proven_absent", "completed_partial"}:
             return "partial"
         return "unknown"
 
@@ -3205,8 +3822,13 @@ class ValidationRunner:
                     ),
                     "",
                 )
-                if prior_status in {"failed", "unsupported", "proven_absent"}:
-                    stop = "fact_timeout" if prior_status == "failed" else "unsupported_fact"
+                stop = {
+                    "failed": "fact_timeout",
+                    "unsupported": "unsupported_fact",
+                    "proven_absent": "unsupported_fact",
+                    "not_found": "no_evidence_gain",
+                }.get(prior_status)
+                if stop:
                     item.raw_issue["validator_v2_stop_reason"] = stop
                     return {**val_data, "stop_reason": stop, "missing_fact_request": None}
             return val_data
@@ -3268,15 +3890,16 @@ class ValidationRunner:
 
         if not batch.has_evidence_delta:
             completion_error = str(item.raw_issue.get("evidence_completion_error") or "")
-            stop_reason = (
-                "duplicate_fact_request"
-                if completion_error == "duplicate_request"
-                else (
-                    "unsupported_fact"
-                    if "unsupported" in statuses
-                    else "fact_timeout" if "failed" in statuses else "unsupported_fact"
-                )
-            )
+            if completion_error == "duplicate_request":
+                stop_reason = "duplicate_fact_request"
+            elif "unsupported" in statuses:
+                stop_reason = "unsupported_fact"
+            elif "failed" in statuses:
+                stop_reason = "fact_timeout"
+            elif "not_found" in statuses:
+                stop_reason = "no_evidence_gain"
+            else:
+                stop_reason = "unsupported_fact"
             item.raw_issue["validator_v2_stop_reason"] = stop_reason
             return self._terminal_from_prior_for_v3(
                 item,
@@ -3286,6 +3909,7 @@ class ValidationRunner:
                     "fact_timeout": "所需的确定性事实提供方执行超时。",
                     "duplicate_fact_request": "同一决策事实请求已完成过消解。",
                     "unsupported_fact": "所需的确定性事实提供方不可用。",
+                    "no_evidence_gain": "局部查询未找到新证据，相关事实仍待核实。",
                 }.get(stop_reason, "事实消解未形成可用的确定性证据。"),
             )
 
@@ -3488,6 +4112,9 @@ class ValidationRunner:
             evidence_delta=evidence_delta,
         )
         investigation_input["v3_soft_token_budget"] = item.v3_soft_tokens
+        investigation_input["required_investigation_fact_kinds"] = sorted(
+            self._v3_required_fact_kinds(item.raw_issue)
+        )
         if followup:
             investigation_input["balanced_followup_kind"] = followup
         investigation_input["autonomous_validation"] = self._scan_depth() in {"balanced", "deep"}
@@ -3847,6 +4474,12 @@ class ValidationRunner:
         return outcome.memory_status in {"needs_review", "engine_failed"}
 
     @staticmethod
+    def _v3_required_fact_kinds(issue: Dict[str, Any]) -> set[str]:
+        return set(normalize_missing_fact_kinds(issue.get("missing_fact_kinds"))) | set(
+            normalize_missing_fact_kinds(_as_dict(issue.get("decision_fact_slice")).get("missing_fact_kinds"))
+        )
+
+    @staticmethod
     def _apply_v3_investigation_facts(
         issue: Dict[str, Any],
         val_data: Dict[str, Any],
@@ -3881,6 +4514,8 @@ class ValidationRunner:
         rejection_reasons = []
         accepted = []
         admitted = []
+        positive_conditions = issue.get("obligation_positive_conditions") or ()
+        counter_conditions = issue.get("obligation_counterfact_kinds") or ()
         followup_kind = (
             EvidenceCompletionQueue.balanced_followup_kind(issue)
             if issue.get("validation_mode") in {"balanced", "deep"}
@@ -3943,25 +4578,19 @@ class ValidationRunner:
             if reasons:
                 rejection_reasons.append({"fact_uid": fact_uid, "reasons": reasons})
                 continue
-            fact["satisfies_fact_kinds"] = (
-                [fact["fact_kind"]]
-                if fact.get("fact_kind")
-                and (
-                    fact.get("condition_outcome") != "refuted"
-                    or val_data.get("verdict") == "rejected"
-                )
-                else []
-            )
+            supports_verdict = fact.get("condition_outcome") != "refuted" or val_data.get("verdict") == "rejected"
+            if val_data.get("verdict") == "verified":
+                supports_verdict = supports_verified_fact(fact, positive_conditions, counter_conditions)
+            fact["satisfies_fact_kinds"] = [fact["fact_kind"]] if fact.get("fact_kind") and supports_verdict else []
             admitted.append(fact)
             if fact_uid in cited:
                 accepted.append(fact)
         issue["v3_fact_rejection_reasons"] = rejection_reasons
         conflicts: set[str] = set()
         if val_data.get("verdict") == "verified":
-            required = issue.get("obligation_positive_conditions") or []
             # A verdict cannot ignore a newer refutation or cite an old refutation as support.
-            conflicts = refuted_positive_conditions(admitted, required)
-            conflicts.update(refuted_positive_conditions(accepted, required))
+            conflicts = refuted_positive_conditions(admitted, positive_conditions)
+            conflicts.update(refuted_positive_conditions(accepted, positive_conditions))
         if conflicts:
             issue["candidate_promotion_eligible"] = False
             issue["candidate_promotion_reason"] = "v3_required_condition_refuted"
@@ -4071,8 +4700,7 @@ class ValidationRunner:
 
         fact_slice = issue.get("decision_fact_slice")
         fact_slice = dict(fact_slice) if isinstance(fact_slice, dict) else {}
-        missing = set(normalize_missing_fact_kinds(issue.get("missing_fact_kinds")))
-        missing.update(normalize_missing_fact_kinds(fact_slice.get("missing_fact_kinds")))
+        missing = ValidationRunner._v3_required_fact_kinds(issue)
         resolved = {
             kind for fact in accepted if conflicts.isdisjoint(fact.get("condition_ids") or ())
             for kind in fact["satisfies_fact_kinds"]
@@ -4559,15 +5187,9 @@ class ValidationRunner:
         val_agent_cfg = next(
             (a for a in self.config.project.agents if a.name == "validator_agent"), None
         )
-        profiles = getattr(getattr(self.config, "scan", None), "llm_profiles", None)
-        # Public stage routing takes precedence. The Agent-local reference is
-        # retained only for compatibility with pre-v2 effective configs.
-        val_llm_ref = str(getattr(profiles, "validation", "") or "")
-        if not val_llm_ref:
-            val_llm_ref = str(
-                val_agent_cfg.llm_ref if val_agent_cfg and val_agent_cfg.llm_ref else "default"
-            )
-        val_client = self.llm_clients.get(val_llm_ref, self.llm_clients["default"])
+        val_client = self._validator_client(val_agent_cfg)
+        if val_client is None:
+            raise KeyError("default")
         validator_tools = (
             self.get_tools("validator_agent") if self._scan_depth() in {"balanced", "deep"} else []
         )
@@ -4576,6 +5198,17 @@ class ValidationRunner:
             validator_tools,
             tool_policy=self.tool_policy_for_agent("validator_agent"),
         )
+
+    def _validator_client(self, val_agent_cfg: Any) -> LLMClient | None:
+        profiles = getattr(getattr(self.config, "scan", None), "llm_profiles", None)
+        # Public stage routing takes precedence. The Agent-local reference is
+        # retained only for compatibility with pre-v2 effective configs.
+        val_llm_ref = str(getattr(profiles, "validation", "") or "")
+        if not val_llm_ref:
+            val_llm_ref = str(
+                val_agent_cfg.llm_ref if val_agent_cfg and val_agent_cfg.llm_ref else "default"
+            )
+        return self.llm_clients.get(val_llm_ref) or self.llm_clients.get("default")
 
     def _validator_enabled(self) -> bool:
         return any(a.name == "validator_agent" and a.enabled for a in self.config.project.agents)
@@ -4834,14 +5467,7 @@ class ValidationRunner:
                     )
                     raw_issue["validator_pre_llm_fact_resolution"] = {
                         "allowed_fact_kinds": list(allowed_missing_fact_kinds),
-                        "statuses": [
-                            {
-                                "fact_kind": value.fact_kind,
-                                "status": value.status,
-                                "evidence_delta_hash": value.evidence_delta_hash,
-                            }
-                            for value in pre_llm_batch.resolutions
-                        ],
+                        "statuses": [value.audit_record() for value in pre_llm_batch.resolutions],
                         "evidence_delta_hash": pre_llm_batch.evidence_delta_hash,
                         "proof_added": pre_llm_batch.proof_added,
                     }
@@ -4891,8 +5517,13 @@ class ValidationRunner:
                     evidence_slice["evidence_ref_catalog"][local_counterfact_ref(witness)] = {
                         "kind": "local_rule_counterfact", "summary": witness,
                     }
-            if validation_pass == "initial" and prior_providers.get("statuses"):
-                evidence_slice["completed_local_provider_requests"] = prior_providers["statuses"]
+            provider_records = (
+                prior_providers.get("statuses")
+                if validation_pass == "initial"
+                else raw_issue.get("validator_fact_resolutions")
+            )
+            if provider_records:
+                evidence_slice["completed_local_provider_requests"] = provider_records
 
             # build_validator_evidence_slice_v3 projects the optional Wiki
             # context and registers its refs without making it deterministic
@@ -5116,7 +5747,6 @@ class ValidationRunner:
     def _validate_related_candidates(
         self, state: Dict[str, Any], parents: List[Dict[str, Any]]
     ) -> None:
-        from ...orchestration.candidates import CandidateLedger, CandidateRegistrar
         from .review_checkpoint import RelatedCandidateRegistry
 
         # An experiment must not acquire normal report visibility by emitting
@@ -5135,27 +5765,16 @@ class ValidationRunner:
             ]
         if not children:
             return
+        checkpoint_stats = state.get("_validation_checkpoint_stats")
+        receipt = checkpoint_stats.setdefault(id(parents[0]), {}) if checkpoint_stats is not None else None
         if self._scan_depth() == "balanced":
             state.setdefault("deep_investigation_leads", []).extend(children)
+            if receipt is not None:
+                receipt["_related_leads"] = children
             return
         main = state.get("candidate_ledger")
-        ledger = CandidateLedger(
-            project_id=str(getattr(main, "project_id", "project")),
-            project_root=str(self.config.project.project_root),
-            revision=str(getattr(main, "revision", "")),
-        )
-        CandidateRegistrar(ledger, run_id=str(state.get("run_id") or "")).register_issues(
-            children,
-            source="validator_related_discovery",
-            default_entry_identity=str(
-                state.get("entry_identity") or state.get("entry_func") or ""
-            ),
-            force_unconfirmed=True,
-        )
-        ledger.freeze()
-        attach = getattr(main, "attach_review_appendix", None)
-        if callable(attach):
-            attach(ledger)
+        neutral = deepcopy(children) if receipt is not None else []
+        ledger = self._related_candidate_ledger(state, children)
         # Terminal review defaults make interrupted children visible. A normal
         # validation overwrites them through the same lifecycle policy.
         for child in children:
@@ -5179,6 +5798,70 @@ class ValidationRunner:
             state["candidate_ledger"] = main
             state["pending_new_issues"] = old_pending
             state.pop("_validating_review_appendix", None)
+        if receipt is not None:
+            receipt["_related_results"] = [
+                {
+                    "candidate": original,
+                    "issue": child,
+                    "stats": (checkpoint_stats or {}).get(id(child), {}),
+                    "bucket": next((
+                        bucket for bucket in ("issues", "observations", "suppressed")
+                        if any(item is child for item in state.get(bucket, ()))
+                    ), ""),
+                }
+                for original, child in zip(neutral, children)
+            ]
+
+    def _related_candidate_ledger(self, state: Dict[str, Any], children: List[Dict[str, Any]]) -> Any:
+        from ...orchestration.candidates import CandidateLedger, CandidateRegistrar
+
+        main = state.get("candidate_ledger")
+        ledger = CandidateLedger(
+            project_id=str(getattr(main, "project_id", "project")),
+            project_root=str(self.config.project.project_root),
+            revision=str(getattr(main, "revision", "")),
+        )
+        CandidateRegistrar(ledger, run_id=str(state.get("run_id") or "")).register_issues(
+            children, source="validator_related_discovery",
+            default_entry_identity=str(state.get("entry_identity") or state.get("entry_func") or ""),
+            force_unconfirmed=True,
+        )
+        ledger.freeze()
+        attach = getattr(main, "attach_review_appendix", None)
+        if callable(attach):
+            attach(ledger)
+        return ledger
+
+    def restore_checkpoint_stats(self, state: Dict[str, Any], stats: Dict[str, Any]) -> None:
+        if not stats:
+            return
+        if any(not key.startswith("_") for key in stats):
+            self._accumulate_token_metadata(state, stats)
+        for key, value in stats.get("_decision_explanations", {}).items():
+            summary = state.setdefault("decision_explanations", {})
+            summary[key] = summary.get(key, 0) + value
+        if leads := stats.get("_related_leads"):
+            state.setdefault("deep_investigation_leads", []).extend(leads)
+        if related := stats.get("_related_results"):
+            ledger = self._related_candidate_ledger(state, [deepcopy(item["candidate"]) for item in related])
+            for item in related:
+                issue = item["issue"]
+                ledger.mark_issue_terminal(
+                    issue,
+                    disposition=issue.get("candidate_disposition") or "needs_review",
+                    status=issue.get("validation_status") or issue.get("status") or "needs_review",
+                )
+                state.setdefault("review_related_candidates", []).append(issue)
+                if item["bucket"]:
+                    state.setdefault(item["bucket"], []).append(issue)
+                self.restore_checkpoint_stats(state, item["stats"])
+
+    def checkpoint_feedback_current(self, issue: Dict[str, Any]) -> bool:
+        if not issue.get("protocol_assessment"):
+            return True
+        from ...semantics.business_assumptions import feedback_reuse_problem
+
+        return not feedback_reuse_problem(issue, self.validation_pipeline.review_memory.store)
 
     def _review_enabled(self) -> bool:
         # Tri-state flags (None = depth-scoped) resolve through their own

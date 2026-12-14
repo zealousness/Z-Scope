@@ -423,3 +423,33 @@ def test_indexing_phase_progress_and_scan_status_log_tail(assistant, tmp_path, m
         },
     )
     assert "log_tail" not in call("scan.status", job_id=job["job_id"])
+
+
+def test_workspace_read_files_per_path_errors_and_tool_descriptions(assistant, tmp_path):
+    call, library, *_ = assistant
+    (tmp_path / "src").mkdir(exist_ok=True)
+    (tmp_path / "src" / "ok.h").write_text("int ok(void);\n", encoding="utf-8")
+
+    result = call("workspace.read_files", paths=["src/ok.h", "src/missing.h", "src"])
+    by_path = {row["path"]: row for row in result["files"]}
+    assert by_path["src/ok.h"]["exists"] is True
+    assert by_path["src/ok.h"]["text"] == "int ok(void);\n"
+    assert by_path["src/missing.h"]["exists"] is False
+    assert by_path["src/missing.h"]["text"] is None
+    assert "not found" in by_path["src/missing.h"]["error"].lower()
+    assert by_path["src"]["exists"] is True
+    assert by_path["src"]["is_dir"] is True
+    assert by_path["src"]["text"] is None
+
+    with pytest.raises(ValueError, match="leaves the selected project"):
+        call("workspace.read_files", paths=["src/ok.h", "../outside.txt"])
+
+    provider = AssistantProvider(library)
+    try:
+        tools = {item["name"]: item["description"] for item in provider.list_tools()}
+    finally:
+        provider.close()
+    assert ".yaml" in tools["zscope.projects.browse"]
+    assert "per-path" in tools["zscope.workspace.read_files"]
+    assert "build.diagnostics" in tools["zscope.build.preflight"]
+    assert "python3 -c" in tools["zscope.build.run_compile_db"]

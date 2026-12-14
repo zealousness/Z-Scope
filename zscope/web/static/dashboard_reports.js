@@ -8,10 +8,19 @@ window.ZScopeDashboardReports = {
     this.reportLoading = true; this.reportError = ''; this.reportToc = []; this.reportMarkdown = ''; this.reviewPreview = false; this.businessReview = null;
     try {
       if (!finding?.issue_id) throw new Error('报告身份缺失，请刷新页面后重试');
-      const response = await fetch(`/api/issue_report?issue_id=${encodeURIComponent(finding.issue_id)}`);
+      const query = new URLSearchParams({
+        issue_id:finding.issue_id,
+        build_context_id:finding.build_context_id || finding.acceptance?.build_context_id || '',
+      });
+      if (this.reportView) query.set('view', this.reportView);
+      if (this.findingsJobId) query.set('job_id', this.findingsJobId);
+      const response = await fetch(`/api/issue_report?${query}`);
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
       if (request !== this.reportRequest) return;
+      if (this.findingsJobId && data.report_id !== finding.report_id) {
+        throw new Error('本轮结果已更新，请刷新列表后查看。');
+      }
       this.reportMarkdown = data.markdown;
       if (data.business_review?.questions?.length) {
         const review = data.business_review;
@@ -30,7 +39,9 @@ window.ZScopeDashboardReports = {
       // Full text is authoritative. Keep an existing local review draft across issue switches.
       if (!finding._validation_dirty) {
         finding.validation_status = data.review.validation_status;
-        if (finding.validation_status === 'rejected') this.$nextTick(() => this.checkRebuttal?.(finding));
+        if (finding.validation_status === 'rejected' && !this.findingReviewReadOnly?.()) {
+          this.$nextTick(() => this.checkRebuttal?.(finding));
+        }
         finding.user_rebuttal = data.review.user_rebuttal;
         this.resetFindingValidationBaseline(finding, {snapshotPending: finding._snapshot_sync_pending});
       }
@@ -50,7 +61,7 @@ window.ZScopeDashboardReports = {
   },
   async saveBusinessReview() {
     const review = this.businessReview;
-    if (!review?.available || review.stale || this.savingBusinessReview || !this.businessAnswersChanged(review)) return;
+    if (this.findingsReadOnly?.() || !review?.available || review.stale || this.savingBusinessReview || !this.businessAnswersChanged(review)) return;
     const answers = review.questions.filter(q => q.answer !== q.original_answer || q.source_note !== q.original_source_note)
       .map(({id, answer, source_note, expected_revision}) => ({id, answer, source_note, expected_revision}));
     if (answers.some(a => !a.source_note.trim())) { this.showToast('请填写每条回答的业务约定来源或说明', 'warning'); return; }
@@ -73,6 +84,7 @@ window.ZScopeDashboardReports = {
   jumpReport(id) { if (this.$refs.markdownReport) ZScopeReport.jump(this.$refs.markdownReport, id); },
   renderReviewPreview() { return ZScopeReport.markdown(this.selectedFinding?.user_rebuttal || '*尚未填写*'); },
   reportExchangeReady() {
+    if (this.findingsJobId || this.findingsReadOnly?.()) return false;
     if (this.importingReviews || this.exportingReport || this.savingFindings || this.savingSingleFinding) return false;
     if (this.dirtyValidationFindings().length) { this.showToast('请先回写当前验证改动，再导入或导出；草稿已保留', 'warning'); return false; }
     return true;
@@ -110,7 +122,7 @@ window.ZScopeDashboardReports = {
   },
   async refreshImportedReviews() {
     const previousFinding = this.selectedFinding; this.reportViewCache = {}; this.reportViewRequests = {};
-    await this.fetchFindingsForView(this.reportView, {activate: true, force: true, previousFinding});
+    await this.fetchFindingsForView(this.reportView, {force: true, previousFinding});
   },
   showImportResults(result, documents) {
     document.getElementById('review-import-dialog')?.remove();
@@ -119,6 +131,11 @@ window.ZScopeDashboardReports = {
     const counts = document.createElement('p');
     const labels = {updated:'已更新', skipped_empty:'空说明跳过', unchanged:'无变更', conflict:'冲突', invalid:'格式错误', unmatched:'未匹配'};
     counts.textContent = Object.entries(result.counts).map(([key, n]) => `${labels[key] || key} ${n} 条`).join(' · '); dialog.append(counts);
+    if (result.persistence?.snapshot_sync_pending) {
+      const warning = document.createElement('p');
+      warning.textContent = '报告已更新，部分快照同步失败或版本冲突。请刷新后核对并重新保存相关复核。';
+      dialog.append(warning);
+    }
     for (const item of result.results) {
       if (!['conflict','invalid','unmatched'].includes(item.status)) continue;
       const row = document.createElement('article'); const name = document.createElement('strong');
@@ -152,7 +169,11 @@ window.ZScopeDashboardReports = {
         const next = result.results[0]; row.replaceChildren();
         if (next.status === 'conflict') {
           const changed = document.createElement('p'); changed.textContent = '线上结果再次变化，请重新比较。'; row.append(changed); this.appendReviewConflict(row, next, documentValue);
-        } else { row.textContent = next.message; if (next.status === 'updated') await this.refreshImportedReviews(); }
+        } else {
+          row.textContent = next.message;
+          if (result.persistence?.snapshot_sync_pending) row.textContent += '，部分快照尚未同步，请刷新核对后重试。';
+          if (next.status === 'updated') await this.refreshImportedReviews();
+        }
       } catch (error) { this.showToast(error.message, 'error'); apply.disabled = false; keep.disabled = false; }
     };
     row.append(keep, apply);

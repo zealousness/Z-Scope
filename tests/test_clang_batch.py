@@ -25,6 +25,32 @@ def test_import_cleanup_retains_reusable_facts_and_failure_diagnostics(tmp_path)
     assert not any((tmp_path / name).exists() for name in disposable)
 
 
+def test_prune_stale_cache_removes_obsolete_generations_and_preserves_active(tmp_path):
+    indexer = BatchIndexer.__new__(BatchIndexer)
+    indexer.cache = tmp_path
+    old_key, active_key = "a" * 64, "b" * 64
+    stale = tuple(old_key + suffix for suffix in indexer._STALE_CACHE_SUFFIXES)
+    preserved = (
+        active_key + ".json",
+        active_key + ".jsonl.gz",
+        "latest_run.json",
+        "keep_note.txt",
+        "team-memo.json",
+        "manual.jsonl",
+        "build.stderr.log",
+        "f" * 63 + ".json",
+        "g" * 64 + ".json",
+    )
+    for name in (*stale, *preserved):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+
+    removed = indexer._prune_stale_cache({active_key})
+    assert removed == len(stale)
+    assert not any((tmp_path / name).exists() for name in stale)
+    for name in preserved:
+        assert (tmp_path / name).read_text(encoding="utf-8") == name
+
+
 @pytest.mark.parametrize(
     "legacy,reservation,expected",
     [(None, None, (2048, 8192)), ("3072", None, (3072, 3072)), ("8192", "1024", (1024, 8192))],
@@ -64,20 +90,35 @@ def test_publish_base_coalesces_absolute_and_relative_tu_identities(tmp_path):
             "INSERT INTO translation_units(file_path,file_hash,status) VALUES (?,?, 'indexed')",
             (str(source), digest),
         )
+        db._conn.execute("CREATE TEMP TABLE native_projection(file TEXT PRIMARY KEY, context TEXT)")
+        db._conn.execute("INSERT INTO native_projection VALUES ('src/unit.c', 'test-build')")
+        db._conn.execute(
+            "INSERT INTO compilation_instances(context_id,command_id,source,manifest) VALUES(?,?,?,?)",
+            ("test-build", "test-command", "src/unit.c", "{}"),
+        )
+        db._conn.execute(
+            "INSERT INTO compilation_facts(context_id,sequence,kind,file_path,symbol,data) "
+            "VALUES('test-build',0,'function','src/unit.c','unit',?)",
+            (json.dumps({
+                "kind": "function", "name": "unit", "begin": {"line": 1}, "end": {"line": 1},
+                "signature": "int unit(void)", "is_static": False, "is_inline": False,
+                "is_declaration": False,
+            }),),
+        )
         db.commit()
         indexer = BatchIndexer.__new__(BatchIndexer)
         indexer.root = tmp_path
         indexer.backend = SimpleNamespace()
         indexer._native_sources = None
         indexer._native_cache = None
-        indexer._rows = lambda *_args, **_kwargs: iter(())
-
-        indexer._publish_base(db, {str(source.resolve()): digest}, set())
+        with db.replace_tu_facts_batch_transaction(native_publication=True):
+            indexer._publish_base(db, {str(source.resolve()): digest}, set(), definitions={})
 
         rows = db.get_all_tus()
         assert [(row["file_path"], row["status"]) for row in rows] == [
             ("src/unit.c", "indexed")
         ]
+        assert db.get_function("unit")["file_path"] == "src/unit.c"
     finally:
         db.close()
 

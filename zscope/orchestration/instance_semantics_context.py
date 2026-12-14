@@ -7,10 +7,14 @@ match. A saved snapshot is never itself evidence that those inputs are current.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
+import logging
+import time
 from dataclasses import asdict, dataclass, is_dataclass
 from contextlib import nullcontext
+from functools import cached_property
 from importlib.resources import files
 from pathlib import Path
 from types import MappingProxyType
@@ -27,7 +31,7 @@ from ..config.project_semantics import (
 )
 from ..retrieval import indexing_identity
 from ..retrieval.build_context import context_input_status
-from ..retrieval.code_index import CodeIndex, _JobRuntimeOutputs
+from ..retrieval.code_index import CodeIndex, _JobRuntimeOutputs, _publish_semantics_cache
 from ..retrieval.instance_index import InstanceScope, ScopedCodeIndex, wrap_scoped_code_index
 from ..semantics.instance_semantics import (
     FrozenJSON,
@@ -42,9 +46,13 @@ from ..semantics.instance_semantics import (
     builtin_semantics_fingerprint,
     build_instance_semantics,
     compose_linked_automatic_templates,
+    reissue_instance_semantics_snapshot,
+    serialize_instance_semantics_snapshot,
 )
 
 SEMANTICS_POLICY = "builtin_current_automatic_native_confirmed_project.v3"
+SEMANTICS_CACHE_SCHEMA = "zscope.instance-semantics-cache.v1"
+logger = logging.getLogger(__name__)
 
 
 def canonical_bytes(value: Any) -> bytes:
@@ -150,6 +158,30 @@ def freeze_project_semantics(
     )
 
 
+def _authority_matches(
+    path: Path,
+    expected: FrozenWorkbookRows,
+    *,
+    allow_unbound_primitive_proposals: bool = False,
+) -> bool:
+    """Verify authority file bytes match the frozen snapshot without reparsing unchanged YAML."""
+    if path.suffix.lower() == ".xlsx":
+        return freeze_workbook(path) == expected
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if hashlib.sha256(raw).hexdigest() == expected.workbook_sha256:
+        return True
+    return (
+        freeze_project_semantics(
+            path,
+            allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+        )
+        == expected
+    )
+
+
 def _freeze_authority(
     path: Path,
     *,
@@ -228,6 +260,11 @@ def current_dependencies(config: Any) -> SemanticsDependencies:
                         "defaults.py",
                         "instance_semantics.py",
                         "automatic.py",
+                        "resource_discovery.py",
+                        "resource_protocols.py",
+                        "single_slot_pool.py",
+                        "pool_protocols.py",
+                        "handle_protocols.py",
                         "native_wrappers.py",
                         "contract_compiler.py",
                         "contract_review.py",
@@ -258,6 +295,9 @@ def current_dependencies(config: Any) -> SemanticsDependencies:
                         "core/candidates/cpp_domains/typed_resources.py",
                         "core/candidates/cpp_domains/shared_access.py",
                         "orchestration/parallel_analyzer.py",
+                        "orchestration/fast_static_build.py",
+                        "orchestration/fast_static_routes.py",
+                        "orchestration/fast_static_worker.py",
                         "orchestration/candidates.py",
                         "orchestration/candidate_envelope.py",
                         "orchestration/subagents.py",
@@ -265,6 +305,7 @@ def current_dependencies(config: Any) -> SemanticsDependencies:
                         "orchestration/scan_session.py",
                         "orchestration/jobs/scan_work.py",
                         "orchestration/jobs/instance_results.py",
+                        "orchestration/jobs/prevalidation_plan.py",
                         "orchestration/jobs/store.py",
                         "orchestration/jobs/session_scheduler.py",
                         "orchestration/jobs/scheduler_hook.py",
@@ -273,6 +314,7 @@ def current_dependencies(config: Any) -> SemanticsDependencies:
                         "retrieval/clang_batch.py",
                         "retrieval/build_context.py",
                         "retrieval/instance_index.py",
+                        "retrieval/unified_backend.py",
                         "semantics/instance_semantics.py",
                         "semantics/models.py",
                         "semantics/contracts.py",
@@ -333,16 +375,48 @@ def _native_inputs_current(context: Mapping[str, Any]) -> bool:
         return False
     # An explicit empty map is the factory's supported static-tool identity;
     # an absent map or an unknown member can never stand in for that receipt.
+    from ..retrieval.build_context import active_input_validator
+
+    validator = active_input_validator(context)
+    digest_of = validator.file_digest if validator is not None else indexing_identity.file_digest
     identities = [(binary.get("path"), binary.get("sha256")), *libraries.items()]
+    validated: list[tuple[str, str]] = []
     for path, digest in identities:
         if (
             not isinstance(path, str)
             or not Path(path).is_absolute()
             or not isinstance(digest, str)
             or not _is_sha256_hex(digest)
-            or indexing_identity.file_digest(Path(path)) != digest
         ):
             return False
+        validated.append((path, digest))
+    pass_cache = indexing_identity._ACTIVE_PASS_CACHE.get()
+    uncached = [
+        path
+        for path, _digest in validated
+        if (pass_cache is None or path not in pass_cache.files)
+        and (validator is None or path not in validator._files)
+    ]
+    if len(uncached) > 2:
+        from concurrent.futures import ThreadPoolExecutor
+
+        file_digest_fn = indexing_identity.file_digest
+        with ThreadPoolExecutor(
+            max_workers=min(4, len(uncached)), thread_name_prefix="zscope-native-digest"
+        ) as pool:
+            computed = dict(
+                zip(uncached, pool.map(lambda item: file_digest_fn(Path(item)), uncached))
+            )
+        if pass_cache is not None:
+            pass_cache.files.update(computed)
+        for path, digest in validated:
+            actual = computed[path] if path in computed else digest_of(Path(path))
+            if actual != digest:
+                return False
+    else:
+        for path, digest in validated:
+            if digest_of(Path(path)) != digest:
+                return False
     dependencies = context.get("dependencies")
     if not isinstance(dependencies, Mapping):
         return False
@@ -425,12 +499,22 @@ def _batch_input_admissions_bound(
 
     admissions: dict[str, _InstanceInputAdmission] = {}
     failures: dict[str, str] = {}
+    builds = {scope.build_context_id for scope in scopes if scope.build_context_id}
     try:
-        contexts = {
-            str(row.get("build_context_id") or ""): dict(row)
-            for row in code_index.get_build_contexts()
-            if isinstance(row, Mapping) and str(row.get("build_context_id") or "")
-        }
+        getter = getattr(code_index, "get_build_context", None)
+        if callable(getter) and len(builds) <= 32:
+            contexts = {
+                build: dict(row)
+                for build in builds
+                if isinstance(row := getter(build), Mapping)
+                and row.get("build_context_id") == build
+            }
+        else:
+            contexts = {
+                str(row.get("build_context_id")): dict(row)
+                for row in code_index.get_build_contexts()
+                if isinstance(row, Mapping) and row.get("build_context_id") in builds
+            }
     except Exception:
         return {}, {scope.identity: "build_context_inventory_unavailable" for scope in scopes}
 
@@ -438,7 +522,8 @@ def _batch_input_admissions_bound(
     build_status: dict[str, str] = {}
     native_status: dict[str, bool] = {}
     tool_status: dict[str, bool] = {}
-    for build in sorted({scope.build_context_id for scope in scopes if scope.build_context_id}):
+    context_receipts_by_build: dict[str, FrozenJSON] = {}
+    for build in sorted(builds):
         if runtime is not None and not runtime.native_current({build}):
             build_status[build] = "native_inputs_not_current"
             continue
@@ -461,6 +546,8 @@ def _batch_input_admissions_bound(
         if tool_key not in tool_status:
             tool_status[tool_key] = _native_inputs_current(context)
         native_status[build] = tool_status[tool_key]
+
+    from ..semantics.instance_semantics import _canonical_bytes as _canon_frozen_json
 
     for scope in scopes:
         context = contexts.get(scope.build_context_id)
@@ -491,12 +578,127 @@ def _batch_input_admissions_bound(
         ):
             failures[scope.identity] = "entry_identity_unverified"
             continue
+        shared_receipt = context_receipts_by_build.get(scope.build_context_id)
+        if shared_receipt is None:
+            shared_receipt = _canon_frozen_json([dict(context)])
+            context_receipts_by_build[scope.build_context_id] = shared_receipt
         admissions[scope.identity] = _issue_instance_input_admission(
             scope=scope,
             context=context,
             program_facts=facts,
+            _context_receipt=shared_receipt,
         )
     return admissions, failures
+
+
+def _stream_post_freeze_verification(
+    code_index: Any,
+    snapshots: dict[str, InstanceSemanticsSnapshot],
+    native_input_receipts: dict[str, bytes],
+    pre_facts_sha256: Mapping[str, str],
+) -> dict[str, str]:
+    """Stream post-freeze input verification without retaining all program facts in memory."""
+    runtime = code_index._job_runtime_outputs if isinstance(code_index, CodeIndex) else None
+    active = runtime if isinstance(runtime, _JobRuntimeOutputs) and runtime._active else None
+    removed: dict[str, str] = {}
+    with active.binding() if active is not None else nullcontext():
+        try:
+            contexts = {
+                str(row.get("build_context_id") or ""): dict(row)
+                for row in code_index.get_build_contexts()
+                if isinstance(row, Mapping) and str(row.get("build_context_id") or "")
+            }
+        except Exception:
+            for identity in list(snapshots):
+                snapshots.pop(identity, None)
+                native_input_receipts.pop(identity, None)
+                removed[identity] = "build_context_inventory_unavailable"
+            return removed
+
+        validators: dict[str, indexing_identity.InputValidator] = {}
+        build_status: dict[str, str] = {}
+        native_status: dict[str, bool] = {}
+        tool_status: dict[str, bool] = {}
+        receipt_bytes_by_build: dict[str, bytes] = {}
+        needed_builds = sorted(
+            {snap.scope.build_context_id for snap in snapshots.values() if snap.scope.build_context_id}
+        )
+        for build in needed_builds:
+            if active is not None and not active.native_current({build}):
+                build_status[build] = "native_inputs_not_current"
+                continue
+            context = contexts.get(build)
+            if context is None:
+                build_status[build] = "unknown_build_context"
+                continue
+            excluded = context.get("search_excludes", [])
+            validator_key = indexing_identity.digest_json(excluded)
+            validator = (
+                active.validator(context)
+                if active is not None
+                else validators.setdefault(
+                    validator_key,
+                    indexing_identity.InputValidator(Path(path) for path in excluded),
+                )
+            )
+            build_status[build] = context_input_status(context, validator=validator)
+            tool_key = indexing_identity.digest_json(context.get("tool") or {})
+            if tool_key not in tool_status:
+                tool_status[tool_key] = _native_inputs_current(context)
+            native_status[build] = tool_status[tool_key]
+            if build_status[build] == "current" and native_status[build]:
+                receipt_bytes_by_build[build] = canonical_bytes([context])
+
+        for identity in list(snapshots):
+            scope = snapshots[identity].scope
+            build = scope.build_context_id
+            status = build_status.get(build, "unknown_build_context")
+            if build not in contexts or status != "current":
+                snapshots.pop(identity, None)
+                native_input_receipts.pop(identity, None)
+                removed[identity] = f"context_inputs_not_current:{status}"
+                continue
+            if not native_status.get(build, False):
+                snapshots.pop(identity, None)
+                native_input_receipts.pop(identity, None)
+                removed[identity] = "native_inputs_not_current"
+                continue
+            if receipt_bytes_by_build.get(build) != native_input_receipts.get(identity):
+                snapshots.pop(identity, None)
+                native_input_receipts.pop(identity, None)
+                removed[identity] = "instance_semantics_exact_inputs_changed_during_freeze"
+                continue
+            try:
+                facts = code_index.get_function_program_facts(
+                    scope.usr,
+                    scope.source,
+                    build_context_id=build,
+                )
+            except Exception:
+                snapshots.pop(identity, None)
+                native_input_receipts.pop(identity, None)
+                removed[identity] = "entry_program_facts_unavailable"
+                continue
+            fact_id = facts.get("function_identity") if isinstance(facts, Mapping) else None
+            if not (
+                isinstance(facts, Mapping)
+                and facts.get("complete") is True
+                and facts.get("build_context_id") == build
+                and isinstance(fact_id, Mapping)
+                and fact_id.get("build_context_id") == build
+                and fact_id.get("usr") == scope.usr
+            ):
+                snapshots.pop(identity, None)
+                native_input_receipts.pop(identity, None)
+                removed[identity] = "entry_identity_unverified"
+                continue
+            if hashlib.sha256(canonical_bytes(dict(facts))).hexdigest() != pre_facts_sha256.get(
+                identity
+            ):
+                snapshots.pop(identity, None)
+                native_input_receipts.pop(identity, None)
+                removed[identity] = "instance_semantics_exact_inputs_changed_during_freeze"
+    return removed
 
 
 @dataclass(frozen=True)
@@ -532,34 +734,108 @@ class InstanceSemanticsContext:
     def is_frozen(self, snapshot: InstanceSemanticsSnapshot) -> bool:
         return self.snapshots.get(snapshot.scope.identity) is snapshot
 
+    @cached_property
+    def snapshots_by_build(self) -> Mapping[str, tuple[InstanceSemanticsSnapshot, ...]]:
+        groups: dict[str, list[InstanceSemanticsSnapshot]] = {}
+        for snapshot in self.snapshots.values():
+            groups.setdefault(snapshot.scope.build_context_id, []).append(snapshot)
+        return MappingProxyType({build: tuple(values) for build, values in groups.items()})
+
     def _import_inputs(self, builds: set[str] | None) -> tuple[set[str], set[str]]:
+        cached_auto: dict[str, tuple[frozenset[str], frozenset[str]]] | None = getattr(
+            self, "_auto_import_inputs_by_build", None
+        )
+        if cached_auto is None:
+            cached_auto = {}
+            for snapshot in self.snapshots.values():
+                build = snapshot.scope.build_context_id
+                if build in cached_auto:
+                    continue
+                automatic = json.loads(bytes(snapshot.effect_payload)).get(
+                    "automatic_derivation", {}
+                )
+                auto_links = frozenset(automatic.get("link_target_ids", ()))
+                auto_defs = frozenset(
+                    producer
+                    for row in automatic.get("contracts", ())
+                    if (producer := row.get("verification", {}).get("definition_build_context_id"))
+                )
+                cached_auto[build] = (auto_defs, auto_links)
+            object.__setattr__(self, "_auto_import_inputs_by_build", cached_auto)
+        cached_rebind: (
+            tuple[
+                dict[str, tuple[frozenset[str], frozenset[str]]],
+                frozenset[str],
+                frozenset[str],
+            ]
+            | None
+        ) = getattr(self, "_rebind_import_inputs", None)
+        if cached_rebind is None:
+            by_consumer_defs: dict[str, set[str]] = {}
+            by_consumer_links: dict[str, set[str]] = {}
+            all_defs: set[str] = set()
+            all_links: set[str] = set()
+            for row in self.project_semantics_rebind.get("contracts", ()):
+                if not isinstance(row, Mapping):
+                    continue
+                row_defs = frozenset(row.get("definition_build_context_ids", ()))
+                row_links = frozenset(row.get("link_target_ids", ()))
+                all_defs.update(row_defs)
+                all_links.update(row_links)
+                for consumer in row.get("consumer_build_context_ids", ()):
+                    # Same-TU definitions (e.g. header macros or static inline
+                    # functions compiled locally into every TU that includes the
+                    # header) are verified by that consumer build's own header
+                    # and BuildContext dependencies rather than pulling in every
+                    # other unrelated TU that also includes the header.
+                    if consumer not in row_defs:
+                        if row_defs:
+                            by_consumer_defs.setdefault(consumer, set()).update(row_defs)
+                        if row_links:
+                            by_consumer_links.setdefault(consumer, set()).update(row_links)
+                    elif row_links:
+                        by_consumer_links.setdefault(consumer, set()).update(row_links)
+            per_consumer: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+            for consumer in by_consumer_defs.keys() | by_consumer_links.keys():
+                per_consumer[consumer] = (
+                    frozenset(by_consumer_defs.get(consumer, ())),
+                    frozenset(by_consumer_links.get(consumer, ())),
+                )
+            cached_rebind = (per_consumer, frozenset(all_defs), frozenset(all_links))
+            object.__setattr__(self, "_rebind_import_inputs", cached_rebind)
+        per_consumer, all_rebind_defs, all_rebind_links = cached_rebind
         definitions: set[str] = set()
         links: set[str] = set()
-        for row in self.project_semantics_rebind.get("contracts", ()):
-            if not isinstance(row, Mapping):
-                continue
-            if builds is None or builds.intersection(row.get("consumer_build_context_ids", ())):
-                definitions.update(row.get("definition_build_context_ids", ()))
-                links.update(row.get("link_target_ids", ()))
-        seen: set[str] = set()
-        for snapshot in self.snapshots.values():
-            build = snapshot.scope.build_context_id
-            if build in seen or (builds is not None and build not in builds):
-                continue
-            seen.add(build)
-            automatic = json.loads(bytes(snapshot.effect_payload)).get("automatic_derivation", {})
-            links.update(automatic.get("link_target_ids", ()))
-            for row in automatic.get("contracts", ()):
-                producer = row.get("verification", {}).get("definition_build_context_id")
-                if producer:
-                    definitions.add(producer)
+        if builds is None:
+            definitions.update(all_rebind_defs)
+            links.update(all_rebind_links)
+            for auto_defs, auto_links in cached_auto.values():
+                definitions.update(auto_defs)
+                links.update(auto_links)
+        else:
+            for build in builds:
+                rebind_entry = per_consumer.get(build)
+                if rebind_entry is not None:
+                    definitions.update(rebind_entry[0])
+                    links.update(rebind_entry[1])
+                entry = cached_auto.get(build)
+                if entry is not None:
+                    definitions.update(entry[0])
+                    links.update(entry[1])
         return definitions, links
 
-    def _links_current(self, link_ids: set[str]) -> bool:
+    def _links_current(self, link_ids: set[str], *, db_stamp: Any = None) -> bool:
         if not link_ids:
             return True
-        linked_factory = getattr(self.code_index, "linked_targets", None)
-        linked = linked_factory() if callable(linked_factory) else None
+        linked = None
+        cached_links = getattr(self, "_cached_links", None)
+        if db_stamp is not None and cached_links is not None and cached_links[0] == db_stamp:
+            linked = cached_links[1]
+        if linked is None:
+            linked_factory = getattr(self.code_index, "linked_targets", None)
+            linked = linked_factory() if callable(linked_factory) else None
+            if db_stamp is not None and linked is not None:
+                object.__setattr__(self, "_cached_links", (db_stamp, linked))
         current_links = getattr(linked, "current_many", None)
         if callable(current_links):
             return bool(current_links(sorted(link_ids)))
@@ -587,30 +863,33 @@ class InstanceSemanticsContext:
                 if isinstance(self.code_index, CodeIndex)
                 else None
             )
-            fence = (
-                runtime.binding()
-                if isinstance(runtime, _JobRuntimeOutputs) and runtime._active
-                else nullcontext()
-            )
-            with fence:
-                if (
-                    isinstance(runtime, _JobRuntimeOutputs)
-                    and runtime._active
-                    and not runtime.native_current({build})
-                ):
+            runtime_active = isinstance(runtime, _JobRuntimeOutputs) and runtime._active
+            if runtime_active:
+                assert runtime is not None
+                with runtime.binding():
+                    pass
+                if not runtime.native_current({build}):
                     return False
-                if current_dependencies(self.config) != self.dependencies:
+            if current_dependencies(self.config) != self.dependencies:
+                return False
+            if not _authority_matches(self.workbook_path, self.workbook):
+                return False
+            receipt = self.native_input_receipts.get(snapshot.scope.identity)
+            if receipt is None:
+                return False
+            scoped = wrap_scoped_code_index(self.code_index, snapshot.scope)
+            if not (
+                exact_inputs_current(scoped, snapshot.scope, expected_receipt=receipt)
+                and authorized_standard_headers_current(snapshot)
+            ):
+                return False
+            if runtime_active:
+                assert runtime is not None
+                if not runtime.native_current({build}):
                     return False
-                if _freeze_authority(self.workbook_path) != self.workbook:
-                    return False
-                receipt = self.native_input_receipts.get(snapshot.scope.identity)
-                if receipt is None:
-                    return False
-                scoped = wrap_scoped_code_index(self.code_index, snapshot.scope)
-                return bool(
-                    exact_inputs_current(scoped, snapshot.scope, expected_receipt=receipt)
-                    and authorized_standard_headers_current(snapshot)
-                )
+                with runtime.binding():
+                    pass
+            return True
         except Exception:
             return False
 
@@ -633,53 +912,110 @@ class InstanceSemanticsContext:
                 if isinstance(self.code_index, CodeIndex)
                 else None
             )
-            fence = (
-                runtime.binding()
-                if isinstance(runtime, _JobRuntimeOutputs) and runtime._active
-                else nullcontext()
+            runtime_active = isinstance(runtime, _JobRuntimeOutputs) and runtime._active
+            # Never hold a single jobs.db BEGIN IMMEDIATE lock across the entire
+            # multi-thousand-build verification pass (that starves the owner
+            # heartbeat).  Check the live attempt binding at entry and exit; any
+            # enclosing writer()/sql_writer() transaction is still borrowed
+            # transparently by binding().
+            if runtime_active:
+                assert runtime is not None
+                with runtime.binding():
+                    if not runtime.native_current(builds):
+                        raise ValueError("instance_semantics_native_membership_changed")
+            db_stamp = runtime._db_mutation_stamp() if runtime_active and runtime is not None else None
+            if current_dependencies(self.config) != self.dependencies:
+                raise ValueError("instance_semantics_dependencies_changed")
+            if not _authority_matches(self.workbook_path, self.workbook):
+                raise ValueError("instance_semantics_project_file_changed")
+            from ..retrieval.build_context import input_validation_pass
+            from ..semantics.instance_semantics import (
+                _strict_json_loads,
+                _verify_factory_issued,
+                _verify_snapshot,
             )
-            with fence:
-                if (
-                    isinstance(runtime, _JobRuntimeOutputs)
-                    and runtime._active
-                    and not runtime.native_current(builds)
-                ):
-                    raise ValueError("instance_semantics_native_membership_changed")
-                if current_dependencies(self.config) != self.dependencies:
-                    raise ValueError("instance_semantics_dependencies_changed")
-                if _freeze_authority(self.workbook_path) != self.workbook:
-                    raise ValueError("instance_semantics_project_file_changed")
-                if not self._links_current(link_ids):
+
+            with input_validation_pass():
+                if not self._links_current(link_ids, db_stamp=db_stamp):
                     raise ValueError("instance_semantics_link_inputs_changed")
 
-                contexts = {
-                    str(row.get("build_context_id") or ""): row
-                    for row in self.code_index.get_build_contexts()
-                    if isinstance(row, Mapping) and str(row.get("build_context_id") or "")
+                by_build = self.snapshots_by_build
+                needed_builds = set(by_build) if builds is None else builds.intersection(by_build)
+                snapshots = (
+                    self.snapshots.values() if builds is None
+                    else (snapshot for build in sorted(needed_builds) for snapshot in by_build[build])
+                )
+                # A concurrent reader must never see a new stamp paired with
+                # the previous generation's contexts or verified identities.
+                cached_stamp, known_contexts, known_ids = getattr(
+                    self, "_require_all_cache", (None, {}, set())
+                )
+                cached_contexts: dict[str, Mapping[str, Any]] = (
+                    known_contexts
+                    if db_stamp is not None and db_stamp == cached_stamp
+                    else {}
+                )
+                cached_identities: set[str] = (
+                    known_ids
+                    if db_stamp is not None and db_stamp == cached_stamp
+                    else set()
+                )
+                cached_std_headers: dict[bytes, tuple[tuple[Path, str], ...]] = getattr(
+                    self, "_require_all_std_headers", {}
+                )
+                missing_builds = needed_builds - cached_contexts.keys()
+                contexts: dict[str, Mapping[str, Any]] = {
+                    bid: cached_contexts[bid] for bid in needed_builds if bid in cached_contexts
                 }
+                if missing_builds:
+                    single_getter = getattr(self.code_index, "get_build_context", None)
+                    if callable(single_getter):
+                        for bid in missing_builds:
+                            row = single_getter(bid)
+                            if isinstance(row, Mapping):
+                                contexts[bid] = row
+                    else:
+                        for row in self.code_index.get_build_contexts():
+                            if isinstance(row, Mapping):
+                                bid = str(row.get("build_context_id") or "")
+                                if bid in missing_builds:
+                                    contexts[bid] = row
+
                 validators: dict[str, indexing_identity.InputValidator] = {}
                 context_statuses: dict[str, str] = {}
                 native_statuses: dict[str, bool] = {}
+                tool_statuses: dict[str, bool] = {}
                 header_statuses: dict[bytes, bool] = {}
-                for snapshot in self.snapshots.values():
-                    if builds is not None and snapshot.scope.build_context_id not in builds:
-                        continue
+                receipt_bytes_by_build: dict[str, bytes] = {}
+                newly_verified_identities: set[str] = set()
+                for snapshot in snapshots:
                     if not self.is_frozen(snapshot):
                         raise ValueError("instance_semantics_snapshot_replaced")
                     scope = snapshot.scope
-                    context = contexts.get(scope.build_context_id)
-                    receipt = self.native_input_receipts.get(scope.identity)
-                    if context is None or receipt != canonical_bytes([context]):
-                        raise ValueError("instance_semantics_native_receipt_changed")
-
                     build = scope.build_context_id
+                    context = contexts.get(build)
+                    receipt = self.native_input_receipts.get(scope.identity)
+                    if context is None:
+                        raise ValueError("instance_semantics_native_receipt_changed")
+                    if scope.identity not in cached_identities:
+                        if build not in receipt_bytes_by_build:
+                            receipt_bytes_by_build[build] = canonical_bytes([context])
+                        if receipt != receipt_bytes_by_build[build]:
+                            raise ValueError("instance_semantics_native_receipt_changed")
+
                     if build not in native_statuses:
-                        native_statuses[build] = _native_inputs_current(context)
+                        if not isinstance(context.get("dependencies"), Mapping):
+                            native_statuses[build] = False
+                        else:
+                            tool_key = indexing_identity.digest_json(context.get("tool") or {})
+                            if tool_key not in tool_statuses:
+                                tool_statuses[tool_key] = _native_inputs_current(context)
+                            native_statuses[build] = tool_statuses[tool_key]
                     if not native_statuses[build]:
                         raise ValueError("instance_semantics_native_tool_changed")
 
                     if build not in context_statuses:
-                        if isinstance(runtime, _JobRuntimeOutputs) and runtime._active:
+                        if runtime_active and runtime is not None:
                             validator = runtime.validator(context)
                         else:
                             excluded = context.get("search_excludes", [])
@@ -692,27 +1028,68 @@ class InstanceSemanticsContext:
                     if context_statuses[build] != "current":
                         raise ValueError("instance_semantics_build_context_changed")
 
-                    facts = self.code_index.get_function_program_facts(
-                        scope.usr,
-                        scope.source,
-                        build_context_id=scope.build_context_id,
-                    )
-                    identity = facts.get("function_identity") if isinstance(facts, dict) else None
-                    if not (
-                        isinstance(facts, dict)
-                        and facts.get("complete") is True
-                        and facts.get("build_context_id") == scope.build_context_id
-                        and isinstance(identity, dict)
-                        and identity.get("build_context_id") == scope.build_context_id
-                        and identity.get("usr") == scope.usr
-                    ):
-                        raise ValueError("instance_semantics_function_identity_changed")
+                    if scope.identity not in cached_identities:
+                        facts = self.code_index.get_function_program_facts(
+                            scope.usr,
+                            scope.source,
+                            build_context_id=build,
+                        )
+                        identity = facts.get("function_identity") if isinstance(facts, dict) else None
+                        if not (
+                            isinstance(facts, dict)
+                            and facts.get("complete") is True
+                            and facts.get("build_context_id") == build
+                            and isinstance(identity, dict)
+                            and identity.get("build_context_id") == build
+                            and identity.get("usr") == scope.usr
+                        ):
+                            raise ValueError("instance_semantics_function_identity_changed")
+                        newly_verified_identities.add(scope.identity)
 
                     header_key = bytes(snapshot.effect_payload)
                     if header_key not in header_statuses:
-                        header_statuses[header_key] = authorized_standard_headers_current(snapshot)
+                        _verify_factory_issued(snapshot)
+                        header_pairs = cached_std_headers.get(header_key)
+                        if header_pairs is None:
+                            _verify_snapshot(snapshot)
+                            parsed_payload = _strict_json_loads(snapshot.effect_payload)
+                            raw_headers = parsed_payload.get("standard_declaration_files")
+                            if not isinstance(raw_headers, dict):
+                                raise ValueError("instance_semantics_standard_headers_changed")
+                            pairs_list: list[tuple[Path, str]] = []
+                            for raw_path, digest_val in raw_headers.items():
+                                path_obj = Path(str(raw_path))
+                                if (
+                                    not path_obj.is_absolute()
+                                    or not isinstance(digest_val, str)
+                                    or not _is_sha256_hex(digest_val)
+                                ):
+                                    raise ValueError("instance_semantics_standard_headers_changed")
+                                pairs_list.append((path_obj, digest_val))
+                            header_pairs = tuple(pairs_list)
+                            cached_std_headers[header_key] = header_pairs
+                        ok_headers = all(
+                            indexing_identity.pass_file_digest(path_obj) == digest_val
+                            for path_obj, digest_val in header_pairs
+                        )
+                        header_statuses[header_key] = ok_headers
                     if not header_statuses[header_key]:
                         raise ValueError("instance_semantics_standard_headers_changed")
+            if runtime_active:
+                assert runtime is not None
+                with runtime.binding():
+                    if not runtime.native_current(builds):
+                        raise ValueError("instance_semantics_native_membership_changed")
+            object.__setattr__(self, "_require_all_std_headers", cached_std_headers)
+            if db_stamp is not None:
+                if db_stamp != cached_stamp:
+                    object.__setattr__(
+                        self, "_require_all_cache",
+                        (db_stamp, dict(contexts), set(newly_verified_identities)),
+                    )
+                else:
+                    cached_contexts.update(contexts)
+                    cached_identities.update(newly_verified_identities)
         except Exception as exc:
             if isinstance(exc, ValueError) and str(exc) == "instance_semantics_not_current":
                 raise
@@ -727,7 +1104,376 @@ class InstanceSemanticsContext:
         return snapshot
 
     def manifest_digest(self) -> str:
+        return self._manifest_digest
+
+    @cached_property
+    def _manifest_digest(self) -> str:
         return semantics_manifest_digest(self.snapshots)
+
+    @cached_property
+    def recovery_dependency_digest(self) -> str:
+        return _digest({
+            "semantics_dependencies": asdict(self.dependencies),
+            "project_semantics_sha256": self.workbook.workbook_sha256,
+            "scopes": [scope.to_payload() for _identity, scope in sorted(self.scopes.items())],
+        })
+
+
+def _semantics_cache_key(
+    *,
+    dependencies: SemanticsDependencies,
+    workbook: FrozenWorkbookRows,
+    allow_unbound_primitive_proposals: bool,
+    scopes: Sequence[InstanceScope],
+) -> str:
+    return _digest(
+        {
+            "schema": SEMANTICS_CACHE_SCHEMA,
+            "dependencies": asdict(dependencies),
+            "workbook_sha256": workbook.workbook_sha256,
+            "allow_unbound_primitive_proposals": bool(allow_unbound_primitive_proposals),
+            "scopes": [
+                scope.to_payload() for scope in sorted(scopes, key=lambda item: item.identity)
+            ],
+        }
+    )
+
+
+def _semantics_cache_path(code_index: Any, cache_key: str) -> Path | None:
+    if not isinstance(code_index, CodeIndex):
+        return None
+    root = getattr(code_index, "project_root", None)
+    if root is None:
+        return None
+    project_root = Path(root)
+    if not project_root.is_dir():
+        return None
+    return project_root / ".zscope_knowledge" / "semantics_cache" / f"bundle_{cache_key[:24]}.json.gz"
+
+
+def _collect_linked_inputs_from_context(
+    snapshots: Mapping[str, InstanceSemanticsSnapshot],
+    project_rebind: Mapping[str, Any],
+) -> tuple[set[str], set[str]]:
+    definitions: set[str] = set()
+    link_ids: set[str] = set()
+    for row in project_rebind.get("contracts", ()):
+        if isinstance(row, Mapping):
+            definitions.update(str(b) for b in row.get("definition_build_context_ids", ()) if b)
+            link_ids.update(str(l) for l in row.get("link_target_ids", ()) if l)
+    seen_effects: set[bytes] = set()
+    for snap in snapshots.values():
+        raw_effect = bytes(snap.effect_payload)
+        if raw_effect in seen_effects:
+            continue
+        seen_effects.add(raw_effect)
+        try:
+            payload = json.loads(raw_effect)
+        except Exception:
+            continue
+        automatic = payload.get("automatic_derivation") if isinstance(payload, Mapping) else None
+        if not isinstance(automatic, Mapping):
+            continue
+        link_ids.update(str(l) for l in automatic.get("linked_target_ids", ()) if l)
+        for contract in automatic.get("contracts", ()):
+            if isinstance(contract, Mapping):
+                ver = contract.get("verification")
+                if isinstance(ver, Mapping) and ver.get("definition_build_context_id"):
+                    definitions.add(str(ver["definition_build_context_id"]))
+    return definitions, link_ids
+
+
+def _save_frozen_context_cache(
+    *,
+    code_index: Any,
+    context: InstanceSemanticsContext,
+    cache_key: str,
+    pre_facts_sha256: Mapping[str, str],
+    allow_unbound_primitive_proposals: bool,
+) -> None:
+    """Persist a verifiable semantics bundle for cross-process re-issuance.
+
+    Persistence is strictly best-effort and carries zero ambient authority: on
+    resume every snapshot must pass ``reissue_instance_semantics_snapshot``
+    against freshly verified live ``CodeIndex`` native admissions, workbook,
+    dependencies, link targets and on-disk standard headers.
+    """
+    target = _semantics_cache_path(code_index, cache_key)
+    if target is None:
+        return
+    try:
+        effects_by_sha: dict[str, str] = {}
+        serialized_snapshots: dict[str, dict[str, Any]] = {}
+        for identity, snap in sorted(context.snapshots.items()):
+            receipt = context.native_input_receipts.get(identity)
+            facts_sha = pre_facts_sha256.get(identity)
+            if receipt is None or not facts_sha:
+                return
+            ctx_sha = hashlib.sha256(receipt).hexdigest()
+            rec, eff_sha, eff_bytes = serialize_instance_semantics_snapshot(
+                snap,
+                context_receipt_sha256=ctx_sha,
+                program_facts_sha256=facts_sha,
+            )
+            serialized_snapshots[identity] = rec
+            if eff_sha not in effects_by_sha:
+                effects_by_sha[eff_sha] = eff_bytes.decode("utf-8")
+
+        def_builds, link_ids = _collect_linked_inputs_from_context(
+            context.snapshots, context.project_semantics_rebind
+        )
+        scope_builds = {s.build_context_id for s in context.scopes.values()}
+        extra_builds = sorted(def_builds - scope_builds)
+        extra_build_receipts: dict[str, str] = {}
+        if extra_builds:
+            all_contexts = {
+                str(row.get("build_context_id") or ""): dict(row)
+                for row in code_index.get_build_contexts()
+                if isinstance(row, Mapping) and row.get("build_context_id")
+            }
+            for bid in extra_builds:
+                ctx_row = all_contexts.get(bid)
+                if ctx_row is None:
+                    return
+                extra_build_receipts[bid] = hashlib.sha256(canonical_bytes([ctx_row])).hexdigest()
+
+        body = {
+            "schema": SEMANTICS_CACHE_SCHEMA,
+            "cache_key": cache_key,
+            "workbook_sha256": context.workbook.workbook_sha256,
+            "allow_unbound_primitive_proposals": bool(allow_unbound_primitive_proposals),
+            "dependencies": asdict(context.dependencies),
+            "effective_project_document": json.loads(bytes(context.effective_project_document)),
+            "project_semantics_rebind": dict(context.project_semantics_rebind),
+            "link_ids": sorted(link_ids),
+            "extra_build_receipts": extra_build_receipts,
+            "effects_by_sha": effects_by_sha,
+            "snapshots": serialized_snapshots,
+            "unavailable": dict(context.unavailable),
+        }
+        body_bytes = canonical_bytes(body)
+        envelope = {
+            "schema": SEMANTICS_CACHE_SCHEMA,
+            "bundle_sha256": hashlib.sha256(body_bytes).hexdigest(),
+            "body": body,
+        }
+        compressed = gzip.compress(canonical_bytes(envelope), compresslevel=1, mtime=0)
+        runtime = code_index._job_runtime_outputs if isinstance(code_index, CodeIndex) else None
+        if isinstance(runtime, _JobRuntimeOutputs) and runtime._active:
+            runtime.write_semantics_cache(target, compressed)
+        else:
+            _publish_semantics_cache(target, compressed)
+    except Exception:
+        logger.debug("Semantics bundle persistence skipped", exc_info=True)
+
+
+def _try_reissue_frozen_context(
+    *,
+    config: Any,
+    code_index: Any,
+    authority_path: Path,
+    workbook: FrozenWorkbookRows,
+    dependencies: SemanticsDependencies,
+    scopes: Sequence[InstanceScope],
+    allow_unbound_primitive_proposals: bool,
+    cache_key: str,
+) -> InstanceSemanticsContext | None:
+    """Attempt verifiable cross-process re-issuance of a persisted semantics bundle."""
+    target = _semantics_cache_path(code_index, cache_key)
+    if target is None or not target.is_file() or target.is_symlink():
+        if target is not None:
+            logger.info(
+                "[freeze-semantics] cache miss (bundle_absent key=%s); running full freeze",
+                cache_key[:16],
+            )
+        return None
+    started = time.monotonic()
+
+    def _miss(reason: str) -> InstanceSemanticsContext | None:
+        logger.info(
+            "[freeze-semantics] cache miss (%s key=%s elapsed=%.2fs); running full freeze",
+            reason,
+            cache_key[:16],
+            time.monotonic() - started,
+        )
+        return None
+
+    try:
+        raw_gz = target.read_bytes()
+        raw_json = gzip.decompress(raw_gz)
+        del raw_gz
+        envelope = json.loads(raw_json)
+        del raw_json
+        if (
+            not isinstance(envelope, dict)
+            or envelope.get("schema") != SEMANTICS_CACHE_SCHEMA
+            or not isinstance(envelope.get("body"), dict)
+        ):
+            return _miss("envelope_malformed")
+        body = envelope["body"]
+        if hashlib.sha256(canonical_bytes(body)).hexdigest() != envelope.get("bundle_sha256"):
+            return _miss("bundle_sha256_mismatch")
+        if (
+            body.get("schema") != SEMANTICS_CACHE_SCHEMA
+            or body.get("cache_key") != cache_key
+            or body.get("workbook_sha256") != workbook.workbook_sha256
+            or bool(body.get("allow_unbound_primitive_proposals")) != bool(allow_unbound_primitive_proposals)
+            or body.get("dependencies") != asdict(dependencies)
+        ):
+            return _miss("bundle_header_mismatch")
+        effects_raw = body.get("effects_by_sha")
+        persisted_snaps = body.get("snapshots")
+        persisted_unavail = body.get("unavailable")
+        link_ids = body.get("link_ids")
+        extra_receipts = body.get("extra_build_receipts")
+        if (
+            not isinstance(effects_raw, dict)
+            or not isinstance(persisted_snaps, dict)
+            or not isinstance(persisted_unavail, dict)
+            or not isinstance(link_ids, list)
+            or not isinstance(extra_receipts, dict)
+            or not isinstance(body.get("effective_project_document"), dict)
+            or not isinstance(body.get("project_semantics_rebind"), dict)
+        ):
+            return _miss("bundle_fields_malformed")
+        expected_ids = {scope.identity for scope in scopes}
+        if len(expected_ids) != len(scopes):
+            return _miss("duplicate_scope_identities")
+        if set(persisted_snaps.keys()) | set(persisted_unavail.keys()) != expected_ids:
+            return _miss("scope_set_mismatch")
+        if set(persisted_snaps.keys()) & set(persisted_unavail.keys()):
+            return _miss("scope_overlap_invalid")
+
+        from ..retrieval.build_context import input_validation_pass
+        from ..semantics.instance_semantics import (
+            _builtin_effect_data,
+            _compile_workbook_advisory,
+            builtin_semantics_fingerprint,
+        )
+
+        snapshots: dict[str, InstanceSemanticsSnapshot] = {}
+        native_input_receipts: dict[str, bytes] = {}
+        unavailable: dict[str, str] = {}
+        receipt_bytes_by_build: dict[str, bytes] = {}
+        verified_effects: dict[str, FrozenJSON] = {}
+        compiled_advisory = _compile_workbook_advisory(workbook)
+        builtin_fp = builtin_semantics_fingerprint()
+        builtin_data = _builtin_effect_data()
+
+        with input_validation_pass():
+            if link_ids:
+                linked_factory = getattr(code_index, "linked_targets", None)
+                linked = linked_factory() if callable(linked_factory) else None
+                current_links = getattr(linked, "current_many", None)
+                if callable(current_links):
+                    if not current_links(sorted(str(x) for x in link_ids)):
+                        return _miss("linked_targets_not_current")
+                else:
+                    current_link = getattr(linked, "current", None)
+                    if not (callable(current_link) and all(current_link(str(x)) for x in link_ids)):
+                        return _miss("linked_targets_not_current")
+
+            if extra_receipts:
+                all_contexts = {
+                    str(row.get("build_context_id") or ""): dict(row)
+                    for row in code_index.get_build_contexts()
+                    if isinstance(row, Mapping) and row.get("build_context_id")
+                }
+                validators: dict[str, indexing_identity.InputValidator] = {}
+                for bid, expected_sha in extra_receipts.items():
+                    ctx_row = all_contexts.get(str(bid))
+                    if ctx_row is None:
+                        return _miss("extra_build_missing")
+                    if hashlib.sha256(canonical_bytes([ctx_row])).hexdigest() != expected_sha:
+                        return _miss("extra_build_receipt_mismatch")
+                    excluded = ctx_row.get("search_excludes", [])
+                    vkey = indexing_identity.digest_json(excluded)
+                    validator = validators.setdefault(
+                        vkey,
+                        indexing_identity.InputValidator(Path(p) for p in excluded),
+                    )
+                    if context_input_status(ctx_row, validator=validator) != "current":
+                        return _miss("extra_build_not_current")
+                    if not _native_inputs_current(ctx_row):
+                        return _miss("extra_build_native_not_current")
+
+            admissions, admission_failures = _batch_input_admissions(code_index, scopes)
+            for scope in scopes:
+                if scope.identity in persisted_unavail:
+                    if scope.identity in admissions:
+                        return _miss("unavailable_scope_now_available")
+                    unavailable[scope.identity] = admission_failures.get(
+                        scope.identity, str(persisted_unavail[scope.identity])
+                    )
+                    continue
+                admission = admissions.pop(scope.identity, None)
+                if admission is None:
+                    return _miss(
+                        f"admission_failed:{admission_failures.get(scope.identity, 'unknown')}"
+                    )
+                rec = persisted_snaps.get(scope.identity)
+                if not isinstance(rec, dict):
+                    return _miss("snapshot_record_malformed")
+                eff_sha = str(rec.get("effect_sha256") or "")
+                eff_text = effects_raw.get(eff_sha)
+                if not isinstance(eff_text, str):
+                    return _miss("effect_payload_missing")
+                reissued = reissue_instance_semantics_snapshot(
+                    rec,
+                    effect_payload_bytes=eff_text.encode("utf-8"),
+                    scope=scope,
+                    workbook=workbook,
+                    dependencies=dependencies,
+                    _input_admission=admission,
+                    _verified_effects=verified_effects,
+                    _compiled_advisory=compiled_advisory,
+                    _builtin_fingerprint=builtin_fp,
+                    _builtin_data=builtin_data,
+                )
+                if isinstance(reissued, SemanticsUnavailable):
+                    return _miss(f"reissue_rejected:{reissued.reason}")
+                snapshots[scope.identity] = reissued
+                receipt_bytes = receipt_bytes_by_build.get(scope.build_context_id)
+                if receipt_bytes is None:
+                    receipt_bytes = bytes(admission.context_receipt)
+                    receipt_bytes_by_build[scope.build_context_id] = receipt_bytes
+                native_input_receipts[scope.identity] = receipt_bytes
+
+        if (
+            _freeze_authority(
+                authority_path,
+                allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+            )
+            != workbook
+            or current_dependencies(config) != dependencies
+        ):
+            return _miss("authority_or_dependencies_changed_during_reissue")
+
+        context = InstanceSemanticsContext(
+            config=config,
+            code_index=code_index,
+            workbook_path=authority_path,
+            workbook=workbook,
+            dependencies=dependencies,
+            native_input_receipts=MappingProxyType(native_input_receipts),
+            scopes=MappingProxyType({scope.identity: scope for scope in scopes}),
+            snapshots=MappingProxyType(snapshots),
+            unavailable=MappingProxyType(unavailable),
+            effective_project_document=FrozenJSON(
+                canonical_bytes(body["effective_project_document"])
+            ),
+            project_semantics_rebind=MappingProxyType(dict(body["project_semantics_rebind"])),
+        )
+        logger.info(
+            "[freeze-semantics] fast-reissued scopes=%d unavailable=%d elapsed=%.2fs",
+            len(snapshots),
+            len(unavailable),
+            time.monotonic() - started,
+        )
+        return context
+    except Exception:
+        logger.debug("Fast semantics re-issuance missed; falling back to full freeze", exc_info=True)
+        return None
 
 
 def freeze_instance_context(
@@ -738,6 +1484,7 @@ def freeze_instance_context(
     semantics_path: Path | None = None,
     scopes: Sequence[InstanceScope],
     allow_unbound_primitive_proposals: bool = False,
+    progress: Any = None,
 ) -> InstanceSemanticsContext:
     raw_authority_path = semantics_path or workbook_path
     if raw_authority_path is None:
@@ -748,6 +1495,31 @@ def freeze_instance_context(
         allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
     )
     dependencies = current_dependencies(config)
+    cache_key = _semantics_cache_key(
+        dependencies=dependencies,
+        workbook=workbook,
+        allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+        scopes=scopes,
+    )
+    reissued_context = _try_reissue_frozen_context(
+        config=config,
+        code_index=code_index,
+        authority_path=authority_path,
+        workbook=workbook,
+        dependencies=dependencies,
+        scopes=scopes,
+        allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+        cache_key=cache_key,
+    )
+    if reissued_context is not None:
+        runtime = code_index._job_runtime_outputs if isinstance(code_index, CodeIndex) else None
+        if isinstance(runtime, _JobRuntimeOutputs):
+            runtime.activate(reissued_context)
+            try:
+                runtime.require_current()
+            except ValueError as exc:
+                raise ValueError("instance_semantics_runtime_activation_not_current") from exc
+        return reissued_context
     original_project_document = json.loads(bytes(workbook.project_document))
     # Historical unit fixtures still exercise the explicitly non-product XLSX
     # compatibility reader.  They have no project-semantics authority at all,
@@ -756,12 +1528,22 @@ def freeze_instance_context(
     # and cannot use this compatibility branch.
     if authority_path.suffix.lower() == ".xlsx" and not original_project_document:
         original_project_document = empty_project_semantics()
-    effective_project_document, project_rebind = rebind_project_semantics(
-        original_project_document,
-        project_root=Path(config.project.project_root),
-        target_id=str(getattr(config.project, "target_id", "") or ""),
-        code_index=code_index,
-        allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+    from ..retrieval.build_context import input_validation_pass
+
+    started = time.monotonic()
+    with input_validation_pass():
+        effective_project_document, project_rebind = rebind_project_semantics(
+            original_project_document,
+            project_root=Path(config.project.project_root),
+            target_id=str(getattr(config.project, "target_id", "") or ""),
+            code_index=code_index,
+            allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+        )
+    logger.info(
+        "[freeze-semantics] rebind completed scopes=%d contracts=%d elapsed=%.2fs",
+        len(scopes),
+        len(project_rebind.get("contracts", ())),
+        time.monotonic() - started,
     )
     # Rebind is deliberately capable of producing a safe partial registry.
     # A missing observed link record revokes contracts for the unclosed caller
@@ -769,47 +1551,105 @@ def freeze_instance_context(
     # audit remains ``ready=false`` (and therefore blocks formal qualification),
     # but it must not invalidate builtin semantics or every local analysis
     # unit in the scan.
+    from ..config.project_semantics import (
+        enrich_derived_interface_pairs,
+        runtime_semantics,
+        validate_project_semantics,
+    )
+
+    prepared_project_document = validate_project_semantics(
+        runtime_semantics(dict(effective_project_document))
+    )
+    prepared_project_document["interfaces"] = enrich_derived_interface_pairs(
+        prepared_project_document["interfaces"]
+    )
     contracts_by_build = {
         build: compiled_project_contracts(
             effective_project_document,
             build_context_id=build,
+            _prepared_document=prepared_project_document,
         )
         for build in {str(scope.build_context_id) for scope in scopes if scope.build_context_id}
     }
+
     snapshots: dict[str, InstanceSemanticsSnapshot] = {}
     native_input_receipts: dict[str, bytes] = {}
     unavailable: dict[str, str] = {}
-    admissions, admission_failures = _batch_input_admissions(code_index, scopes)
-    templates_by_build: dict[str, InstanceSemanticsSnapshot] = {}
-    for scope in scopes:
-        if scope.identity in snapshots or scope.identity in unavailable:
-            raise ValueError("instance_semantics_duplicate_instance_identity")
-        scoped = wrap_scoped_code_index(code_index, scope)
-        admission = admissions.get(scope.identity)
-        if admission is None:
-            unavailable[scope.identity] = admission_failures.get(
-                scope.identity, "instance_semantics_exact_inputs_not_current"
-            )
-            continue
-        try:
-            value = build_instance_semantics(
-                scope=scope,
-                scoped_index=scoped,
-                workbook=workbook,
-                dependencies=dependencies,
-                project_contracts_override=contracts_by_build.get(scope.build_context_id, []),
-                _input_admission=admission,
-                _build_template=templates_by_build.get(scope.build_context_id),
-            )
-        except Exception:
-            unavailable[scope.identity] = "instance_semantics_freeze_unverifiable"
-            continue
-        if isinstance(value, SemanticsUnavailable):
-            unavailable[scope.identity] = value.reason
-        else:
-            snapshots[scope.identity] = value
-            native_input_receipts[scope.identity] = bytes(admission.context_receipt)
-            templates_by_build.setdefault(scope.build_context_id, value)
+    pre_facts_sha256: dict[str, str] = {}
+    receipt_bytes_by_build: dict[str, bytes] = {}
+    source_cache: dict[Path, str] = {}
+    bytes_cache: dict[Path, bytes] = {}
+    fragment_cache: dict[tuple[Any, ...], tuple[str, int, int]] = {}
+    with input_validation_pass():
+        t_adm = time.monotonic()
+        admissions, admission_failures = _batch_input_admissions(code_index, scopes)
+        logger.info(
+            "[freeze-semantics] pre-admissions ok=%d fail=%d elapsed=%.2fs",
+            len(admissions),
+            len(admission_failures),
+            time.monotonic() - t_adm,
+        )
+        t_build = time.monotonic()
+        templates_by_build: dict[str, InstanceSemanticsSnapshot] = {}
+        total_scopes = len(scopes)
+        for index, scope in enumerate(scopes, start=1):
+            if scope.identity in snapshots or scope.identity in unavailable:
+                raise ValueError("instance_semantics_duplicate_instance_identity")
+            if progress is not None and (index == 1 or index == total_scopes or index % 25 == 0):
+                progress(
+                    "discovering_wrappers",
+                    phase="freezing_semantics",
+                    processed=index,
+                    total=total_scopes,
+                )
+            if total_scopes >= 200 and (index % 500 == 0 or index == total_scopes):
+                logger.info(
+                    "[freeze-semantics] built %d/%d scopes (%d builds) elapsed=%.2fs",
+                    index,
+                    total_scopes,
+                    len(templates_by_build),
+                    time.monotonic() - t_build,
+                )
+            scoped = wrap_scoped_code_index(code_index, scope)
+            admission = admissions.pop(scope.identity, None)
+            if admission is None:
+                unavailable[scope.identity] = admission_failures.get(
+                    scope.identity, "instance_semantics_exact_inputs_not_current"
+                )
+                continue
+            try:
+                value = build_instance_semantics(
+                    scope=scope,
+                    scoped_index=scoped,
+                    workbook=workbook,
+                    dependencies=dependencies,
+                    project_contracts_override=contracts_by_build.get(scope.build_context_id, []),
+                    _input_admission=admission,
+                    _build_template=templates_by_build.get(scope.build_context_id),
+                    _source_cache=source_cache,
+                    _bytes_cache=bytes_cache,
+                    _fragment_cache=fragment_cache,
+                )
+            except Exception:
+                unavailable[scope.identity] = "instance_semantics_freeze_unverifiable"
+                continue
+            if isinstance(value, SemanticsUnavailable):
+                unavailable[scope.identity] = value.reason
+            else:
+                snapshots[scope.identity] = value
+                receipt_bytes = receipt_bytes_by_build.get(scope.build_context_id)
+                if receipt_bytes is None:
+                    receipt_bytes = bytes(admission.context_receipt)
+                    receipt_bytes_by_build[scope.build_context_id] = receipt_bytes
+                native_input_receipts[scope.identity] = receipt_bytes
+                pre_facts_sha256[scope.identity] = hashlib.sha256(
+                    admission.program_facts
+                ).hexdigest()
+                templates_by_build.setdefault(scope.build_context_id, value)
+    source_cache.clear()
+    bytes_cache.clear()
+    fragment_cache.clear()
+    admissions.clear()
     if (
         _freeze_authority(
             authority_path,
@@ -819,22 +1659,25 @@ def freeze_instance_context(
         or current_dependencies(config) != dependencies
     ):
         raise ValueError("instance_semantics_dependencies_changed_during_freeze")
-    post_admissions, post_failures = _batch_input_admissions(
-        code_index, [snapshot.scope for snapshot in snapshots.values()]
-    )
-    for identity in list(snapshots):
-        post = post_admissions.get(identity)
-        if (
-            post is None
-            or bytes(post.context_receipt) != native_input_receipts[identity]
-            or bytes(post.program_facts) != bytes(admissions[identity].program_facts)
-        ):
-            snapshots.pop(identity)
-            native_input_receipts.pop(identity)
-            unavailable[identity] = post_failures.get(
-                identity, "instance_semantics_exact_inputs_changed_during_freeze"
-            )
-    snapshots = compose_linked_automatic_templates(snapshots, code_index)
+    with input_validation_pass():
+        t_post = time.monotonic()
+        post_removed = _stream_post_freeze_verification(
+            code_index, snapshots, native_input_receipts, pre_facts_sha256
+        )
+        unavailable.update(post_removed)
+        logger.info(
+            "[freeze-semantics] post-verify ok=%d removed=%d elapsed=%.2fs",
+            len(snapshots),
+            len(post_removed),
+            time.monotonic() - t_post,
+        )
+        t_link = time.monotonic()
+        snapshots = compose_linked_automatic_templates(snapshots, code_index)
+        logger.info(
+            "[freeze-semantics] compose_linked_automatic_templates elapsed=%.2fs total=%.2fs",
+            time.monotonic() - t_link,
+            time.monotonic() - started,
+        )
     context = InstanceSemanticsContext(
         config=config,
         code_index=code_index,
@@ -857,4 +1700,11 @@ def freeze_instance_context(
             runtime.require_current()
         except ValueError as exc:
             raise ValueError("instance_semantics_runtime_activation_not_current") from exc
+    _save_frozen_context_cache(
+        code_index=code_index,
+        context=context,
+        cache_key=cache_key,
+        pre_facts_sha256=pre_facts_sha256,
+        allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
+    )
     return context

@@ -238,14 +238,18 @@ def test_llm_input_projection_rejects_removed_sources(
     index.close()
 
 
-def test_llm_provider_applies_explicit_compiler_completion_limit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("limit", [1, 64, 255, 256, 257, 6000])
+def test_llm_provider_applies_explicit_compiler_completion_limit(tmp_path: Path, limit: int) -> None:
     index, workset = _build_workset(tmp_path)
     workset = split_workset_by_document(workset)[0]
     llm = FakeLLM()
 
-    LLMWikiCompilerProvider(llm, max_tokens=6000)(workset)
+    LLMWikiCompilerProvider(llm, max_tokens=limit)(workset)
 
-    assert llm.kwargs["max_tokens"] == 6000
+    assert llm.kwargs["max_tokens"] == limit
+    llm.max_tokens = 64
+    LLMWikiCompilerProvider(llm, max_tokens=limit)(workset)
+    assert llm.kwargs["max_tokens"] == min(limit, 64)
     index.close()
 
 
@@ -326,4 +330,138 @@ def test_llm_provider_stops_after_configured_failed_attempts(
         LLMWikiCompilerProvider(client)(workset)
 
     assert len(calls) == MAX_ATTEMPTS == 5
+    index.close()
+
+
+def test_llm_provider_recovers_from_truncated_terminal_tool_call(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    index, workset = _build_workset(tmp_path)
+    workset = split_workset_by_document(workset)[0]
+    client = LLMClient(
+        api_key="test",
+        base_url="http://example.invalid/v1",
+        models=["fake-wiki-model"],
+    )
+    calls = []
+    valid_payload = FakeLLM._payload(workset)
+
+    def fake_chat_completion(messages, **kwargs):
+        calls.append((list(messages), kwargs))
+        if len(calls) == 1:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "wiki_trunc_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": FINAL_TOOL_NAME,
+                                        "arguments": '{"constraint_proposals":[{"subject_id":"api:cut',
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 8192},
+            }
+        return _tool_response(valid_payload, len(calls))
+
+    monkeypatch.setattr(client, "chat_completion", fake_chat_completion)
+    result = LLMWikiCompilerProvider(client)(workset)
+
+    assert result["outcome"] == "background_only"
+    assert len(calls) == 2
+    # The truncated assistant tool_call must not be replayed without a tool result.
+    assert not any(
+        isinstance(msg, dict) and msg.get("tool_calls") for msg in calls[1][0]
+    )
+    assert any(
+        "truncated" in str(msg.get("content", "")).lower()
+        for msg in calls[1][0]
+        if isinstance(msg, dict)
+    )
+    assert calls[1][1].get("thinking") == {"type": "disabled"}
+    index.close()
+
+
+def test_llm_provider_raises_budget_exceeded_when_length_retry_still_truncates(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from zscope.wiki.compiler.chunker import CompilerChunkBudgetExceeded
+
+    index, workset = _build_workset(tmp_path)
+    workset = split_workset_by_document(workset)[0]
+    client = LLMClient(
+        api_key="test",
+        base_url="http://example.invalid/v1",
+        models=["fake-wiki-model"],
+    )
+    calls = []
+
+    def fake_chat_completion(messages, **kwargs):
+        calls.append(len(messages))
+        return {
+            "choices": [
+                {
+                    "finish_reason": "length",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": f"wiki_trunc_{len(calls)}",
+                                "type": "function",
+                                "function": {
+                                    "name": FINAL_TOOL_NAME,
+                                    "arguments": '{"constraint_proposals":[',
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 8192},
+        }
+
+    monkeypatch.setattr(client, "chat_completion", fake_chat_completion)
+    with pytest.raises(CompilerChunkBudgetExceeded, match="length"):
+        LLMWikiCompilerProvider(client)(workset)
+
+    assert len(calls) == 2
+    index.close()
+
+
+def test_llm_provider_reports_offending_subject_ids_for_repair(tmp_path: Path) -> None:
+    index, workset = _build_workset(tmp_path)
+    workset = split_workset_by_document(workset)[0]
+    ref_id = workset["allowed_source_refs"][0]
+    provider = LLMWikiCompilerProvider(FakeLLM())
+
+    invalid = provider._validate_terminal_payload(
+        {
+            "constraint_proposals": [
+                {
+                    "subject_id": "type:NotInAllowlist",
+                    "subject_kind": "type",
+                    "kind": "caller_precondition",
+                    "statement": "Must be non-null.",
+                    "normativity": "required",
+                    "source_refs": [ref_id],
+                }
+            ]
+        },
+        workset,
+    )
+    assert invalid["valid"] is False
+    assert "type:NotInAllowlist" in invalid["error"]
+    assert f"project:{workset['project_id']}" in invalid["error"]
     index.close()

@@ -108,13 +108,22 @@ def configure(
             if not isinstance(supplied, dict):
                 raise ValueError(f"Expected an object for profile {name}")
             profile = {**document["llms"].get(name, {}), **supplied}
-            for field in ("base_urls", "models", "api_key"):
+            if "api_key" in supplied and "api_keys" in supplied:
+                raise ValueError(f"Profile {name} must specify either api_key or api_keys")
+            if "api_keys" in supplied:
+                profile.pop("api_key", None)
+            if "api_key" in supplied:
+                profile.pop("api_keys", None)
+            credential_field = "api_keys" if "api_keys" in profile else "api_key"
+            for field in ("base_urls", "models", credential_field):
                 if field not in profile:
                     raise ValueError(f"Missing {field} for profile {name}")
                 raw = _expand_env(profile[field], environment=environment)
                 entries = [raw] if isinstance(raw, str) else raw
                 if field == "api_key" and not isinstance(raw, str):
                     raise ValueError("Invalid api_key")
+                if field == "api_keys" and not isinstance(raw, list):
+                    raise ValueError("Invalid api_keys")
                 if (
                     not isinstance(entries, list)
                     or not entries

@@ -144,8 +144,12 @@ def resolve_saved_config_stop_window(
     against ``now`` (default: the real current time).
     """
 
+    from ..config.project_env import project_environment
+
     path = _resolve_config_path(str(config_path) if config_path is not None else None)
-    raw: Mapping[str, Any] = _expand_env(load_yaml_unique(path))
+    raw: Mapping[str, Any] = _expand_env(
+        load_yaml_unique(path), environment=project_environment(path)
+    )
     model = parse_user_config_v3_document(path, raw, now=now)
     window = model.execution.stop_window
     if window is None:

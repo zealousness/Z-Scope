@@ -22,7 +22,7 @@ reuses the existing Analyzer, candidate ledger, cache and validation chain.
 from __future__ import annotations
 
 from copy import deepcopy
-from threading import Lock
+from threading import RLock
 import logging
 import os
 import posixpath
@@ -301,7 +301,7 @@ class ScopedCodeIndex:
         object.__setattr__(self, "scope", scope)
         object.__setattr__(self, "_fact_queries", [])
         object.__setattr__(self, "_program_rows", {})
-        object.__setattr__(self, "_program_lock", Lock())
+        object.__setattr__(self, "_program_lock", RLock())
         object.__setattr__(self, "_scope_gaps", [])
         object.__setattr__(self, "_blocked_calls", {})
 
@@ -346,7 +346,20 @@ class ScopedCodeIndex:
         _blocked.__name__ = name
         return _blocked
 
+    def clear_caches(self) -> None:
+        """Release per-scope cached rows and diagnostics without closing the shared base index."""
+        with self.__dict__["_program_lock"]:
+            self.__dict__["_program_rows"].clear()
+            context_rows = self.__dict__.get("_context_row_cache")
+            if isinstance(context_rows, dict):
+                context_rows.clear()
+            self.__dict__.pop("_native_probe_cache", None)
+            self.__dict__["_fact_queries"].clear()
+            self.__dict__["_scope_gaps"].clear()
+            self.__dict__["_blocked_calls"].clear()
+
     def close(self) -> None:  # the owner closes the shared index
+        self.clear_caches()
         return None
 
     def base_index(self) -> Any:
@@ -393,7 +406,12 @@ class ScopedCodeIndex:
     # -- scoped program facts ---------------------------------------------
 
     def get_function_program_facts(
-        self, func_name: str, file_path: str = "", *, build_context_id: str = ""
+        self,
+        func_name: str,
+        file_path: str = "",
+        *,
+        build_context_id: str = "",
+        cache_copy: bool = True,
     ) -> Dict[str, Any]:
         pinned = self.scope.build_context_id
         if build_context_id and build_context_id != pinned:
@@ -437,7 +455,7 @@ class ScopedCodeIndex:
             else:
                 facts = self._base.get_function_program_facts(query_name, file_path, build_context_id=pinned)
                 facts = facts if isinstance(facts, dict) else {}
-                if facts.get("complete") and facts.get("build_context_id") == pinned:
+                if cache_copy and facts.get("complete") and facts.get("build_context_id") == pinned:
                     if len(cache) >= 8:
                         del cache[next(iter(cache))]
                     cache[key] = deepcopy(facts)
@@ -1289,21 +1307,22 @@ class ScopedCodeIndex:
         )
 
     def _context_rows(self, kinds: Sequence[str], *, symbol: str = "") -> List[Dict[str, Any]]:
-        cached = self.__dict__.setdefault("_context_row_cache", {})
         key = (tuple(kinds), str(symbol or ""))
-        if key in cached:
-            return list(cached[key])
-        pinned = self.scope.build_context_id
-        rows: List[Dict[str, Any]] = []
-        getter = getattr(self._base, "get_compilation_facts", None)
-        if pinned and callable(getter):
-            try:
-                values = getter(pinned, kinds=tuple(kinds), symbol=str(symbol or ""))
-            except Exception:
-                values = []
-            rows = [row for row in (values or []) if isinstance(row, dict)]
-        cached[key] = rows
-        return list(rows)
+        with self._program_lock:
+            cached = self.__dict__.setdefault("_context_row_cache", {})
+            if key in cached:
+                return list(cached[key])
+            pinned = self.scope.build_context_id
+            rows: List[Dict[str, Any]] = []
+            getter = getattr(self._base, "get_compilation_facts", None)
+            if pinned and callable(getter):
+                try:
+                    values = getter(pinned, kinds=tuple(kinds), symbol=str(symbol or ""))
+                except Exception:
+                    values = []
+                rows = [row for row in (values or []) if isinstance(row, dict)]
+            cached[key] = rows
+            return list(rows)
 
     @staticmethod
     def _row_owner(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -1646,8 +1665,20 @@ class ScopedCodeIndex:
         instances: Dict[Tuple[str, str, int], InstanceScope] = {}
         for row in self._context_rows(self._FUNCTION_RECEIPT_KINDS):
             owner = self._row_owner(row)
-            usr = str(owner.get("usr") or "")
-            name = str(owner.get("name") or "")
+            callable_row = row.get("callable") if row.get("kind") == "program_function" else None
+            callable_row = callable_row if isinstance(callable_row, dict) else {}
+            c_usr = str(callable_row.get("usr") or "")
+            usr = c_usr or str(owner.get("usr") or "")
+            name = (
+                str(
+                    callable_row.get("qualified_name")
+                    or callable_row.get("name")
+                    or owner.get("name")
+                    or ""
+                )
+                if c_usr
+                else str(owner.get("name") or "")
+            )
             source = str(owner.get("file") or "")
             line = _as_positive_int(owner.get("line"))
             if not usr or not name or not source or not line:
@@ -1734,7 +1765,8 @@ class ScopedCodeIndex:
         expected_owner = raw_owner if isinstance(raw_owner, dict) else {}
         macros: List[Dict[str, Any]] = []
         globals_: List[Dict[str, Any]] = []
-        for row in self._context_rows(self._SYMBOL_RECEIPT_KINDS):
+        owner_symbol = self._usr_fact_symbol(str(expected_owner.get("usr") or ""))
+        for row in self._context_rows(self._SYMBOL_RECEIPT_KINDS, symbol=owner_symbol):
             owner = self._row_owner(row)
             if not self._same_owner(owner, expected_owner):
                 continue
@@ -1809,12 +1841,25 @@ class ScopedCodeIndex:
     def get_build_context(self, build_context_id: str) -> Optional[Dict[str, Any]]:
         if build_context_id != self.scope.build_context_id:
             return None
-        context = self._base.get_build_context(build_context_id)
-        return context if isinstance(context, dict) else None
+        getter = getattr(self._base, "get_build_context", None)
+        if callable(getter):
+            context = getter(build_context_id)
+            if isinstance(context, dict):
+                return context
+        for value in self.get_build_contexts():
+            if str(value.get("build_context_id") or "") == build_context_id:
+                return value
+        return None
 
     def get_build_contexts(self, file_path: str = "") -> List[Dict[str, Any]]:
-        base = self._base.get_build_contexts(file_path)
         pinned = self.scope.build_context_id
+        if not file_path and pinned:
+            getter = getattr(self._base, "get_build_context", None)
+            if callable(getter):
+                one = getter(pinned)
+                if isinstance(one, dict) and str(one.get("build_context_id") or "") == pinned:
+                    return [dict(one)]
+        base = self._base.get_build_contexts(file_path)
         return [
             dict(value)
             for value in (base if isinstance(base, list) else [])
@@ -1904,10 +1949,12 @@ class ScopedCodeIndex:
             payload.update(status="unavailable", reason="signal_store_unavailable")
             return payload
 
-        context = self._pinned_context(
-            self._base.get_build_contexts(self.scope.source) if self.scope.source else [],
-            pinned,
-        )
+        # The representative function can live in a header. Look up the
+        # exact build before asking the index for source-wide contexts.
+        get_one = getattr(base, "get_build_context", None)
+        context = self._pinned_context([get_one(pinned)], pinned) if callable(get_one) else None
+        if context is None and self.scope.source:
+            context = self._pinned_context(self._base.get_build_contexts(self.scope.source), pinned)
         if context is None and self.scope.source:
             context = self._pinned_context(self._base.get_build_contexts(""), pinned)
         command_id = str((context or {}).get("command_id") or "")
@@ -1967,13 +2014,21 @@ class ScopedCodeIndex:
         """
 
         pinned = self.scope.build_context_id
-        getter = getattr(self._base, "get_build_contexts", None)
-        if not callable(getter):
-            return GAP_UNKNOWN_BUILD_CONTEXT
-        contexts = getter(self.scope.source) if self.scope.source else getter("")
-        context = self._pinned_context(contexts, pinned)
-        if context is None and self.scope.source:
-            context = self._pinned_context(getter(""), pinned)
+        context: Optional[Dict[str, Any]] = None
+        if pinned:
+            get_one = getattr(self._base, "get_build_context", None)
+            if callable(get_one):
+                one = get_one(pinned)
+                if isinstance(one, dict) and str(one.get("build_context_id") or "") == pinned:
+                    context = one
+        if context is None:
+            getter = getattr(self._base, "get_build_contexts", None)
+            if not callable(getter):
+                return GAP_UNKNOWN_BUILD_CONTEXT
+            contexts = getter(self.scope.source) if self.scope.source else getter("")
+            context = self._pinned_context(contexts, pinned)
+            if context is None and self.scope.source:
+                context = self._pinned_context(getter(""), pinned)
         if context is None:
             return GAP_UNKNOWN_BUILD_CONTEXT
         if str(context.get("status") or "") != "indexed" or not bool(
@@ -2041,12 +2096,13 @@ class ScopedCodeIndex:
     def _native_probe(self) -> Tuple[Dict[str, Any], str]:
         """The exact native receipt facts and the reason they are unusable."""
 
-        cached = self.__dict__.get("_native_probe_cache")
-        if cached is not None:
-            return cast(Tuple[Dict[str, Any], str], cached)
-        facts, problem = self._compute_native_probe()
-        object.__setattr__(self, "_native_probe_cache", (facts, problem))
-        return facts, problem
+        with self._program_lock:
+            cached = self.__dict__.get("_native_probe_cache")
+            if cached is not None:
+                return cast(Tuple[Dict[str, Any], str], cached)
+            facts, problem = self._compute_native_probe()
+            object.__setattr__(self, "_native_probe_cache", (facts, problem))
+            return facts, problem
 
     def _compute_native_probe(self) -> Tuple[Dict[str, Any], str]:
         if not self.scope.usr:

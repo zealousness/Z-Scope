@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -44,11 +45,39 @@ from .compiler_compat import POLICY_VERSION as ARGUMENT_POLICY_VERSION, POLICY_D
 from .clang_derived_cache import DerivedCache, cache_key
 from .clang_source_snapshot import DerivedSourceSnapshots
 from .build_context import BuildContext
-from .clang_fact_storage import BLOB_ENCODING, PROTOCOL, read_blob_record, records, wire_records
+from .clang_fact_storage import (
+    BLOB_ENCODING,
+    PROTOCOL,
+    FactDictionary,
+    hydrate_v3_fact,
+    read_blob_record,
+    records,
+    wire_records,
+)
 
 logger = logging.getLogger(__name__)
-PRODUCER = "zscope.batch.v4"
+PRODUCER = "zscope.batch.v5"
 FAILURE_LOG_SAMPLES = 3
+
+
+def _include_lookups_hydrated(lookups: Any) -> bool:
+    """Reject cached v3 lookup receipts whose file dictionary references were not expanded."""
+    if lookups is None:
+        return True
+    if not isinstance(lookups, dict):
+        return False
+    for group in ("queries", "probe_lookups"):
+        entries = lookups.get(group)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            for field in ("location", "spelling_begin", "spelling_end"):
+                loc = entry.get(field)
+                if isinstance(loc, dict) and "f" in loc and "file" not in loc:
+                    return False
+    return True
 
 def _diagnostic_preview(text: str, limit: int = 2000) -> str:
     text = text.strip()
@@ -121,7 +150,8 @@ class BatchIndexer:
     def __init__(self, backend: Any, executable: str, capability: Dict[str, Any]):
         self._native_cache: Optional[DerivedCache] = None
         self._native_sources: Optional[DerivedSourceSnapshots] = None
-        self.cancel = threading.Event()
+        backend_cancel = getattr(backend, "_cancel_event", None)
+        self.cancel = backend_cancel if isinstance(backend_cancel, threading.Event) else threading.Event()
         self.backend = backend
         self.root = Path(backend._source_path).resolve()
         self.db = backend._db
@@ -146,19 +176,24 @@ class BatchIndexer:
             )
         self.validation_excludes.append(owner.parent / "clang_type_refs_report.json")
         self.validation_excludes.append(self.root / ".cache" / "clangd")
-        # The ordinary CLI publishes these fixed report names in the project
+        # The ordinary CLI publishes these fixed scan/report names in the project
         # root after the native input snapshot has been taken.  They are
         # Z-SCOPE outputs, not compiler inputs; allowing their first creation
         # to alter include-search membership would force an unrelated rebuild
-        # on the next scan.  Keep this list exact -- arbitrary report-like
-        # names must remain visible because C/C++ may include any filename.
+        # or invalidate live job runtime outputs mid-scan.  Keep this list
+        # exact -- arbitrary names must remain visible because C/C++ may
+        # include any filename.
         self.validation_excludes.extend(
             self.root / name
             for name in (
+                "entry_functions_list.json",
+                "entry_functions_diff.json",
                 "report.json",
                 "report.md",
+                "report.timings.json",
                 "zscope_batch_report.json",
                 "zscope_batch_report.md",
+                "zscope_batch_report.timings.json",
             )
         )
         if backend._compile_commands_path:
@@ -238,6 +273,7 @@ class BatchIndexer:
                 and manifest.get("dependencies_complete")
                 and self.validator.dependencies(manifest.get("dependencies"))
                 and self.validator.searches(manifest.get("search_directories"))
+                and _include_lookups_hydrated(manifest.get("include_lookups"))
                 and include_probes_current(
                     manifest.get("include_probes"), manifest.get("include_lookups")
                 )
@@ -316,11 +352,12 @@ class BatchIndexer:
                 {"errno": exc.errno, "filename": exc.filename},
             ) from exc
         footer: Dict[str, Any] = {}
+        footer_dictionary: Optional[FactDictionary] = None
         target_values: Dict[str, Any] = {}
         artifact_error = ""
         first = True
         try:
-            for row, _ in wire_records(temporary):
+            for row, dictionary in wire_records(temporary):
                 if first and row.get("protocol") != PROTOCOL:
                     raise ValueError("native artifact protocol mismatch")
                 first = False
@@ -333,8 +370,12 @@ class BatchIndexer:
                         }
                     )
                 footer = row
+                footer_dictionary = dictionary
             if footer.get("kind") != "complete":
                 raise ValueError("native artifact missing complete footer")
+            if footer_dictionary is None:
+                raise ValueError("v3 compilation package is missing its dictionary")
+            footer = footer_dictionary.hydrate(footer)
         except (EOFError, OSError, ValueError) as exc:
             artifact_error = f"{type(exc).__name__}: {exc}"
         adjustments = footer.get("argument_adjustments", {}) if not artifact_error else {}
@@ -519,6 +560,61 @@ class BatchIndexer:
                 self.cache / "latest_run.json",
             )
 
+    _STALE_CACHE_SUFFIXES = (
+        ".partial.jsonl.gz",
+        ".partial.jsonl",
+        ".jsonl.gz",
+        ".jsonl",
+        ".job.json",
+        ".stdout.log",
+        ".stderr.log",
+        ".json",
+    )
+
+    def _prune_stale_cache(self, active_keys: Set[str]) -> int:
+        """Remove obsolete TU package generations not referenced by the current plan.
+
+        A toolchain or header upgrade changes every TU's key. Reclaiming obsolete
+        cache files before extraction prevents multi-GB 2x disk amplification
+        (and downstream SQLite import ENOSPC) on large C/C++ repositories while
+        preserving every active key, ``latest_run.json``, and any foreign files.
+        """
+        if not self.cache.is_dir():
+            return 0
+        removed = 0
+        try:
+            entries = list(os.scandir(self.cache))
+        except OSError:
+            return 0
+        for entry in entries:
+            name = entry.name
+            if name == "latest_run.json" or name.endswith(".tmp"):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            stem: Optional[str] = None
+            for suffix in self._STALE_CACHE_SUFFIXES:
+                if name.endswith(suffix):
+                    stem = name[: -len(suffix)]
+                    break
+            # Package keys are SHA-256 digests. A common suffix alone does not
+            # identify a cache artifact (e.g. a manually saved diagnostic).
+            if not stem or stem in active_keys or not re.fullmatch(r"[0-9a-f]{64}", stem):
+                continue
+            try:
+                Path(entry.path).unlink()
+                removed += 1
+            except OSError:
+                pass
+        if removed:
+            logger.info(
+                "[clang-batch] pruned %d stale cache file(s) from %s", removed, self.cache
+            )
+        return removed
+
     def _trim_package_cache(self, key: str) -> None:
         """Discard execution temporaries, retaining the reusable TU package.
 
@@ -575,6 +671,7 @@ class BatchIndexer:
         if jobs:
             from ..orchestration.jobs.scheduler_hook import report_job_phase, report_job_progress
 
+            self._prune_stale_cache({job["key"] for job in jobs})
             self.stats["phase"] = "extract"
             report_job_phase(
                 "indexing_clang",
@@ -593,12 +690,17 @@ class BatchIndexer:
                 futures = {pool.submit(copy_context().run, self._extract, job): job for job in jobs}
                 try:
                     for future in as_completed(futures):
+                        if self.cancel.is_set():
+                            for pending_future in futures:
+                                pending_future.cancel()
+                            return False
                         job = futures[future]
                         try:
                             package = future.result()
                             packages[job["key"]] = package
                             if not package["reused"]:
                                 atomic_json(self.cache / (job["key"] + ".json"), package)
+                                self._trim_package_cache(job["key"])
                                 self.stats["argument_retries"] += max(
                                     0,
                                     len(package.get("argument_adjustments", {}).get("attempts", []))
@@ -693,6 +795,7 @@ class BatchIndexer:
                 "packages": {key: p["artifact_sha256"] for key, p in packages.items()},
                 "producer": PRODUCER,
                 "fallback": sorted(fallback),
+                "validation_excludes": [str(p) for p in self.validation_excludes],
             }
         )
         if (
@@ -718,6 +821,8 @@ class BatchIndexer:
                 "[clang-batch] unchanged query-ready input; type_refs_complete=%s", complete
             )
             return True
+        if self.cancel.is_set():
+            return False
         visible = {p: h for p, h in hashes.items() if p in covered} if batch_only else hashes
         self._publish_incremental(jobs, packages, visible, set() if batch_only else fallback, input_key, started)
         return True
@@ -732,7 +837,14 @@ class BatchIndexer:
         self.stats["phase"] = "import"
         db = self.db
         conn = db._conn
-        with db.replace_tu_facts_batch_transaction(native_publication=True):
+        cold_db = (
+            conn.execute("SELECT 1 FROM compilation_instances LIMIT 1").fetchone() is None
+            and conn.execute("SELECT 1 FROM translation_units LIMIT 1").fetchone() is None
+        )
+        with db.replace_tu_facts_batch_transaction(
+            native_publication=True,
+            prefer_rollback_journal=cold_db,
+        ):
             generation = db.get_metadata(GENERATION_KEY) or digest_json([input_key, "function-types-v7"])
             old = {
                 row["context_id"]: (row["artifact_sha"], row["manifest"])
@@ -765,6 +877,8 @@ class BatchIndexer:
             dirty.update(fallback)
             dirty_relative = {self._relative(path) for path in dirty}
             for key in removed | changed:
+                if self.cancel.is_set():
+                    raise RuntimeError("batch extraction cancelled during publication")
                 conn.execute("DELETE FROM compilation_facts WHERE context_id=?", (key,))
                 conn.execute("DELETE FROM compilation_instances WHERE context_id=?", (key,))
             refreshed = 0
@@ -780,7 +894,19 @@ class BatchIndexer:
                     conn.execute(f"DROP INDEX IF EXISTS {name}")
             self._import_compilation_facts(conn, instances, changed)
             if cold:
+                from ..orchestration.jobs.scheduler_hook import report_job_phase as _report_idx_phase
+
+                _report_idx_phase(
+                    "indexing_clang_indexes",
+                    message="building SQLite compilation fact indexes",
+                )
                 db.create_compilation_fact_indexes()
+            from ..orchestration.jobs.scheduler_hook import report_job_phase as _report_pub_phase
+
+            _report_pub_phase(
+                "indexing_clang_publish",
+                message="publishing derived Clang symbol, reference, and program fact indexes",
+            )
 
             conn.execute("CREATE TEMP TABLE IF NOT EXISTS native_projection(file TEXT PRIMARY KEY, context TEXT)")
             conn.execute("DELETE FROM native_projection")
@@ -1094,6 +1220,7 @@ class BatchIndexer:
         self, stage: KnowledgeDB, hashes: Dict[str, str], fallback: Set[str], *,
         dirty_files: Optional[Set[str]] = None, definitions: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
+        """Publish base facts from the caller's transaction-local native_projection."""
         from .clang_extractor import ClangExtractor
 
         if definitions is None:
@@ -1136,13 +1263,27 @@ class BatchIndexer:
                     "UPDATE translation_units SET file_path=? WHERE id=?",
                     (relative, keeper["id"]),
                 )
+        base_kinds = ("function", "type", "global", "macro", "include", "call", "type_reference")
+        pending_files: Dict[str, Tuple[str, str]] = {}
         for source, digest in hashes.items():
             if dirty_files is not None and source not in dirty_files:
                 continue
             if source in fallback:
                 continue
-            relative = self._relative(source)
-            values: Dict[str, Any] = {
+            pending_files[self._relative(source)] = (source, digest)
+
+        by_context: Dict[str, List[str]] = {}
+        projected_files: Set[str] = set()
+        if pending_files:
+            for proj_file, proj_ctx in stage._conn.execute(
+                "SELECT file, context FROM native_projection"
+            ):
+                if proj_file in pending_files:
+                    by_context.setdefault(proj_ctx, []).append(proj_file)
+                    projected_files.add(proj_file)
+
+        def _empty_values() -> Dict[str, Any]:
+            return {
                 key: []
                 for key in (
                     "func_rows",
@@ -1153,107 +1294,155 @@ class BatchIndexer:
                     "include_rows",
                 )
             }
-            tu_id, changed = stage.register_tu_hash(relative, digest, commit=False)
-            seen: Set[str] = set()
-            for row in self._rows(
-                stage,
-                source,
-                ("function", "type", "global", "macro", "include", "call", "type_reference"),
-            ):
-                key = digest_json(row)
-                if key in seen:
-                    continue
-                seen.add(key)
-                kind = row["kind"]
-                if kind == "function":
-                    values["func_rows"].append(
-                        (
-                            row["name"],
-                            relative,
-                            row["begin"]["line"],
-                            row["end"]["line"],
-                            " ".join(row["signature"].strip().rstrip(";").split()),
-                            int(row["is_static"]),
-                            int(row["is_inline"]),
-                            int(row["is_declaration"]),
-                            tu_id,
-                        )
+
+        def _append_fact(
+            values: Dict[str, Any], seen: Set[str], relative: str, tu_id: int, row: Dict[str, Any]
+        ) -> None:
+            key = digest_json(row)
+            if key in seen:
+                return
+            seen.add(key)
+            kind = row["kind"]
+            if kind == "function":
+                values["func_rows"].append(
+                    (
+                        row["name"],
+                        relative,
+                        row["begin"]["line"],
+                        row["end"]["line"],
+                        " ".join(row["signature"].strip().rstrip(";").split()),
+                        int(row["is_static"]),
+                        int(row["is_inline"]),
+                        int(row["is_declaration"]),
+                        tu_id,
                     )
-                elif kind == "type_reference" and row["target"].get("is_system_header"):
-                    target = row["target"]
-                    if target.get("type_definition"):
-                        values["type_rows"].append(
-                            {
-                                "name": target.get("qualified_name") or target["name"],
-                                "kind": target["type_kind"],
-                                "file_path": self._relative(target["location"]["file"]),
-                                "start_line": target["location"]["line"],
-                                "end_line": target["location"]["line"],
-                                "full_definition": target["type_definition"],
-                                "members": [],
-                            }
-                        )
-                elif kind == "type":
+                )
+            elif kind == "type_reference" and row["target"].get("is_system_header"):
+                target = row["target"]
+                if target.get("type_definition"):
                     values["type_rows"].append(
                         {
-                            "name": row["target"]["qualified_name"],
-                            "kind": row["type_kind"],
-                            "file_path": relative,
-                            "start_line": row["begin"]["line"],
-                            "end_line": row["end"]["line"],
-                            "full_definition": row["definition"],
-                            "members": [
-                                (m["name"], m["type"], i) for i, m in enumerate(row["members"])
-                            ],
+                            "name": target.get("qualified_name") or target["name"],
+                            "kind": target["type_kind"],
+                            "file_path": self._relative(target["location"]["file"]),
+                            "start_line": target["location"]["line"],
+                            "end_line": target["location"]["line"],
+                            "full_definition": target["type_definition"],
+                            "members": [],
                         }
                     )
-                elif kind == "global":
-                    values["global_rows"].append(
-                        {
-                            "name": row["target"]["qualified_name"],
-                            "detail": row["type"],
-                            "file_path": relative,
-                            "line": row["location"]["line"],
-                            "metadata": {
-                                key: row[key]
-                                for key in (
-                                    "is_extern",
-                                    "storage_class",
-                                    "qualifiers",
-                                    "initializer",
-                                    "definition_kind",
-                                )
-                            },
-                        }
+            elif kind == "type":
+                values["type_rows"].append(
+                    {
+                        "name": row["target"]["qualified_name"],
+                        "kind": row["type_kind"],
+                        "file_path": relative,
+                        "start_line": row["begin"]["line"],
+                        "end_line": row["end"]["line"],
+                        "full_definition": row["definition"],
+                        "members": [
+                            (m["name"], m["type"], i) for i, m in enumerate(row["members"])
+                        ],
+                    }
+                )
+            elif kind == "global":
+                values["global_rows"].append(
+                    {
+                        "name": row["target"]["qualified_name"],
+                        "detail": row["type"],
+                        "file_path": relative,
+                        "line": row["location"]["line"],
+                        "metadata": {
+                            k: row[k]
+                            for k in (
+                                "is_extern",
+                                "storage_class",
+                                "qualifiers",
+                                "initializer",
+                                "definition_kind",
+                            )
+                        },
+                    }
+                )
+            elif kind == "macro":
+                values["macro_rows"].append(
+                    (
+                        row["name"],
+                        relative,
+                        row["begin"]["line"],
+                        row["end"]["line"],
+                        f'{row["name"]}@{relative}:{row["begin"]["line"]}-{row["end"]["line"]}',
+                        row["definition"],
+                        int(row["is_function_like"]),
                     )
-                elif kind == "macro":
-                    values["macro_rows"].append(
-                        (
-                            row["name"],
-                            relative,
-                            row["begin"]["line"],
-                            row["end"]["line"],
-                            f'{row["name"]}@{relative}:{row["begin"]["line"]}-{row["end"]["line"]}',
-                            row["definition"],
-                            int(row["is_function_like"]),
-                        )
+                )
+            elif kind == "include":
+                values["include_rows"].append(
+                    (
+                        relative,
+                        self._relative(row["target_file"]),
+                        row["location"]["line"],
+                        int(row["is_system"]),
                     )
-                elif kind == "include":
-                    values["include_rows"].append(
-                        (
-                            relative,
-                            self._relative(row["target_file"]),
-                            row["location"]["line"],
-                            int(row["is_system"]),
-                        )
-                    )
-                elif kind == "call":
-                    values["call_rows"].append(self._call_values(row, relative, definitions))
+                )
+            elif kind == "call":
+                values["call_rows"].append(self._call_values(row, relative, definitions))
+
+        def _flush_file(relative: str, tu_id: int, changed: bool, values: Dict[str, Any]) -> None:
             fingerprint = digest_json([PRODUCER, values])
             if changed or stage.get_metadata("clang_batch_base:" + relative) != fingerprint:
                 ClangExtractor._publish_tu_facts(stage, tu_id, **values)
                 stage.mark_tu_indexed(tu_id, commit=False)
                 stage.set_metadata("clang_batch_base:" + relative, fingerprint, commit=False)
+
+        kind_placeholders = ",".join("?" for _ in base_kinds)
+        blob_cache: Dict[str, Any] = {}
+        for context_id, rel_files in by_context.items():
+            target_set = set(rel_files)
+            tu_meta: Dict[str, Tuple[int, bool]] = {}
+            values_by_file: Dict[str, Dict[str, Any]] = {}
+            seen_by_file: Dict[str, Set[str]] = {}
+            for rel in rel_files:
+                _, digest = pending_files[rel]
+                tu_meta[rel] = stage.register_tu_hash(rel, digest, commit=False)
+                values_by_file[rel] = _empty_values()
+                seen_by_file[rel] = set()
+            for fact in stage._conn.execute(
+                "SELECT file_path, blob_id, data FROM compilation_facts "
+                f"WHERE context_id=? AND kind IN ({kind_placeholders}) ORDER BY sequence",
+                (context_id, *base_kinds),
+            ):
+                rel = fact["file_path"]
+                if rel not in target_set:
+                    continue
+                blob_id = fact["blob_id"]
+                if blob_id:
+                    blob_row = blob_cache.get(blob_id)
+                    if blob_row is None:
+                        blob_row = stage._conn.execute(
+                            "SELECT encoding, raw_bytes, payload FROM fact_blobs WHERE blob_id=?",
+                            (blob_id,),
+                        ).fetchone()
+                        if len(blob_cache) >= 8192:
+                            blob_cache.clear()
+                        blob_cache[blob_id] = blob_row
+                    if blob_row is None:
+                        continue
+                    row = hydrate_v3_fact(
+                        blob_id, blob_row["encoding"], blob_row["raw_bytes"], blob_row["payload"]
+                    )
+                else:
+                    row = json.loads(fact["data"])
+                _append_fact(values_by_file[rel], seen_by_file[rel], rel, tu_meta[rel][0], row)
+            for rel in rel_files:
+                tu_id, changed = tu_meta[rel]
+                _flush_file(rel, tu_id, changed, values_by_file[rel])
+
+        for rel, (_, digest) in pending_files.items():
+            if rel in projected_files:
+                continue
+            tu_id, changed = stage.register_tu_hash(rel, digest, commit=False)
+            _flush_file(rel, tu_id, changed, _empty_values())
         if fallback:
             if not self.backend._ensure_extractor():
                 raise RuntimeError("clangd fallback could not start")
@@ -1304,10 +1493,20 @@ class BatchIndexer:
     ) -> None:
         if not changed:
             return
+        from ..orchestration.jobs.scheduler_hook import report_job_phase, report_job_progress
+
+        total_changed = len(changed)
+        report_job_phase(
+            "indexing_clang_import",
+            message=f"importing native facts for {total_changed} compilation instance(s)",
+            total=total_changed,
+            unit="tus",
+        )
         known = {row[0] for row in conn.execute("SELECT blob_id FROM fact_blobs")}
         blob_rows: List[tuple] = []
         fact_rows: List[tuple] = []
         local_paths: Dict[str, str] = {"": ""}
+        imported = 0
 
         def flush() -> None:
             conn.executemany("INSERT OR IGNORE INTO fact_blobs VALUES (?,?,?,?)", blob_rows)
@@ -1354,6 +1553,14 @@ class BatchIndexer:
                     raise ValueError("native package changed during import: " + str(artifact))
             flush()
             conn.execute("UPDATE compilation_instances SET facts_digest=? WHERE context_id=?", (digest.hexdigest(), key))
+            imported += 1
+            report_job_progress(
+                completed=imported,
+                total=total_changed,
+                active=1 if imported < total_changed else 0,
+                unit="tus",
+                force=(imported == total_changed),
+            )
 
     def _publish_program_facts(self, stage: KnowledgeDB, dirty_files: Set[str]) -> None:
         if not dirty_files:
@@ -1365,9 +1572,17 @@ class BatchIndexer:
                 fact["blob_id"], fact["encoding"], fact["raw_bytes"], fact["payload"]
             )["row"]
             owner = row.get("owner") or {}
-            if owner.get("name"):
+            callable_row = row.get("callable") if row.get("kind") == "program_function" else None
+            callable_row = callable_row if isinstance(callable_row, dict) else {}
+            func_name = (
+                callable_row.get("qualified_name")
+                or callable_row.get("name")
+                or owner.get("name")
+                or fact["symbol"]
+            )
+            if func_name:
                 rows.append((
-                    owner["name"], fact["file_path"], int(owner.get("line") or 0), row["kind"],
+                    func_name, fact["file_path"], int(owner.get("line") or 0), row["kind"],
                     fact["blob_id"], "", fact["blob_id"], fact["owner_usr"],
                 ))
             if len(rows) >= 1000:

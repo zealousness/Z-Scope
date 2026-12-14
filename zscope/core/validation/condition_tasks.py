@@ -122,6 +122,15 @@ def _members(values: list[Any]) -> dict[str, Any]:
     return {json.dumps(value, sort_keys=True, ensure_ascii=False): value for value in values}
 
 
+def supports_verified_fact(
+    fact: Mapping[str, Any], positive: Iterable[str], counters: Iterable[str]
+) -> bool:
+    if fact.get("condition_outcome") != "refuted":
+        return True
+    conditions = set(fact.get("condition_ids") or ())
+    return bool(conditions and conditions.isdisjoint(positive) and conditions.issubset(counters))
+
+
 def refuted_positive_conditions(
     facts: Iterable[Mapping[str, Any]], required: Iterable[str]
 ) -> set[str]:
@@ -152,17 +161,19 @@ class ConditionTable:
             for name in obligation.get("positive_conditions") or []
         }
         for name in obligation.get("counterfact_kinds") or []:
-            if name in UNIVERSAL_COUNTERFACTS:
-                self.rows[name] = {
-                    "condition_id": name,
-                    "goal": name,
-                    "mode": "coverage",
-                    "purpose": "reject",
-                    "claim_scope": UNIVERSAL_COUNTERFACTS[name],
-                    "status": "pending",
-                    "fact_refs": [],
-                    "query_ids": [],
-                }
+            if name in self.rows:
+                continue
+            scope = UNIVERSAL_COUNTERFACTS.get(name)
+            self.rows[name] = {
+                "condition_id": name,
+                "goal": name,
+                "mode": "coverage" if scope else "witness",
+                "purpose": "reject",
+                **({"claim_scope": scope} if scope else {}),
+                "status": "pending",
+                "fact_refs": [],
+                "query_ids": [],
+            }
         self.context = task_context(request)
         self.build = str(request.get("candidate_build_context_id") or "")
         self.subject = str(

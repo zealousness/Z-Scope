@@ -214,6 +214,7 @@ def test_sqlite_queries_stay_compatible_with_declared_3_8_10_2_floor() -> None:
             r"\bALTER\s+TABLE\b[\s\S]*?\b(?:DROP|RENAME)\s+COLUMN\b", re.IGNORECASE
         ),
         "json function": re.compile(r"\bJSON_[A-Z_]+\s*\(", re.IGNORECASE),
+        "new schema table alias": re.compile(r"\bSQLITE_SCHEMA\b", re.IGNORECASE),
         "new scalar function": re.compile(r"\b(?:FORMAT|IIF|UNIXEPOCH)\s*\(", re.IGNORECASE),
         "expression index": re.compile(
             r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\b[\s\S]*?\bON\b\s+[^\s(]+\s*"

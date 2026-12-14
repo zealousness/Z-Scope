@@ -1,10 +1,10 @@
-# Z-SCOPE 架构文档（v1.3.6）
+# Z-SCOPE 架构文档（v1.3.7）
 
 ## 1. 架构定位
 
 Z-SCOPE 是面向大型 C/C++ 项目的证据优先静态分析平台，并提供 Java Preview。系统以结构化代码事实、程序分析后端信号、项目语义快照和多智能体验证为基础，构建可审计、可恢复、可扩展的缺陷发现流水线。
 
-平台采用“静态事实先行、语义推理收敛”的架构原则。C/C++ 内存、资源生命周期和并发问题首先由 Regex、Clang、SVF/Saber 与规则产生证据；Java 由 source/java_unified 结构索引、SootUp/WALA/Joern 信号和 Java 规则产生证据。LLM Agent 负责在受控上下文中补全跨模块意图、判断业务约束、验证可利用性，并将结果收敛为可追踪报告。C/C++ Joern 在 1.x 中仅保留弃用兼容入口。
+平台先从源代码、编译信息和规则中收集证据。C/C++ 使用 Regex、Clang 和 SVF/Saber，Java 使用源码索引和 Joern 等工具。模型结合这些证据和项目约定核对问题，报告保留判断依据，供用户复核。
 
 Review 完整事实实验默认关闭：底层保留绑定编译配置的完整相关事实，模型按需分页，程序检查器独立核对候选义务。V3 可实验性构建 uncertain 项的正面案例，V2b 审查旧拒绝；版本化复核封套经过验收后仍由统一 ValidationPipeline 分流。关联发现进入最多一代的独立追加 Ledger，原主 Ledger 保持冻结。具体边界见[分析流水线](modules/analysis-pipeline.md)和[Benchmark](modules/benchmarking.md)。
 
@@ -79,7 +79,7 @@ flowchart TB
         JavaSource["Java source structure"]
         JavaUnified["Java unified<br/>SootUp + WALA + Joern signals"]
         Unified["Unified<br/>Clang + SVF<br/>entry clusters"]
-        KDB["KnowledgeDB v14<br/>代码事实 + macro + IR"]
+        KDB["KnowledgeDB<br/>代码事实、宏与中间表示"]
     end
 
     subgraph EvidencePlane["证据平面"]
@@ -105,6 +105,7 @@ ReviewMemory["ReviewMemory<br/>baseline + suppression + advisory review patterns
 
     Ingress --> Config --> Workflow
     Ingress --> PrimitiveDiscovery["独立原语发现 + 人工复核"] --> UserCfg
+    PrimitiveDiscovery --> ApiDirectory["接口与宏目录 · 仅说明和登记"]
     Workflow --> DiffImpact --> SemanticsGate["只读项目语义门禁"]
     UserCfg --> SemanticsGate
     SemanticsGate --> Snapshot
@@ -166,7 +167,7 @@ v1.2 没有替换 v1.1 的主平面；该版本的架构增量集中在性能、
 
 配置加载分为三层：
 
-1. `UserConfigV3` 严格解析用户 YAML，包含 llms、project、scan、indexing、concurrency 与可选 rules；工程目标逐项保留，多目标执行仍明确拒绝。YAML 父目录是唯一工程根，不接受独立 root/source_root；项目内相对路径从该目录解析。
+1. `UserConfigV3` 严格解析用户 YAML，读取模型、工程和扫描设置，以及可选的 `execution`、`indexing`、`concurrency` 和 `rules`；工程目标逐项保留，多目标执行仍明确拒绝。YAML 父目录是唯一工程根，不接受独立 root/source_root；项目内相对路径从该目录解析。
 2. 打包的 `runtime_defaults.yaml` 解析为 `RuntimeSpec`，提供 Agent 启用状态/LLM 角色、分析预算、缓存、报告策略和稳定算法默认值。
 3. loader 把两者组合为内部 `EffectiveConfig`，并把 RuntimeSpec 的版本、来源路径和 SHA-256 写入配置哈希、缓存身份与报告 metadata。
 
@@ -190,7 +191,7 @@ v1.2 没有替换 v1.1 的主平面；该版本的架构增量集中在性能、
 
 当 `${snapshot_dir}/balanced_rollout_state.json` 存在时，配置生效边界在创建 usage 账本之前执行统一灰度策略。状态必须是由受保护控制面使用专用环境密钥生成的 HMAC-SHA256 信封，并通过 schema/policy/language/release identity、单调 sequence、签发时间、有效期和内部状态校验，才有权改变省略档位：telemetry/回退状态强制 fast，validator opt-in 不启用语义/发现，semantic shadow 运行候选盲发现但将其闭合为不进入用户视图的 `shadow_observation`，10/50/100 依据稳定 project-id bucket 做确定性 enrollment。CLI、Web、MCP 和报告均回显 requested/effective depth、rollout stage、bucket、认证状态与语义/发现可见性；无密钥、裸文件、篡改、过期或 identity 不匹配均视为 unmanaged，不能把省略档位切为 balanced，但不会阻断用户显式 `--scan-depth balanced|deep`。没有安装状态文件的开发/既有部署保持原配置行为。
 
-Workflow 是 Python 编排层的执行计划，不作为大段提示词注入模型。CLI 选择运行模式：默认使用 `default`，`--resume` 切换到 `resume`，`--maintain` 切换到 `maintain`；`--mode ruledriven` 和 `--mode alert-verify` 走各自的专用入口，但仍共享 call-level usage 账本和验证协议。`ScanSessionRunner` 会在 session 步骤后决定入口形态：显式 `entry_functions_list`、入口发现候选或 diff impact 候选进入批量模式，否则回退到 `entry_function` 单入口模式。public v3 不暴露 workflow 或 `analysis` 区块，扫描成本由报告计量而不是运行时 token 门限控制。
+Workflow 定义编排层的执行步骤。默认扫描使用 `default`，`--resume` 和 `--maintain` 分别使用 `resume` 和 `maintain`。`--mode alert-verify` 单独处理外部 SARIF 报告。`ScanSessionRunner` 根据入口清单、自动发现或 Git 差异选择批量扫描。没有批量入口时，使用配置中的 `entry_function`。
 
 ### 4.2 批量、断点续扫和增量维护
 
@@ -199,9 +200,8 @@ Workflow 是 Python 编排层的执行计划，不作为大段提示词注入模
 | 默认单入口 | `project.entry_function` | 未配置 `entry_functions_list` 且入口发现无候选时，分析单个入口并生成 `report.json/md` |
 | 默认批量 | `project.entry_functions_list` 或入口发现候选 | 多线程执行每个入口，汇总 `zscope_batch_report.json/md` |
 | `--diff-base` / `--diff-head` | `entry_functions_diff.json` | 从 git diff 映射变更函数并反向寻找受影响入口；报告标注 diff relevance |
-| `--resume` | `resume.yaml` | 从 `snapshots.db` 跳过已有成功 final report 且无 pending validation 的函数，最后合并跳过项报告 |
-| `--maintain` | `maintain.yaml` | 比较源码/语义哈希，未变更函数零 Token 复用历史报告，变更函数先调和历史缺陷再重扫 |
-| `--mode ruledriven` | Joern | Joern 规则扫描后交给 LLM 验证 |
+| `--resume` | `resume.yaml` | 继续中断的批量扫描，核对已有检查点并复用仍然有效的结果 |
+| `--maintain` | `maintain.yaml` | 比较源码与接口变化，复查历史问题并更新结果 |
 | `--mode alert-verify` | SARIF | 将外部 SAST 告警归一化为 `ExternalAlert`，再由 LLM 二次确认 |
 | `--export-sarif` | 完成后的 Z-SCOPE 报告 | 将本次扫描结果导出为 SARIF v2.1.0，供代码扫描平台消费 |
 
@@ -218,7 +218,7 @@ diff impact 模式由 CLI 的 `--diff-base` 启用，不能与 `--resume` 或 `-
 - `zscope/orchestration/workflow_executor.py` 执行声明式 workflow step，并在报告 metadata 中记录进度。
 - `zscope/orchestration/workflow_runner.py` 装配单入口运行态，负责 state factory、workflow executor、report build/persist/finalize 回调和已有报告返回路径；history reconciler 与 validation runner 仍由 `Analyzer` step handler 调用。
 
-`--discover-primitives` 是独立控制面命令：它构建所有精确函数实例的 native 事实，以当前验证的 packaged primitive 和 YAML 中 confirmed primitive 为根，在 link group/SCC 上发现 wrapper、宏、pointer slot 与 dispatcher。人工审核面只发布效果跨函数边界可观察、载体能精确映射并由规则实际消费的高信号契约；普通字符串/数值 standard-operation 薄封装及无法完整映射全部操作数的 copy helper 留在机器事实层。standard-operation 自动提升当前仅覆盖路径协议消费者能够重放的 `access/stat/lstat/faccessat/fstatat` 委托。宏 wrapper 在同一次命令内基于精确 native 定义收据求传递闭包，并把嵌套调用的参数或全局对象逐层映射到结构化 ObjectPath；名称相似或缺少实参映射都不能进入执行语义。dispatcher 只有在精确 handler 实例已进入该高信号接口闭包时才成为审核候选，普通业务 switch 不进入语义 YAML。pointer binding 只有在当前 native/SVF 证据给出精确、非空且闭合的目标集时才成为待复核 YAML 行；只有 slot/callsite 而没有目标集的调用进入机器 coverage gap，不能要求人工确认一个 schema 本身不允许发布的空绑定，也不能据此宣传已覆盖间接调用。模型只对首次出现、证据变化或歧义候选做一次 advisory 初审与最多一次事实补全，不能把行发布为 confirmed。结果以 pending/stale 合并到同一 YAML，原始事实和模型响应写入 `.zscope_snapshots/semantics/` 后退出。`--infer-user-config` 仅为一个版本周期的别名，不再读写 XLSX。
+`--discover-primitives` 是独立控制面命令：它构建所有精确函数实例的 native 事实，以当前验证的 packaged primitive 和 YAML 中 confirmed primitive 为根，在 link group/SCC 上发现 wrapper、宏、pointer slot 与 dispatcher。独立发现按参数、状态变化和资源去向推断池与句柄候选。当前构建内经协议核验的配对和透明转发进入自动契约。普通字符串/数值 standard-operation 薄封装及无法完整映射全部操作数的 copy helper 留在机器事实层。standard-operation 自动提升当前仅覆盖路径协议消费者能够重放的 `access/stat/lstat/faccessat/fstatat` 委托。宏 wrapper 在同一次命令内基于精确 native 定义收据求传递闭包，并把嵌套调用的参数或全局对象逐层映射到结构化 ObjectPath；名称相似或缺少实参映射都不能进入执行语义。dispatcher 只有在精确 handler 实例已进入该高信号接口闭包时才成为审核候选，普通业务 switch 不进入语义 YAML。pointer binding 只有在当前 native/SVF 证据给出精确、非空且闭合的目标集时才成为可查看的候选；只有 slot/callsite 而没有目标集的调用进入机器 coverage gap，不能要求人工确认一个 schema 本身不允许发布的空绑定，也不能据此宣传已覆盖间接调用。模型只对首次出现、证据变化或歧义候选做一次 advisory 初审与最多一次事实补全，不能把行发布为 confirmed。争议和手工决定合并到同一 YAML，行为摘要、资源分组、可选线索和模型响应写入 `.zscope_snapshots/semantics/` 后退出。
 
 这种设计把“什么时候运行哪个阶段”从 Agent prompt 中拿出来，放到可测试、可审计的 Python 编排层。
 
@@ -229,13 +229,13 @@ diff impact 模式由 CLI 的 `--diff-base` 启用，不能与 `--resume` 或 `-
 | 后端 | 主要能力 | 适用场景 |
 |------|----------|----------|
 | `regex` | 轻量函数提取和源码片段读取 | 用户显式选择的无外部依赖模式 |
-| `clang` | clangd LSP 批量提取函数、类型、调用、宏、全局变量 | 常规结构化 C 索引路径 |
-| `joern` | Java CPG 信号；C/C++ 仅 1.x 弃用兼容 | Java Preview 或旧配置迁移 |
-| `unified` | ClangBackend + SVF/Saber，共享 KnowledgeDB | 需要间接调用、指针分析、内存缺陷后端信号的深度模式 |
+| `clang` | 使用批量索引工具或 clangd 读取函数、类型、调用和宏 | C/C++ 结构索引 |
+| `joern` | 读取 Joern 生成的代码属性图 | Java 预览版 |
+| `unified` | 组合 Clang 和 SVF/Saber 的结果，共用 KnowledgeDB | C/C++ 默认后端 |
 | `java_source` | Java 源码结构、框架注解与方法索引 | 最小 Java Preview |
-| `java_unified` | Java structure + SootUp/WALA/Joern provider evidence | Java Preview 默认深度模式 |
+| `java_unified` | 结合 Java 源码结构和工具结果，默认使用 Joern | Java 默认后端，当前只支持 `fast` |
 
-`KnowledgeDB` 当前 schema v14 不只保存传统代码事实，也保存 macro 与 Inspection IR：
+`KnowledgeDB` 将代码索引、宏和中间表示保存在同一个数据库中。当前使用 schema v20，编译实例和函数索引通过 `fact_blobs` 共享压缩数据。
 
 - 代码事实：`functions`、`type_definitions`、`type_members`、`call_edges`、`global_variables`、`macro_definitions`、`include_edges`
 - SVF/Saber 信号：`indirect_calls`、`taint_signatures`
@@ -246,7 +246,7 @@ diff impact 模式由 CLI 的 `--diff-base` 启用，不能与 `--resume` 或 `-
 
 内部源码检索会查找函数声明和实现前的 C/C++ 注释块，并把这些 comment block 连同带绝对行号的实现源码一起返回。LLM 侧统一先通过 `search_code` 取得精确身份，再由 `read_code` 加载定义；函数式和 object-like 宏均进入符号目录，数值/字符串等直接字面量提供保守分类，表达式宏不递归求值。这样头文件中的 API 契约、所有权说明、锁要求、宏别名和参数语义可以按需进入 Agent 上下文，同时仍然保留文件与行号来源。
 
-Clang 后端把增量缓存分成两层：基础 TU 事实只由源码哈希、真实 pending 状态、删除影响和基础 extractor 版本失效，`indexed + hash unchanged` 的 TU 不会因为派生格式变化重新执行 documentSymbol；`function_symbol_context` 与 `function_type_refs` 则用 schema v14 既有 metadata 记录独立的 `dirty/in_progress/current/failed` 生命周期。基础刷新以有界并发执行 clangd/源码收集，再由单个 SQLite writer 用每 TU SAVEPOINT 和每批一次提交原子发布；收集失败时旧事实保持完整。派生重建同样按文件有界并发执行源码与 clangd 查询，worker 只返回行和统计，调用线程作为唯一 SQLite writer 将结果分批写入 TEMP staging；事实替换与 `current` 状态仍在同一事务发布，因此进程中断后可保留旧完整结果并只恢复派生阶段。两类派生索引同时失效时使用每文件一次的 combined semantic pass；解析按 clangd symbol identity 合并重复声明，并以 references 坐标反向映射做常数时间匹配，只有无法消歧的位置才请求 definition。semantic/source/references 缓存均有容量边界和并发 single-flight，避免超大项目常驻全量 token 或对同一声明重复发起 RPC。删除文件仍会清理对应 TU、函数、类型、调用边和 macro，并按 include/callee 影响标记相关文件强制刷新。KnowledgeDB 使用 WAL 与线程本地 SQLite connection，并对直接/间接 callee 查询做版本化缓存，写入调用图或 SVF 数据时会自动失效。
+Clang 后端把增量缓存分成两层：基础 TU 事实只由源码哈希、真实 pending 状态、删除影响和基础 extractor 版本失效，`indexed + hash unchanged` 的 TU 不会因为派生格式变化重新执行 documentSymbol；`function_symbol_context` 与 `function_type_refs` 则用数据库元数据记录独立的 `dirty/in_progress/current/failed` 生命周期。基础刷新以有界并发执行 clangd/源码收集，再由单个 SQLite writer 用每 TU SAVEPOINT 和每批一次提交原子发布；收集失败时旧事实保持完整。派生重建同样按文件有界并发执行源码与 clangd 查询，worker 只返回行和统计，调用线程作为唯一 SQLite writer 将结果分批写入 TEMP staging；事实替换与 `current` 状态仍在同一事务发布，因此进程中断后可保留旧完整结果并只恢复派生阶段。两类派生索引同时失效时使用每文件一次的 combined semantic pass；解析按 clangd symbol identity 合并重复声明，并以 references 坐标反向映射做常数时间匹配，只有无法消歧的位置才请求 definition。semantic/source/references 缓存均有容量边界和并发 single-flight，避免超大项目常驻全量 token 或对同一声明重复发起 RPC。删除文件仍会清理对应 TU、函数、类型、调用边和 macro，并按 include/callee 影响标记相关文件强制刷新。KnowledgeDB 使用 WAL 与线程本地 SQLite connection，并对直接/间接 callee 查询做版本化缓存，写入调用图或 SVF 数据时会自动失效。
 
 Unified 后端的 SVF 路径支持入口裁剪和入口聚类。public v3 使用 `indexing.svf.scope`、`entry_depth`、`max_selected_tus`、`fallback`、`exclusive_pools` 和 `shared_pools` 表达项目规划。`EntryBitcodeSelector` 会从入口函数沿 KnowledgeDB 调用图选择翻译单元，再通过 `llvm-nm` 的 undefined symbol 闭包补齐依赖；pool 名称必须全局唯一、路径非空且冲突引用有效。每个 SVF 分组会写入裁剪计划、入口聚类布局和 bitcode/link manifest；这些布局及 RuntimeSpec provenance 一同参与缓存身份。
 
@@ -366,11 +366,12 @@ ToolsRuntime 原子暴露六个证据导向工具：`search_code`、`read_code`�
 
 ### 5.7 持久化与反馈平面
 
-Z-SCOPE 使用五类主要持久化区域：
+主要文件按工程分别保存。
 
 | 存储 | 内容 | 作用 |
 |------|------|------|
 | `.zscope_knowledge/code_knowledge.db` | 代码事实、SVF 信号、Inspection IR | 全局代码知识图谱和候选证据审计 |
+| `.zscope_jobs/<job_id>/validation-state.sqlite3` | C/C++ 后台任务分批保存的验证结果和进度 | 任务续扫和只读实时结果 |
 | `.zscope_snapshots/snapshots.db` | 语义快照索引、final report 索引 | `--resume`、`--maintain` 和函数级缓存 |
 | `.zscope_snapshots/hierarchical_contracts.json` | deep 扫描的分层契约摘要、调用边和覆盖缺口 | 复核本轮发现范围 |
 | `zscope.semantics.yaml` | 精确 selector、条件、effect、pair、构建变体和人工状态 | C/C++ 项目语义的唯一人工权威 |
@@ -439,7 +440,7 @@ Z-SCOPE 的差异化不在单个算法，而在“程序事实、候选证据、
 | AI 与静态分析结合 | AI 工具偏语义解释；传统 SAST 偏规则和数据流 | `evidence_pack`、`evidence_refs`、IR path/resource/lock/shared-access 证据共同约束 LLM | 模型判断具有证据锚点，可降低开放式代码点评风险 |
 | C/C++ 深度语义 | 开源工具各有优势但信号分散；商用工具多为封闭引擎 | Clang、Joern、SVF/Saber、确定性规则信号统一进入候选层 | 多个后端的强项可以在同一报告里汇合 |
 | 告警复核 | 商用平台依赖人工 triage；开源工具通常输出原始告警 | SARIF `alert-verify` 将外部告警转成 `ExternalAlert` 并复用 Validator | 可作为其他 SAST 的二次确认器 |
-| 不确定性处理 | 一些工具以热点、严重级别或人工状态区分风险 | `verified` / `rejected` / `uncertain` 三态，加 `needs_review` 审计观察项 | 低证据问题不阻断 CI，但也不丢失 |
+| 不确定性处理 | 一些工具以热点、严重级别或人工状态区分风险 | `verified` / `rejected` / `uncertain` 三态，加 `needs_review` 审计观察项 | 待复核项是否影响退出码取决于 `--exit-policy` |
 | 大规模扫描 | 商用平台治理强；开源工具常需自行拼接缓存和恢复 | `snapshots.db`、`--resume`、`--maintain`、批量报告备份内建 | 大型项目能长期维护扫描状态 |
 | 可解释反馈 | 商用平台支持误报状态；AI 工具常依赖对话记忆 | `finding_suppressions` 与 `finding_baselines` 落在 SQLite，可查、可删、可过期 | 审计经验成为可治理数据 |
 | AI IDE 集成 | 多数 SAST 以报告或平台页面为主 | MCP 暴露配置、知识库、快照和代码查询工具 | 扫描器同时也是本地代码知识服务 |
@@ -473,7 +474,7 @@ Z-SCOPE 的差异化不在单个算法，而在“程序事实、候选证据、
 - Unified 后端叠加 SVF Andersen 间接调用和 Saber 内存缺陷信号。
 - Joern 后端可用于规则驱动模式和 CPG 查询。
 - Regex 后端保证最小依赖下仍可检索源码。
-- KnowledgeDB schema v14 将函数事实、调用边、宏定义、污点签名、IR statement、资源事件、锁事件、共享访问和路径切片沉淀到统一数据层。
+- KnowledgeDB 将函数事实、调用边、宏定义、污点签名、IR statement、资源事件、锁事件、共享访问和路径切片沉淀到统一数据层。
 
 ### 8.4 候选覆盖
 
@@ -532,7 +533,7 @@ Validator 启用时，`verified` 且满足 policy 才默认进入 `issues`；未
 
 ### 9.5 人工反馈与报告分层
 
-WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后续扫描在验证前过滤；`validated`、`needs_review`、`uncertain` 会写入 `finding_baselines`，后续参与评分。最终报告区分 `issues[]`、`metadata.audit_observations[]`、`report_views.default`、`report_views.with_needs_review`、`metadata.candidate_signal_summary` 和 `metadata.candidate_ledger_summary`，既保留审计覆盖，又避免不确定候选阻断流水线。
+WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后续扫描在验证前过滤；`validated`、`needs_review`、`uncertain` 会写入 `finding_baselines`，后续参与评分。最终报告区分 `issues[]`、`metadata.audit_observations[]`、`report_views.default`、`report_views.with_needs_review`、`metadata.candidate_signal_summary` 和 `metadata.candidate_ledger_summary`，默认的 `review` 退出策略会计入待复核项。
 
 ### 9.6 同类工具公开资料参照
 
@@ -555,49 +556,33 @@ WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后�
 |------|----------|
 | 大批量入口 | `ParallelAnalyzer` 线程池并发执行入口分析 |
 | 变更审计 | `DiffImpactPlanner` 从 git diff 映射变更函数、语义义务、路径过滤和覆盖计划，报告保留 diff relevance 与 coverage |
-| 中断恢复 | `--resume` 基于 final report 和 pending 状态跳过已完成项 |
-| 增量维护 | `--maintain` 比较 code/semantic hash，未变更函数零 Token 复用 |
+| 中断恢复 | 批量扫描核对检查点。按编译实例执行的 C/C++ 后台任务还会复用已保存且与本轮输入匹配的验证结果 |
+| 增量维护 | `--maintain` 根据源码和语义变化复查历史问题 |
 | Token 控制 | call-level usage 计量、稳定 system/schema 前缀、分层摘要的增量复用、V1 单次、V2 delta-only、V3 证据缺口驱动的最长 50 轮会话；成本阈值由 Benchmark 后置评价 |
 | SVF 伸缩 | 入口裁剪 bitcode、入口聚类、符号闭包补齐、互斥/共享 pool、分组 link variant、manifest 缓存和 full/skip 回退 |
 | 报告安全 | 覆盖批量 JSON 前自动备份，标准 SARIF 导出不改写主报告 |
 | Benchmark v4 / formal v3 | 记录双视图、候选漏斗、发现×决策归因、raw/effective FP、usage 守恒、隔离 evidence、成本和五轮稳定性；policy v1 是唯一门禁源 |
-| 多模型策略 | `llms` 多 profile + Agent 级 `llm_ref` + 模型列表回退 + profile 内多 `base_urls` 容量控制 |
+| 多模型策略 | 每组模型可配置多个地址和密钥。每对地址和密钥独立计数、限流和重试 |
 | 代理模型兼容 | 流式调用、结构化输出修复、原生 `tool_calls`；正文及 XML 示例不作为工具调用执行 |
 
 ## 11. 对外接口
 
 ### 11.1 CLI
 
-| 命令 | 用途 |
-|------|------|
-| `zscope -c zscope.yaml` | 默认扫描或批量扫描 |
-| `zscope -c zscope.yaml --scan-depth balanced` | 覆盖本轮扫描档位；不设置 scan-wide token 上限 |
-| `zscope -c zscope.yaml --resume` | 断点续扫 |
-| `zscope -c zscope.yaml --maintain` | 增量维护 |
-| `zscope -c zscope.yaml --discover-entries` | 自动入口发现 |
-| `zscope -c zscope.yaml --plan-entries` | 构建索引并预览/写出入口计划，不调用 LLM |
-| `zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD` | 差异影响扫描，生成 `entry_functions_diff.json` 并标注 diff relevance |
-| `zscope -c zscope.yaml --diff-base origin/main --diff-head HEAD --diff-repo-root /repo --diff-path src/net` | 指定 git worktree 并只纳入特定路径下的变更函数；必要扫描 root 可位于路径外 |
-| `zscope -c zscope.yaml --discover-primitives` | 项目级发现 wrapper/macro/pointer/dispatcher，合并待复核 YAML 后退出 |
-| `zscope-config migrate-semantics --config zscope.yaml --from-xlsx old.xlsx --output zscope.semantics.yaml` | 一次性迁移旧工作簿并生成删除/重绑定报告 |
-| `zscope-serve` / `zscope --serve` | 无配置单端口启动 WebUI + 多工程副驾驶 HTTP `/mcp` |
-| `zscope-init --project-root . --output zscope.yaml` | 交互式/非交互式生成严格 v3 配置 |
-| `zscope-config validate|prepare|migrate|review-semantics` | 校验、只读准备检查、v2→v3 迁移与项目原语审阅 |
-| `zscope-doctor --config zscope.yaml` | 完整环境与后端工具链诊断 |
-| `zscope -c zscope.yaml --build-index` | 仅构建索引（`--build-cpg` 为弃用别名） |
-| `zscope --web [-c zscope.yaml]` | 启动 Web 仪表盘（可无配置进入工程选择与向导；`--dashboard` 为别名） |
-| `zscope -c zscope.yaml --mcp-stdio` | 启动单工程 MCP stdio server（支持 `--mcp-profile default|read_only|candidate_blind`） |
-| `zscope -c zscope.yaml --mcp-http --mcp-host 127.0.0.1 --mcp-port 8765` | 启动单工程 Streamable HTTP MCP server |
-| `zscope-wiki -c zscope.yaml import|imports|remove-import` | 管理 LLM Wiki 多格式托管导入与收据 |
-| `zscope-review-memory -c zscope.yaml list|extract|jobs|proposals|replay|export` | 管理 Review Memory 误报反馈、模式与离线回放 |
-| `zscope-link-record --project-root . --compile-commands ... -- <link cmd>` | 记录真实 C 链接目标，供多可执行体 SVF 分组与受限跨 TU 分析消费 |
-| `zscope-report export --input report.json --output legacy.json --format legacy-json` | 将共享对象格式报告导出为兼容旧工具的完整展开 JSON |
-| `zscope -c zscope.yaml --export-sarif zscope-results.sarif` | 扫描完成后导出 SARIF v2.1.0 |
-| `zscope-rules list --config zscope.yaml [--language/--engine/--status] [--json]` | 查看规则 descriptor、来源与 effective status |
-| `zscope-rules show RULE_ID --config zscope.yaml [--json]` | 查看单条规则、启停原因与 capability |
-| `zscope-rules validate|test PACK...` | 验证 YAML pack 或执行其正反例 |
-| `zscope --mode ruledriven -c zscope.yaml` | Joern 规则驱动模式 |
-| `zscope --mode alert-verify --sarif alerts.sarif -c zscope.yaml` | SARIF 告警验证 |
+完整操作示例见[快速上手](../README.md#快速上手)。各命令的当前选项可以用 `--help` 查看。
+
+| 入口 | 职责 |
+|---|---|
+| `zscope` | 读取工程配置，执行扫描、续扫、增量维护和 SARIF 导入或导出 |
+| `zscope --web` | 打开工程选择页，或用 `-c` 直接打开指定工程 |
+| `zscope-serve` / `zscope --serve` | 在同一端口提供 Web 界面和多工程 MCP |
+| `zscope --mcp-stdio` / `zscope --mcp-http` | 启动单工程 MCP 服务 |
+| `zscope-init` / `zscope-config` | 创建、检查和迁移工程配置，管理项目原语的审阅状态 |
+| `zscope-doctor` | 检查环境与本地工具 |
+| `zscope-wiki` / `zscope-review-memory` | 管理项目文档和误报记录 |
+| `zscope-rules` | 查看规则目录，检查规则包 |
+| `zscope-report` | 将已保存的 JSON 报告展开为旧工具可读的格式 |
+| `zscope-link-record` | 记录工程的实际链接命令和目标 |
 
 ### 11.2 WebUI
 
@@ -629,9 +614,10 @@ WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后�
 | `GET/POST/PATCH/DELETE /api/wiki/*`、`PUT /api/wiki/brief` | LLM Wiki 文档台账、多格式上传、背景卡片钉选、增量重编与检索 |
 | `GET/POST /api/review_memory/*` | Review Memory 概览、理由补全、折叠推翻与模式知识升级 |
 | `GET/POST /api/acceptance/dispositions`、`POST /api/business_review` | 问题独立处置与业务前提验收回答 |
-| `GET/POST /api/jobs`、`GET /api/jobs/<id>/result` | 持久扫描作业及绑定本轮的结果 |
+| `GET/POST /api/jobs`、`GET /api/jobs/detail?job_id=...` | 列出、创建任务，查询任务状态和验证进度 |
+| `GET /api/jobs/result?job_id=...` | 读取该任务已保存的部分结果或正式报告 |
 | `GET/POST /api/schedules`、`POST /api/schedules/cancel` | 单次或每日运行窗口，按 YAML 作用域持久保存 |
-| `GET /api/findings` | 读取当前报告中的 findings |
+| `GET /api/findings` | 读取当前报告中的问题，传入 `job_id` 时读取指定任务的结果 |
 | `GET /api/version` | 返回当前 Z-SCOPE 版本和展示字符串 |
 | `POST /api/save_findings` | 保存验证状态并持久化 feedback |
 | `GET /api/issue_report?issue_id=...` | 从完整 finding 生成 Markdown 详情与复核基线 |
@@ -646,12 +632,8 @@ WebUI 保存验证状态时，`rejected` 会写入 `finding_suppressions`，后�
 | `GET /api/source_snippet` | 读取报告位置附近源码片段 |
 | `GET /api/user_config/warnings` | 读取配置告警 |
 | `POST /api/clear_warnings` | 清理配置告警 |
-| `GET/POST /api/user_config/workbook` | 读取或保存用户配置工作簿 |
-| `POST /api/user_config/workbook/import` | 导入用户配置工作簿 |
-| `GET /api/user_config/workbook/download` | 下载当前用户配置工作簿 |
-| `GET/POST/DELETE /api/user_config/<resource>` | 用户配置 CRUD |
 
-表中旧工作簿与用户配置 CRUD 仅为历史接口清单，不是 C/C++ 当前语义入口；迁移须通过项目原语页或 `zscope-config migrate-semantics` 显式执行。时间计划与作业恢复只复用经核对的输入和可恢复状态；关闭网页不停止后台，主机或 WSL 关闭时不能执行。详细行为见[接口与报告](modules/interfaces-reporting.md)。
+Web 和副驾驶均可按 `job_id` 读取结果。`partial: true` 表示本轮已保存的部分结果，只供查看。正式报告生成后才能提交人工复核、业务回答和处置意见。`validation_progress` 中的完成数包括已排除和已合并的项目，工作台另行统计可见问题数。详见[验证进度与实时问题](modules/interfaces-reporting.md#验证进度与实时问题)。
 
 ### 11.3 MCP
 
@@ -689,7 +671,7 @@ Z-SCOPE 提供两类 MCP 接入形态：
 
 ## 13. 当前边界与演进方向
 
-截至 v1.3.6，Z-SCOPE 已打通“静态事实先行 → 多源候选汇聚 → V0–V3 分层验证 → LLM Wiki 项目知识库 → Review Memory 三级误报闭环 → WebUI 引导与 Coding Agent 副驾驶”的完整链路，同时仍保留清晰的工程边界与演进重点：
+v1.3.7 的使用范围和已知限制如下。
 
 - **`deep` 档位仍处于实验阶段**：分层契约摘要（函数 → 功能 → 模块）与候选盲态主动发现的组合层上下文收敛、噪声控制与长任务成本仍在持续调优；生产与日常审计优先使用 `fast` 或 `balanced`。
 - **跨函数与跨 TU 证明深度**：受限跨 TU 对象协议、非原子引用计数、句柄表、锁覆盖、有限 C++ RAII 与受限 pthread 并发路径已作为默认关闭的实验规则落地，通用形状分析、任意容器别名与多工作者复杂调度仍在持续扩展。
@@ -710,7 +692,7 @@ Z-SCOPE 提供两类 MCP 接入形态：
 
 ## 规则前的项目原语契约
 
-项目原语已有 Web 控制面：`web/semantics_service.py` 和本地 `dashboard_semantics.js/css` 将工程声明、独立准备任务、人工审阅与扫描就绪串联。`orchestration/primitive_preparation.py` 复用 CLI 发现核心，`primitive_tasks.py` 持久化运行状态；`config/semantics_workflow.py` 统一 CLI/Web/MCP/计划的只读就绪判断与发布锁。YAML discovery_receipt 保存输入收据及人工完成摘要，任务数据库不成为第二份配置权威。空文件、过期输入和未完成审阅均不能授权扫描。
+项目原语已有 Web 控制面：`web/semantics_service.py` 和本地 `dashboard_semantics.js/css` 将工程声明、独立准备任务、人工审阅与扫描就绪串联。`orchestration/primitive_preparation.py` 复用 CLI 发现核心，`primitive_tasks.py` 持久化运行状态；`config/semantics_workflow.py` 统一 CLI/Web/MCP/计划的只读就绪判断与发布锁。YAML discovery_receipt 保存输入收据、发现计数和决定摘要，任务数据库不成为第二份配置权威。完成声明与发现后，当前证据有效且没有争议或其他阻塞项时自动就绪。
 
 C/C++ 所有档位执行：加载并校验 YAML → 绑定当前 BuildContext/USR 与 catalog/native receipt → 编译只读实例 Registry → 规则候选登记 → 后续发现 → Ledger 冻结 → 统一验证与补证。pending、stale、unresolved、跨构建冲突或 discovery blocking gap 会在扫描前失败；正常扫描不会更新 YAML。项目级 discovery 是单独命令，在所有精确函数实例及 link-group SCC 上求 wrapper/宏/间接调用/dispatcher 闭包，每个实例事实只生成一次；宏闭包保留逐层 `derived_from` 与精确参数/全局载体映射，不能用零参数宏冒充 argument 0。
 

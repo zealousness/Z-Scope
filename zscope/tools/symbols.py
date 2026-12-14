@@ -111,17 +111,21 @@ def _positive_line(value: Any, fallback: int = 0) -> int:
     return parsed if parsed > 0 else max(0, fallback)
 
 
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
 def project_relative_path_error(value: Any) -> str:
     """Return a stable validation error for paths that escape the project scope."""
     raw = str(value or "")
     normalized = raw.replace("\\", "/")
     if not normalized:
         return "path must be non-empty"
-    if re.search(r"[\x00-\x1f\x7f]", normalized):
+    if _CONTROL_CHAR_RE.search(normalized):
         return "path must not contain control characters"
-    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+    if normalized.startswith("/") or _WINDOWS_DRIVE_RE.match(normalized):
         return "path must be project-root relative"
-    if ".." in PurePosixPath(normalized).parts:
+    if ".." in normalized.split("/"):
         return "path must not contain '..' segments"
     return ""
 

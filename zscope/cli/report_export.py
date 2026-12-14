@@ -16,7 +16,11 @@ def main() -> None:
     args = parser.parse_args()
     if args.input.resolve() == args.output.resolve():
         parser.error("export output must differ from the input artifact")
-    write_json_atomic(args.output, read_report(args.input, immutable=True))
+    try:
+        report = read_report(args.input, immutable=True)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.error(f"报告读取失败，请确认输入文件完整后重试。{exc}")
+    write_json_atomic(args.output, report)
 
 
 if __name__ == "__main__":

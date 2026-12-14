@@ -197,8 +197,12 @@ def _run(
     with tempfile.TemporaryDirectory(prefix="zscope-probe-argv-") as temp:
         if sum(len(arg) + 1 for arg in command) > 32768:
             response = Path(temp) / "arguments.rsp"
-            response.write_text(shlex.join(command[1:]), encoding="utf-8")
-            command = [command[0], "@" + str(response)]
+            if len(command) > 1 and command[1].startswith("-cc1"):
+                response.write_text(shlex.join(command[2:]), encoding="utf-8")
+                command = [command[0], command[1], "@" + str(response)]
+            else:
+                response.write_text(shlex.join(command[1:]), encoding="utf-8")
+                command = [command[0], "@" + str(response)]
         return subprocess.run(
             command,
             cwd=directory,

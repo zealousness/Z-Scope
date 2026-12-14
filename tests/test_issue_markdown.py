@@ -394,3 +394,13 @@ def test_analysis_drops_only_lines_repeating_rendered_evidence():
     assert "检查器生成了候选。" in analysis and "来源: 另一处未展示的来源" in analysis
     assert "汇点:" not in analysis and "正向证据:" not in analysis and "验证说明:" not in analysis
     assert issue["reasoning"].count("来源:") == 2  # stored text is untouched
+
+
+def test_overview_shows_readable_severity_and_marks_identifiers():
+    raw = build_document({**finding(), "impact_level": "critical", "rule_id": "rule_x"}, digest("r"))
+    overview = raw.split("## 问题概述", 1)[1].split("## 代码证据与路径", 1)[0]
+    assert "**风险 / 分数**：严重 / 0.8" in overview
+    assert "**类别 / 规则**：`double_free` / `rule_x`" in overview
+    assert "**位置**：`src/demo.c:7`" in overview
+    unknown = build_document({**finding(), "impact_level": "custom-level"}, digest("r"))
+    assert "custom-level" in unknown

@@ -246,7 +246,10 @@ def clang_batch(arguments):
     cdb = project / "compile_commands.json"
     cdb.write_text(json.dumps([
         {"directory": str(project), "file": str(project / name),
-         "arguments": [*arguments[:-1], "-Werror", "-pedantic-errors",
+         # b.cpp uses only the project header, so its lookup receipt can be
+         # verified independently of the non-default SDK used by a.cpp.
+         "arguments": [*(arguments[:-1] if name == "a.cpp" else
+                         [arguments[0], "-std=c++17", "-nostdinc", "-c"]), "-Werror", "-pedantic-errors",
                        "-Xclang", "-funknown-zscope-portable",
                        *(["-m32"] if platform.machine() == "x86_64" else []), str(project / name)]}
         for name in ("a.cpp", "b.cpp")
@@ -268,11 +271,31 @@ def clang_batch(arguments):
             with patch("zscope.retrieval.compile_commands_prepare.preflight", side_effect=AssertionError("Hot preparation probed compiler")):
                 prepare_compile_commands(cdb, discover_tools(indexer=executable, clangd=backend._clangd_path))
             assert cdb.stat().st_mtime_ns == stamp
+            from zscope.retrieval.compile_preflight import CheckTool, preflight as preflight_check, probe_arguments
+            probe_args, _ = probe_arguments(prepared[0]["arguments"], str(project / "a.cpp"), project)
+            cc1_checked = preflight_check(
+                CheckTool("bitcode-cxx", str(ROOT / "bin/clang++"), cxx=True),
+                probe_args,
+                project,
+                os.environ.copy(),
+            )
+            assert cc1_checked["status"] == "verified", cc1_checked
             CHECKS["compile-commands-preparation"] = True
             db = backend.db
             stats = json.loads(db.get_metadata("clang_batch_stats"))
             assert stats["complete"] and stats["compiled_tus"] == 2
             assert stats["rpc_requests_native"] == 0 and not stats["fallback_files"]
+            from zscope.retrieval.indexing_identity import _runtime_lookup_candidates
+            contexts = db.get_build_contexts()
+            assert len(contexts) == 2
+            for ctx in contexts:
+                footer = db.get_compilation_facts(ctx["build_context_id"], kinds=("complete",))
+                assert len(footer) == 1 and footer[0].get("include_lookups") == ctx.get("include_lookups")
+                if Path(ctx["source"]).name == "a.cpp":
+                    assert "nondefault_sysroot" in ctx["include_lookups"]["unsupported_reasons"]
+                    assert ctx["include_lookups"]["complete"] is False
+                else:
+                    assert project / "shared.h" in _runtime_lookup_candidates(ctx)
             CHECKS["clang-batch"] = True
             assert db._conn.execute("SELECT COUNT(*) FROM function_symbol_refs").fetchone()[0] >= 3
             assert db._conn.execute("SELECT COUNT(*) FROM function_macro_refs").fetchone()[0] == 1

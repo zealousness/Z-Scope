@@ -45,7 +45,8 @@ def concurrent_accesses(facts: dict, contracts=None, *, managed: set | None = No
         candidates: list[tuple[int, int, dict, dict | None]] = []
         for row in sites:
             source = row.get("concurrency_window") or {}
-            if (managed is not None and row["owner"]["usr"] == owner and not row.get("peer_build_context_id")
+            row_owner = (row.get("owner") or {}).get("usr")
+            if (managed is not None and row_owner == owner and not row.get("peer_build_context_id")
                     and (source.get("known") is False or source.get("steps") or source.get("prefixes", [[]]) != [[]])):
                 managed.add((subject, row["location"]["offset"]))
             build = row.get("peer_build_context_id") or facts.get("build_context_id")
@@ -55,7 +56,7 @@ def concurrent_accesses(facts: dict, contracts=None, *, managed: set | None = No
             location = site["location"]
             offset = location["offset"]
             key = (subject, receiver, offset)
-            if site.get("peer_build_context_id") or site["owner"]["usr"] != owner or key not in by_subject:
+            if site.get("peer_build_context_id") or (site.get("owner") or {}).get("usr") != owner or key not in by_subject:
                 continue
             if site["access"] == "unknown":
                 continue
@@ -66,7 +67,9 @@ def concurrent_accesses(facts: dict, contracts=None, *, managed: set | None = No
                 if (peer["access"] == "unknown" or not (writes or peer["access"] in write_accesses)
                         or set(window["locks"]).intersection(other["locks"])):
                     continue
-                peer_owner = peer["owner"]["usr"]
+                peer_owner = (peer.get("owner") or {}).get("usr")
+                if not peer_owner:
+                    continue
                 same_owner = peer_owner == owner
                 if same_owner:
                     if (site["location"] == peer["location"] or peer.get("peer_build_context_id")

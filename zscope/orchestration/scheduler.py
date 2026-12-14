@@ -40,8 +40,8 @@ class ScanScheduler:
         from ..retrieval.indexing_runtime import local_workers
         self.limits = SchedulerLimits(
             entry_workers=local_workers(entry_workers, max(1, entry_workers), 256),
-            validator_workers=local_workers(validator_workers, max(1, validator_workers), 128),
-            investigator_workers=local_workers(investigator_workers, max(1, investigator_workers), 128),
+            validator_workers=local_workers(validator_workers, max(1, validator_workers), 128, cpu_bound=False),
+            investigator_workers=local_workers(investigator_workers, max(1, investigator_workers), 128, cpu_bound=False),
         )
         self._queues: Dict[str, "queue.PriorityQueue[tuple[Any, ...]]"] = {
             ENTRY_ROLE: queue.PriorityQueue(),
@@ -119,7 +119,10 @@ class ScanScheduler:
                 break
             future = item[2]
             if isinstance(future, Future):
-                future.cancel()
+                # This task has left the queue, so no worker will notify wait()
+                # or as_completed() of its cancellation.
+                if future.cancel():
+                    future.set_running_or_notify_cancel()
             else:
                 retained.append(item)
             task_queue.task_done()
@@ -139,10 +142,15 @@ class ScanScheduler:
                     with bind_profile(profile):
                         result = fn(*args, **kwargs)
                 except BaseException as exc:
+                    fn, args, kwargs = None, (), {}
                     future.set_exception(exc)
                 else:
+                    # Idle workers must not pin the previous scope's runner.
+                    fn, args, kwargs = None, (), {}
                     future.set_result(result)
+                    del result
             finally:
+                del future, fn, args, kwargs, profile
                 task_queue.task_done()
 
     def __enter__(self) -> "ScanScheduler":

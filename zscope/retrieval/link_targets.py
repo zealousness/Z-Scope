@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import sys
 from pathlib import Path
 from typing import Any, Iterable, Literal, Mapping
@@ -258,89 +259,109 @@ class LinkedTargets:
         self.index = index
         self.targets: list[dict[str, Any]] = []
         self.diagnostics: list[dict[str, Any]] = []
+        self._cache_lock = threading.RLock()
+        self._usr_def_builds_cache: dict[str, frozenset[str]] = {}
+        self._usr_def_db_stamp: Any = None
         paths = sorted((Path(index.project_root) / DIRECTORY).glob("*.json"))
         self._receipt_files: dict[Path, tuple[int, ...]] = {}
-        self.contexts = {c["build_context_id"]: c for c in index.get_build_contexts()}
+        runtime = getattr(index, "_job_runtime_outputs", None)
+        if (
+            runtime is not None
+            and getattr(runtime, "_active", False)
+            and getattr(runtime, "_all_indexed_contexts_complete", False)
+            and isinstance(getattr(runtime, "_contexts", None), dict)
+            and isinstance(getattr(runtime, "_navigation_contexts", None), dict)
+        ):
+            self.contexts = {**runtime._navigation_contexts, **runtime._contexts}
+        else:
+            self.contexts = {c["build_context_id"]: c for c in index.get_build_contexts()}
+        by_command_id: dict[str, list[dict[str, Any]]] = {}
+        for ctx in self.contexts.values():
+            cmd_id = ctx.get("command_id")
+            if cmd_id is not None:
+                by_command_id.setdefault(cmd_id, []).append(ctx)
         validators: dict[str, InputValidator] = {}
         statuses: dict[str, str] = {}
-        from .build_context import context_input_status
+        from .build_context import context_input_status, input_validation_pass
 
-        sample_ctx = next(iter(self.contexts.values()), None)
+        sample_ctx = next(
+            (c for c in self.contexts.values() if c.get("status") == "indexed"),
+            next(iter(self.contexts.values()), None),
+        )
         receipt_validator = (
             self._input_validator(sample_ctx, validators) if sample_ctx is not None else None
         )
 
-        for path in paths:
-            try:
-                with path.open(encoding="utf-8") as stream:
-                    self._receipt_files[path] = self._file_version(os.fstat(stream.fileno()))
-                    receipt = json.load(stream)
-                if not isinstance(receipt, dict):
-                    raise ValueError("link receipt must be an object")
-                reason = receipt_status(receipt, validator=receipt_validator)
-                bound = {}
-                for member in receipt.get("members", []) if reason == "current" else []:
-                    matches = [
-                        c for c in self.contexts.values() if c["command_id"] == member["command_id"]
-                    ]
-                    if len(matches) != 1:
-                        reason = "link_member_instance_missing_or_ambiguous"
-                        break
-                    context = matches[0]
-                    validator = self._input_validator(context, validators)
-                    build = context["build_context_id"]
-                    if build not in statuses:
-                        statuses[build] = context_input_status(context, validator=validator)
-                    reason = statuses[build]
-                    if reason != "current":
-                        break
-                    observed = context.get("target", {})
-                    pointer_bits = observed.get("target.pointer_bits")
-                    triple = observed.get("target.triple", "")
-                    machine = {"x86_64": 62, "aarch64": 183, "i386": 3, "i686": 3, "arm": 40}.get(
-                        str(triple).split("-")[0]
-                    )
-                    if (
-                        not machine
-                        or machine != member["elf"]["machine"]
-                        or pointer_bits != {1: 32, 2: 64}.get(member["elf"]["class"])
-                    ):
-                        reason = "link_native_abi_unverified"
-                        break
-                    if any(
-                        member["dependencies"].get(
-                            p, "missing" if Path(p).is_relative_to(Path(index.project_root)) else h
+        with input_validation_pass():
+            for path in paths:
+                try:
+                    with path.open(encoding="utf-8") as stream:
+                        self._receipt_files[path] = self._file_version(os.fstat(stream.fileno()))
+                        receipt = json.load(stream)
+                    if not isinstance(receipt, dict):
+                        raise ValueError("link receipt must be an object")
+                    reason = receipt_status(receipt, validator=receipt_validator)
+                    bound = {}
+                    for member in receipt.get("members", []) if reason == "current" else []:
+                        matches = by_command_id.get(member["command_id"], ())
+                        if len(matches) != 1:
+                            reason = "link_member_instance_missing_or_ambiguous"
+                            break
+                        context = matches[0]
+                        validator = self._input_validator(context, validators)
+                        build = context["build_context_id"]
+                        if build not in statuses:
+                            statuses[build] = context_input_status(context, validator=validator)
+                        reason = statuses[build]
+                        if reason != "current":
+                            break
+                        observed = context.get("target", {})
+                        pointer_bits = observed.get("target.pointer_bits")
+                        triple = observed.get("target.triple", "")
+                        machine = {"x86_64": 62, "aarch64": 183, "i386": 3, "i686": 3, "arm": 40}.get(
+                            str(triple).split("-")[0]
                         )
-                        != h
-                        for p, h in context["dependencies"].items()
-                    ):
-                        reason = "link_native_dependency_conflict"
-                        break
-                    bound[context["build_context_id"]] = member
-                abi_core = {
-                    digest_json(
-                        {
-                            key: value
-                            for key, value in self.contexts[k].get("target", {}).items()
-                            if key != "target.libc"
-                        }
+                        if (
+                            not machine
+                            or machine != member["elf"]["machine"]
+                            or pointer_bits != {1: 32, 2: 64}.get(member["elf"]["class"])
+                        ):
+                            reason = "link_native_abi_unverified"
+                            break
+                        if any(
+                            member["dependencies"].get(
+                                p, "missing" if Path(p).is_relative_to(Path(index.project_root)) else h
+                            )
+                            != h
+                            for p, h in context["dependencies"].items()
+                        ):
+                            reason = "link_native_dependency_conflict"
+                            break
+                        bound[context["build_context_id"]] = member
+                    abi_core = {
+                        digest_json(
+                            {
+                                key: value
+                                for key, value in self.contexts[k].get("target", {}).items()
+                                if key != "target.libc"
+                            }
+                        )
+                        for k in bound
+                    }
+                    libcs = {
+                        str(self.contexts[k].get("target", {}).get("target.libc") or "")
+                        for k in bound
+                        if str(self.contexts[k].get("target", {}).get("target.libc") or "")
+                    }
+                    if reason == "current" and (len(abi_core) != 1 or len(libcs) > 1):
+                        reason = "link_native_configuration_incompatible"
+                    if reason == "current":
+                        self.targets.append({"receipt": receipt, "members": bound, "path": str(path)})
+                    self.diagnostics.append(
+                        {"path": str(path), "target_id": receipt.get("target_id"), "status": reason}
                     )
-                    for k in bound
-                }
-                libcs = {
-                    str(self.contexts[k].get("target", {}).get("target.libc") or "")
-                    for k in bound
-                    if str(self.contexts[k].get("target", {}).get("target.libc") or "")
-                }
-                if reason == "current" and (len(abi_core) != 1 or len(libcs) > 1):
-                    reason = "link_native_configuration_incompatible"
-                if reason == "current":
-                    self.targets.append({"receipt": receipt, "members": bound, "path": str(path)})
-                self.diagnostics.append(
-                    {"path": str(path), "target_id": receipt.get("target_id"), "status": reason}
-                )
-            except (OSError, ValueError, KeyError, TypeError):
-                self.diagnostics.append({"path": str(path), "status": "invalid_link_receipt"})
+                except (OSError, ValueError, KeyError, TypeError):
+                    self.diagnostics.append({"path": str(path), "status": "invalid_link_receipt"})
 
     @staticmethod
     def _file_version(stat: os.stat_result) -> tuple[int, ...]:
@@ -354,6 +375,88 @@ class LinkedTargets:
         except OSError:
             return LinkedTargets(self.index)
         return self if current == self._receipt_files else LinkedTargets(self.index)
+
+
+    def _knowledge_db(self) -> Any:
+        from .knowledge_db import KnowledgeDB
+
+        backend = getattr(self.index, "_backend", None)
+        clang = getattr(backend, "_clang", None) or backend
+        db = getattr(clang, "_db", None) or getattr(clang, "db", None)
+        return db if isinstance(db, KnowledgeDB) else None
+
+    @staticmethod
+    def _knowledge_db_stamp(db: Any) -> Any:
+        raw_path = getattr(db, "_db_path", None) or getattr(db, "db_path", None)
+        if not raw_path:
+            return None
+        path = Path(raw_path)
+        stamps: list[tuple[int, int, int, int] | None] = []
+        for candidate in (path, Path(str(path) + "-wal")):
+            try:
+                st = candidate.stat()
+                stamps.append((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def _sync_usr_def_cache(self, db: Any) -> None:
+        stamp = self._knowledge_db_stamp(db)
+        with self._cache_lock:
+            if stamp is None or stamp != self._usr_def_db_stamp:
+                self._usr_def_builds_cache.clear()
+                self._usr_def_db_stamp = stamp
+
+    def preload_definition_builds(self, usrs: Iterable[str]) -> None:
+        """Batch-index which BuildContexts define each USR via covering SQLite index."""
+        db = self._knowledge_db()
+        if db is None or not self.contexts:
+            return
+        self._sync_usr_def_cache(db)
+        with self._cache_lock:
+            missing = sorted({str(u) for u in usrs if u and str(u) not in self._usr_def_builds_cache})
+        if not missing:
+            return
+        found: dict[str, set[str]] = {u: set() for u in missing}
+        all_builds = sorted(self.contexts)
+        try:
+            conn = db._conn
+            for b_off in range(0, len(all_builds), 400):
+                b_chunk = all_builds[b_off : b_off + 400]
+                b_ph = ",".join("?" for _ in b_chunk)
+                for u_off in range(0, len(missing), 200):
+                    u_chunk = missing[u_off : u_off + 200]
+                    u_ph = ",".join("?" for _ in u_chunk)
+                    sql = (
+                        "SELECT DISTINCT owner_usr, context_id FROM compilation_facts "
+                        f"WHERE context_id IN ({b_ph}) AND owner_usr IN ({u_ph}) "
+                        "AND kind='program_function'"
+                    )
+                    for row in conn.execute(sql, [*b_chunk, *u_chunk]):
+                        u = str(row[0] or "")
+                        c = str(row[1] or "")
+                        if u in found and c:
+                            found[u].add(c)
+        except Exception:
+            return
+        with self._cache_lock:
+            for u, builds in found.items():
+                self._usr_def_builds_cache[u] = frozenset(builds)
+
+    def _candidate_definition_builds(self, usr: str, builds: set[str]) -> list[str]:
+        db = self._knowledge_db()
+        if db is None:
+            return sorted(builds)
+        self._sync_usr_def_cache(db)
+        with self._cache_lock:
+            cached = self._usr_def_builds_cache.get(usr)
+        if cached is None:
+            self.preload_definition_builds([usr])
+            with self._cache_lock:
+                cached = self._usr_def_builds_cache.get(usr)
+        if cached is None:
+            return sorted(builds)
+        return sorted(builds & cached)
 
     def resolve(self, caller_build: str, usr: str, selected: str = "") -> dict[str, Any]:
         choices = [
@@ -378,15 +481,25 @@ class LinkedTargets:
         with input_validation_pass():
             validators: dict[str, InputValidator] = {}
             caller_ctx = self.contexts[caller_build]
-            if (
-                context_input_status(
-                    caller_ctx, validator=self._input_validator(caller_ctx, validators)
-                )
-                != "current"
-            ):
+            caller_validator = self._input_validator(caller_ctx, validators)
+            if context_input_status(caller_ctx, validator=caller_validator) != "current":
                 return {"complete": False, "reason": "stale_caller"}
+            if choices:
+                for target in choices:
+                    receipt = target["receipt"]
+                    caller_member = target["members"].get(caller_build)
+                    if not caller_member:
+                        return {"complete": False, "reason": "link_target_missing_or_ambiguous"}
+                    if not caller_validator.dependencies(
+                        {
+                            str(receipt["output"]): receipt["sha256"],
+                            str(caller_member["object"]): caller_member["object_sha256"],
+                            **(receipt.get("libraries") or {}),
+                        }
+                    ):
+                        return {"complete": False, "reason": "stale_link_inputs"}
             definitions = []
-            for build in sorted(builds):
+            for build in self._candidate_definition_builds(usr, builds):
                 try:
                     facts = self.index.get_function_program_facts(usr, build_context_id=build)
                 except (OSError, ValueError, KeyError):
@@ -400,13 +513,16 @@ class LinkedTargets:
                 if not owner.get("external_linkage", usr.startswith("c:@")):
                     return {"complete": False, "reason": "non_external_c_function"}
                 target_ctx = self.contexts[build]
-                if (
-                    context_input_status(
-                        target_ctx, validator=self._input_validator(target_ctx, validators)
-                    )
-                    == "current"
+                target_validator = self._input_validator(target_ctx, validators)
+                if context_input_status(target_ctx, validator=target_validator) != "current":
+                    continue
+                if choices and any(
+                    not (m := target["members"].get(build))
+                    or not target_validator.dependencies({str(m["object"]): m["object_sha256"]})
+                    for target in choices
                 ):
-                    definitions.append((build, facts))
+                    continue
+                definitions.append((build, facts))
         if len(definitions) != 1:
             return {"complete": False, "reason": "linked_definition_missing_or_ambiguous"}
         build, facts = definitions[0]
@@ -483,7 +599,10 @@ class LinkedTargets:
         matched: set[str] = set()
         from .build_context import context_input_status
 
-        sample_ctx = next(iter(self.contexts.values()), None)
+        sample_ctx = next(
+            (c for c in self.contexts.values() if c.get("status") == "indexed"),
+            next(iter(self.contexts.values()), None),
+        )
         receipt_validator = (
             self._input_validator(sample_ctx, validators) if sample_ctx is not None else None
         )

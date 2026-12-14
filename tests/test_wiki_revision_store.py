@@ -6,15 +6,323 @@ from pathlib import Path
 import pytest
 
 from zscope.wiki.source_manifest import build_source_manifest
-from zscope.wiki.compiler.compiler import WikiCompiler
-from zscope.wiki.compiler.workset import build_ingest_workset
+from zscope.wiki.compiler import (
+    ChangeSetValidationError,
+    WikiCompiler,
+    build_document_workset,
+    build_ingest_plan,
+    build_ingest_workset,
+    validate_batch_changeset,
+)
 from zscope.wiki.events import replay_audit_events
+from zscope.wiki.ingestion.registry import ImportRegistry
 from zscope.wiki.lint import LintResult, lint_revision
+from zscope.wiki.maintenance import compare_manifests
 from zscope.wiki.source_index import SourceIndex
-from zscope.wiki.store.revision_store import HEADINGS, WikiStore
+from zscope.wiki.store.revision_store import HEADINGS, WikiChangeSetApplyError, WikiStore
 from zscope.wiki.service import ProjectKnowledgeService, validate_project_knowledge
 
 FIXTURE = Path(__file__).parent / "fixtures" / "wiki_project"
+
+
+def write_large_wiki_corpus(root: Path) -> None:
+    docs = root / "docs"
+    docs.mkdir()
+    for i in range(64):
+        symbols = " ".join(f"`api_{i}_{j}`" for j in range(24))
+        (docs / f"guide-{i:02d}.md").write_text(
+            f"# Guide {i}\n\nThe module:src/net contract covers {symbols}.\n", encoding="utf-8"
+        )
+
+
+def _provider_result(workset, subject, *, kind="api"):
+    source_id = (workset["added_source_ids"] or workset["changed_source_ids"])[0]
+    ref_id = workset["allowed_source_refs"][0]
+    return {
+        "schema_version": "zscope.wiki-changeset.v1",
+        "workset_id": workset["workset_id"],
+        "base_revision_id": workset["base_revision_id"],
+        "outcome": "changed",
+        "source_results": [{
+            "source_ref": source_id,
+            "extraction_status": "constraints_found",
+            "source_refs_used": [ref_id],
+            "reason": "documented contract",
+        }],
+        "constraint_proposals": [{
+            "schema_version": "zscope.project-constraint-proposal.v1",
+            "subject_id": subject,
+            "subject_kind": kind,
+            "kind": "input_range",
+            "statement": "Inputs must be between 0 and 255.",
+            "normativity": "required",
+            "source_refs": [ref_id],
+        }],
+        "summary": "fixture",
+    }
+
+
+@pytest.mark.parametrize("api", ["publish", "plan", "workset"])
+def test_wiki_wall_budget_spans_documents_and_preserves_parent(tmp_path, monkeypatch, api):
+    from zscope.common import cancellation
+    from zscope.wiki.compiler import CompilerChunkTimeout
+
+    docs = tmp_path / "project" / "docs"
+    docs.mkdir(parents=True)
+    for name in ("a", "b", "c"):
+        (docs / f"{name}.md").write_text(f"# {name}\n\n`api_example` accepts zero.\n")
+    manifest = build_source_manifest(docs.parent, project_id="fixture")
+    assert len(manifest.accepted) == 3
+    calls = []
+    clock = [100.0]
+
+    def provider(child):
+        calls.append(child["added_source_ids"][0])
+        clock[0] += 0.6
+        return _provider_result(child, "api:api_example")
+
+    with SourceIndex() as index, WikiStore(tmp_path / "wiki") as store:
+        index.rebuild(docs.parent, manifest=manifest)
+        store.source_index = index
+        parent = store.build_skeleton(docs.parent, manifest)
+        before = store.active_path.read_bytes()
+        plan = build_ingest_plan(manifest, base_revision_id=parent.revision_id, max_wall_seconds=1)
+        workset = build_ingest_workset(manifest, source_index=index, max_wall_seconds=1)
+        compiler = WikiCompiler(provider)
+        monkeypatch.setattr(cancellation.time, "monotonic", lambda: clock[0])
+        session = cancellation.CancellationToken(timeout_seconds=60)
+        with cancellation.bind_cancellation_token(session):
+            with pytest.raises(CompilerChunkTimeout, match="max_wall_seconds"):
+                if api == "publish":
+                    store.compile_and_apply(docs.parent, manifest, plan, compiler)
+                elif api == "plan":
+                    compiler.compile_plan(plan, source_index=index)
+                else:
+                    compiler.compile(workset)
+            assert cancellation.current_cancellation_token() is session
+            assert not session.is_cancelled()
+        assert len(calls) == 2
+        assert store.active_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("sections", [1, 40], ids=["single", "parallel"])
+def test_ingest_plan_preserves_cancellation_and_does_not_publish(
+    tmp_path, sections
+):
+    from zscope.common.cancellation import (
+        CancellationError, CancellationToken, bind_cancellation_token, current_cancellation_token,
+    )
+    from zscope.wiki.compiler.chunker import build_document_chunk_worksets
+
+    project = tmp_path / "project"
+    docs = project / "docs"
+    docs.mkdir(parents=True)
+    (docs / "guide.md").write_text(
+        "".join(f"## Part {i}\n\n`api_example` must accept zero. " + ("Details. " * 500) + "\n\n"
+                for i in range(sections)),
+        encoding="utf-8",
+    )
+    manifest = build_source_manifest(project, project_id="fixture")
+    token = CancellationToken()
+    observed = []
+
+    def provider(workset):
+        observed.append(current_cancellation_token())
+        token.cancel("stop_wiki")
+        return _provider_result(workset, "api:api_example")
+
+    with SourceIndex() as index, WikiStore(tmp_path / "wiki") as store:
+        index.rebuild(project, manifest=manifest)
+        store.source_index = index
+        initial = store.build_skeleton(project, manifest)
+        before = store.active_path.read_bytes()
+        plan = build_ingest_plan(manifest, base_revision_id=initial.revision_id)
+        source_id = plan.added_source_ids[0]
+        chunks = build_document_chunk_worksets(plan, source_index=index, source_id=source_id)
+        assert (len(chunks) == 1) == (sections == 1)
+        with bind_cancellation_token(token), pytest.raises(CancellationError, match="stop_wiki"):
+            store.compile_and_apply(project, manifest, plan, WikiCompiler(provider))
+        assert observed and all(value is token for value in observed)
+        assert store.active_path.read_bytes() == before
+        assert not list(store.staging_root.iterdir())
+
+
+@pytest.mark.parametrize("use_model", [False, True], ids=["offline", "model"])
+def test_plan_publishes_large_corpus_as_one_revision(tmp_path, use_model):
+    root = tmp_path / "project"
+    root.mkdir()
+    write_large_wiki_corpus(root)
+    ImportRegistry(root).import_bytes(
+        "manual.md", b"# Manual\n\nThe module:src/net contract applies here.\n",
+        scope_paths=["src/net/**"],
+    )
+    manifest = build_source_manifest(root, project_id="fixture")
+    assert len(manifest.accepted) == 65
+    calls = []
+
+    def provider(workset):
+        calls.append(workset)
+        return _provider_result(workset, "project:fixture", kind="project")
+
+    with SourceIndex() as index, WikiStore(tmp_path / "wiki") as store:
+        index.rebuild(root, manifest=manifest)
+        with pytest.raises(ValueError, match="maxItems|too long"):
+            build_ingest_workset(manifest, source_index=index)
+        plan = build_ingest_plan(manifest)
+        if use_model:
+            store.source_index = index
+        result = store.compile_and_apply(root, manifest, plan, WikiCompiler(provider if use_model else None))
+        assert result.outcome == ("changed" if use_model else "background_only")
+        assert store.active_revision()["revision_id"] == result.revision_id
+        assert [path.name for path in store.revisions_root.iterdir()] == [result.revision_id]
+        assert lint_revision(store).passed
+        events = replay_audit_events(store.audit_events_path).events
+        assert [event["revision_id"] for event in events if event["event_type"] == "publish"] == [result.revision_id]
+        if use_model:
+            assert len(calls) == len(manifest.accepted)
+            assert len(set().union(*(set(call["allowed_subject_ids"]) for call in calls))) > 4096
+            for call in calls:
+                [source] = call["added_source_ids"]
+                assert {section["source_id"] for section in call["source_sections"]} == {source}
+            [constraint] = json.loads(
+                (store.revisions_root / result.revision_id / "constraints.json").read_text()
+            )
+            assert len(constraint["source_refs"]) == len(manifest.accepted)
+            assert constraint["scope"]["module_ids"] == ["module:src/net"]
+            assert constraint["scope"]["path_globs"] == ["src/net/**"]
+        else:
+            assert calls == [] and result.constraints_created == 0
+
+
+@pytest.mark.parametrize("tamper", ["foreign_subject", "mixed_subject", "foreign_result_ref"])
+def test_batch_validation_rejects_cross_document_provenance(tmp_path, tamper):
+    root = tmp_path / "project"
+    docs = root / "docs"
+    docs.mkdir(parents=True)
+    (docs / "a.md").write_text("# A\n\n`alpha` must accept zero.\n", encoding="utf-8")
+    (docs / "b.md").write_text("# B\n\n`beta` must accept zero.\n", encoding="utf-8")
+    manifest = build_source_manifest(root, project_id="fixture")
+    a, b = (source.source_id for source in manifest.accepted)
+    with SourceIndex() as index, WikiStore(tmp_path / "wiki") as store:
+        index.rebuild(root, manifest=manifest)
+        parent = store.build_skeleton(root, manifest)
+        before = store.active_path.read_bytes()
+        plan = build_ingest_plan(manifest, base_revision_id=parent.revision_id)
+        worksets = {
+            source: build_document_workset(plan, source_index=index, source_id=source)
+            for source in (a, b)
+        }
+        changeset = WikiCompiler(
+            lambda child: _provider_result(child, "api:alpha" if a in child["added_source_ids"] else "api:beta")
+        ).compile_plan(plan, source_index=index)
+        a_ref, b_ref = (worksets[source]["allowed_source_refs"][0] for source in (a, b))
+        proposal = next(p for p in changeset["constraint_proposals"] if p["subject_id"] == "api:alpha")
+        if tamper == "foreign_subject":
+            proposal["source_refs"] = [b_ref]
+        elif tamper == "mixed_subject":
+            proposal["source_refs"] = [a_ref, b_ref]
+        else:
+            result = next(item for item in changeset["source_results"] if item["source_ref"] == a)
+            result["source_refs_used"].append(b_ref)
+        message = "source_refs_used" if tamper == "foreign_result_ref" else "subject escapes"
+        with pytest.raises(ChangeSetValidationError, match=message):
+            validate_batch_changeset(
+                changeset, plan, ref_to_source={a_ref: a, b_ref: b},
+                allowed_subjects_for_source=lambda source: worksets[source]["allowed_subject_ids"],
+            )
+        with pytest.raises(WikiChangeSetApplyError, match=message):
+            store.apply_changeset(root, manifest, plan, changeset)
+        assert store.active_path.read_bytes() == before
+        assert list(store.staging_root.iterdir()) == []
+
+
+def test_plan_quarantines_failed_batch_before_projecting_current_refs(tmp_path, monkeypatch):
+    manifest = build_source_manifest(FIXTURE, project_id="fixture")
+    with SourceIndex() as index, WikiStore(tmp_path / "wiki") as store:
+        index.rebuild(FIXTURE, manifest=manifest)
+        store.source_index = index
+        parent = store.build_skeleton(FIXTURE, manifest)
+        plan = build_ingest_plan(manifest, base_revision_id=parent.revision_id)
+        failed_source = plan.added_source_ids[0]
+        calls = []
+
+        def provider(workset):
+            [source] = workset["added_source_ids"]
+            calls.append(source)
+            if source == failed_source:
+                raise RuntimeError("model did not finish")
+            return _provider_result(workset, "project:fixture", kind="project")
+
+        def unexpected_projection(*args):
+            pytest.fail("quarantine must not build the revision ref catalog")
+
+        monkeypatch.setattr(store, "_source_ref", unexpected_projection)
+        before = store.active_path.read_bytes()
+        result = store.compile_and_apply(FIXTURE, manifest, plan, WikiCompiler(provider))
+        assert set(calls) == set(plan.added_source_ids) and len(calls) > 1
+        assert result.outcome == "extraction_failed" and result.constraints_created == 0
+        assert store.active_path.read_bytes() == before
+        assert list(store.staging_root.iterdir()) == []
+        events = store.audit_events_path.read_text(encoding="utf-8").splitlines()
+        assert json.loads(events[-1])["status"] == "quarantined"
+        assert json.loads(events[-1])["workset_id"] == plan.workset_id
+
+
+def test_plan_refresh_and_mixed_delta_preserve_stale_propagation(tmp_path):
+    root = tmp_path / "project"
+    docs = root / "docs"
+    docs.mkdir(parents=True)
+    for name in ("remove", "change", "keep"):
+        (docs / f"{name}.md").write_text(f"# Contract\n\n`api_{name}` must accept zero.\n")
+    initial_manifest = build_source_manifest(root, project_id="fixture")
+    calls = []
+
+    def provider(workset):
+        path = workset["source_ref_catalog"][0]["relative_path"]
+        calls.append(path)
+        return _provider_result(workset, f"api:api_{Path(path).stem}")
+
+    compiler = WikiCompiler(provider)
+    with WikiStore(tmp_path / "wiki") as store:
+        initial = build_ingest_plan(initial_manifest)
+        seeded = store.compile_and_apply(root, initial_manifest, initial, compiler)
+        assert seeded.constraints_created == 3
+        calls.clear()
+
+        # An excluded Markdown file changes the manifest without a source delta.
+        (root / "AGENTS.md").write_text("# Repository instructions\n")
+        refresh_manifest = build_source_manifest(root, project_id="fixture")
+        assert refresh_manifest.source_manifest_digest != initial_manifest.source_manifest_digest
+        noop = build_ingest_plan(refresh_manifest, base_revision_id=seeded.revision_id, initial=False)
+        assert not (noop.added_source_ids or noop.changed_source_ids or noop.removed_source_ids)
+        refreshed = store.compile_and_apply(root, refresh_manifest, noop, compiler)
+        assert refreshed.revision_id != seeded.revision_id
+        assert store.active_revision()["source_manifest_digest"] == refresh_manifest.source_manifest_digest
+        assert calls == []
+
+        (docs / "remove.md").unlink()
+        (docs / "change.md").write_text("# Contract\n\n`api_change` must accept a zero value.\n")
+        (docs / "add.md").write_text("# Contract\n\n`api_add` must accept zero.\n")
+        manifest = build_source_manifest(root, project_id="fixture")
+        delta = compare_manifests(refresh_manifest, manifest)
+        assert len(delta.added_source_ids) == len(delta.changed_source_ids) == len(delta.removed_source_ids) == 1
+        mixed = build_ingest_plan(
+            manifest, base_revision_id=refreshed.revision_id, initial=False,
+            added_source_ids=delta.added_source_ids, changed_source_ids=delta.changed_source_ids,
+            removed_source_ids=delta.removed_source_ids,
+        )
+        result = store.compile_and_apply(root, manifest, mixed, compiler)
+        assert sorted(calls) == ["docs/add.md", "docs/change.md"]
+        directory = store.revisions_root / result.revision_id
+        constraints = json.loads((directory / "constraints.json").read_text())
+        assert {c["subject"]["canonical_id"]: c["status"] for c in constraints} == {
+            "api:api_remove": "stale", "api:api_change": "active",
+            "api:api_keep": "active", "api:api_add": "active",
+        }
+        refs = json.loads((directory / "refs.json").read_text())
+        removed = [ref for ref in refs if ref["source_id"] in delta.removed_source_ids]
+        assert removed and all(not ref["resolvable"] for ref in removed)
+        assert lint_revision(store).passed
 
 
 def _linked_page(page_id: str, target_id: str, ref_id: str) -> str:
@@ -64,8 +372,9 @@ def test_deterministic_skeleton_publishes_refs_without_generated_pages(tmp_path:
         assert events[0]["previous_event_digest"] is None
 
 
+@pytest.mark.parametrize("use_plan", [False, True], ids=["workset", "plan"])
 def test_removed_only_update_publishes_stale_projection_without_llm_content(
-    tmp_path: Path,
+    tmp_path: Path, use_plan: bool,
 ) -> None:
     before_root = tmp_path / "before"
     after_root = tmp_path / "after"
@@ -136,12 +445,12 @@ def test_removed_only_update_publishes_stale_projection_without_llm_content(
         seeded = store.apply_changeset(before_root, before, seed_workset, seed_constraint)
 
         new_index.rebuild(after_root, manifest=after)
-        workset = build_ingest_workset(
-            after,
-            source_index=new_index,
-            base_revision_id=seeded.revision_id,
-            removed_source_ids=[removed_source_id],
-        )
+        delta = dict(base_revision_id=seeded.revision_id, removed_source_ids=[removed_source_id])
+        if use_plan:
+            workset = build_ingest_plan(after, **delta)
+            store.source_index = new_index
+        else:
+            workset = build_ingest_workset(after, source_index=new_index, **delta)
         calls = []
 
         def provider(_workset):

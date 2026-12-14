@@ -202,6 +202,10 @@ class McpJobsAdapter:
             return error
         return self._call("list")
 
+    def list_summaries(self) -> Dict[str, Any]:
+        """Internal assistant projection, separate from the single-project tool."""
+        return self._call("list", compact=True)
+
     def events(self, arguments: Any) -> Dict[str, Any]:
         """``zscope.jobs.events``: page job events after a cursor."""
 

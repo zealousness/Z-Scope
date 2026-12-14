@@ -421,6 +421,7 @@ def test_real_native_same_line_functions_cannot_exchange_lookup_identity(tmp_pat
         ),
         encoding="utf-8",
     )
+    config = _native_config(tmp_path, cdb, tmp_path)
     backend = ClangBackend(frontend="batch", clang_indexer_path=tool, max_threads=2)
     assert backend.initialize(str(tmp_path), compile_commands_path=str(cdb))
     parallel = None
@@ -430,7 +431,7 @@ def test_real_native_same_line_functions_cannot_exchange_lookup_identity(tmp_pat
             index, [FunctionEntry("f", file_path="unit.c"), FunctionEntry("g", file_path="unit.c")]
         )
         assert len(plan.instances) == 2
-        parallel = ParallelAnalyzer(_native_config(tmp_path, cdb, tmp_path), code_index=index)
+        parallel = ParallelAnalyzer(config, code_index=index)
         parallel.freeze_instance_semantics(plan)
         entries = {
             entry.function_name: (entry, scope)
@@ -483,13 +484,14 @@ def test_real_native_project_standard_spelling_does_not_authorize_external_skip(
         ),
         encoding="utf-8",
     )
+    config = _native_config(tmp_path, cdb, tmp_path)
     backend = ClangBackend(frontend="batch", clang_indexer_path=tool, max_threads=2)
     assert backend.initialize(str(tmp_path), compile_commands_path=str(cdb))
     parallel = None
     try:
         index = _native_index(backend, tmp_path, cdb)
         plan = plan_entry_instances(index, [FunctionEntry("f", file_path="unit.c")])
-        parallel = ParallelAnalyzer(_native_config(tmp_path, cdb, tmp_path), code_index=index)
+        parallel = ParallelAnalyzer(config, code_index=index)
         parallel.freeze_instance_semantics(plan)
         entry, scope = parallel._current_instance_entries(plan)[0]
         lookup = _InstanceEntryLookupIndex(

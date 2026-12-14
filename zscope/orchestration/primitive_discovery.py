@@ -13,24 +13,33 @@ from concurrent.futures import ThreadPoolExecutor
 from ..retrieval.indexing_runtime import local_workers
 from copy import deepcopy
 from dataclasses import asdict
+import gc
 import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
+import sys
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..common.utils import extract_json_blocks
 from ..config.project_semantics import (
     DISCOVERY_SCHEMA,
+    ProjectSemanticsError,
     ProjectSemanticsStore,
     canonical_digest,
     compiled_project_contracts,
     file_sha256,
     stable_interface_id,
+    streaming_canonical_digest,
 )
-from ..core.candidates.function_facts import FunctionFactSummary, function_source_fragment
-from ..retrieval.build_context import program_facts_result
+from ..core.candidates.function_facts import (
+    FUNCTION_FACT_SUMMARY_VERSION,
+    FunctionFactSummary,
+    function_source_fragment,
+)
+from ..retrieval.build_context import conflicting_program_owners, program_facts_result
 from ..retrieval.instance_index import InstanceScope
 from ..semantics.contracts import ApiContract, ContractRegistry
 from ..semantics.instance_semantics import materialize_effect_semantics
@@ -68,6 +77,173 @@ def _inside(root: Path, raw: str) -> bool:
         return False
 
 
+_DISCOVERY_DROP_BODY_KEYS = frozenset({"candidate_structure", "incoming_calls", "target_values"})
+_DISCOVERY_DROP_VALUE_KEYS = frozenset({"record_layouts", "type_definition"})
+_DISCOVERY_KEEP_FALSY_VALUE_KEYS = frozenset(
+    {
+        "index",
+        "integer_bits",
+        "integer_unsigned",
+        "external_linkage",
+        "is_system_header",
+        "has_definition",
+        "record_layouts_complete",
+        "writable_pointee",
+    }
+)
+
+
+def _compact_discovery_value(value: Any, intern: dict[str, dict[str, Any]]) -> Any:
+    if not isinstance(value, Mapping):
+        return value
+    compacted: dict[str, Any] = {}
+    for key, item in value.items():
+        if key in _DISCOVERY_DROP_VALUE_KEYS:
+            continue
+        if item in ("", False, 0, {}, []) and key not in _DISCOVERY_KEEP_FALSY_VALUE_KEYS:
+            continue
+        compacted[key] = item
+    cache_key = json.dumps(compacted, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    existing = intern.get(cache_key)
+    if existing is not None:
+        return existing
+    intern[cache_key] = compacted
+    return compacted
+
+
+def _compact_discovery_body(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip heavy fields unused by primitive discovery and intern repeated value dicts.
+
+    Called only after exact ``fact_digest`` manifests are computed over the full
+    native facts, so receipts remain bit-for-bit identical while peak RAM stays
+    bounded on multi-thousand-TU repositories like FFmpeg.
+    """
+    intern: dict[str, dict[str, Any]] = {}
+    out: dict[str, Any] = {}
+    for key, value in body.items():
+        if key in _DISCOVERY_DROP_BODY_KEYS:
+            continue
+        if key == "memory_bounds":
+            if isinstance(value, Mapping) and value.get("assignments"):
+                out[key] = {"assignments": value["assignments"]}
+            continue
+        if key == "callable" and isinstance(value, Mapping):
+            out[key] = _compact_discovery_value(value, intern)
+        elif key == "parameters" and isinstance(value, list):
+            out[key] = [_compact_discovery_value(param, intern) for param in value]
+        elif key == "events" and isinstance(value, list):
+            events: list[Any] = []
+            for event in value:
+                if not isinstance(event, Mapping):
+                    events.append(event)
+                    continue
+                compact_event: dict[str, Any] = {}
+                for ekey, evalue in event.items():
+                    if ekey in ("callee", "object", "location", "end") and isinstance(evalue, Mapping):
+                        compact_event[ekey] = _compact_discovery_value(evalue, intern)
+                    elif ekey in ("uses", "defs", "argument_objects") and isinstance(evalue, list):
+                        compact_event[ekey] = [_compact_discovery_value(item, intern) for item in evalue]
+                    elif ekey == "argument_uses" and isinstance(evalue, list):
+                        compact_event[ekey] = [
+                            [_compact_discovery_value(item, intern) for item in grp]
+                            if isinstance(grp, list)
+                            else grp
+                            for grp in evalue
+                        ]
+                    else:
+                        compact_event[ekey] = evalue
+                events.append(compact_event)
+            out[key] = events
+        elif key == "cfg_edges" and isinstance(value, list):
+            edges: list[Any] = []
+            for edge in value:
+                if not isinstance(edge, Mapping):
+                    edges.append(edge)
+                    continue
+                compact_edge: dict[str, Any] = {}
+                for ekey, evalue in edge.items():
+                    if ekey == "condition_uses" and isinstance(evalue, list):
+                        compact_edge[ekey] = [_compact_discovery_value(item, intern) for item in evalue]
+                    elif ekey in ("condition_location", "condition_end") and isinstance(evalue, Mapping):
+                        compact_edge[ekey] = _compact_discovery_value(evalue, intern)
+                    else:
+                        compact_edge[ekey] = evalue
+                edges.append(compact_edge)
+            out[key] = edges
+        else:
+            out[key] = value
+    return out
+
+
+_BLOCKING_NATIVE_INVENTORY_PREFIXES = (
+    "build_context_",
+    "function_inventory_",
+)
+
+
+def format_build_context_gap(context: Mapping[str, Any], build: str) -> str:
+    """Format a non-current BuildContext gap with source, status and failure summary."""
+    details: list[str] = []
+    source = str(context.get("source") or "").strip()
+    if source:
+        details.append(f"source={source}")
+    status = str(context.get("status") or "").strip()
+    if status:
+        details.append(f"status={status}")
+    if "dependencies_complete" in context:
+        details.append(f"dependencies_complete={bool(context.get('dependencies_complete'))}")
+    failure = context.get("failure")
+    if isinstance(failure, Mapping):
+        code = str(failure.get("code") or "").strip()
+        reason = str(failure.get("reason") or "").strip()
+        if code:
+            details.append(f"code={code}")
+        if reason:
+            compact = " ".join(reason.split())
+            if len(compact) > 160:
+                compact = compact[:157] + "..."
+            details.append(f"reason={compact}")
+    if not details:
+        return f"build_context_not_current:{build}"
+    return f"build_context_not_current:{build} ({', '.join(details)})"
+
+
+def _program_function_gap(identity: str, bodies: Sequence[Mapping[str, Any]]) -> str | None:
+    """Classify why a function's native ``program_function`` facts are unusable."""
+    if not bodies:
+        return f"program_facts_missing_body:{identity}"
+    if len(bodies) > 1:
+        return f"program_facts_duplicate_bodies:{identity}:count={len(bodies)}"
+    if bodies[0].get("complete") is not True:
+        return f"program_facts_cfg_incomplete:{identity}"
+    return None
+
+
+def _program_function_identity(row: Mapping[str, Any]) -> tuple[str, str]:
+    """Resolve exact function (usr, name), preferring ``callable`` on ``program_function``.
+
+    Multi-function macro expansions (e.g. FFmpeg ``bytestream.h`` ``DEF(...)``)
+    and multi-included template headers share one expansion location, so a
+    location-based ``owner`` lookup can alias distinct functions onto the first
+    declaration.  ``callable`` always comes directly from the ``FunctionDecl``.
+    """
+    owner = row.get("owner")
+    owner = owner if isinstance(owner, Mapping) else {}
+    if row.get("kind") == "program_function":
+        callable_row = row.get("callable")
+        callable_row = callable_row if isinstance(callable_row, Mapping) else {}
+        c_usr = str(callable_row.get("usr") or "")
+        if c_usr:
+            c_name = str(
+                callable_row.get("qualified_name")
+                or callable_row.get("name")
+                or owner.get("name")
+                or ""
+            )
+            return c_usr, c_name
+    return str(owner.get("usr") or ""), str(owner.get("name") or "")
+
+
 def _inventory(
     code_index: Any, project_root: Path
 ) -> tuple[list[InstanceScope], list[str], dict[str, dict[str, Any]]]:
@@ -88,7 +264,7 @@ def _inventory(
         if str(context.get("status") or "") != "indexed" or not context.get(
             "dependencies_complete"
         ):
-            gaps.append(f"build_context_not_current:{build}")
+            gaps.append(format_build_context_gap(context, build))
             continue
         try:
             rows = list(get_facts(build, kinds=("program_function", "program_access")) or [])
@@ -99,8 +275,7 @@ def _inventory(
         for row in rows:
             owner = row.get("owner") if isinstance(row, Mapping) else None
             owner = owner if isinstance(owner, Mapping) else {}
-            usr = str(owner.get("usr") or "")
-            name = str(owner.get("name") or "")
+            usr, name = _program_function_identity(row) if isinstance(row, Mapping) else ("", "")
             source = str(owner.get("file") or context.get("source") or "")
             if not usr or not name or not source or not _inside(project_root, source):
                 continue
@@ -122,7 +297,14 @@ def _inventory(
 
 
 def _batch_function_work(
-    scopes: Sequence[InstanceScope], batches: Mapping[str, Mapping[str, Any]]
+    scopes: Sequence[InstanceScope],
+    batches: Mapping[str, Mapping[str, Any]],
+    *,
+    source_cache: dict[Path, str] | None = None,
+    bytes_cache: dict[Path, bytes] | None = None,
+    fragment_cache: dict[tuple[Any, ...], tuple[str, int, int]] | None = None,
+    code_intern: dict[str, str] | None = None,
+    body_intern: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> tuple[
     dict[str, list[tuple[InstanceScope, Mapping[str, Any], Mapping[str, Any], str, str]]],
     list[dict[str, Any]],
@@ -136,34 +318,50 @@ def _batch_function_work(
     )
     manifests: list[dict[str, Any]] = []
     gaps: list[str] = []
-    source_cache: dict[Path, str] = {}
+    if source_cache is None:
+        source_cache = {}
+    if bytes_cache is None:
+        bytes_cache = {}
+    if code_intern is None:
+        code_intern = {}
+    if body_intern is None:
+        body_intern = {}
     for build, batch in batches.items():
         rows = [row for row in batch.get("rows", []) or [] if isinstance(row, Mapping)]
+        conflicting = conflicting_program_owners(rows)
         grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for row in rows:
-            owner = row.get("owner")
-            owner = owner if isinstance(owner, Mapping) else {}
-            usr = str(owner.get("usr") or "")
+            usr, _ = _program_function_identity(row)
             if usr:
                 grouped[usr].append(dict(row))
         for usr, function_rows in grouped.items():
+            if usr in conflicting:
+                gaps.append(f"ambiguous_program_access_owner:{build}:{usr}")
+                continue
             scope = by_identity.get((build, usr))
             if scope is None:
                 continue
             bodies = [row for row in function_rows if row.get("kind") == "program_function"]
-            if len(bodies) != 1 or bodies[0].get("complete") is not True:
-                gaps.append(f"program_facts_incomplete:{scope.identity}")
+            body_gap = _program_function_gap(scope.identity, bodies)
+            if body_gap is not None:
+                gaps.append(body_gap)
                 continue
             body = bodies[0]
             owner = body.get("owner")
             owner = owner if isinstance(owner, Mapping) else {}
             callable_row = body.get("callable")
             callable_row = callable_row if isinstance(callable_row, Mapping) else {}
-            name = str(owner.get("name") or (scope.function_names or (scope.usr,))[0])
+            _, resolved_name = _program_function_identity(body)
+            name = resolved_name or str((scope.function_names or (scope.usr,))[0])
             signature = str(
                 callable_row.get("canonical_signature") or callable_row.get("signature") or ""
             )
-            code, start_line, end_line = function_source_fragment(body, source_cache=source_cache)
+            code, start_line, end_line = function_source_fragment(
+                body,
+                source_cache=source_cache,
+                bytes_cache=bytes_cache,
+                fragment_cache=fragment_cache,
+            )
             if not code:
                 gaps.append(f"function_body_unavailable:{scope.identity}")
                 continue
@@ -174,12 +372,53 @@ def _batch_function_work(
             # discovery quadratic in receipt size (Redis exceeded 12 GiB).
             # Function analyzers need the exact identity and completeness flag,
             # not another copy of the authenticated receipt.
-            facts = program_facts_result([dict(row) for row in function_rows])
+            facts = program_facts_result(function_rows)
             facts["build_context_id"] = build
             facts["cross_tu_complete"] = False
             if facts.get("complete") is not True:
-                gaps.append(f"program_facts_incomplete:{scope.identity}")
+                reason = str(facts.get("reason") or "")
+                suffix = f":{reason}" if reason else ""
+                gaps.append(f"program_facts_incomplete:{scope.identity}{suffix}")
                 continue
+            source_digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
+            code = code_intern.setdefault(source_digest, code)
+            stable_facts = json.dumps(facts, ensure_ascii=False, sort_keys=True, default=str)
+            fact_digest = hashlib.sha256(stable_facts.encode("utf-8")).hexdigest()
+            manifests.append(
+                {
+                    "schema_version": FUNCTION_FACT_SUMMARY_VERSION,
+                    "analysis_unit_id": (
+                        "primitive:" + canonical_digest([scope.build_context_id, scope.usr])[:24]
+                    ),
+                    "build_context_id": scope.build_context_id,
+                    "usr": scope.usr,
+                    "function": name,
+                    "file": scope.source,
+                    "source_digest": source_digest,
+                    "fact_digest": fact_digest,
+                }
+            )
+            # Primitive discovery never reads `accesses` or `object_scopes`, and
+            # header inline functions repeat verbatim across thousands of TUs.
+            # Retaining only the interned `program_function` body keeps peak
+            # memory bounded on multi-thousand-TU repositories like FFmpeg while
+            # preserving exact per-build `fact_digest` manifests above.
+            body_digest = hashlib.sha256(
+                json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()
+            body_key = (usr, body_digest)
+            shared_body = body_intern.get(body_key)
+            if shared_body is None:
+                shared_body = _compact_discovery_body(body)
+                body_intern[body_key] = shared_body
+            compact_facts: dict[str, Any] = {
+                "complete": True,
+                "fact_version": facts.get("fact_version"),
+                "functions": [shared_body],
+                "events": shared_body.get("events", []),
+                "build_context_id": build,
+                "cross_tu_complete": False,
+            }
             impl = {
                 "func_name": name,
                 "index_name": name,
@@ -191,25 +430,16 @@ def _batch_function_work(
                 "is_static": not bool(callable_row.get("external_linkage", True)),
                 "truncated": False,
             }
-            summary = FunctionFactSummary.create(
-                analysis_unit_id=(
-                    "primitive:" + canonical_digest([scope.build_context_id, scope.usr])[:24]
-                ),
-                build_context_id=scope.build_context_id,
-                usr=scope.usr,
-                function=name,
-                file_path=scope.source,
-                source=code,
-                program_facts=facts,
-            )
-            manifests.append(summary.manifest())
-            work[build].append((scope, impl, summary.facts_copy(), name, signature))
+            work[build].append((scope, impl, compact_facts, name, signature))
     for build_work in work.values():
         build_work.sort(key=lambda item: (item[0].source, item[0].usr))
     return dict(work), manifests, gaps
 
 
-def _stream_function_work(code_index: Any, project_root: Path) -> tuple[
+def _stream_function_work(
+    code_index: Any, project_root: Path, *, progress: Any = None,
+    skipped_instances: list[tuple[InstanceScope, str, str | None]] | None = None,
+) -> tuple[
     list[InstanceScope],
     list[str],
     dict[str, list[tuple[InstanceScope, Mapping[str, Any], Mapping[str, Any], str, str]]],
@@ -234,7 +464,13 @@ def _stream_function_work(code_index: Any, project_root: Path) -> tuple[
     )
     manifests: list[dict[str, Any]] = []
     gaps: list[str] = []
-    for context in contexts:
+    source_cache: dict[Path, str] = {}
+    bytes_cache: dict[Path, bytes] = {}
+    fragment_cache: dict[tuple[Any, ...], tuple[str, int, int]] = {}
+    code_intern: dict[str, str] = {}
+    body_intern: dict[tuple[str, str], dict[str, Any]] = {}
+    total = len(contexts)
+    for idx, context in enumerate(contexts, start=1):
         if not isinstance(context, Mapping):
             continue
         build = str(context.get("build_context_id") or "")
@@ -244,7 +480,7 @@ def _stream_function_work(code_index: Any, project_root: Path) -> tuple[
         if str(context.get("status") or "") != "indexed" or not context.get(
             "dependencies_complete"
         ):
-            gaps.append(f"build_context_not_current:{build}")
+            gaps.append(format_build_context_gap(context, build))
             continue
         try:
             rows = list(get_facts(build, kinds=("program_function", "program_access")) or [])
@@ -255,8 +491,7 @@ def _stream_function_work(code_index: Any, project_root: Path) -> tuple[
         for row in rows:
             owner = row.get("owner") if isinstance(row, Mapping) else None
             owner = owner if isinstance(owner, Mapping) else {}
-            usr = str(owner.get("usr") or "")
-            name = str(owner.get("name") or "")
+            usr, name = _program_function_identity(row) if isinstance(row, Mapping) else ("", "")
             source = str(owner.get("file") or context.get("source") or "")
             if not usr or not name or not source or not _inside(project_root, source):
                 continue
@@ -276,11 +511,41 @@ def _stream_function_work(code_index: Any, project_root: Path) -> tuple[
                 key=lambda item: (item.build_context_id, item.source, item.usr),
             ),
             {build: {"context": dict(context), "rows": rows}},
+            source_cache=source_cache,
+            bytes_cache=bytes_cache,
+            fragment_cache=fragment_cache,
+            code_intern=code_intern,
+            body_intern=body_intern,
         )
         work[build].extend(batch_work.get(build, []))
+        if skipped_instances is not None and batch_gaps:
+            completed = {item[0].usr for item in batch_work.get(build, [])}
+            missing = {usr for _, usr in build_scopes if usr not in completed}
+            skipped_bodies: set[str] = set()
+            for row in rows:
+                if row.get("kind") != "program_function":
+                    continue
+                usr, name = _program_function_identity(row)
+                if usr in missing:
+                    callable_row = row.get("callable") or {}
+                    signature = callable_row.get("canonical_signature") or callable_row.get("signature")
+                    skipped_instances.append((build_scopes[build, usr], name, signature or None))
+                    skipped_bodies.add(usr)
+            for usr in sorted(missing - skipped_bodies):
+                scope = build_scopes[build, usr]
+                skipped_instances.append((scope, scope.function_names[0], None))
         manifests.extend(batch_manifests)
         gaps.extend(batch_gaps)
-    if not scopes:
+        if progress and (idx == total or idx % 50 == 0):
+            analyzed = sum(len(values) for values in work.values())
+            progress(
+                "native_inventory",
+                processed=idx,
+                total=total,
+                functions=len(scopes),
+                skipped=max(0, len(scopes) - analyzed),
+            )
+    if not scopes and not gaps:
         raise ValueError("primitive discovery found no exact project function instances")
     for build_work in work.values():
         build_work.sort(key=lambda item: (item[0].source, item[0].usr))
@@ -685,7 +950,7 @@ def _selector_matches_instance(
     root: Path,
     scope: InstanceScope,
     name: str,
-    signature: str,
+    signature: str | None,
 ) -> bool:
     if selector.get("kind") != "function":
         return False
@@ -714,13 +979,14 @@ def _selector_matches_instance(
         if actual_file != expected_file:
             return False
     expected_signature = " ".join(str(selector.get("signature") or "").split())
-    return not expected_signature or expected_signature == " ".join(signature.split())
+    return signature is None or not expected_signature or expected_signature == " ".join(signature.split())
 
 
 def _bind_configured_primitives(
     document: Mapping[str, Any],
     *,
     root: Path,
+    skipped_instances: Sequence[tuple[InstanceScope, str, str | None]] = (),
     work: Mapping[
         str, Sequence[tuple[InstanceScope, Mapping[str, Any], Mapping[str, Any], str, str]]
     ],
@@ -751,6 +1017,9 @@ def _bind_configured_primitives(
             else:
                 gaps.append(f"external_model_identity_incomplete:{raw.get('id')}")
             continue
+        for scope, name, signature in skipped_instances:
+            if _selector_matches_instance(selector, root=root, scope=scope, name=name, signature=signature):
+                gaps.append(f"configured_primitive_incomplete:{raw.get('id')}:{scope.identity}")
         matches = [
             (build, scope, name, signature)
             for build, functions in work.items()
@@ -829,8 +1098,16 @@ def _configured_discovery_contracts(
 ) -> list[ApiContract]:
     """Compile exact user roots for discovery only; normal scan authority is unchanged."""
 
-    by_id = {str(row.get("id") or ""): deepcopy(dict(row)) for row in document["interfaces"]}
+    if not candidates:
+        return []
+    raw_by_id = {
+        str(row.get("id") or ""): row
+        for row in document.get("interfaces", []) or []
+        if isinstance(row, Mapping) and row.get("id")
+    }
+    by_id: dict[str, dict[str, Any]] = {}
     candidate_ids: set[str] = set()
+    needed_refs: list[str] = []
     for candidate in candidates:
         item = deepcopy(dict(candidate))
         item["status"] = "confirmed"
@@ -848,8 +1125,40 @@ def _configured_discovery_contracts(
         identifier = str(item["id"])
         by_id[identifier] = item
         candidate_ids.add(identifier)
-    probe = deepcopy(dict(document))
-    probe["interfaces"] = list(by_id.values())
+        for ref_key in ("pairs", "derived_from"):
+            for ref in item.get(ref_key, []) or []:
+                ref_id = str(ref or "")
+                if ref_id:
+                    needed_refs.append(ref_id)
+    # Include only confirmed document interfaces and transitive pair/parent
+    # targets of the candidates; pending unrelated rows (e.g. hundreds of macro
+    # candidates from an earlier discovery run) are never compiled here.
+    for row_id, row in raw_by_id.items():
+        if row_id not in by_id and row.get("status") == "confirmed":
+            by_id[row_id] = deepcopy(dict(row))
+            for ref_key in ("pairs", "derived_from"):
+                for ref in row.get(ref_key, []) or []:
+                    ref_id = str(ref or "")
+                    if ref_id:
+                        needed_refs.append(ref_id)
+    while needed_refs:
+        ref_id = needed_refs.pop()
+        if ref_id in by_id or ref_id not in raw_by_id:
+            continue
+        ref_row = deepcopy(dict(raw_by_id[ref_id]))
+        by_id[ref_id] = ref_row
+        for ref_key in ("pairs", "derived_from"):
+            for sub in ref_row.get(ref_key, []) or []:
+                sub_id = str(sub or "")
+                if sub_id:
+                    needed_refs.append(sub_id)
+    probe = {
+        "schema_version": document.get("schema_version", "zscope.project-semantics.v1"),
+        "interfaces": list(by_id.values()),
+        "dispatchers": [],
+        "function_pointer_bindings": [],
+        "discovery_receipt": {},
+    }
     contracts: list[ApiContract] = []
     for payload in compiled_project_contracts(probe, build_context_id=build):
         raw_verification = payload.get("verification")
@@ -1122,15 +1431,14 @@ def _write_discovery_evidence(
         "function_pointer_bindings": pointer_bindings,
         # Raw model output belongs in the machine evidence tree, never in the
         # human-maintained YAML authority document.
-        "llm_audit": deepcopy(dict(llm_audit or {})),
+        "llm_audit": dict(llm_audit or {}),
     }
-    digest = canonical_digest(payload)
+    digest = streaming_canonical_digest(payload)
     path = directory / f"discovery-{digest}.json"
     temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2, default=str) + "\n",
-        encoding="utf-8",
-    )
+    with temporary.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2, default=str)
+        handle.write("\n")
     temporary.replace(path)
     return path.relative_to(root).as_posix()
 
@@ -1144,25 +1452,45 @@ def _human_discovery_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
     obscured the rows a human actually needs to decide.
     """
 
-    projected = deepcopy(dict(receipt))
-    diagnostics = projected.pop("native_discovery_diagnostics", [])
+    heavy_keys = frozenset(
+        {
+            "native_discovery_diagnostics",
+            "behaviour_summaries",
+            "api_directory",
+            "resource_groups",
+            "recommended_groups",
+            "optional_clues",
+            "review_conflicts",
+            "optional_bindings",
+            "contract_proposals",
+            "workflow",
+            "function_fact_summaries",
+            "coverage_gaps",
+        }
+    )
+    projected: dict[str, Any] = {
+        key: deepcopy(value) for key, value in receipt.items() if key not in heavy_keys
+    }
+    diagnostics = receipt.get("native_discovery_diagnostics") or []
     projected["native_discovery_diagnostic_count"] = len(diagnostics)
-    proposal_audit = projected.pop("contract_proposals", {})
+    proposal_audit = receipt.get("contract_proposals") or {}
     if proposal_audit:
         projected["contract_proposals"] = {
-            key: proposal_audit[key] for key in ("schema", "eligible", "reviewed", "requests", "policy")
+            key: deepcopy(proposal_audit[key])
+            for key in ("schema", "eligible", "reviewed", "cache_hits", "requests", "policy")
             if key in proposal_audit
         }
         projected["contract_proposals"]["errors"] = len(proposal_audit.get("errors", []))
-    workflow = projected.pop("workflow", None)
+    workflow = receipt.get("workflow")
     if workflow is not None:
-        projected["workflow_digest"] = canonical_digest(workflow)
-    facts = list(projected.pop("function_fact_summaries", []) or [])
-    gaps = sorted({str(value) for value in projected.get("coverage_gaps", []) or [] if str(value)})
+        projected["workflow_digest"] = streaming_canonical_digest(workflow)
+    raw_facts = receipt.get("function_fact_summaries") or []
+    facts = raw_facts if isinstance(raw_facts, (list, tuple)) else list(raw_facts)
+    gaps = sorted({str(value) for value in receipt.get("coverage_gaps") or [] if str(value)})
     projected["function_fact_summary_count"] = len(facts)
-    projected["function_fact_summary_digest"] = canonical_digest(facts)
+    projected["function_fact_summary_digest"] = streaming_canonical_digest(facts)
     projected["coverage_gap_count"] = len(gaps)
-    projected["coverage_gap_digest"] = canonical_digest(gaps)
+    projected["coverage_gap_digest"] = streaming_canonical_digest(gaps)
     projected["coverage_gaps"] = gaps[:50]
     projected["coverage_gaps_truncated"] = len(gaps) > 50
     return projected
@@ -1590,12 +1918,14 @@ def _review_discovery_candidates(
     if llm_client is None or not payloads:
         audit["policy"] = "not_required" if not payloads else "client_unavailable"
         return audit
+    audit["selection_reasons"] = {item["id"]: item["reason"] for item in payloads}
 
     by_id = {str(row.get("id") or ""): row for row in interfaces}
     system = (
         "You audit deterministic C/C++ project-interface discoveries. Use only the supplied "
         "current native evidence. Return JSON {reviews:[...]}. Each review needs id, verdict "
-        "(agree|refine|disagree|insufficient), rationale, evidence_refs, and optional "
+        "(agree|refine|disagree|insufficient), rationale, evidence_refs (the exact program_fact_digest_set "
+        "of each supporting native excerpt), and optional "
         "missing_fact_kinds/refined_effects. Never claim an interface is confirmed; a human "
         "owns that decision. If facts are missing, use insufficient. Return exactly one compact "
         "review per candidate, keep rationale under 120 characters, and never repeat source or "
@@ -1639,6 +1969,7 @@ def _review_discovery_candidates(
                 reviews,
                 raw,
                 _llm_review_protocol_error(initial, reviews, raw),
+                initial.get("usage") or {},
             )
         except Exception as exc:  # pending rows remain safely reviewable
             return (
@@ -1648,16 +1979,30 @@ def _review_discovery_candidates(
                 [],
                 "",
                 f"{type(exc).__name__}:{exc}",
+                {},
             )
 
-    with ThreadPoolExecutor(max_workers=local_workers(4, max(1, len(initial_batches)))) as executor:
+    def record_tokens(usage: Mapping[str, Any]) -> None:
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_prompt_tokens"):
+            audit[key] = audit.get(key, 0) + int(usage.get(key) or 0)
+
+    llm_limit = getattr(llm_client, "effective_max_concurrent_requests", None)
+    if not isinstance(llm_limit, int) or llm_limit <= 0:
+        llm_limit = getattr(llm_client, "global_max_concurrent_requests", None)
+    review_workers = (
+        max(1, min(max(4, int(llm_limit)), 16, max(1, len(initial_batches))))
+        if isinstance(llm_limit, int) and llm_limit > 0
+        else local_workers(4, max(1, len(initial_batches)))
+    )
+    with ThreadPoolExecutor(max_workers=review_workers) as executor:
         initial_results = list(executor.map(initial_request, initial_batches))
-    for batch_index, candidate_ids, prompt_chars, reviews, raw, error in initial_results:
+    for batch_index, candidate_ids, prompt_chars, reviews, raw, error, usage in initial_results:
+        record_tokens(usage)
         audit["max_prompt_chars"] = max(int(audit["max_prompt_chars"]), prompt_chars)
+        audit["initial_requests"] = int(audit["initial_requests"]) + 1
         if error:
             audit["errors"].append(f"initial_review_batch_{batch_index + 1}:{error}")
             continue
-        audit["initial_requests"] = int(audit["initial_requests"]) + 1
         initial_raw.append(raw)
         audit["initial_batches"].append(
             {
@@ -1783,6 +2128,7 @@ def _review_discovery_candidates(
                     second_reviews,
                     second_raw,
                     _llm_review_protocol_error(second, second_reviews, second_raw),
+                    second.get("usage") or {},
                 )
             except Exception as exc:
                 return (
@@ -1792,9 +2138,15 @@ def _review_discovery_candidates(
                     [],
                     "",
                     f"{type(exc).__name__}:{exc}",
+                    {},
                 )
 
-        with ThreadPoolExecutor(max_workers=local_workers(4, max(1, len(completion_batches)))) as executor:
+        completion_workers = (
+            max(1, min(max(4, int(llm_limit)), 16, max(1, len(completion_batches))))
+            if isinstance(llm_limit, int) and llm_limit > 0
+            else local_workers(4, max(1, len(completion_batches)))
+        )
+        with ThreadPoolExecutor(max_workers=completion_workers) as executor:
             completion_results = list(executor.map(completion_request, completion_batches))
         for (
             batch_index,
@@ -1803,12 +2155,14 @@ def _review_discovery_candidates(
             second_reviews,
             second_raw,
             error,
+            usage,
         ) in completion_results:
+            record_tokens(usage)
             audit["max_prompt_chars"] = max(int(audit["max_prompt_chars"]), prompt_chars)
+            audit["completion_requests"] = int(audit["completion_requests"]) + 1
             if error:
                 audit["errors"].append(f"fact_completion_batch_{batch_index + 1}:{error}")
                 continue
-            audit["completion_requests"] = int(audit["completion_requests"]) + 1
             completion_raw.append(second_raw)
             audit["completion_batches"].append(
                 {
@@ -1827,6 +2181,12 @@ def _review_discovery_candidates(
 
     for identifier, review in normalized.items():
         row = by_id[identifier]
+        cited = {str(ref) for ref in review.get("evidence_refs", []) if ref}
+        supplied = {
+            excerpt["program_fact_digest_set"]
+            for excerpt in payload_by_id[identifier]["native_excerpts"]
+            if excerpt.get("program_fact_digest_set")
+        }
         row["llm_review"] = {
             "verdict": str(review.get("verdict") or ""),
             "rationale": str(review.get("rationale") or ""),
@@ -1837,6 +2197,7 @@ def _review_discovery_candidates(
                 str(value) for value in review.get("missing_fact_kinds", []) if str(value)
             ],
             "suggested_refinement": deepcopy(review.get("refined_effects") or []),
+            "matched_source_refs": sorted(cited & supplied),
             "authority": "advisory_human_confirmation_required",
         }
     audit["reviewed"] = len(normalized)
@@ -2873,7 +3234,81 @@ def _macro_reference_bindings(
     if not callable(getter):
         return {}, ["macro_native_facts_unavailable"]
     result: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
+    seen: dict[tuple[str, str, int], set[tuple[str, str]]] = defaultdict(set)
+    rel_cache: dict[str, str | None] = {}
+    resolved_root = root.resolve()
     gaps: list[str] = []
+    backend = getattr(code_index, "_backend", None)
+    backend = getattr(backend, "_clang", None) or backend
+    db = getattr(backend, "_db", None)
+    conn = getattr(db, "_conn", None) if db is not None else None
+    hydrate = getattr(db, "hydrate_fact_row", None) if db is not None else None
+    if conn is not None and callable(hydrate) and build_ids:
+        blob_cache: dict[str, tuple[tuple[str, str, int], str, str] | None] = {}
+        try:
+            for raw_build in build_ids:
+                build = sys.intern(str(raw_build))
+                build_seen: set[tuple[tuple[str, str, int], str]] = set()
+                for sql_row in conn.execute(
+                    "SELECT f.blob_id, f.data FROM compilation_facts f "
+                    "WHERE f.context_id=? AND f.kind='macro' ORDER BY f.sequence",
+                    (build,),
+                ):
+                    blob_id = str(sql_row["blob_id"] or "")
+                    if blob_id:
+                        if blob_id not in blob_cache:
+                            b_row = conn.execute(
+                                "SELECT encoding, raw_bytes, payload FROM fact_blobs WHERE blob_id=?",
+                                (blob_id,),
+                            ).fetchone()
+                            if b_row is None:
+                                blob_cache[blob_id] = None
+                                continue
+                            row = hydrate(
+                                {
+                                    "data": sql_row["data"],
+                                    "blob_id": blob_id,
+                                    "encoding": b_row["encoding"],
+                                    "raw_bytes": b_row["raw_bytes"],
+                                    "payload": b_row["payload"],
+                                }
+                            )
+                            parsed = _extract_macro_binding_entry(
+                                row, resolved_root=resolved_root, rel_cache=rel_cache
+                            )
+                            if parsed is not None:
+                                pkey, pusr, pdigest = parsed
+                                parsed = (
+                                    (sys.intern(pkey[0]), sys.intern(pkey[1]), pkey[2]),
+                                    sys.intern(pusr),
+                                    sys.intern(pdigest),
+                                )
+                            blob_cache[blob_id] = parsed
+                        cached = blob_cache[blob_id]
+                    else:
+                        row = hydrate(sql_row)
+                        cached = _extract_macro_binding_entry(
+                            row, resolved_root=resolved_root, rel_cache=rel_cache
+                        )
+                    if cached is None:
+                        continue
+                    key, usr, row_digest = cached
+                    build_member = (key, usr)
+                    if build_member in build_seen:
+                        continue
+                    build_seen.add(build_member)
+                    result[key].append(
+                        {
+                            "build_context_id": build,
+                            "usr": usr,
+                            "native_input_hash": row_digest,
+                        }
+                    )
+            return dict(result), gaps
+        except Exception:
+            result.clear()
+            seen.clear()
+
     for build in build_ids:
         try:
             rows = list(getter(build, kinds=("macro",)) or [])
@@ -2881,30 +3316,129 @@ def _macro_reference_bindings(
             gaps.append(f"macro_native_facts_unavailable:{build}:{type(exc).__name__}")
             continue
         for row in rows:
-            if not isinstance(row, Mapping):
+            cached = _extract_macro_binding_entry(
+                row, resolved_root=resolved_root, rel_cache=rel_cache
+            )
+            if cached is None:
                 continue
-            location = row.get("begin")
-            location = location if isinstance(location, Mapping) else {}
-            name = str(row.get("name") or "")
-            usr = str(row.get("usr") or "")
-            raw_file = str(location.get("file") or "")
-            line = int(location.get("line") or 0)
-            if not name or not usr or not raw_file or line <= 0 or not _inside(root, raw_file):
+            key, usr, row_digest = cached
+            member = (build, usr)
+            if member in seen[key]:
                 continue
-            relative = _project_file(root, raw_file).relative_to(root).as_posix()
-            binding = {
-                "build_context_id": build,
-                "usr": usr,
-                "native_input_hash": canonical_digest(row),
-            }
-            bucket = result[(name, relative, line)]
-            if not any(
-                str(item.get("build_context_id") or "") == build
-                and str(item.get("usr") or "") == usr
-                for item in bucket
-            ):
-                bucket.append(binding)
+            seen[key].add(member)
+            result[key].append(
+                {
+                    "build_context_id": build,
+                    "usr": usr,
+                    "native_input_hash": row_digest,
+                }
+            )
     return dict(result), gaps
+
+
+def _extract_macro_binding_entry(
+    row: Any,
+    *,
+    resolved_root: Path,
+    rel_cache: dict[str, str | None],
+) -> tuple[tuple[str, str, int], str, str] | None:
+    if not isinstance(row, Mapping):
+        return None
+    location = row.get("begin")
+    location = location if isinstance(location, Mapping) else {}
+    name = str(row.get("name") or "")
+    usr = str(row.get("usr") or "")
+    raw_file = str(location.get("file") or "")
+    line = int(location.get("line") or 0)
+    if not name or not usr or not raw_file or line <= 0:
+        return None
+    if raw_file not in rel_cache:
+        try:
+            rel_cache[raw_file] = _project_file(resolved_root, raw_file).relative_to(
+                resolved_root
+            ).as_posix()
+        except (OSError, ValueError):
+            rel_cache[raw_file] = None
+    relative = rel_cache[raw_file]
+    if relative is None:
+        return None
+    return (name, relative, line), usr, canonical_digest(row)
+
+
+def _current_model_decisions(
+    root: Path,
+    previous: Sequence[dict[str, Any]],
+    manifests: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Rebind reviewed proposals to the exact old definition and callee evidence.
+
+    Directory ranking, model routing, prompt changes and callers are not part of
+    an already reviewed effect. A missing or changed dependency still expires it.
+    """
+    from ..config.semantics_workflow import evidence_payload
+
+    retained = []
+    archives: dict[str, set[str]] = {}
+    decisions = {row["id"]: row for row in previous}
+    current = {(m["build_context_id"], m["usr"]): m for m in manifests}
+    for row in previous:
+        if (
+            row.get("status") not in {"confirmed", "rejected"}
+            or row.get("primitive")
+            or row.get("proposal_origin") != "llm_source_composition"
+            or row.get("selector", {}).get("kind") != "function"
+        ):
+            continue
+        ref = str(row.get("evidence_ref") or "").partition("#")[0]
+        if not ref or not row.get("variants"):
+            continue
+        if ref not in archives:
+            try:
+                data = evidence_payload(root, ref, copy=False)
+            except (OSError, ValueError, KeyError):
+                archives[ref] = set()
+                continue
+            receipt = data["receipt"]
+            valid = set()
+            for old in receipt.get("function_fact_summaries", []):
+                key = (old["build_context_id"], old["usr"])
+                now = current.get(key)
+                if now and all(
+                    old.get(k) and old[k] == now.get(k)
+                    for k in ("source_digest", "fact_digest", "file", "function")
+                ):
+                    valid.add(canonical_digest(key)[:20])
+            # The stored request retains the long IDs before transport compaction.
+            proposals = receipt.get("contract_proposals", {})
+            packets = {p["batch_id"]: p["packet"] for p in proposals.get("request_packets", [])}
+            approved: set[tuple[str, str]] = set()
+            for unit in proposals.get("units", []):
+                packet = packets.get(unit.get("batch_id"))
+                if not packet or not unit.get("proposal_ids"):
+                    continue
+                target = canonical_digest((unit["build_context_id"], unit["usr"]))[:20]
+                if (
+                    target in valid
+                    and packet.get("nodes")
+                    and all(node["id"] in valid for node in packet["nodes"])
+                ):
+                    approved.update((identifier, target) for identifier in unit["proposal_ids"])
+            archives[ref] = {
+                old["id"]
+                for old in data.get("interfaces", [])
+                if old.get("variants")
+                and all(
+                    (old["id"], canonical_digest((v["build_context_id"], v["usr"]))[:20])
+                    in approved
+                    for v in old["variants"]
+                )
+                and old["id"] in decisions
+                and decisions[old["id"]].get("evidence_digest") == old.get("evidence_digest")
+                and decisions[old["id"]].get("variants") == old["variants"]
+            }
+        if row["id"] in archives[ref]:
+            retained.append(deepcopy(row))
+    return retained
 
 
 def discover_project_primitives(
@@ -2947,31 +3481,41 @@ def _discover_locked(
     )):
         raise ValueError("请先声明项目原语；若没有已知自定义原语，使用项目原语页或 review-semantics --declare-none 明确声明。")
     emit("native_inventory")
-    scopes, gaps, work, fact_manifests = _stream_function_work(code_index, root)
-    snapshot = discovery_snapshot(config, code_index, document)
+    skipped_instances: list[tuple[InstanceScope, str, str | None]] = []
+    scopes, gaps, work, fact_manifests = _stream_function_work(
+        code_index, root, progress=emit, skipped_instances=skipped_instances,
+    )
 
     native_failures = [
         gap
         for gap in gaps
-        if gap.startswith(
-            (
-                "build_context_",
-                "function_inventory_",
-                "function_body_",
-                "program_facts_",
-            )
-        )
+        if gap.startswith(_BLOCKING_NATIVE_INVENTORY_PREFIXES)
     ]
     if native_failures:
-        raise ValueError(
-            "primitive discovery refused to update YAML because native coverage is incomplete: "
-            + ", ".join(sorted(set(native_failures))[:24])
+        unique_failures = sorted(set(native_failures))
+        suffix = (
+            f" ({len(unique_failures)} total, showing first 24)"
+            if len(unique_failures) > 24
+            else f" ({len(unique_failures)} total)"
         )
+        raise ValueError(
+            f"primitive discovery refused to update YAML because native coverage is incomplete{suffix}: "
+            + ", ".join(unique_failures[:24])
+        )
+    analyzed_count = sum(len(values) for values in work.values())
+    if analyzed_count == 0:
+        raise ValueError(
+            "primitive discovery refused to update YAML because no complete native function instances were available: "
+            + ", ".join(sorted(set(gaps))[:24])
+        )
+    snapshot = discovery_snapshot(config, code_index, document)
+    skipped_count = max(0, len(scopes) - analyzed_count)
 
-    emit("binding_primitives", functions=len(scopes))
+    emit("binding_primitives", functions=analyzed_count, skipped=skipped_count)
     configured_roots, root_gaps = _bind_configured_primitives(
         document,
         root=root,
+        skipped_instances=skipped_instances,
         work=work,
     )
     gaps.extend(root_gaps)
@@ -2979,7 +3523,7 @@ def _discover_locked(
     rebound_by_id = {row["id"]: row for row in configured_roots}
     rebound["interfaces"] = [rebound_by_id.get(row["id"], row) for row in document["interfaces"]]
     snapshot["roots_digest"] = roots_digest(rebound)
-    emit("discovering_wrappers", functions=len(scopes))
+    emit("discovering_wrappers", functions=analyzed_count)
     discovery_link_groups, link_group_gaps = _discovery_link_groups(
         code_index,
         build_ids=work,
@@ -3019,6 +3563,7 @@ def _discover_locked(
         # confirmed primitive proposal before native variants have been
         # written back.  Normal scan callers keep the strict default.
         allow_unbound_primitive_proposals=True,
+        progress=emit,
     )
     if context.unavailable:
         details = ", ".join(
@@ -3027,6 +3572,7 @@ def _discover_locked(
         raise ValueError("primitive discovery requires current exact native facts: " + details)
 
     found: list[dict[str, Any]] = list(configured_roots)
+    local_automatic: list[dict[str, Any]] = []
     proposal_roots: dict[str, list[Any]] = {}
     native_diagnostics: dict[tuple[str, str], dict[str, Any]] = {}
     roots_for_macros: dict[str, Mapping[str, Any]] = {}
@@ -3062,12 +3608,16 @@ def _discover_locked(
             continue
         base_semantics, _base_overlay = materialize_effect_semantics(build_snapshot)
         raw_automatic = _base_overlay.get("automatic_contracts")
-        automatic_contracts = (
+        automatic_contracts: list[dict[str, Any]] = (
             [dict(row) for row in raw_automatic if isinstance(row, dict)]
             if isinstance(raw_automatic, list)
             else []
         )
         proposal_roots[build] = list(base_semantics.contracts.contracts)
+        local_automatic.extend(
+            row for row in automatic_contracts
+            if not row["verification"].get("linked_projection")
+        )
         configured_contracts = _configured_discovery_contracts(document, configured_roots, build)
         derived_contracts: list[ApiContract] = []
         # Configured primitive roots are inputs to the fixed point, not
@@ -3086,10 +3636,10 @@ def _discover_locked(
         for _pass in range(max(1, len(functions))):
             changed = False
             for scope, impl, facts, name, signature in functions:
-                emit("discovering_wrappers", processed=attempted, function=name)
                 key = (build, scope.usr)
                 if key in accepted or scope.identity not in discovery_candidate_identities:
                     continue
+                emit("discovering_wrappers", processed=attempted, function=name)
                 semantics = deepcopy(base_semantics)
                 registry: ContractRegistry = semantics.contracts
                 from ..semantics.automatic import align_project_identities
@@ -3288,8 +3838,29 @@ def _discover_locked(
             if not changed:
                 break
 
+    # Release frozen InstanceSemanticsContext (~several GiB on multi-thousand-TU
+    # repositories) before loading macro bindings and running LLM proposals.
+    semantic_snapshots.clear()
+    del context
+    gc.collect()
+
     interfaces = _merge_variants(found)
     from .primitive_contract_proposals import propose_contracts
+    from .primitive_catalog import CatalogPlan
+    from .primitive_resources import behaviour, instance_keys, resource_inventory, split_for_review
+
+    summaries = {
+        (build, item[0].usr): behaviour((build, item[0].usr), item)
+        for build, items in work.items()
+        for item in items
+    }
+    automatic_keys = {
+        (row["symbol"]["build_context_id"], row["symbol"]["usr"]) for row in local_automatic
+    }
+    native_interfaces = interfaces
+    retained_decisions = _current_model_decisions(root, document["interfaces"], fact_manifests)
+    known_decisions = [*retained_decisions, *configured_roots]
+    catalog = CatalogPlan(blocked={k for row in known_decisions for k in instance_keys(row)})
 
     build_ids = sorted(work)
     macro_bindings, macro_gaps = _macro_reference_bindings(
@@ -3299,6 +3870,8 @@ def _discover_locked(
     interfaces, proposal_audit = propose_contracts(
         llm_client, work=work, roots=proposal_roots, link_groups=discovery_link_groups,
         existing=interfaces, root=root, progress=progress, macro_bindings=macro_bindings,
+        summaries=summaries,
+        catalog=catalog,
     )
     interfaces = _merge_variants(interfaces)
     macros = _macro_candidates(
@@ -3309,6 +3882,9 @@ def _discover_locked(
         work=work,
         link_groups=discovery_link_groups,
     )
+    macro_bindings.clear()
+    del macro_bindings
+    gc.collect()
     interfaces = _merge_variants([*interfaces, *macros])
     from ..config.project_semantics import enrich_derived_interface_pairs
 
@@ -3342,6 +3918,8 @@ def _discover_locked(
                 if isinstance(variant, dict):
                     variant["evidence_sha256"] = row["evidence_digest"]
     interfaces = paired_interfaces
+    generated_ids = {row["id"] for row in interfaces}
+    interfaces.extend(row for row in retained_decisions if row["id"] not in generated_ids)
 
     pointer_bindings, pointer_gaps = _exact_pointer_bindings(work)
     gaps.extend(pointer_gaps)
@@ -3387,18 +3965,102 @@ def _discover_locked(
     for row in (*dispatchers, *pointer_bindings):
         row.setdefault("target_id", target_id)
     emit("model_review", candidates=len(interfaces))
+    selected_keys = {
+        (unit["build_context_id"], unit["usr"]) for unit in proposal_audit.get("units", [])
+        if unit.get("selection_reason") and unit["selection_reason"] != "resource_group"
+    }
     llm_audit = _review_discovery_candidates(
         llm_client,
-        interfaces,
+        [row for row in interfaces if instance_keys(row) & (selected_keys - automatic_keys)],
         document=document,
         work=work,
     )
+    interfaces, optional, conflicts = split_for_review(
+        interfaces, document["interfaces"], automatic_keys, native_interfaces
+    )
+    resources = resource_inventory(
+        summaries, local_automatic, proposal_audit, optional, conflicts, interfaces, catalog
+    )
+    summary = resources["resource_summary"]
+    summary["functions"] = len(scopes)
+    summary["requests"] += int(llm_audit.get("initial_requests") or 0) + int(
+        llm_audit.get("completion_requests") or 0
+    )
+    for metric in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_prompt_tokens"):
+        summary[metric] += int(llm_audit.get(metric) or 0)
+    # Independent documentation only. Build this after all executable and review
+    # decisions have been made. Its entries never join the candidate lists.
+    from .api_directory import build_directory
+
+    directory_builds = set(build_ids) | {
+        str(ctx["build_context_id"]) for ctx in snapshot.get("contexts", [])
+        if ctx.get("build_context_id") and ctx.get("status") == "indexed"
+    }
+    directory = build_directory(
+        root, code_index, directory_builds, summaries, resources, client=llm_client,
+        progress=progress,
+    )
+    resources["api_directory"] = directory
+    api_stats = directory["summary"]
+    summary["directory"] = {
+        k: v for k, v in api_stats.items() if k != "coverage_gaps"
+    }
+    summary["directory"]["coverage_gap_count"] = len(api_stats["coverage_gaps"])
+    for metric in ("requests", "cache_hits", "prompt_tokens", "completion_tokens", "total_tokens"):
+        summary[metric] += api_stats["model"].get(metric, 0)
+    optional_bindings = {}
+    for section, entries in (("dispatchers", dispatchers), ("function_pointer_bindings", pointer_bindings)):
+        previous = {row["id"] for row in document[section]}
+        optional_bindings[section] = [row for row in entries if row["id"] not in previous]
+        entries[:] = [row for row in entries if row["id"] in previous]
+    from ..config.semantics_workflow import REVIEW_POLICY
+
+    snapshot["review_policy"] = REVIEW_POLICY
+    # Free function work/scope caches before building and serializing the
+    # discovery evidence archive so publishing does not stack on top of them.
+    scope_identities = [scope.identity for scope in scopes]
+    scope_count = len(scopes)
+    work.clear()
+    scopes.clear()
+    native_definitions.clear()
+    proposal_roots.clear()
+    gc.collect()
+
+    # Recompute roots_digest against the exact primitive rows that
+    # store.merge_discovery will persist (after variant merging and
+    # enrich_derived_interface_pairs), so discovery never emits a receipt whose
+    # roots_digest immediately disagrees with the written YAML document.
+    existing_by_id = {str(row.get("id") or ""): row for row in document["interfaces"]}
+    merged_primitives: list[Mapping[str, Any]] = []
+    seen_primitive_ids: set[str] = set()
+    for incoming in interfaces:
+        if not incoming.get("primitive"):
+            continue
+        identifier = str(incoming.get("id") or "")
+        seen_primitive_ids.add(identifier)
+        old = existing_by_id.get(identifier)
+        if (
+            old is not None
+            and str(old.get("status") or "") in {"confirmed", "rejected"}
+            and str(old.get("evidence_digest") or "") == str(incoming.get("evidence_digest") or "")
+        ):
+            merged_primitives.append(old)
+        else:
+            merged_primitives.append(incoming)
+    for old in document["interfaces"]:
+        identifier = str(old.get("id") or "")
+        if old.get("primitive") and identifier not in seen_primitive_ids:
+            merged_primitives.append(old)
+    snapshot["roots_digest"] = roots_digest({"interfaces": merged_primitives})
 
     # Existing exact dispatcher and pointer rows are refreshed separately by
     # their dedicated extractors.  Weak legacy/name-only rows remain pending
     # and therefore cannot pass the scan gate.
     receipt = {
         "workflow": snapshot,
+        "review_policy": snapshot["review_policy"],
+        **resources,
+        "optional_bindings": optional_bindings,
         "declaration": document.get("discovery_receipt", {}).get("declaration") or "custom",
         "schema": DISCOVERY_SCHEMA,
         "completed_at_epoch": int(time.time()),
@@ -3412,12 +4074,13 @@ def _discover_locked(
                     if row.get("primitive") is True and row.get("status") == "confirmed"
                 ],
                 "build_contexts": build_ids,
-                "function_instances": [scope.identity for scope in scopes],
+                "function_instances": scope_identities,
             }
         ),
         "build_context_ids": build_ids,
-        "unique_function_instances": len(scopes),
-        "analyzed_function_instances": sum(len(values) for values in work.values()),
+        "unique_function_instances": scope_count,
+        "analyzed_function_instances": analyzed_count,
+        "skipped_function_instances": skipped_count,
         "function_fact_summaries": sorted(
             fact_manifests,
             key=lambda item: (
@@ -3452,9 +4115,26 @@ def _discover_locked(
         "blocking_coverage_gaps": sorted(set(root_gaps + macro_gaps)),
     }
     emit("merging", candidates=len(interfaces), model_errors=len(llm_audit.get("errors") or []))
+    from ..common.portable import default_tool
+    from ..retrieval.build_context import context_input_status, input_validation_pass
+    from .instance_semantics_context import _native_inputs_current
+
+    current_contexts = list(code_index.get_build_contexts() or [])
+    with input_validation_pass():
+        if not current_contexts or any(
+            context_input_status(ctx) != "current" or not _native_inputs_current(ctx)
+            for ctx in current_contexts
+        ):
+            raise ProjectSemanticsError("native 编译实例尚未完整或已失效，请重新准备接口目录。")
+    tool_cfg = getattr(config.indexing, "clang_indexer_path", "")
+    tool_exec = shutil.which(str(tool_cfg or default_tool("zscope-clang-indexer")))
+    current_native_tool = {
+        "path": tool_exec,
+        "sha256": revision(Path(tool_exec)) if tool_exec else None,
+    }
     if (revision(store.path) != base_revision
         or snapshot["inputs"] != project_inputs(root, getattr(config, "config_path", None))
-        or discovery_snapshot(config, code_index, rebound)["native_tool"] != snapshot["native_tool"]):
+        or current_native_tool != snapshot["native_tool"]):
         raise SemanticsConflict("发现期间输入或语义文档发生变化，未发布结果；请检查后重新执行。")
     evidence_ref = _write_discovery_evidence(
         root,
@@ -3471,6 +4151,7 @@ def _discover_locked(
                 row["evidence_ref"] = evidence_ref + f"#{row['id']}"
     human_receipt = _human_discovery_receipt(receipt)
     stats = store.merge_discovery(
+        project_root=root,
         interfaces=interfaces,
         dispatchers=dispatchers,
         pointer_bindings=pointer_bindings,

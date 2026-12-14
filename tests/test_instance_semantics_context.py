@@ -173,3 +173,75 @@ def test_current_producer_or_effect_consumer_source_change_revokes_recovery_cont
     )
     assert current_dependencies(context.config) != context.dependencies
     assert all(not context.is_current(snapshot) for snapshot in snapshots)
+
+
+def test_frozen_snapshots_share_immutable_advisory_payload_across_scopes(frozen_context):
+    context, _plan, _store = frozen_context
+    snapshots = list(context.snapshots.values())
+    assert len(snapshots) == 2
+    assert snapshots[0].advisory_payload is snapshots[1].advisory_payload
+    assert snapshots[0].excluded_rows is snapshots[1].excluded_rows
+    assert all(context.is_current(snapshot) for snapshot in snapshots)
+
+
+def test_import_inputs_isolates_same_tu_macros_while_preserving_cross_tu_and_header_revocation(
+    frozen_context,
+):
+    from types import MappingProxyType
+
+    context, _plan, _store = frozen_context
+    builds = sorted({snap.scope.build_context_id for snap in context.snapshots.values()})
+    assert len(builds) == 2
+    b0, b1 = builds
+    rebind_doc = MappingProxyType(
+        {
+            "contracts": [
+                {
+                    "id": "project:macro:SHARED_ALLOC",
+                    "kind": "macro",
+                    "definition_build_context_ids": [b0, b1, "build-unrelated-999"],
+                    "consumer_build_context_ids": [b0, b1, "build-unrelated-999"],
+                    "link_target_ids": [],
+                },
+                {
+                    "id": "project:fn:CROSS_TU_ALLOC",
+                    "kind": "function",
+                    "definition_build_context_ids": [b1],
+                    "consumer_build_context_ids": [b0, b1],
+                    "link_target_ids": ["link-target-1"],
+                },
+            ]
+        }
+    )
+    scoped_context = replace(context, project_semantics_rebind=rebind_doc)
+    # b1 defines both the header macro and the cross-TU function locally:
+    # it must NOT pull in unrelated macro TUs, while still retaining link checks.
+    defs_b1, links_b1 = scoped_context._import_inputs({b1})
+    assert defs_b1 == set()
+    assert links_b1 == {"link-target-1"}
+
+    # b0 is a cross-TU consumer of CROSS_TU_ALLOC (defined in b1) AND a local
+    # defining TU of SHARED_ALLOC: it must pull in b1 + link-target-1, NOT build-unrelated-999.
+    defs_b0, links_b0 = scoped_context._import_inputs({b0})
+    assert defs_b0 == {b1}
+    assert links_b0 == {"link-target-1"}
+
+    # Full-batch check (builds=None) retains the full contract closure.
+    defs_all, links_all = scoped_context._import_inputs(None)
+    assert {"build-unrelated-999", b0, b1}.issubset(defs_all)
+    assert links_all == {"link-target-1"}
+
+    # Real require_all({b0}) on a macro-only rebind validates only b0 (no fan-out
+    # to b1 or build-unrelated-999), yet editing the shared header flags.h still
+    # immediately fails closed.
+    macro_only_context = replace(
+        context,
+        project_semantics_rebind=MappingProxyType(
+            {"contracts": [rebind_doc["contracts"][0]]}
+        ),
+    )
+    macro_only_context.require_all({b0})
+    flags_header = context.config.project.project_root / "flags.h"
+    flags_header.write_bytes(flags_header.read_bytes() + b"\n/* edited */\n")
+    with pytest.raises(ValueError, match="instance_semantics_not_current"):
+        macro_only_context.require_all({b0})

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from zscope.core.validation.claims import replay_counter_claim, replay_positive_claim
+import pytest
+
+from zscope.core.validation.claims import _fact_kinds, replay_counter_claim, replay_positive_claim
 from zscope.core.validation.pipeline import ValidationPipeline
 from zscope.rules.validation_obligations import attach_obligation_binding
 
@@ -78,6 +80,159 @@ def test_positive_claim_replay_accepts_current_cited_fact_slice() -> None:
     assert replay.accepted is True
     assert replay.failures == ()
     assert replay.replayed_roles == ("path", "sink", "source")
+
+
+@pytest.mark.parametrize(
+    ("outcome", "exhaustive", "engine", "expected"),
+    [
+        ("not_found", False, "local_deterministic_fact_provider", set()),
+        ("proven_absent", False, "scoped_provider", set()),
+        ("proven_absent", True, "local_deterministic_fact_provider", set()),
+        ("proven_absent", True, "full_coverage_provider", {"absent:cleanup_coverage"}),
+        ("resolved", False, "scoped_provider", {"cleanup_coverage"}),
+    ],
+)
+def test_only_exhaustive_absence_can_supply_a_negative_role(outcome, exhaustive, engine, expected):
+    fact = {
+        "provider_outcome": outcome,
+        "exhaustive": exhaustive,
+        "producer_engine": engine,
+        "requested_fact_kind": "cleanup_coverage",
+        "fact_kind": "cleanup_coverage",
+        "satisfies_fact_kinds": ["cleanup_coverage"],
+    }
+    assert _fact_kinds({"decision_fact_slice": {"facts": [fact]}}) == expected
+
+
+@pytest.mark.parametrize(("kind", "condition", "roles"), [
+    ("lockset", "same_lock_covers_all_accesses", {"synchronization", "lock"}),
+    ("cleanup_coverage", "all_paths_release", {"release", "exit"}),
+    ("guard_dominance", "dominating_guard", {"guard"}),
+])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_cited_refuted_condition_closes_only_a_safety_question(kind, condition, roles, mixed):
+    from zscope.core.validation.claims import _role_presence
+    from zscope.core.validation.runner import ValidationRunner
+
+    issue = _issue()
+    issue.update(missing_fact_kinds=[kind], obligation_counterfact_kinds=[condition],
+                 obligation_positive_conditions=["feasible_path"])
+    fact = {"fact_uid": "FACT_V3_BRANCH", "fact_kind": kind,
+            "producer_engine": "validator_readonly_tool_session", "dependency_code_hash": "digest",
+            "locations": [{"file": "unit.c", "line": 8}], "evidence_refs": ["TOOLFACT_SITE"],
+            "condition_ids": [condition, "feasible_path"] if mixed else [condition],
+            "condition_outcome": "refuted", "build_context_id": issue["build_context_id"]}
+    result = {**_verified(), "pass": "investigation_synthesis", "evidence_refs": [fact["fact_uid"]]}
+    ValidationRunner._apply_v3_investigation_facts(issue, result, {
+        "validator_investigation_facts": [fact],
+        "validator_tool_fact_catalog": {"TOOLFACT_SITE": {"tool_name": "read_code",
+            "dependency_code_hash": "digest", "build_context_ids": [issue["build_context_id"]]}},
+    })
+    assert replay_positive_claim(issue, result).accepted is (not mixed)
+    assert (kind in _fact_kinds(issue)) is (not mixed)
+    if mixed:
+        assert issue["v3_evidence_closure"]["reason"] == "required_condition_refuted"
+    else:
+        assert roles <= _role_presence(issue)
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ("local", True), ("dependency", True), ("critical_omission", False),
+    ("remote_read", False), ("lookup_only", False), ("wrong_object", False),
+    ("wrong_build", False), ("uncited", False), ("all_paths", False), ("all_accessors", False),
+    ("missing_admission", False), ("wrong_direction", False), ("scope_conflict", False),
+    ("whole_file", False), ("object_scope", False), ("protocol_effect", False),
+    ("assumed_protocol_contract", False), ("bound_endpoint", True), ("foreign_endpoint", False),
+])
+def test_partial_counterclaim_needs_a_current_site_local_contradiction(change, expected):
+    from zscope.core.validation.runner import ValidationRunner
+
+    issue = _issue()
+    issue.update(validation_mode="balanced", file="unit.c", function="run", line=8,
+                 evidence_pack={"ast_cfg": {"clang_tooling": {"function": "run",
+                                "range": {"start_line": 5, "end_line": 10}}}},
+                 security_obligation={"subject_uid": "pointer"},
+                 obligation_positive_conditions=["feasible_path"], missing_fact_kinds=["caller_contract"])
+    build = issue["build_context_id"]
+    site = {"tool_name": "read_code", "dependency_code_hash": "source", "build_context_ids": [build],
+            "location": {"file": "unit.c", "start_line": 6, "end_line": 9}}
+    catalog = {"TOOLFACT_SITE": site}
+    fact = {"fact_uid": "FACT_V3_COUNTER", "fact_kind": "counterexample", "subject_uid": "pointer",
+            "claim_scope": "candidate_premise", "condition_ids": ["feasible_path"],
+            "condition_outcome": "refuted", "producer_engine": "validator_readonly_tool_session",
+            "dependency_code_hash": "digest", "locations": [site["location"]],
+            "evidence_refs": ["TOOLFACT_SITE"], "build_context_id": build}
+    result = {**_rejected(), "pass": "investigation_synthesis", "evidence_refs": [fact["fact_uid"]]}
+    if change in {"remote_read", "dependency"}:
+        catalog["TOOLFACT_OTHER"] = {**site, "location": {"file": "other.c", "start_line": 1, "end_line": 5}}
+        fact["evidence_refs"].append("TOOLFACT_OTHER")
+        if change == "dependency":
+            catalog["TOOLFACT_OTHER"].update(local_dependency_of=issue["candidate_uid"], read_receipt="read")
+    elif change == "critical_omission":
+        issue["validator_decision_critical_omissions"] = ["code.function_context"]
+    elif change == "scope_conflict":
+        issue["evidence_conflict"] = True
+    elif change == "lookup_only":
+        site["tool_name"] = "search_code"
+    elif change in {"bound_endpoint", "foreign_endpoint"}:
+        issue["decision_fact_slice"]["facts"][0].update(
+            subject_uid="pointer" if change == "bound_endpoint" else "another-pointer",
+            build_context_id=build, code_hash="SNAP_CURRENT", function_uid="run",
+        )
+        fact["evidence_refs"].append("FACT_SOURCE")
+    elif change == "whole_file":
+        site["location"].update(start_line=1, end_line=1000)
+    elif change in {"object_scope", "protocol_effect", "assumed_protocol_contract"}:
+        rule, condition = {
+            "object_scope": ("clang_cfg_registry_unlink_free_after_unlock", "conflicting_shared_accesses"),
+            "protocol_effect": ("queued_local_event_without_scheduler_wakeup", "consumer_requires_wakeup"),
+            "assumed_protocol_contract": ("partial_state_machine_publication", "invalid_transition_or_unit"),
+        }[change]
+        issue.update(rule_id=rule, rule=rule)
+        attach_obligation_binding(issue)
+        fact["condition_ids"] = [condition]
+    elif change == "wrong_object":
+        fact["subject_uid"] = "other"
+    elif change == "wrong_build":
+        site["build_context_ids"] = ["other"]
+    elif change == "wrong_direction":
+        fact["condition_outcome"] = "supported"
+    elif change.startswith("all_"):
+        fact["claim_scope"] = change
+    elif change == "uncited":
+        result["evidence_refs"] = ["TOOLFACT_SITE"]
+    ValidationRunner._apply_v3_investigation_facts(issue, result, {
+        "validator_investigation_facts": [fact], "validator_tool_fact_catalog": catalog,
+    })
+    if change == "missing_admission":
+        issue["v3_evidence_closure"]["fact_uids"] = []
+    assert issue["v3_evidence_closure"]["complete"] is False
+    outcome = ValidationPipeline(_Config()).apply_validator_result(issue, result, verdict="rejected",
+                                                                    score_data={"final_score": 0.8})
+    assert (outcome.memory_status == "rejected") is expected
+    assert issue["candidate_disposition"] == ("rejected_with_evidence" if expected else "needs_review")
+
+
+def test_legacy_local_absence_is_not_projected_or_citable() -> None:
+    from zscope.core.validation.evidence import build_validator_evidence_slice_v3
+
+    issue = _issue()
+    old = {
+        "fact_uid": "OLD_MISS",
+        "fact_kind": "provider_absence",
+        "provider_outcome": "proven_absent",
+        "exhaustive": True,
+        "producer_engine": "local_deterministic_fact_provider",
+        "build_context_id": issue["build_context_id"],
+        "requested_fact_kind": "guard_dominance",
+    }
+    issue["decision_fact_slice"]["facts"].append(old)
+    issue["decision_fact_slice"]["fact_uids"].append(old["fact_uid"])
+    evidence = build_validator_evidence_slice_v3(issue, {}, "", evidence_delta={"facts": [old]})
+    assert "OLD_MISS" not in evidence["evidence_ref_catalog"]
+    assert "FACT_SOURCE" in evidence["evidence_ref_catalog"]
+    assert old not in evidence["decision_facts"]["facts"]
+    assert not evidence["evidence_delta"]["facts"]
 
 
 def test_verified_claim_promotes_even_when_ranking_score_is_low() -> None:
@@ -264,7 +419,14 @@ def test_native_detector_facts_reach_claim_replay(tmp_path):
                 "positive_evidence": [issue["description"]],
             }
             replay = replay_positive_claim(issue, decision)
-            assert replay.accepted, (name, replay.failures, issue["missing_fact_kinds"])
+            if name in {"overwrite", "resize", "stale_slot"}:
+                # These records carry local events only. A provider miss used
+                # to supply several synthetic absence records for them.
+                assert not replay.accepted, name
+                assert any(f.startswith("missing_required_facts:") for f in replay.failures)
+                assert any(r.status == "not_found" for r in batch.resolutions)
+            else:
+                assert replay.accepted, (name, replay.failures, issue["missing_fact_kinds"])
             assert not replay_positive_claim(issue, {**decision, "evidence_refs": []}).accepted
     finally:
         backend.close()
@@ -297,6 +459,12 @@ def test_corrected_category_rechecks_new_obligation_and_cwe(tmp_path):
     issue.update(cwe="CWE-590", decision_fact_graph_v1=True, decision_context_v31=True, code_snippet=code)
     annotate_issue_identity(issue, project_id="unit", project_root=str(tmp_path), entry_function="f")
     original = issue["decision_fact_slice"]
+    # The corrected profile also requires caller and ownership facts. Leave
+    # cleanup open for the reviewer's cited read in the second pass.
+    issue["fact_completion_by_kind"] = {
+        "caller_contract": [{"value": "f has no parameters and no return value"}],
+        "ownership_transfer": [{"value": "p stays local to f"}],
+    }
     rejected = {**_rejected(), "corrected_category": "memory_leak"}
 
     class ReviewerModel:

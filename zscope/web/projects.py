@@ -345,16 +345,21 @@ class ProjectLibrary:
                 document["project"][section] = settings
             elif not isinstance(settings, dict):
                 raise ValueError(f"project.{section} 必须是配置映射或 null")
-            settings["mode"] = "active"
+            changes: dict[str, Any] = {"mode": "active"}
             if section == "wiki":
-                settings["auto_maintain"] = True
+                changes["auto_maintain"] = True
             elif section == "review_memory":
-                settings["extraction"] = "auto_extract"
+                changes["extraction"] = "auto_extract"
             else:
                 raise ValueError("未知项目配置区域")
+            settings.update(changes)
             context._config_service.save_document(document)
             refreshed = self.context(project_id)
-            return {"mode": "active", "worker_running": refreshed._worker is not None}
+            return {
+                "mode": changes["mode"],
+                "worker_running": refreshed._worker is not None,
+                "changes": changes,
+            }
 
     def resolve_path(self, project_id: str) -> Path:
         with self._lock:

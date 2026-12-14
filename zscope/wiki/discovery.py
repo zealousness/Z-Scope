@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
@@ -34,9 +35,16 @@ MANDATORY_PRUNE_DIRS = frozenset(
         ".git",
         ".hg",
         ".svn",
+        ".zscope",
+        ".zscope_jobs",
         ".zscope_knowledge",
         ".zscope_snapshots",
         ".zscope_state",
+        ".zscope_bc",
+        ".zscope_svf_cache",
+        ".zscope_acceptance",
+        ".zscope-compile-commands",
+        ".zscope-link-targets",
         ".cache",
         "__pycache__",
         "build",
@@ -52,6 +60,23 @@ MANDATORY_PRUNE_DIRS = frozenset(
         "profile",
     }
 )
+
+# Z-SCOPE's own root-level scan reports are outputs, never project Wiki sources.
+_GENERATED_ZSCOPE_MARKDOWN_REPORTS = frozenset(
+    {"report.md", "zscope_batch_report.md", "zscope_report.md"}
+)
+_GENERATED_ZSCOPE_TASK_MARKDOWN_REPORT = re.compile(
+    r"\A(report|zscope_batch_report)_([A-Za-z0-9][A-Za-z0-9._-]{0,119})\.md\Z"
+)
+
+
+def _is_generated_zscope_report_markdown(relative_parts: Tuple[str, ...]) -> bool:
+    if len(relative_parts) != 1:
+        return False
+    name = relative_parts[0]
+    return name in _GENERATED_ZSCOPE_MARKDOWN_REPORTS or bool(
+        _GENERATED_ZSCOPE_TASK_MARKDOWN_REPORT.fullmatch(name)
+    )
 
 
 @dataclass(frozen=True)
@@ -172,6 +197,8 @@ def _iter_entries(
                         continue
                     child_dirs.append(path)
                 else:
+                    if _is_generated_zscope_report_markdown(relative_parts):
+                        continue
                     yield path, entry
             except OSError:
                 yield path, entry

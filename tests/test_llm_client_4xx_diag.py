@@ -152,9 +152,8 @@ def test_400_diag_reports_json_schema_response_format(monkeypatch, caplog) -> No
 def test_schema_flags_detect_validator_v3_union_type() -> None:
     flags: dict = {}
     LLMClient._collect_json_schema_flags(validator_result_schema_v3(), flags)
-    # missing_fact_request uses the "type": ["object", "null"] union form that
-    # strict providers are known to reject.
-    assert flags["type_union"] == 1
+    # Both missing_fact_request and review_memory_check use the nullable object form.
+    assert flags["type_union"] == 2
     assert flags["maxLength"] >= 1
     assert flags["maxItems"] >= 1
     assert flags["additionalProperties_false"] >= 1

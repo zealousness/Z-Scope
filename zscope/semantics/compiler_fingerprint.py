@@ -12,6 +12,8 @@ _COORDINATES = {"location", "end", "owner", "declaration", "line", "column", "of
 _USR_FIELDS = {"usr", "referenced_usr", "pointee_record_usr", "target_usr", "member_usr",
                "callee_usr", "operand_usr", "id"}
 _USR_KEYED_MAPS = {"array_decls", "uninit_decls", "layouts", "record_layouts"}
+# Native candidate_structure operations store USRs in plain string fields.
+_OPERATION_USR_FIELDS = {"object", "alias", "receiver", "slot", "written"}
 
 
 def compiler_structure(value: Any) -> Any:
@@ -61,14 +63,15 @@ def compiler_structure(value: Any) -> Any:
                     positions.setdefault(match[1], set()).add(int(match[2]))
                 if key in _COORDINATES:
                     continue
-                if key in _USR_FIELDS and isinstance(child, str):
+                child_field = "usr" if field == "operations" and key in _OPERATION_USR_FIELDS else key
+                if child_field in _USR_FIELDS and isinstance(child, str):
                     if match := _POSITION.match(child):
                         positions.setdefault(match[1], set()).add(int(match[2]))
                 else:
-                    collect(child, key)
+                    collect(child, child_field)
         elif isinstance(item, list):
             for child in item:
-                collect(child)
+                collect(child, field)
 
     collect(value)
     ranks = {
@@ -86,11 +89,13 @@ def compiler_structure(value: Any) -> Any:
     def normalize(item: Any, field: str = "") -> Any:
         if isinstance(item, dict):
             return {
-                (usr_key(key) if field in _USR_KEYED_MAPS else key): normalize(child, key)
+                (usr_key(key) if field in _USR_KEYED_MAPS else key): normalize(
+                    child, "usr" if field == "operations" and key in _OPERATION_USR_FIELDS else key
+                )
                 for key, child in item.items() if key not in _COORDINATES
             }
         if isinstance(item, list):
-            return [normalize(child) for child in item]
+            return [normalize(child, field) for child in item]
         if isinstance(item, str):
             if field in _USR_FIELDS:
                 item = usr_key(item)

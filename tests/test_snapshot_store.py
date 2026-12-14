@@ -57,6 +57,57 @@ def test_final_report_rejects_non_object_snapshot_owner(tmp_path, owner) -> None
     assert store.load_final_report(index_name) is None
 
 
+def test_web_feedback_publishes_new_report_for_existing_snapshot_readers(tmp_path):
+    from zscope.web.services import ReportFeedbackService
+
+    reader = SnapshotStore(tmp_path / "snapshots")
+    snapshot = _snapshot()
+    entry = snapshot["index_name"]
+    reader.save_snapshot(entry, snapshot, "int handle_request(void) { return 0; }")
+    issue = {"id": "one", "dedup_key": "site", "validation_status": "pending"}
+    report = {"issues": [dict(issue, build_context_id="build-a"), dict(issue, build_context_id="build-b"), issue]}
+    assert reader.save_final_report(entry, report)
+    assert reader.load_final_report(entry)["issues"][0]["validation_status"] == "pending"
+    previous = next(iter(reader.final_report_versions()))
+    path = tmp_path / "report.json"
+    path.write_text(json.dumps(report))
+    service = ReportFeedbackService(
+        snapshot_store=SnapshotStore(reader.snapshot_dir), report_filename=str(path)
+    )
+    saved = service.save_validation_feedback(
+        [dict(issue, build_context_id="build-a", validation_status="validated")]
+    )
+    persistence = saved["snapshot_persistence"]
+    assert persistence["final_reports_updated"] == persistence["issues_updated"] == 1
+    assert previous not in reader.final_report_versions()
+    for store in (reader, service.snapshot_store, SnapshotStore(reader.snapshot_dir)):
+        statuses = [item["validation_status"] for item in store.load_final_report(entry)["issues"]]
+        assert statuses == ["validated", "pending", "pending"]
+
+
+def test_web_feedback_skips_concurrently_replaced_final_report(tmp_path, monkeypatch):
+    from zscope.web.services import ReportFeedbackService
+
+    store = SnapshotStore(tmp_path / "snapshots")
+    snapshot = _snapshot()
+    entry = snapshot["index_name"]
+    generation = store.save_snapshot(entry, snapshot, "int handle_request(void) { return 0; }")
+    issue = {"id": "one", "validation_status": "pending"}
+    assert store.save_final_report(entry, {"issues": [issue]})
+    publish = store.save_final_report
+    newer = {"issues": [dict(issue, validation_status="needs_review")]}
+
+    def replace_during_feedback(*args, **kwargs):
+        assert publish(entry, newer, expected_generation=generation)
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(store, "save_final_report", replace_during_feedback)
+    service = ReportFeedbackService(snapshot_store=store)
+    result = service.apply_validation_to_snapshots([dict(issue, validation_status="validated")])
+    assert result["final_reports_updated"] == result["issues_updated"] == 0
+    assert store.load_final_report(entry) == newer
+
+
 def test_snapshot_lock_uses_index_name() -> None:
     lock_manager = SnapshotLockManager()
     left = "handle_request@src/a/server.c:10-20"

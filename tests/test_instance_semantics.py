@@ -2248,39 +2248,52 @@ def test_every_restricted_pattern_symbol_has_a_matching_contract():
 
 def test_public_allocation_parameter_and_bounded_alternative(tmp_path, monkeypatch):
     from zscope.core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
-    from zscope.core.candidates.decision_facts import DecisionFactGraph
+    from zscope.orchestration.entry_instances import plan_entry_instances
+    from zscope.retrieval.instance_index import instance_scope_from_entry_instance
 
     code = """#include <stdlib.h>
 void *f(size_t wire_len) {
-    return malloc(wire_len);
+    char *buffer = malloc(wire_len);
+    if (buffer && wire_len) buffer[0] = 0;
+    return buffer;
 }
 void *bounded(size_t wire_len) {
     if (wire_len > 128) return 0;
+    char *buffer = malloc(wire_len);
+    if (buffer && wire_len) buffer[0] = 0;
+    return buffer;
+}
+void *forwarder(size_t wire_len) {
     return malloc(wire_len);
 }
 """
     backend, index, scope = _r31_native_with_flags(tmp_path, monkeypatch, code, [])
     try:
-        scoped = ScopedCodeIndex(index, scope)
-        local, _ = materialize_effect_semantics(_snapshot(_build(scoped, scope)))
-        generator = ClangAstCfgCandidateGenerator(
-            local,
-            program_facts_provider=scoped.get_function_program_facts,
-            restrict_to_semantics=True,
-        )
-        impl = scoped.get_function_impl("f", file_path=scope.source, include_context=False)
-        issues = generator.generate_issues("f", impl["code"], scope.source)
         rule = "clang_cfg_external_size_allocation_without_limit"
-        issue = next(i for i in issues if i["rule"] == rule)
-        graph = DecisionFactGraph.from_issue(issue)
-        assert {"source_controllability", "guard_dominance"} <= {f.fact_kind for f in graph.facts}
-        bounded = "5 | void *bounded(size_t wire_len) {\n6 | if (wire_len > 128) return 0;\n7 | return malloc(wire_len);\n8 | }"
-        assert not any(
-            i["rule"] == rule
-            for i in ClangAstCfgCandidateGenerator(local).generate_issues(
-                "bounded", bounded, scope.source
+
+        def allocation_issues(name):
+            plan = plan_entry_instances(index, [FunctionEntry(name, file_path=scope.source)])
+            (instance,) = plan.instances
+            own_scope = instance_scope_from_entry_instance(instance)
+            scoped = ScopedCodeIndex(index, own_scope)
+            local, _ = materialize_effect_semantics(_snapshot(_build(scoped, own_scope)))
+            generator = ClangAstCfgCandidateGenerator(
+                local,
+                program_facts_provider=scoped.get_function_program_facts,
+                restrict_to_semantics=True,
             )
-        )
+            impl = scoped.get_function_impl(name, file_path=scope.source, include_context=False)
+            facts = scoped.get_function_program_facts(name, scope.source)
+            assert facts["complete"]
+            return [i for i in generator.generate_issues(name, impl["code"], scope.source)
+                    if i["rule"] == rule]
+
+        (issue,) = allocation_issues("f")
+        origin = issue["evidence_pack"]["size_origin"]
+        assert origin["kind"] == "parameter"
+        assert origin["expression"] == "wire_len"
+        assert not allocation_issues("bounded")
+        assert not allocation_issues("forwarder")
     finally:
         backend.close()
 

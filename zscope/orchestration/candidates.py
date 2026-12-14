@@ -862,6 +862,166 @@ class CandidateLedger:
             instance=instance, entry_instances=entry_instances
         ).records
 
+    def export_all_pending_records(self, *, detach: bool = True) -> List[Dict[str, Any]]:
+        """Export every open, strictly neutral ledger record for pre-validation recovery.
+
+        Fails closed if the ledger is frozen, has review appendices, or contains
+        any terminal/validated record.
+
+        When ``detach`` is False (for immediate single-shot streaming serialization
+        before validation mutates any record), nested read-only evidence subtrees
+        are referenced without deep-copying multi-gigabyte AST/CFG dicts.
+        """
+        with self._lock:
+            if self._frozen or self._review_appendices:
+                raise ValueError("pending_export_ledger_not_open")
+            exported: List[Dict[str, Any]] = []
+            for key, record in sorted(self._records.items()):
+                build = record.ticket.evidence.get("build_context_id")
+                if not isinstance(build, str) or not build or not record.occurrences:
+                    raise ValueError("pending_record_ownership_unknown")
+                if (
+                    key != record.validation_cluster_uid
+                    or not record.candidate_uid
+                    or not record.obligation_uid
+                    or record.status not in {"pending", "queued"}
+                    or record.record_role not in {"triage_lead", "validation_obligation"}
+                    or type(record.disposition) is not str
+                    or record.disposition != ""
+                    or type(record.decision_proof) is not dict
+                    or record.decision_proof != {}
+                    or type(record.terminal_issue) is not dict
+                    or record.terminal_issue != {}
+                    or type(record.validation_attempt_count) is not int
+                    or record.validation_attempt_count != 0
+                    or type(record.duplicate_count) is not int
+                    or record.duplicate_count < 0
+                    or record.evidence_completion_status != "not_requested"
+                    or record.engine_status != "complete"
+                    or record.worker_report_id is not None
+                    or record.schema_version != CANDIDATE_SCHEMA_VERSION
+                    or record.decision_context_version != DECISION_CONTEXT_VERSION
+                ):
+                    raise ValueError("pending_record_not_neutral")
+                raw_evidence = dict(record.ticket.evidence or {})
+                existing_cr = raw_evidence.get("candidate_record")
+                raw_cr = dict(existing_cr) if isinstance(existing_cr, Mapping) else {}
+                raw_cr.update(
+                    {
+                        "defect_class": record.defect_class,
+                        "canonical_source": record.canonical_source,
+                        "canonical_sink": record.canonical_sink,
+                        "root_cause_key": record.root_cause_key,
+                    }
+                )
+                raw_evidence["candidate_record"] = raw_cr
+                sources_list = list(record.sources)
+                call_paths_list = [list(path) for path in record.call_paths]
+                ticket_dict: Dict[str, Any] = {
+                    "id": record.candidate_id,
+                    "skill": record.ticket.skill,
+                    "task": record.ticket.task,
+                    "trigger": record.ticket.trigger,
+                    "line": record.ticket.line,
+                    "context_slice": record.ticket.context_slice,
+                    "priority_score": record.ticket.priority_score,
+                    "priority_reasons": record.ticket.priority_reasons or [],
+                    "origin": record.ticket.origin,
+                    "sink": record.ticket.sink,
+                    "resource_kind": record.ticket.resource_kind,
+                    "source": record.ticket.source,
+                    "sources": sources_list or ([record.ticket.source] if record.ticket.source else []),
+                    "call_paths": call_paths_list or [],
+                    "dedup_key": record.dedup_key,
+                    "evidence": raw_evidence,
+                }
+                raw_projection: Dict[str, Any] = {
+                    "build_context_id": str((record.ticket.evidence or {}).get("build_context_id") or ""),
+                    "candidate_id": record.candidate_id,
+                    "dedup_key": record.dedup_key,
+                    "status": record.status,
+                    "defect_class": record.defect_class,
+                    "canonical_source": record.canonical_source,
+                    "canonical_sink": record.canonical_sink,
+                    "root_cause_key": record.root_cause_key,
+                    "candidate_schema_version": record.schema_version,
+                    "candidate_uid": record.candidate_uid or record.candidate_id,
+                    "history_key": record.history_key,
+                    "obligation_uid": record.obligation_uid,
+                    "decision_context_version": record.decision_context_version,
+                    "evidence_hash": record.evidence_hash,
+                    "decision_evidence_hash": record.decision_evidence_hash,
+                    "provenance_hashes": list(record.provenance_hashes),
+                    "evidence_hashes": list(record.evidence_hashes),
+                    "validation_cluster_uid": record.validation_cluster_uid,
+                    "context_signature": record.context_signature,
+                    "validation_contexts": list(record.context_signatures),
+                    "occurrence_uids": list(record.occurrence_uids),
+                    "occurrences": [item.to_dict() for item in record.occurrences],
+                    "entries": sorted(
+                        {item.entry_identity for item in record.occurrences if item.entry_identity}
+                    ),
+                    "record_role": record.record_role,
+                    "sources": sources_list,
+                    "call_paths": call_paths_list,
+                    "entry_paths": call_paths_list,
+                    "ticket": ticket_dict,
+                }
+                if detach:
+                    wire = {
+                        field_name: _pending_json(raw_projection[field_name])
+                        for field_name in sorted(_PENDING_WIRE_FIELDS)
+                    }
+                else:
+                    wire = {
+                        field_name: raw_projection[field_name]
+                        for field_name in sorted(_PENDING_WIRE_FIELDS)
+                    }
+                exported.append(
+                    {
+                        "candidate_uid": record.candidate_uid,
+                        "obligation_uid": record.obligation_uid,
+                        "validation_cluster_uid": record.validation_cluster_uid,
+                        "build_context_id": str(raw_projection["build_context_id"]),
+                        "status": record.status,
+                        "record_role": record.record_role,
+                        "duplicate_count": record.duplicate_count,
+                        "record": wire,
+                    }
+                )
+            return exported
+
+    def restore_all_pending_records(self, exported: Iterable[Mapping[str, Any]]) -> int:
+        """Restore strictly neutral open records into an empty, open ledger."""
+        from .jobs.instance_results import FrozenJSON, PendingCandidate
+
+        with self._lock:
+            if self._frozen or self._review_appendices or self._records:
+                raise ValueError("pending_restore_ledger_not_empty_open")
+            restored: Dict[str, CandidateRecord] = {}
+            for env in exported:
+                pending = PendingCandidate(
+                    schema="zscope.instance-pending-record.v1",
+                    candidate_uid=str(env["candidate_uid"]),
+                    obligation_uid=str(env["obligation_uid"]),
+                    validation_cluster_uid=str(env["validation_cluster_uid"]),
+                    build_context_id=str(env["build_context_id"]),
+                    owner_instances=(),
+                    status=cast(Literal["pending", "queued"], env["status"]),
+                    record_role=cast(
+                        Literal["triage_lead", "validation_obligation"], env["record_role"]
+                    ),
+                    record_json=FrozenJSON(_pending_bytes(env["record"])),
+                )
+                record = self._pending_record_from_projection(
+                    pending, duplicate_count=int(env["duplicate_count"])
+                )
+                if record.validation_cluster_uid in restored:
+                    raise ValueError("pending_restore_duplicate_cluster")
+                restored[record.validation_cluster_uid] = record
+            self._records.update(restored)
+            return len(restored)
+
     @staticmethod
     def _pending_record_from_projection(
         pending: "PendingCandidate", *, duplicate_count: int
@@ -1462,7 +1622,16 @@ class CandidateLedger:
 
         updated = 0
         with self._lock:
-            for record in self._records.values():
+            candidates: Iterable[CandidateRecord]
+            if validation_cluster_uid:
+                direct = self._records.get(validation_cluster_uid)
+                if direct is not None and direct.validation_cluster_uid == validation_cluster_uid:
+                    candidates = (direct,)
+                else:
+                    candidates = self._records.values()
+            else:
+                candidates = self._records.values()
+            for record in candidates:
                 if validation_cluster_uid:
                     matches = record.validation_cluster_uid == validation_cluster_uid
                 elif has_exact_validation_identity:

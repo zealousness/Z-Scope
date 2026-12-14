@@ -1045,8 +1045,45 @@ def test_validation_runner_does_not_recheck_without_evidence_delta() -> None:
     _runner(agent).run(state)
 
     assert len(agent.inputs) == 1
-    assert issue["validator_fact_resolution"]["status"] == "proven_absent"
-    assert issue["validator_stop_reason"] == "unsupported_fact"
+    assert issue["validator_fact_resolution"]["status"] == "not_found"
+    assert issue["validator_stop_reason"] == "no_evidence_gain"
+    assert issue["missing_fact_kinds"] == ["value_range"]
+    evidence = agent.inputs[0]["evidence_slice"]
+    [request] = evidence["completed_local_provider_requests"]
+    assert request["status"] == "not_found"
+    assert request["exhaustive"] is False
+    assert "调用方" in request["summary"]
+    assert not request["evidence_delta_hash"]
+    assert not evidence["evidence_delta"]
+    assert issue["evidence_completeness"] == "partial"
+
+
+def test_local_cfg_events_reach_validator_without_automatic_confirmation() -> None:
+    from zscope.core.candidates.decision_facts import attach_decision_facts
+
+    agent = FakeValidatorAgent(
+        [AgentResponse(success=True, data=_validator_v3_result(stop_reason="no_evidence_gain"))]
+    )
+    events = [
+        {"kind": "pointer_backtrack", "line": 10},
+        {"kind": "backtracked_pointer_sink", "line": 12},
+    ]
+    issue = _issue(
+        candidate_uid="CAND_V3",
+        validation_cluster_uid="VAL_V3",
+        rule="clang_cfg_unchecked_pointer_backtrack",
+        category="buffer_underread",
+        evidence_pack={"path": {"complete_in_function": True}, "ast_cfg": {"events": events}},
+    )
+    attach_decision_facts(issue)
+
+    _runner(agent, scan=SimpleNamespace(depth="balanced")).run(_state(issue))
+
+    [request] = agent.inputs
+    facts = request["evidence_slice"]["decision_facts"]["facts"]
+    assert [f["attributes"] for f in facts if f["fact_kind"].startswith("event:")] == events
+    assert issue.get("confirmed_via") != "deterministic_proof"
+    assert not issue.get("decision_proof")
 
 
 def test_validation_runner_preserves_terminal_after_pre_llm_fact_resolution() -> None:
@@ -2577,7 +2614,7 @@ def test_v3_stop_reasons_reach_terminal_only_and_historical_reports(monkeypatch)
 
 
 @pytest.mark.parametrize("case", ["sql", "xss", "pack", "svf"])
-def test_governed_candidates_reach_fast_validator(tmp_path, case):
+def test_fast_validator_requires_evidence_for_governed_candidates(tmp_path, case):
     from test_rule_extensions import _pack
     from zscope.core.candidates.java_rules import JavaRuleCandidateGenerator
     from zscope.core.candidates.svf_value_flow import SvfValueFlowCandidateGenerator
@@ -2641,6 +2678,17 @@ def test_governed_candidates_reach_fast_validator(tmp_path, case):
     state = _state(issue)
     state["agent_context"].update(func_name="f", code=code)
     _runner(CitingValidator(), scan=SimpleNamespace(depth="fast")).run(state)
+    if case == "pack":
+        assert issue["candidate_disposition"] == "needs_review"
+        assert not issue["validator_decision_readiness"]["ready"]
+        assert set(issue["missing_fact_kinds"]) == {
+            "guard_dominance", "source_sink_reachability", "type_layout", "value_range",
+        }
+        assert all(
+            row["status"] == "not_found" and row["exhaustive"] is False
+            for row in issue["validator_pre_llm_fact_resolution"]["statuses"]
+        )
+        return
     assert issue["candidate_disposition"] == "confirmed", (
         issue.get("validation_resolution_reason"),
         issue.get("validator_decision_readiness"),
@@ -2777,7 +2825,7 @@ rules:
     ("unchecked", "unchecked_result"), ("regex_probe", "unchecked_result"),
     ("clang_probe", "unchecked_result"), ("invalid_release", "invalid_release"),
 ])
-def test_non_native_candidates_confirm_with_current_evidence(tmp_path, case, profile):
+def test_non_native_candidates_require_current_evidence(tmp_path, case, profile):
     from zscope.core.validation.claims import replay_positive_claim
     from zscope.orchestration.candidate_envelope import annotate_issue_identity
 
@@ -2785,6 +2833,11 @@ def test_non_native_candidates_confirm_with_current_evidence(tmp_path, case, pro
     function = issue["function"]
     issue.update(decision_fact_graph_v1=True, decision_context_v31=True, code_snippet=code)
     annotate_issue_identity(issue, project_root=str(tmp_path), project_id="unit", entry_function=function)
+    if case in {"regex_probe", "clang_probe"}:
+        # Isolate the rule-specific replay checks below from caller lookup.
+        issue["fact_completion_by_kind"] = {
+            "caller_contract": [{"value": "the caller consumes the returned status"}]
+        }
     decisions = []
 
     class CitingValidator:
@@ -2805,6 +2858,27 @@ def test_non_native_candidates_confirm_with_current_evidence(tmp_path, case, pro
     state["agent_context"].update(func_name=function, code=code)
     depth = "balanced" if case == "svf_leak" else "fast"
     _runner(CitingValidator(), scan=SimpleNamespace(depth=depth)).run(state)
+    assert issue["obligation_profile_id"] == profile
+    local_gaps = {
+        "java_close": {"caller_contract", "cleanup_coverage", "ownership_transfer"},
+        "svf_leak": {"caller_contract", "cleanup_coverage", "ownership_transfer"},
+        "svf_uaf": {"cleanup_coverage", "object_identity", "source_sink_reachability"},
+        "unchecked": {"caller_contract"},
+        "invalid_release": {"object_identity"},
+    }
+    if case in local_gaps:
+        assert set(issue["missing_fact_kinds"]) == local_gaps[case]
+        assert issue["candidate_disposition"] == "needs_review"
+        assert issue.get("confirmed_via") != "deterministic_proof"
+        if depth == "fast":
+            assert not decisions
+            assert not issue["validator_decision_readiness"]["ready"]
+        else:
+            assert len(decisions) == 1
+            replay = replay_positive_claim(issue, decisions[0])
+            assert not replay.accepted
+            assert any(f.startswith("missing_required_facts:") for f in replay.failures)
+        return
     if case == "clang_probe" and not decisions:
         # A closed CFG can decide this rule before V1. Replay a source-backed
         # Validator claim against the very same detector output as well.
@@ -2817,7 +2891,6 @@ def test_non_native_candidates_confirm_with_current_evidence(tmp_path, case, pro
         CitingValidator().run({"evidence_slice": evidence, "finding_uid": issue["candidate_uid"],
                                        "validation_cluster_uid": issue["validation_cluster_uid"]})
     assert [value["candidate_uid"] for value in decisions] == [issue["candidate_uid"]], (issue.get("validator_decision_readiness"), state["notes"])
-    assert issue["obligation_profile_id"] == profile
     if case == "regex_probe":
         assert issue["candidate_disposition"] == "needs_review"
         replay = replay_positive_claim(issue, decisions[0])

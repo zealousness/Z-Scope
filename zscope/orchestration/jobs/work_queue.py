@@ -832,6 +832,49 @@ class WorkQueue:
             ) from exc
         return {"claimed": claimed, "window_closed": False, "failed_exhausted": failed_exhausted}
 
+    def renew_lease(
+        self,
+        item_id: int,
+        *,
+        claim_token: str,
+        extend_seconds: float,
+        now: Optional[float] = None,
+    ) -> Optional[float]:
+        """Give the still-live claimant at least one fresh lease interval."""
+        item_id = _require_int(item_id, field="item_id", minimum=1)
+        claim_token = _require_text(claim_token, field="claim_token", max_chars=128)
+        extension = _require_positive_float(
+            extend_seconds, field="extend_seconds", minimum=0.001
+        )
+        try:
+            with self._write() as connection:
+                current = _require_epoch(now, field="now") if now is not None else time.time()
+                updated = connection.execute(
+                    "UPDATE items SET claim_expires_at = MAX(claim_expires_at, ?), "
+                    "last_touched_epoch = ?, updated_at = ? "
+                    "WHERE item_id = ? AND status = 'active' AND claim_token = ? "
+                    "AND claim_expires_at > ?",
+                    (
+                        current + extension,
+                        current,
+                        epoch_to_iso(current),
+                        item_id,
+                        claim_token,
+                        current,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    return None
+                # BEGIN IMMEDIATE keeps the lease stable through this SQLite 3.8 readback.
+                row = connection.execute(
+                    "SELECT claim_expires_at FROM items WHERE item_id = ?", (item_id,)
+                ).fetchone()
+                return float(row[0]) if row is not None else None
+        except sqlite3.Error as exc:
+            raise JobError(
+                "queue_unavailable", f"cannot renew item {item_id}: {exc}", status_code=503
+            ) from exc
+
     def _apply_complete_transition(
         self, connection: sqlite3.Connection, row: sqlite3.Row, *, now: float
     ) -> None:

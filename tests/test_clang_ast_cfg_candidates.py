@@ -234,6 +234,26 @@ def test_clang_ast_cfg_terminal_branch_release_does_not_hide_fallthrough_leak() 
     assert not any(issue["rule"] == "clang_cfg_same_object_released_twice" for issue in issues)
 
 
+def test_clang_ast_cfg_void_return_excludes_only_the_null_path() -> None:
+    for branch, leaks in (
+        ("if (!p) { return; }", False),
+        ("if (!p && stop) { return; }", False),
+        ("if (!p || stop) { return; }", True),
+        ("if (!p) { mark_failed(); } return;", True),
+    ):
+        code = f"""
+10 | void demo(int stop) {{
+11 |     char *p = malloc(16);
+12 |     {branch}
+13 |     free(p);
+14 | }}
+"""
+        assert any(
+            issue["rule"] == "clang_cfg_acquire_without_release_on_exit"
+            for issue in _rules(code)
+        ) is leaks, branch
+
+
 def test_clang_ast_cfg_terminal_release_returning_freed_global_is_uaf() -> None:
     code = """
 10 | int demo(int active_tasks) {
@@ -2654,3 +2674,280 @@ def test_realloc_member_source_fallback_survives_partial_program_facts():
 
     assert len(hits("ctx->buf = (char *)realloc(ctx->buf, n);")) == 1
     assert not hits("char *tmp = (char *)realloc(ctx->buf, n);")
+
+
+def test_pointer_backtrack_ignores_arrow_and_nested_subtractions() -> None:
+    arrow_and_call = """
+213 | static uint8_t *grow_section(SectionCtx *ctx) {
+214 |     const Section *section = &sections[ctx->cur];
+215 |     int *count = ctx->count_ptr;
+216 |     void **section_ptr = ctx->data_ptr;
+217 |     uint8_t *tmp = alloc_array(*section_ptr, (*count + 1), section->size);
+218 |     if (!tmp) return NULL;
+219 |     *section_ptr = tmp;
+220 |     tmp += *count * section->size;
+221 |     memset(tmp, 0, section->size);
+222 |     return tmp;
+223 | }
+"""
+    call_arg_sub = """
+230 | void fill_alloc(size_t total, size_t header_size) {
+231 |     char *buf = malloc(total - header_size);
+232 |     if (!buf) return;
+233 |     memset(buf, 0, 16);
+234 | }
+"""
+    added_diff = """
+240 | void copy_tail(const char *base, char *dst, size_t total_len, size_t offset) {
+241 |     const char *p = base + (total_len - offset);
+242 |     memcpy(dst, p, 16);
+243 | }
+"""
+    cast_real_backtrack = """
+250 | void clear_prefix(Holder *s, size_t prefix_len) {
+251 |     char *target = (char *)(s->buf - prefix_len);
+252 |     memset(target, 0, 16);
+253 | }
+"""
+
+    for safe_code in (arrow_and_call, call_arg_sub, added_diff):
+        assert not any(
+            issue["rule"] == "clang_cfg_unchecked_pointer_backtrack"
+            for issue in _rules(safe_code)
+        )
+    assert any(
+        issue["rule"] == "clang_cfg_unchecked_pointer_backtrack"
+        and issue["defect_class"] == "buffer_underwrite"
+        for issue in _rules(cast_real_backtrack)
+    )
+
+
+def test_unchecked_strchr_recognizes_inline_enclosing_and_multiline_guards() -> None:
+    same_line_if = """
+10 | void parse_range(const char *p) {
+11 |     const char *slash;
+12 |     if ((slash = strchr(p, '/')) && strlen(slash) > 0) {
+13 |         if (isdigit(slash[1]))
+14 |             use(slash + 1);
+15 |     }
+16 | }
+"""
+    same_line_if_assign = """
+20 | int split_dev(char **dev) {
+21 |     char *opts_str = NULL;
+22 |     if ((opts_str = strchr(*dev, ','))) {
+23 |         *(opts_str++) = '\\0';
+24 |         if (opts_str[0])
+25 |             return 1;
+26 |     }
+27 |     return 0;
+28 | }
+"""
+    ternary_guard = """
+30 | int indexof(const char *s, int c) {
+31 |     const char *f = strchr(s, c);
+32 |     return f ? (f - s) : -1;
+33 | }
+"""
+    ternary_nested_call = """
+40 | char *extract_key(const char *spec) {
+41 |     const char *val = strchr(spec, ':');
+42 |     char *key = val ? dup_n(spec, val - spec) : dup_s(spec);
+43 |     return key;
+44 | }
+"""
+    short_circuit_or = """
+50 | int check_id(const char *p, char *buf) {
+51 |     const char *comma = strchr(p, ',');
+52 |     if (!comma || comma - p >= 16) {
+53 |         return -1;
+54 |     }
+55 |     return 0;
+56 | }
+"""
+    multiline_braced_guard = """
+60 | int parse_spec(const char *opt) {
+61 |     const char *spec = strchr(opt, ':');
+62 |     if (!spec) {
+63 |         log_err("missing specifier for %s",
+64 |                 opt);
+65 |         return -1;
+66 |     }
+67 |     spec++;
+68 |     return spec[0];
+69 | }
+"""
+    # Unsafe cases that MUST still emit clang_cfg_unchecked_strchr_result.
+    log_only_braced = """
+70 | int bad_log_only(const char *opt) {
+71 |     const char *spec = strchr(opt, ':');
+72 |     if (!spec) {
+73 |         log_err("missing");
+74 |     }
+75 |     return spec[0];
+76 | }
+"""
+    conditional_return_in_guard = """
+80 | int bad_cond_return(const char *opt, int strict) {
+81 |     const char *spec = strchr(opt, ':');
+82 |     if (!spec) {
+83 |         if (strict)
+84 |             return -1;
+85 |     }
+86 |     return spec[0];
+87 | }
+"""
+    wrong_precedence = """
+90 | int bad_precedence(const char *s, int ok) {
+91 |     const char *p = strchr(s, ':');
+92 |     if (p && ok || p[0] == 'x')
+93 |         return 1;
+94 |     return 0;
+95 | }
+"""
+    wrong_ternary_branch = """
+100 | int bad_ternary(const char *s, int c) {
+101 |     const char *f = strchr(s, c);
+102 |     return f ? 0 : (f - s);
+103 | }
+"""
+    outside_if_block = """
+110 | int bad_outside_if(const char *s) {
+111 |     const char *p;
+112 |     if ((p = strchr(s, '/'))) {
+113 |         log_ok();
+114 |     }
+115 |     return p[1];
+116 | }
+"""
+
+    for safe_code in (
+        same_line_if,
+        same_line_if_assign,
+        ternary_guard,
+        ternary_nested_call,
+        short_circuit_or,
+        multiline_braced_guard,
+    ):
+        assert not any(
+            issue["rule"] == "clang_cfg_unchecked_strchr_result"
+            for issue in _rules(safe_code)
+        ), safe_code
+
+    for unsafe_code in (
+        log_only_braced,
+        conditional_return_in_guard,
+        wrong_precedence,
+        wrong_ternary_branch,
+        outside_if_block,
+    ):
+        assert any(
+            issue["rule"] == "clang_cfg_unchecked_strchr_result"
+            for issue in _rules(unsafe_code)
+        ), unsafe_code
+
+
+def test_partial_aggregate_respects_out_param_initialization() -> None:
+    helper_initialized = """
+10 | int parse_style(DecoderCtx *s, CodingStyle *c, int n) {
+11 |     CodingStyle tmp;
+12 |     tmp.mode = 1;
+13 |     if (load_extra(s, &tmp) < 0)
+14 |         return -1;
+15 |     tmp.ready = 1;
+16 |     memcpy(c, &tmp, sizeof(tmp));
+17 |     return 0;
+18 | }
+"""
+    field_out_param_local_copy = """
+20 | void recv_packet(UdpCtx *s) {
+21 |     PacketHeader pkt_header;
+22 |     pkt_header.addr_len = sizeof(pkt_header.addr);
+23 |     pkt_header.pkt_size = recvfrom(s->fd, s->buf, 64, 0, (struct sockaddr *)&pkt_header.addr, &pkt_header.addr_len);
+24 |     if (pkt_header.pkt_size < 0)
+25 |         return;
+26 |     memcpy(s->tmp, &pkt_header, sizeof(pkt_header));
+27 | }
+"""
+    true_partial_wire_send = """
+30 | void send_partial(int fd) {
+31 |     StatusReply reply;
+32 |     reply.code = 200;
+33 |     send(fd, &reply, sizeof(reply), 0);
+34 | }
+"""
+    true_partial_local_copy = """
+40 | void copy_partial(void *dst) {
+41 |     StatusReply reply;
+42 |     reply.code = 200;
+43 |     memcpy(dst, &reply, sizeof(reply));
+44 | }
+"""
+
+    for safe_code in (helper_initialized, field_out_param_local_copy):
+        assert not any(
+            issue["rule"] == "clang_cfg_partial_aggregate_sent_with_sizeof"
+            for issue in _rules(safe_code)
+        ), safe_code
+
+    for unsafe_code in (true_partial_wire_send, true_partial_local_copy):
+        assert any(
+            issue["rule"] == "clang_cfg_partial_aggregate_sent_with_sizeof"
+            for issue in _rules(unsafe_code)
+        ), unsafe_code
+
+
+def test_stale_fd_handles_loop_continue_redefinition_vs_reuse() -> None:
+    safe_loop_continue = """
+10 | int scan_devices(void) {
+11 |     int i, fd, ret = 0;
+12 |     for (i = 0; i < 8; i++) {
+13 |         if ((fd = open_dev(i)) < 0)
+14 |             continue;
+15 |         if (ioctl(fd, 1, &ret) == -1)
+16 |             goto fail_device;
+17 |         close(fd);
+18 |         continue;
+19 |     fail_device:
+20 |         if (fd >= 0)
+21 |             close(fd);
+22 |         if (ret < 0)
+23 |             return ret;
+24 |     }
+25 |     return 0;
+26 | }
+"""
+    unsafe_loop_reuse = """
+30 | int reuse_closed_fd(const char *path, int n) {
+31 |     char buf[16];
+32 |     int fd = open(path, 0);
+33 |     for (int i = 0; i < n; i++) {
+34 |         if (i == 1) {
+35 |             close(fd);
+36 |             continue;
+37 |         }
+38 |         read(fd, buf, sizeof(buf));
+39 |     }
+40 |     return 0;
+41 | }
+"""
+    unsafe_shared_owner = """
+50 | int close_shared(Conn *s, int fd) {
+51 |     s->fd = fd;
+52 |     close(fd);
+53 |     return 0;
+54 | }
+"""
+
+    assert not any(
+        issue["rule"] == "clang_cfg_fd_closed_without_owner_invalidation"
+        for issue in _rules(safe_loop_continue)
+    )
+    assert any(
+        issue["rule"] == "clang_cfg_fd_closed_without_owner_invalidation"
+        for issue in _rules(unsafe_loop_reuse)
+    )
+    assert any(
+        issue["rule"] == "clang_cfg_fd_closed_without_owner_invalidation"
+        for issue in _rules(unsafe_shared_owner)
+    )

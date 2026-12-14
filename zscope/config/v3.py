@@ -316,9 +316,12 @@ def _parse_v3_model(
         endpoint_limit = profile.base_url_max_concurrent_requests
         limits.setdefault("entry_workers", workers)
         limits.setdefault("validator_workers", workers)
+        limits.setdefault("wiki_compiler_workers", workers)
+        if project.language == "c_cpp":
+            limits.setdefault("fast_static_workers", workers)
         limits.setdefault("evidence_completion_workers", min(workers, 4))
         # The endpoint cap remains independently enforced on every HTTP attempt.
-        limits.setdefault("llm_max_inflight", endpoint_limit or workers)
+        limits.setdefault("llm_max_inflight", endpoint_limit * len(profile.endpoint_slots) if endpoint_limit else workers)
     concurrency = _parse_concurrency(limits, language=project.language)
     rules = _parse_rules(raw.get("rules"))
     return UserConfigV3(
@@ -1036,6 +1039,12 @@ def public_json_schema() -> Dict[str, Any]:
             "minLength": 1,
             "description": "Credential; ${VAR} expansion applies",
         },
+        "api_keys": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "description": "Credentials in endpoint order; ${VAR} expansion applies",
+        },
         "base_url_rate_limit_per_minute": {
             "type": "integer",
             "minimum": 1,
@@ -1205,8 +1214,9 @@ def public_json_schema() -> Dict[str, Any]:
                 "additionalProperties": _section_schema(
                     tuple(LLM_PROFILE_KEYS),
                     profile_fields,
-                    required=("base_urls", "models", "api_key"),
+                    required=("base_urls", "models"),
                     description="One LLM profile",
+                    all_of=({"oneOf": [{"required": ["api_key"]}, {"required": ["api_keys"]}]},),
                 ),
             },
             "project": _section_schema(
@@ -1332,6 +1342,7 @@ def reference_config_yaml(language: str = "c_cpp") -> str:
             '    base_urls: ["${Z_SCOPE_LLM_BASE_URL}"]\n'
             '    models: ["${Z_SCOPE_LLM_MODEL}"]\n'
             '    api_key: "${Z_SCOPE_API_KEY}"\n'
+            '    # api_keys: ["${Z_SCOPE_API_KEY_1}", "${Z_SCOPE_API_KEY_2}"]  # 与 api_key 二选一\n'
             "    max_tokens: 8192\n"
             "    base_url_max_concurrent_requests: 4\n"
             "    # supports_structured_output: true\n"
@@ -1379,6 +1390,7 @@ def reference_config_yaml(language: str = "c_cpp") -> str:
         '    base_urls: ["${Z_SCOPE_LLM_BASE_URL}"]\n'
         '    models: ["${Z_SCOPE_LLM_MODEL}"]\n'
         '    api_key: "${Z_SCOPE_API_KEY}"\n'
+        '    # api_keys: ["${Z_SCOPE_API_KEY_1}", "${Z_SCOPE_API_KEY_2}"]  # 与 api_key 二选一\n'
         "    max_tokens: 8192\n"
         "    base_url_max_concurrent_requests: 4\n"
         "    # supports_structured_output: true\n"
@@ -1435,4 +1447,5 @@ def reference_config_yaml(language: str = "c_cpp") -> str:
         "#   entry_workers: 4\n"
         "#   validator_workers: 4\n"
         "#   svf_workers: 1\n"
+        "#   fast_static_workers: 4 # 独立静态检查进程上限，省略时继承 execution.max_workers，两者均省略时自动决定\n"
     )

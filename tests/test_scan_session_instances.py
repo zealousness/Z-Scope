@@ -109,10 +109,7 @@ def _config(tmp_path: Path, *, single: bool = True, entry_list: bool = False):
             entry_functions_list=entry_file if entry_list else None,
         ),
         concurrency=ConcurrencyConfig(entry_workers=2),
-        # This fixture isolates compile-variant handling for the double-free
-        # detector. The now-stable local leak rule also observes the malloc in
-        # both variants, but its macro-wrapper precision is unrelated to the
-        # instance/job-runtime contract exercised here.
+        # Keep the legacy source-only leak heuristic out of this variant test.
         rules=RulesConfig(
             enabled_ids=["clang_cfg_same_object_released_twice"],
             disabled_ids=["same_function_allocation_not_released"],
@@ -449,6 +446,10 @@ def test_multifile_scan_profile_smoke(tmp_path, monkeypatch):
     assert ledger["conservation_passed"] and ledger["http_error_breakdown"] == {}
     assert accounting["concurrency_profile"]["effective_llm_parallelism"] > 0
     print("SCAN_USAGE=" + json.dumps(ledger, sort_keys=True))
-    count = len(report["candidate_terminal_states"])
-    print("SCAN_TERMINAL_RECORDS=" + str(count))
-    assert 10 <= count <= 15
+    records = report["candidate_terminal_states"]
+    assert {row["defect_class"] for row in records} == {"double_free"}
+    # Both the native matcher and CFG can supply separate records for a site.
+    # Check all six source locations without counting detector overlap as coverage.
+    assert {(Path(row["file_path"]).name, row["line"]) for row in records} == {
+        (filename, line) for filename in ("unit.c", "other.c") for line in (6, 10, 14)
+    }

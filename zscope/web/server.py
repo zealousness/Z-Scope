@@ -155,6 +155,23 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
         if self._same_origin_write() and self._bind_project() and not self._knowledge_route("PUT"):
             self.send_error(404)
 
+    def _assistant_confirmation(self, token, payload=None):
+        inbox = getattr(self.server, "review_inbox", None)
+        if inbox is None or not isinstance(token, str):
+            self._send_json({"error": "请使用发起本次确认的副驾驶服务。"}, status=404)
+            return
+        try:
+            service = self._semantics_service
+            if payload is None:
+                result = inbox.status(service.config_path, token)
+            else:
+                if set(payload) != {"review_id", "selected"}:
+                    raise ValueError("请只提交本次确认的勾选项。")
+                result = inbox.decide(service, token, payload["selected"])
+            self._send_json(result, status=409 if result["state"] == "failed" else 200)
+        except ValueError as exc:
+            self._send_json({"error": str(exc)}, status=409)
+
     def do_GET(self):
         parsed = urlparse(self.path)
         if parsed.path == "/api/projects":
@@ -173,6 +190,9 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             return
         if self._knowledge_route("GET"):
             return
+        if parsed.path == "/api/semantics/confirmation":
+            self._assistant_confirmation((parse_qs(parsed.query).get("review_id") or [""])[0])
+            return
         if parsed.path == "/api/semantics" or parsed.path.startswith("/api/semantics/"):
             status, response = self._semantics_service.get(parsed.path, parsed.query)
             self._send_json(response, status=status)
@@ -180,7 +200,31 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
         if self._legacy_semantics_blocked(parsed.path):
             return
         if parsed.path == "/api/findings":
-            self._send_json(self._report_feedback_service.selected_view_payload(self.path))
+            params = parse_qs(parsed.query, keep_blank_values=True)
+            if "job_id" in params:
+                if len(params["job_id"]) != 1:
+                    self._send_json({"error": "作业身份无效"}, status=400)
+                    return
+                if self._scan_jobs_http_service is None:
+                    self._send_json({"error": "持久作业服务不可用"}, status=503)
+                    return
+                status, response = self._scan_jobs_http_service.findings(
+                    params["job_id"][0], view=web_services.selected_report_view(self.path),
+                )
+                self._send_json(response, status=status)
+            else:
+                try:
+                    self._send_json(self._report_feedback_service.selected_view_payload(self.path))
+                except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as exc:
+                    self._send_json(
+                        {
+                            "error": "报告读取失败，请确认文件完整后刷新。",
+                            "code": "report_unavailable",
+                            "report_available": False,
+                            "report_status": "unreadable" if isinstance(exc, (OSError, RuntimeError)) else "invalid",
+                        },
+                        status=503,
+                    )
         elif parsed.path in {"/api/jobs", "/api/schedules"} or parsed.path.startswith(("/api/jobs/", "/api/schedules/")):
             if self._scan_jobs_http_service is None:
                 self._send_json({"error": "持久作业服务不可用", "code": "unavailable"}, status=503)
@@ -197,8 +241,32 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             service = ReportReviewService(self._report_feedback_service, self._source_snippet_service)
             try:
                 if parsed.path == "/api/issue_report":
-                    key = (parse_qs(parsed.query).get("issue_id") or [""])[0]
-                    self._send_json(service.issue_report(key))
+                    params = parse_qs(parsed.query, keep_blank_values=True)
+                    key = (params.get("issue_id") or [""])[0]
+                    fields = {}
+                    if "job_id" in params:
+                        if len(params["job_id"]) != 1:
+                            raise ValueError("作业身份无效")
+                        if self._scan_jobs_http_service is None:
+                            self._send_json({"error": "持久作业服务不可用"}, status=503)
+                            return
+                        status, data = self._scan_jobs_http_service.findings(
+                            params["job_id"][0], view="with_needs_review", full_report=True,
+                        )
+                        if status != 200:
+                            self._send_json(data, status=status)
+                            return
+                        service = ReportReviewService(
+                            self._report_feedback_service, self._source_snippet_service,
+                            bound=(data["report"], data["review_scope"]["filename"]),
+                        )
+                        fields = {key: data[key] for key in ("partial", "validation_progress")}
+                    detail = service.issue_report(
+                        key,
+                        build_context_id=(params.get("build_context_id") or [None])[0],
+                        view=(params.get("view") or [None])[0],
+                    )
+                    self._send_json({**detail, **fields})
                 else:
                     body = service.offline_report()
                     self.send_response(200)
@@ -343,6 +411,9 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json":
                 self._send_json({"error": "项目原语操作需要 application/json 请求。"}, status=400)
                 return
+            if self.path == "/api/semantics/confirmation":
+                self._assistant_confirmation(payload.get("review_id"), payload)
+                return
             status, response = self._semantics_service.post(self.path, payload)
             self._send_json(response, status=status)
             return
@@ -370,6 +441,14 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             status, response = self._scan_jobs_http_service.post(self.path, payload)
             self._send_json(response, status=status)
             return
+
+        if self.path in {"/api/business_review", "/api/acceptance/dispositions", "/api/save_findings"}:
+            from ..orchestration.validation_store import READ_ONLY_MESSAGE, has_partial_identity
+
+            items = payload.get("issues") if isinstance(payload, dict) and self.path == "/api/save_findings" else [payload]
+            if isinstance(items, list) and any(has_partial_identity(item) for item in items):
+                self._send_json({"success": False, "error": READ_ONLY_MESSAGE}, status=409)
+                return
 
         if self.path == "/api/business_review":
             from ..config.protocol_feedback import ProtocolAnswerConflict

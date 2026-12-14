@@ -59,7 +59,11 @@ if name == "clangd" and not any(arg.startswith("--query-driver") for arg in args
     command.insert(
         1, "--query-driver=" + ",".join(str(root / "bin" / driver) for driver in drivers)
     )
-if name in {"clang", "clang++", "clang-18", "clang++-18", "gcc", "g++", "cc", "c++", "cpp"}:
+is_clang_cc1 = name.startswith("clang") and bool(args) and args[0].startswith("-cc1")
+if (
+    name in {"clang", "clang++", "clang-18", "clang++-18", "gcc", "g++", "cc", "c++", "cpp"}
+    and not is_clang_cc1
+):
     sysroot = root / "tools/gcc/sysroot"
     triple = manifest["target_triple"]
     gcc_lib = root / "tools/gcc/lib/gcc" / triple / "13"

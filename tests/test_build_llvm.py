@@ -1244,12 +1244,12 @@ def test_sanitize_rewrites_filename_define_fragments_from_whitespace_split() -> 
     assert cleaned == ["cc", '-D__FILENAME__="main.c"', "-DKEEP=1", "-c", "src/main.c"]
 
 
-def test_sanitize_rewrites_split_d_filename_define_pair() -> None:
+def test_sanitize_preserves_split_d_filename_define_without_make_syntax() -> None:
     args = ["cc", "-D", "__FILENAME__=main.c", "-D", "KEEP=1", "src/main.c"]
 
     cleaned = BitcodeBuilder._sanitize_args(args, "main.c")
 
-    assert cleaned == ["cc", '-D__FILENAME__="main.c"', "-D", "KEEP=1", "src/main.c"]
+    assert cleaned == args
 
 
 def test_sanitize_rewrites_vos_filename_define() -> None:
@@ -1264,3 +1264,11 @@ def test_sanitize_rewrites_vos_filename_define() -> None:
     cleaned = BitcodeBuilder._sanitize_args(args, "src/platform.c")
 
     assert cleaned == ["cc", '-D__VOSFILENAME__="platform.c"', "src/platform.c"]
+
+
+def test_sanitize_drops_split_d_unexpanded_make_file_macro() -> None:
+    args = ["cc", "-D", '__FILE__="$(notdir $<)"', "-D", "KEEP=1", "-c", "src/main.c"]
+
+    cleaned = BitcodeBuilder._sanitize_args(args, "src/main.c")
+
+    assert cleaned == ["cc", "-D", "KEEP=1", "-c", "src/main.c"]

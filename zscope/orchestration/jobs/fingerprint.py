@@ -1,7 +1,7 @@
 """Input fingerprinting for scan jobs.
 
 Every attempt binds the real inputs it ran against: the saved config bytes,
-the effective scan depth, declared build/entry inputs and a bounded source
+the effective scan depth, declared build/entry inputs and a streamed source
 manifest.  Resume recomputes the fingerprint; any change revokes the previous
 attempt's binding and is recorded with the components that changed.
 
@@ -15,26 +15,39 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import AbstractSet, Any, Dict, List, Optional
 
 from .models import JobError
 
-_MANIFEST_LIMIT = 50_000
 _HASH_CHUNK = 1024 * 1024
+_DISCOVERED_ENTRY_FUNCTIONS_FILENAME = "entry_functions_list.json"
 # Product report artifacts are outputs, not source inputs. In particular a
 # first-window report must not invalidate the next window's input identity.
-_GENERATED_REPORTS = frozenset({"zscope_batch_report.json", "zscope_report.json"})
+_GENERATED_REPORTS = frozenset(
+    f"{stem}{suffix}"
+    for stem in ("report", "zscope_batch_report", "zscope_report")
+    for suffix in (".json", ".md", ".timings.json")
+)
+_GENERATED_TASK_REPORT = re.compile(
+    r"(report|zscope_batch_report)_([A-Za-z0-9][A-Za-z0-9._-]{0,119})"
+)
 _SKIPPED_DIRS = frozenset(
     {
         ".git",
         ".hg",
         ".svn",
+        ".zscope",
         ".zscope_jobs",
         ".zscope_knowledge",
         ".zscope_snapshots",
         ".zscope_bc",
+        ".zscope_svf_cache",
+        ".zscope_acceptance",
+        ".zscope_conversations",
         ".zscope-compile-commands",
+        ".zscope-link-targets",
         "__pycache__",
         ".mypy_cache",
         ".pytest_cache",
@@ -91,21 +104,111 @@ def _database_component(path: Optional[Path]) -> Optional[Dict[str, Any]]:
     return component
 
 
-def _source_manifest(source_root: Path, database: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _report_has_task_slug(path: Path, slug: str) -> bool:
+    """Recognize root task metadata in either format emitted by the report writer.
+
+    Shared storage puts the root map last, so only its suffix needs reading.
+    Legacy reports are scanned in bounded chunks using their two-space root
+    indentation. Evidence strings escape newlines and cannot impersonate a key.
+    """
+    with path.open("rb") as stream:
+        header = stream.read(256)
+        if header.startswith(b'{"storage_schema":"zscope.shared-json.v1",'):
+            root = re.search(rb'"root":\["ref","([0-9a-f]{64})"\]', header)
+            if root is None:
+                return False
+            marker = b'"' + root[1] + b'":'
+            end = stream.seek(0, os.SEEK_END)
+            tail = b""
+            chunk_size = 8192
+            # A large evidence object is before this map and is never decoded.
+            while end:
+                start = max(0, end - chunk_size)
+                stream.seek(start)
+                tail = stream.read(end - start) + tail
+                position = tail.find(marker)
+                if position >= 0:
+                    node, _ = json.JSONDecoder().raw_decode(
+                        tail[position + len(marker):].decode("utf-8")
+                    )
+                    from ...reporting.shared_objects import node_digest
+
+                    if node_digest(node) != root[1].decode("ascii") or node[0] != "map":
+                        return False
+                    value = dict(node[1]).get("task_slug")
+                    return value in (["value", slug], ["ref", node_digest(["value", slug])])
+                end = start
+                chunk_size *= 2
+            return False
+        if not header.startswith(b"{\n"):
+            return False
+        pattern = re.compile(
+            rb'\n  "task_slug": "' + re.escape(slug.encode("ascii")) + rb'"[,\n]'
+        )
+        if pattern.search(header):
+            return True
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - 64 * 1024))
+        if pattern.search(stream.read(64 * 1024)):
+            return True
+        stream.seek(0)
+        overlap = b""
+        while chunk := stream.read(64 * 1024):
+            text = overlap + chunk
+            if pattern.search(text):
+                return True
+            # A root task line is shorter than this, including the longest slug.
+            overlap = text[-256:]
+        return False
+
+
+def _generated_task_report(path: Path, verified: Dict[Path, bool]) -> bool:
+    # The task name alone is insufficient evidence that a project file is an output.
+    for suffix in (".timings.json", ".json", ".md"):
+        if not path.name.endswith(suffix):
+            continue
+        stem = path.name.removesuffix(suffix)
+        match = _GENERATED_TASK_REPORT.fullmatch(stem)
+        if match is None:
+            continue
+        if path.is_symlink():
+            return False
+        json_path = path.with_name(stem + ".json")
+        if json_path not in verified:
+            if json_path.is_symlink() or not json_path.is_file():
+                verified[json_path] = False
+                continue
+            try:
+                verified[json_path] = _report_has_task_slug(json_path, match[2])
+            except (OSError, ValueError, TypeError, KeyError, IndexError):
+                verified[json_path] = False
+        if verified[json_path]:
+            return True
+    return False
+
+
+def _source_manifest(
+    source_root: Path,
+    database: Optional[Dict[str, Any]] = None,
+    *,
+    skip_root_files: AbstractSet[str] = frozenset(),
+) -> Dict[str, Any]:
     digest = hashlib.sha256()
     entries = 0
-    capped = False
     errors: List[str] = []
+    verified_task_reports: Dict[Path, bool] = {}
     try:
         for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d not in _SKIPPED_DIRS)
+            directory = Path(dirpath)
             for name in sorted(filenames):
-                if name in _GENERATED_REPORTS and Path(dirpath) == source_root:
+                full = directory / name
+                if directory == source_root and (
+                    name in _GENERATED_REPORTS
+                    or (name in skip_root_files and not full.is_symlink())
+                    or _generated_task_report(full, verified_task_reports)
+                ):
                     continue
-                if entries >= _MANIFEST_LIMIT:
-                    capped = True
-                    break
-                full = Path(dirpath) / name
                 try:
                     stat = full.stat()
                 except OSError:
@@ -119,14 +222,13 @@ def _source_manifest(source_root: Path, database: Optional[Dict[str, Any]] = Non
                     size, mtime = database["size"], database["mtime_ns"]
                 digest.update(f"{rel}\0{size}\0{mtime}\n".encode("utf-8", "replace"))
                 entries += 1
-            if capped:
-                break
     except OSError as exc:  # pragma: no cover - defensive
         errors.append(str(exc))
     return {
         "root": str(source_root),
         "entries": entries,
-        "capped": capped,
+        # Preserve input revisions for projects whose previous manifest was complete.
+        "capped": False,
         "sha256": digest.hexdigest(),
         "errors": errors,
     }
@@ -210,6 +312,14 @@ def compute_input_fingerprint(
     if isinstance(joern_command, str) and joern_command.strip():
         tool_paths.append(Path(joern_command.split()[0]))
 
+    entry_discovery_enabled = bool(
+        getattr(getattr(project, "entry_discovery", None), "enabled", False)
+    )
+    skip_root_files: AbstractSet[str] = (
+        frozenset({_DISCOVERED_ENTRY_FUNCTIONS_FILENAME})
+        if entry_list_path is None and entry_discovery_enabled
+        else frozenset()
+    )
     database = _database_component(Path(compile_commands) if compile_commands else None)
     components: Dict[str, Any] = {
         "config_file": {
@@ -230,7 +340,9 @@ def compute_input_fingerprint(
             Path(user_config_file) if isinstance(user_config_file, (str, Path)) else None
         ),
         "tools": _tool_components(tool_paths),
-        "source_manifest": _source_manifest(source_root, database),
+        "source_manifest": _source_manifest(
+            source_root, database, skip_root_files=skip_root_files
+        ),
     }
     canonical = json.dumps(components, sort_keys=True, ensure_ascii=False, default=str)
     fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()

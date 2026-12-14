@@ -124,22 +124,76 @@ def test_terminal_decoder_cancellation_reaches_the_caller(client, monkeypatch):
         ValidatorAgent(client, []).investigate({"evidence_slice": _slice()}, max_iterations=1)
 
 
+def test_verified_retries_with_actual_missing_kinds_then_cites_inline_facts(client, monkeypatch):
+    tool = _ReadOnlyEvidenceTool()
+    monkeypatch.setattr(tool, "execute", lambda _: {
+        "success": True, "data": {"file_path": "unit.c", "start_line": 7,
+                                  "records": [{"statement": "unsigned n;"}]},
+    })
+    evidence = _slice()
+    evidence["decision_facts"] = {"missing_fact_kinds": ["type_layout"]}
+    evidence["allowed_missing_fact_kinds"] = ["type_layout", "caller_contract"]
+    replies = []
+
+    def complete(messages, **kwargs):
+        replies.append(1)
+        if len(replies) == 1:
+            return terminal_reply(json.dumps({"query": "type"}), "read_validation_fact")
+        decision = _decision()
+        if len(replies) == 3:
+            receipts = [json.loads(m["content"]) for m in messages if m["role"] == "tool"]
+            assert receipts[-1]["missing_fact_kinds"] == ["type_layout"]
+            decision["recorded_facts"] = [{"fact_kind": "type_layout",
+                                           "summary": "The operand has unsigned integer type.",
+                                           "evidence_refs": [receipts[0]["evidence_ref"]]}]
+        return terminal_reply(json.dumps(decision))
+
+    monkeypatch.setattr(client, "chat_completion", complete)
+    response = ValidatorAgent(client, [tool]).investigate(
+        {"evidence_slice": evidence, "autonomous_validation": True}, max_iterations=4
+    )
+    assert len(replies) == 3 and response.data["verdict"] == "verified"
+    [fact] = response.metadata["validator_investigation_facts"]
+    assert fact["fact_uid"] in response.data["evidence_refs"]
+
+
+def _report_telemetry(outcome, monkeypatch):
+    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer, ReportAssembler
+
+    analyzer = object.__new__(ParallelAnalyzer)
+    analyzer.max_workers = 1
+    monkeypatch.setattr(
+        ReportAssembler, "_canonical_outcome_items", staticmethod(lambda _: [outcome])
+    )
+    return analyzer.generate_combined_report({})["metadata"]["fast_static_scan"]["validator"]
+
+
 def _report_audit(response, monkeypatch):
     from zscope.core.validation.runner import ValidationRunner
-    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer, ReportAssembler
 
     outcome = {"candidate_uid": "CAND_1", "validation_cluster_uid": "VAL_1"}
     ValidationRunner._record_validator_protocol_audit(
         outcome, response.metadata, validation_pass="investigation_synthesis"
     )
     [audit] = outcome["validator_audit_trail"]
-    analyzer = object.__new__(ParallelAnalyzer)
-    analyzer.max_workers = 1
-    monkeypatch.setattr(
-        ReportAssembler, "_canonical_outcome_items", staticmethod(lambda _: [outcome])
-    )
-    telemetry = analyzer.generate_combined_report({})["metadata"]["fast_static_scan"]["validator"]
-    return audit, telemetry
+    return audit, _report_telemetry(outcome, monkeypatch)
+
+
+def test_provider_telemetry_distinguishes_local_misses_from_proven_absence(monkeypatch):
+    statuses = ["not_found", "resolved", "not_found", "proven_absent", "failed", "unsupported"]
+    outcome = {
+        "candidate_uid": "CAND_1",
+        "validation_cluster_uid": "VAL_1",
+        "validator_pre_llm_fact_resolution": {"statuses": [{"status": s} for s in statuses]},
+    }
+    telemetry = _report_telemetry(outcome, monkeypatch)
+    assert telemetry["provider_request_count"] == len(statuses)
+    assert telemetry["provider_not_found_count"] == 2
+    assert telemetry["provider_no_evidence_gain_count"] == 2
+    assert telemetry["provider_proven_absent_count"] == 1
+    assert telemetry["provider_resolved_count"] == 1
+    assert telemetry["provider_failure_count"] == 1
+    assert telemetry["provider_unsupported_count"] == 1
 
 
 def test_forced_final_binds_refutation_then_submits_without_protocol_anomaly(client, monkeypatch):
@@ -176,7 +230,8 @@ def test_forced_final_binds_refutation_then_submits_without_protocol_anomaly(cli
                 "fact_kind": "counterexample", "summary": "The caller handles this status.",
                 "subject_uid": "OBJECT_1", "claim_scope": "candidate_premise",
                 "condition_ids": [condition], "condition_outcome": "refuted",
-                "rule_condition": condition, "source_line": source_line,
+                # This mock returns a generic observation, not a build-bound
+                # read_code receipt that could authorize a rule_witness.
                 "evidence_refs": [receipts[0]["evidence_ref"]],
             }
             return terminal_reply(json.dumps(args), fact_tool)

@@ -15,6 +15,7 @@ sources:
   - zscope/framework/llm_usage.py
   - zscope/framework/context_window.py
   - zscope/common/validator_protocol.py
+  - zscope/common/io_timing.py
   - zscope/agents/validator_agent/agent.py
   - zscope/agents/validator_agent/investigation.py
   - zscope/agents/validator_agent/legacy.py
@@ -40,6 +41,7 @@ tests:
   - tests/test_tool_use_eval.py
   - tests/test_tool_schema_strict.py
   - tests/test_source_search.py
+  - tests/test_validation_io_timing.py
   - tests/test_semantic_cache_only.py
   - tests/test_build_context.py
   - tests/test_llm_client_tokens.py
@@ -135,7 +137,7 @@ deep 的 `ContractDiscoveryAgent` 使用同一 LLM 客户端、取消令牌和 R
 - API key、Authorization header 和私有 endpoint 响应不得进入日志、prompt 快照或测试 fixture。
 - provider 错误正文只用于当前请求的分类，不写入日志、记录器或最终异常；诊断保留 HTTP 状态及 schema/context/auth/rate 等固定类别。记录器按 UTF-8 字节边界裁剪，首字符放不下时直接返回空串。
 - endpoint 负载、重试和取消必须维护请求所有权，避免超时后泄漏后台工作。绑定取消令牌的 HTTP attempt 由 HTTPX 异步 I/O 执行，取消/动态 deadline 后等待请求与连接清理完成再释放槽位；普通未绑定调用保持 requests 路径。工具批次每次执行前后检查取消，CancellationError 在 runtime、Agent 与终态 handler 中原样传播。
-- 流式空闲保护按最近有效 JSON 块计时；SSE 注释、keepalive 和损坏块不能持续延长请求。重试等待须重新观察父令牌取消及等待期间收紧的 deadline。
+- 流式空闲保护按最近有效 JSON 块计时，SSE 注释、keepalive 和损坏块不能持续延长请求。工具调用分片出现格式错误时整批拒绝，不能跳过错误项后执行其余调用。curl 和默认 HTTP 传输共用临时过载分类，重试、限流及冷却等待均须重新观察父令牌取消和等待期间收紧的截止时间。
 - 本地 schema 的 `anyOf` / `oneOf` 与同级字段约束共同生效；可空类型仍须满足枚举约束。
 - 工具只能读取策略允许的目标项目范围，MCP 暴露不应扩大单个 Agent 的默认权限。
 - Joern 便利查询对模型可控的名称、regex 和文件过滤值统一编码为 Scala 字符串字面量，不能直接插入查询源码；location selector 指定列时同时核对行与列。
@@ -190,6 +192,8 @@ python -m pytest -q tests/test_validator_v3_protocol.py
 ## LLM 客户端生命周期
 
 进程共享额度按存活客户端所有者计算最严格的正上限，关闭客户端注销其约束并唤醒等待者。配置上限与 AIMD 过载降速分开维护，注销不会清空其他请求的在途计数和有效 RPM 历史。客户端关闭后停止接收新请求，已取得额度的请求保留 HTTP session，最后一个请求释放后完成清理。借入客户端的所有权留在调用方，Facade 只能关闭自身创建的客户端。
+
+每次扫描按 `ScanProfile` 隔离 I/O 计时。文本和文件搜索分别记录 FIFO 排队、文件 I/O 等待和实际执行时间，执行中重新取得 I/O 许可的等待只记一次。模型请求分别记录并发等待、冷却等待、重试退避和 HTTP 执行，HTTP 时间包含接收及解析响应流。窗口日志仅输出发生过的指标、次数和累计任务秒，多个并发请求的累计秒可以超过窗口墙钟。指标不记录查询内容、路径或请求参数。
 
 curl 传输等待期间以有界间隔重读取消令牌和动态 deadline，中止时终止并回收进程、移除临时配置；取消异常不进入普通重试。绑定令牌的 requests adapter 使用 HTTPX 的可取消请求任务，覆盖响应头与流读取；同步入口须在同步 worker 中调用，不在已有 asyncio loop 内另起脱管线程。
 

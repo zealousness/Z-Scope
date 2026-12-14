@@ -114,7 +114,7 @@ bitcode 编译以源码编译前后的文件身份、修改/变更时间及摘�
 - auto 的 batch 回退只提前补齐基础事实及 symbol context；type refs 由统一后台调度器逐函数补齐，消费者提升同一个任务的优先级，不另开扫描。显式 lsp 保持提前构建；没有新增 YAML 配置。
 - `KnowledgeDB` 持久化代码事实和后端 IR，并维护版本化查询缓存。
 - 批量 Clang 使用 `zscope.clang-facts.v3` gzip 事实流。KnowledgeDB schema v20 将编译实例和程序事实导航投影的正文按内容共享存储。读取时校验解压正文的 SHA-256 并还原编译器字段。每次作业运行时校验重新核验该次所涉及的全部唯一正文。
-- 批量发布在主库事务中替换发生变化的实例与受影响的导航文件。编译数据库增删命令时，仍入选的未变化实例刷新收据并复用已有正文。协调器在提交前并行重新校验依赖、搜索目录与 include 探测。任一失配会保留上一代数据。
+- 批量发布在主库事务中替换发生变化的实例与受影响的导航文件。空库冷导入期间可非阻塞切换为 `DELETE` 回滚日志并在退出后恢复 `WAL`，WAL 模式原生发布完成后执行非阻塞 `PASSIVE` 与 `TRUNCATE` checkpoint，避免冷导入触发双倍磁盘放大。编译数据库增删命令时，仍入选的未变化实例刷新收据并复用已有正文。协调器在提交前并行重新校验依赖、搜索目录与 include 探测。任一失配会保留上一代数据。
 - Java source backend 提供方法、注解和框架结构；java_unified 叠加 SootUp、WALA、Joern provider evidence。Java source、java_unified 与 Joern 同时提供可枚举的类型记录，保留完整限定名和定义起止行，供 `SymbolCatalog` 建立可读取的 type `symbol_id`。
 - C/C++ Joern 在 1.x 中仅为弃用兼容入口，不属于默认或离线 C 工具链。
 - Unified backend 组合 Clang 与 SVF；bitcode scope、LLVM 构建和 SVF runner 负责入口裁剪、链接与分析。
@@ -125,6 +125,10 @@ bitcode 编译以源码编译前后的文件身份、修改/变更时间及摘�
 - 上层候选和 Tool runtime 只消费统一查询结果，不应依赖某个后端的私有输出文本。
 
 ## 必须保持的不变量
+
+Clang 批量缓存回收在批处理启动及单包写入后自动清理不在当前活动包键集合中的旧代次缓存，且只处理文件名由 64 位小写十六进制包键和已知产物后缀组成的普通文件。活动包、符号链接、临时文件、最新运行记录和其他名称的手工诊断文件都保留。
+
+- 调用关系查询按工程相对路径区分重名函数，嵌套目录和点开头目录不能因后缀相同而合并。批量事务内的调用关系读取绕过共享缓存，提交和回滚都必须使写入期间的旧缓存失效。
 
 - native 程序事件的 `cfg_entry`/`cfg_exit` 显式标识 CFG 边界，不能以最大 block 或入度猜测被常量剪枝后的入口。`zscope.lifecycle-value-facts.v1` 为具体对象路径消费者提供 union 重叠、volatile/atomic、整数宽度/符号和返回类型信息；未覆盖的 C 值转换保持未知。字段为 v5 事件的附加能力收据，缺少收据的旧事实不获得新路径分析资格。此变更仍在已有 TU 解析中完成，不逐候选重启编译器。
 
@@ -269,6 +273,8 @@ KnowledgeDB 的 `compilation_instances`、`compilation_facts` 按构建实例和
 SVF 仍是**每个项目一次**的整程序运行，产物按链接组（一个组合并多个 TU）落地，所以“这个污点信号属于哪个编译变体”必须由生产者显式给出，不能靠文件名猜。现在这条链路是：
 
 信号消费还要求当前进程的 SVF 运行成功，并重新核对已导入结果的 generation、逐组工具状态和产物摘要。缺少编译数据库、构建失败、工具不可用或结果失效时，旧行可保留供诊断，但逐实例查询、非实例候选收集和 unified 污点工具不能将其当作本轮有效信号。仅 `command_id` 相等不证明结果仍然有效。
+
+当内存预算跳过部分链接组时，已完成组的当前事实仍可用。能力查询与报告保留 `degraded` 和 `svf_partial_memory_budget`。
 
 - `BitcodeBuilder.group_tu_identities(group)` 按组发布每个 TU 的 `command_id`（= `digest_json(command_identity(...))`，与 `BuildContext.command_id` 同一键），并把同一源码出现多条命令的记入 `variant_sources`；`bitcode_manifest.json` 的 `analysis_tasks[].input_command_ids`/`variant_sources` 与 `linked[group].command_ids` 携带它。缺失字段一律读作“无归属”，不回退猜测，也不提升 manifest 版本（避免强制重建全部 bitcode）。
 - `SvfOutputMapper.attribution(path)` 只给判定，不给猜测：仅当该位置是本组某个 TU 源文件、且该源在本组只有一条命令时为 `exact`；头文件/内联位置（被多个 TU 包含）、同源多变体、组外路径分别为 `ambiguous`/`unattributed`。`taint_signatures`、`indirect_calls` 新增 `command_id`/`attribution` 并进入 UNIQUE 键（否则 `INSERT OR IGNORE` 会把第二个变体的信号静默丢弃），schema 升到 v18；旧行保持空 `command_id` + `unattributed`，并清空 SVF 哈希/工具状态，使缓存必须重新导入。

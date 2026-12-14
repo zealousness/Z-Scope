@@ -60,6 +60,7 @@ CONCURRENCY_KEYS = (
     "index_workers",
     "wiki_compiler_workers",
     "svf_workers",
+    "fast_static_workers",
     "hierarchical_workers",
     "llm_max_inflight",
 )
@@ -88,6 +89,7 @@ LLM_PROFILE_KEYS = (
     "base_urls",
     "models",
     "api_key",
+    "api_keys",
     "base_url_rate_limit_per_minute",
     "base_url_max_concurrent_requests",
     "max_tokens",
@@ -108,7 +110,10 @@ SCAN_DEPTHS_BY_LANGUAGE = {
 }
 
 
-class _UniqueKeyLoader(yaml.SafeLoader):
+_YAML_SAFE_LOADER: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+class _UniqueKeyLoader(_YAML_SAFE_LOADER):  # type: ignore[misc]
     """Safe YAML loader that rejects duplicate mapping keys."""
 
 
@@ -620,10 +625,18 @@ def _parse_llms(raw: Any) -> Dict[str, LLMConfig]:
         profile = _mapping(value, profile_path, required=True)
         _check_keys(profile, allowed, profile_path)
         base_urls = _string_list(
-            profile.get("base_urls"), f"{profile_path}.base_urls", allow_empty=False
+            profile.get("base_urls"), f"{profile_path}.base_urls", allow_empty=False, deduplicate=False
         )
         models = _string_list(profile.get("models"), f"{profile_path}.models", allow_empty=False)
-        api_key = _string(profile.get("api_key"), f"{profile_path}.api_key")
+        if ("api_key" in profile) == ("api_keys" in profile):
+            raise ValueError(f"{profile_path} must specify exactly one of api_key or api_keys")
+        api_key = _string(profile["api_key"], f"{profile_path}.api_key") if "api_key" in profile else ""
+        api_keys = (
+            _string_list(profile["api_keys"], f"{profile_path}.api_keys", allow_empty=False, deduplicate=False)
+            if "api_keys" in profile else []
+        )
+        if api_keys and len(base_urls) != len(api_keys) and min(len(base_urls), len(api_keys)) != 1:
+            raise ValueError(f"{profile_path}.base_urls and api_keys must have equal lengths or one list must have one item")
 
         rate_limit = profile.get("base_url_rate_limit_per_minute")
         if rate_limit is not None:
@@ -656,6 +669,7 @@ def _parse_llms(raw: Any) -> Dict[str, LLMConfig]:
 
         result[name] = LLMConfig(
             api_key=api_key,
+            api_keys=api_keys,
             base_url=base_urls[0],
             base_urls=base_urls,
             base_url_rate_limit_per_minute=rate_limit,
@@ -1269,7 +1283,7 @@ def _parse_concurrency(raw: Any, *, language: str) -> ConcurrencyConfig:
     data = _mapping(raw, "concurrency")
     allowed = set(CONCURRENCY_KEYS)
     if language != "c_cpp":
-        allowed.difference_update(("svf_workers", "hierarchical_workers"))
+        allowed.difference_update(("svf_workers", "hierarchical_workers", "fast_static_workers"))
     _check_keys(data, allowed, "concurrency")
     return ConcurrencyConfig(
         **{key: _positive_int(value, f"concurrency.{key}") for key, value in data.items()}

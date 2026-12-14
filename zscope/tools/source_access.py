@@ -13,13 +13,15 @@ import os
 import re
 import stat
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from threading import RLock
-from typing import Any
+from threading import Event, Lock, RLock
+from typing import Any, Callable
 
 from ..common.cancellation import current_cancellation_token
+from ..common.io_timing import record_io_timing
+from ..retrieval.indexing_identity import _FS_IO_GATE
 from .contracts import invalid_request, page_result, tool_result
 from .symbols import project_relative_path_error
 
@@ -93,6 +95,133 @@ _CONCLUSION_KEYS = {
     "policy_disposition",
     "model_verdict",
 }
+_CONCLUSION_KEY_RE = re.compile(
+    r'(?m)(?:^|[\{\[,])\s*["\']?(?:'
+    + "|".join(sorted(_CONCLUSION_KEYS))
+    + r')["\']?\s*:'
+)
+_CONCLUSION_SUFFIXES = {".json", ".jsonl", ".yaml", ".yml", ".md"}
+_FORBIDDEN_SUFFIXES = (
+    ".env",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".sarif",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+)
+_FORBIDDEN_NAME_WORDS = (
+    "ground_truth",
+    "ground-truth",
+    "scan-report",
+    "batch-report",
+    "model_trace",
+    "model-trace",
+)
+_REDACTED_MARKER = "[REDACTED]"
+# Yield low-priority corpus scans between directories/batches when high-priority
+# context_input_status / read_code bursts are waiting on _FS_IO_GATE.
+_SCAN_SLICE_SECONDS = 0.015
+
+
+class _FifoScanOwner:
+    """Strict-FIFO cancellable bounded-concurrency gate for corpus scans."""
+
+    def __init__(self, max_concurrent: int = 1) -> None:
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._lock = Lock()
+        self._active = 0
+        self._waiters: deque[Event] = deque()
+
+    def acquire(self) -> None:
+        token = current_cancellation_token()
+        if token is not None:
+            token.raise_if_cancelled()
+        with self._lock:
+            if self._active < self._max_concurrent and not self._waiters:
+                self._active += 1
+                return
+            my_turn = Event()
+            self._waiters.append(my_turn)
+        try:
+            while not my_turn.wait(0.05):
+                token = current_cancellation_token()
+                if token is not None:
+                    token.raise_if_cancelled()
+        except BaseException:
+            handoff = False
+            with self._lock:
+                try:
+                    self._waiters.remove(my_turn)
+                except ValueError:
+                    # Slot was already handed to us right before cancellation.
+                    handoff = my_turn.is_set()
+            if handoff:
+                self.release()
+            raise
+
+    def release(self) -> None:
+        with self._lock:
+            if self._waiters:
+                next_turn = self._waiters.popleft()
+                next_turn.set()
+            else:
+                self._active = max(0, self._active - 1)
+
+
+_SCAN_OWNER = _FifoScanOwner(max_concurrent=1)
+
+
+def _acquire_scan_gate() -> None:
+    while True:
+        token = current_cancellation_token()
+        if token is not None:
+            token.raise_if_cancelled()
+        if _FS_IO_GATE.acquire_low(timeout=0.05):
+            return
+
+
+def _redact_text(text: str) -> str:
+    if text.isascii():
+        lower = text.lower()
+        if (
+            "password" in lower
+            or "secret" in lower
+            or "access_token" in lower
+            or "api_key" in lower
+            or "api-key" in lower
+            or "apikey" in lower
+        ):
+            text = _SECRET.sub(r"\g<prefix>\g<quote>[REDACTED]\g<quote>", text)
+        if "sk-" in text or "authorization" in lower:
+            text = _TOKEN.sub("[REDACTED]", text)
+        return text
+    text = _SECRET.sub(r"\g<prefix>\g<quote>[REDACTED]\g<quote>", text)
+    return _TOKEN.sub("[REDACTED]", text)
+
+
+def _may_overlap_redacted(query: str) -> bool:
+    """True if replacing any text span with '[REDACTED]' could create a match for query."""
+    if not query:
+        return False
+    marker = _REDACTED_MARKER
+    if query in marker or marker in query:
+        return True
+    limit = min(len(query), len(marker))
+    for size in range(1, limit):
+        if query.startswith(marker[-size:]) or query.endswith(marker[:size]):
+            return True
+    return False
+
+
+def _path_suffix_lower(relative: str) -> str:
+    slash = relative.rfind("/")
+    dot = relative.rfind(".")
+    if dot <= slash + 1:
+        return ""
+    return relative[dot:].lower()
 
 
 @dataclass(frozen=True)
@@ -134,6 +263,8 @@ class ProjectSourceAccess:
     def __init__(self, root: Path, *, excluded: Any = (), limits: SearchLimits | None = None):
         self.root = Path(root).resolve()
         self.excluded = tuple((self.root / p).resolve() for p in (excluded or ()))
+        self._excluded_cache_key: Any = None
+        self._excluded_rel: tuple[str, ...] = ()
         try:
             root_stat = self.root.stat()
             self._root_identity: tuple[int, int] | None = (root_stat.st_dev, root_stat.st_ino)
@@ -142,6 +273,24 @@ class ProjectSourceAccess:
         self.limits = limits or SearchLimits()
         self._views: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = RLock()
+
+    def clear_views(self) -> None:
+        with self._lock:
+            self._views.clear()
+
+    def _excluded_prefixes(self) -> tuple[str, ...]:
+        excluded = self.excluded
+        if excluded != self._excluded_cache_key:
+            prefixes: list[str] = []
+            for item in excluded:
+                try:
+                    rel = Path(item).relative_to(self.root).as_posix()
+                    prefixes.append("" if rel == "." else rel)
+                except ValueError:
+                    pass
+            self._excluded_rel = tuple(prefixes)
+            self._excluded_cache_key = excluded
+        return self._excluded_rel
 
     @classmethod
     def for_index(cls, index: Any) -> ProjectSourceAccess | None:
@@ -155,33 +304,29 @@ class ProjectSourceAccess:
     def allowed(self, relative: str) -> bool:
         if project_relative_path_error(relative):
             return False
-        path = PurePosixPath(relative.replace("\\", "/"))
-        parts = {p.lower() for p in path.parts}
-        name = path.name.lower()
-        if parts & _PRIVATE_DIRS or name in _PRIVATE_NAMES:
+        norm = relative.replace("\\", "/")
+        parts = tuple(part for part in norm.split("/") if part and part != ".")
+        if not parts:
+            return not any(prefix == "" for prefix in self._excluded_prefixes())
+        low_parts = [part.lower() for part in parts]
+        name = low_parts[-1]
+        if _PRIVATE_DIRS.intersection(low_parts) or name in _PRIVATE_NAMES:
             return False
         if (
             name == ".env"
             or name.startswith(".env.")
-            or name.endswith(
-                (".env", ".pem", ".key", ".p12", ".pfx", ".sarif", ".db", ".sqlite", ".sqlite3")
-            )
+            or name.endswith(_FORBIDDEN_SUFFIXES)
         ):
             return False
-        if any(
-            word in name
-            for word in (
-                "ground_truth",
-                "ground-truth",
-                "scan-report",
-                "batch-report",
-                "model_trace",
-                "model-trace",
-            )
-        ):
+        if any(word in name for word in _FORBIDDEN_NAME_WORDS):
             return False
-        absolute = self.root.joinpath(*path.parts)
-        return not any(absolute == p or p in absolute.parents for p in self.excluded)
+        excluded_prefixes = self._excluded_prefixes()
+        if excluded_prefixes:
+            rel_norm = "/".join(parts)
+            for prefix in excluded_prefixes:
+                if prefix == "" or rel_norm == prefix or rel_norm.startswith(prefix + "/"):
+                    return False
+        return True
 
     def relative_source(self, value: Any) -> str:
         """Normalize an index location to an allowed project-relative path."""
@@ -254,23 +399,19 @@ class ProjectSourceAccess:
         if b"\x00" in raw:
             raise SourceAccessError("binary_file")
         try:
-            text = raw.decode("utf-8-sig")
+            text = raw[3:].decode("utf-8") if raw.startswith(b"\xef\xbb\xbf") else raw.decode("utf-8")
         except UnicodeDecodeError:
             raise SourceAccessError("invalid_utf8") from None
-        if _PRIVATE_KEY.search(text):
+        if "PRIVATE KEY-----" in text and _PRIVATE_KEY.search(text):
             raise SourceAccessError("sensitive_content")
         text = _SECRET.sub(r"\g<prefix>\g<quote>[REDACTED]\g<quote>", text)
         text = _TOKEN.sub("[REDACTED]", text)
-        if PurePosixPath(relative).suffix.lower() in {".json", ".jsonl", ".yaml", ".yml", ".md"}:
+        suffix = _path_suffix_lower(relative.replace("\\", "/"))
+        if suffix in _CONCLUSION_SUFFIXES:
             # Typed serialization keys, not ordinary words in source code.
-            if re.search(
-                r'(?m)(?:^|[\{\[,])\s*["\']?(?:'
-                + "|".join(sorted(_CONCLUSION_KEYS))
-                + r')["\']?\s*:',
-                text,
-            ):
+            if _CONCLUSION_KEY_RE.search(text):
                 raise SourceAccessError("conclusion_artifact")
-            if PurePosixPath(relative).suffix.lower() == ".json":
+            if suffix == ".json":
                 try:
                     obj = json.loads(text)
                     if isinstance(obj, dict) and _CONCLUSION_KEYS.intersection(obj):
@@ -332,7 +473,50 @@ class ProjectSourceAccess:
                     path="view_id",
                     message="Continue text/files searches with the returned view_id.",
                 )
-            view = self._scan(scope, query, prefix)
+            holding_owner = False
+            holding_gate = False
+            io_wait_s = 0.0
+
+            def acquire_gate() -> None:
+                nonlocal io_wait_s
+                started = time.monotonic()
+                try:
+                    _acquire_scan_gate()
+                finally:
+                    elapsed = time.monotonic() - started
+                    io_wait_s += elapsed
+                    record_io_timing("search_io_wait_s", elapsed)
+
+            def yield_gate() -> None:
+                nonlocal holding_gate
+                _FS_IO_GATE.release_low()
+                holding_gate = False
+                acquire_gate()
+                holding_gate = True
+
+            try:
+                started = time.monotonic()
+                try:
+                    _SCAN_OWNER.acquire()
+                finally:
+                    record_io_timing("search_owner_wait_s", time.monotonic() - started)
+                holding_owner = True
+                acquire_gate()
+                holding_gate = True
+                started = time.monotonic()
+                initial_io_wait_s = io_wait_s
+                try:
+                    view = self._scan(scope, query, prefix, yield_gate=yield_gate)
+                finally:
+                    record_io_timing(
+                        "search_exec_s",
+                        time.monotonic() - started - (io_wait_s - initial_io_wait_s),
+                    )
+            finally:
+                if holding_gate:
+                    _FS_IO_GATE.release_low()
+                if holding_owner:
+                    _SCAN_OWNER.release()
             view["query"] = identity
             view["created"] = time.monotonic()
             view_id = hashlib.sha256(
@@ -368,7 +552,48 @@ class ProjectSourceAccess:
             ),
         )
 
+    def _can_use_fast_dirfd(self) -> bool:
+        return (
+            type(self)._open is ProjectSourceAccess._open
+            and "_open" not in self.__dict__
+            and type(self).read is ProjectSourceAccess.read
+            and "read" not in self.__dict__
+            and type(self).identity is ProjectSourceAccess.identity
+            and "identity" not in self.__dict__
+            and os.open in os.supports_dir_fd
+            and hasattr(os, "O_NOFOLLOW")
+        )
+
     def _unchanged(self, view: dict[str, Any]) -> bool:
+        if self._can_use_fast_dirfd() and os.stat in os.supports_dir_fd and os.stat in os.supports_follow_symlinks:
+            by_dir: dict[str, list[tuple[str, tuple[int, ...]]]] = {}
+            dir_expected: dict[str, tuple[int, ...]] = {}
+            for path, is_dir, expected in view["watched"]:
+                if is_dir:
+                    dir_expected[path] = expected
+                    by_dir.setdefault(path, [])
+                else:
+                    slash = path.rfind("/")
+                    parent = path[:slash] if slash >= 0 else ""
+                    name = path[slash + 1 :] if slash >= 0 else path
+                    by_dir.setdefault(parent, []).append((name, expected))
+            try:
+                for directory, children in by_dir.items():
+                    fd = self._open(directory, directory=True)
+                    try:
+                        expected_dir = dir_expected.get(directory)
+                        if expected_dir is not None and file_identity(os.fstat(fd)) != expected_dir:
+                            return False
+                        for name, expected_file in children:
+                            if file_identity(
+                                os.stat(name, dir_fd=fd, follow_symlinks=False)
+                            ) != expected_file:
+                                return False
+                    finally:
+                        os.close(fd)
+                return True
+            except (OSError, SourceAccessError):
+                return False
         try:
             return all(
                 self.identity(path, directory=is_dir) == expected
@@ -377,7 +602,109 @@ class ProjectSourceAccess:
         except SourceAccessError:
             return False
 
-    def _scan(self, scope: str, query: str, prefix: str) -> dict[str, Any]:
+    def _scan_read_file_fd(
+        self,
+        dir_fd: int,
+        name: str,
+        relative: str,
+        *,
+        scope: str,
+        query: str,
+        may_overlap_redacted: bool,
+        view: dict[str, Any],
+    ) -> tuple[str | None, bytes | None]:
+        """Read and policy-check one file directly from its verified parent dir_fd.
+
+        Returns ``(text_for_matching_or_None, raw_bytes_or_None)``. When ``scope == 'text'``
+        and ``query`` cannot match even after secret redaction, skips regex redaction and
+        line splitting while preserving exact exclusion/missing/byte-budget accounting.
+        """
+        file_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        try:
+            file_fd = os.open(name, file_flags, dir_fd=dir_fd)
+        except OSError:
+            raise SourceAccessError("file_unavailable") from None
+        try:
+            before_stat = os.fstat(file_fd)
+            before_id = file_identity(before_stat)
+            view["watched"].append((relative, False, before_id))
+            remaining = min(self.limits.file_bytes, self.limits.total_bytes - view["bytes"])
+            # Charge attempted bytes too, including rejected files.
+            view["bytes"] += min(before_stat.st_size, remaining)
+            if not stat.S_ISREG(before_stat.st_mode):
+                raise SourceAccessError("not_regular_file")
+            if before_stat.st_size > remaining:
+                raise SourceAccessError("file_byte_budget")
+            read_limit = remaining + 1
+            exact_cap = min(before_stat.st_size + 1, read_limit)
+            first_chunk_size = 4096 if exact_cap > 4096 else exact_cap
+            chunk = os.read(file_fd, first_chunk_size)
+            if b"\x00" in chunk:
+                after_stat = os.fstat(file_fd)
+                if before_id != file_identity(after_stat):
+                    raise SourceAccessError("source_changed")
+                raise SourceAccessError("binary_file")
+            if not chunk or (exact_cap <= 4096 and len(chunk) < first_chunk_size):
+                raw = chunk
+            else:
+                chunks = [chunk]
+                total = len(chunk)
+                while total < read_limit:
+                    hint = before_stat.st_size - total + 1
+                    step = min(65536, read_limit - total)
+                    if 0 < hint < step:
+                        step = hint
+                    more = os.read(file_fd, step)
+                    if not more:
+                        break
+                    chunks.append(more)
+                    total += len(more)
+                raw = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            after_stat = os.fstat(file_fd)
+            if len(raw) > remaining:
+                raise SourceAccessError("file_byte_budget")
+            if before_id != file_identity(after_stat):
+                raise SourceAccessError("source_changed")
+        except OSError:
+            raise SourceAccessError("file_unavailable") from None
+        finally:
+            os.close(file_fd)
+        if b"\x00" in raw:
+            raise SourceAccessError("binary_file")
+        try:
+            text = raw[3:].decode("utf-8") if raw.startswith(b"\xef\xbb\xbf") else raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SourceAccessError("invalid_utf8") from None
+        if "PRIVATE KEY-----" in text and _PRIVATE_KEY.search(text):
+            raise SourceAccessError("sensitive_content")
+        suffix = _path_suffix_lower(relative)
+        if suffix in _CONCLUSION_SUFFIXES:
+            if _CONCLUSION_KEY_RE.search(text):
+                raise SourceAccessError("conclusion_artifact")
+            if suffix == ".json":
+                try:
+                    obj = json.loads(text)
+                    if isinstance(obj, dict) and _CONCLUSION_KEYS.intersection(obj):
+                        raise SourceAccessError("conclusion_artifact")
+                except (ValueError, RecursionError):
+                    pass
+        if scope == "files":
+            return None, raw if query in relative else None
+        if query not in text and not may_overlap_redacted:
+            return None, None
+        text = _redact_text(text)
+        if query not in text:
+            return None, None
+        return text, raw
+
+    def _scan(
+        self,
+        scope: str,
+        query: str,
+        prefix: str,
+        *,
+        yield_gate: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         view: dict[str, Any] = {
             "matches": [],
             "watched": [],
@@ -389,15 +716,41 @@ class ProjectSourceAccess:
             "excluded": 0,
         }
         deadline = time.monotonic() + self.limits.seconds
+        slice_started = time.monotonic()
         stack = [""]
         stop = False
+        fast_dirfd = self._can_use_fast_dirfd()
+        fast_allowed = (
+            type(self).allowed is ProjectSourceAccess.allowed
+            and "allowed" not in self.__dict__
+        )
+        excluded_prefixes = self._excluded_prefixes()
+        root_excluded = "" in excluded_prefixes
+        excluded_exact = frozenset(p for p in excluded_prefixes if p)
+        excluded_slash = tuple(p + "/" for p in excluded_prefixes if p)
+        may_overlap_redacted = scope == "text" and _may_overlap_redacted(query)
+        single_line_query = bool(query) and "\n" not in query and "\r" not in query
         while stack and not stop:
             token = current_cancellation_token()
             if token is not None:
                 token.raise_if_cancelled()
+            if (
+                yield_gate is not None
+                and _FS_IO_GATE.has_high_waiters()
+                and time.monotonic() - slice_started >= _SCAN_SLICE_SECONDS
+            ):
+                paused = time.monotonic()
+                yield_gate()
+                now = time.monotonic()
+                deadline += now - paused
+                slice_started = now
             directory = stack.pop()
             try:
                 fd = self._open(directory, directory=True)
+            except (OSError, SourceAccessError):
+                view["missing"].add("directory_unavailable")
+                continue
+            try:
                 try:
                     view["watched"].append((directory, True, file_identity(os.fstat(fd))))
                     names = []
@@ -419,97 +772,192 @@ class ProjectSourceAccess:
                                     entry.is_symlink(),
                                 )
                             )
-                finally:
-                    os.close(fd)
-            except (OSError, SourceAccessError):
-                view["missing"].add("directory_unavailable")
-                continue
-            for name, is_dir, is_link in sorted(names):
-                if token is not None:
-                    token.raise_if_cancelled()
-                relative = f"{directory}/{name}" if directory else name
-                if not self.allowed(relative):
-                    view["excluded"] += 1
+                except (OSError, SourceAccessError):
+                    view["missing"].add("directory_unavailable")
                     continue
-                if prefix and not (
-                    relative == prefix
-                    or relative.startswith(prefix + "/")
-                    or (is_dir and prefix.startswith(relative + "/"))
-                ):
-                    continue
-                if is_link:
-                    view["missing"].add("symlink_excluded")
-                    continue
-                if is_dir:
-                    stack.append(relative)
-                    continue
-                if (
-                    view["files"] >= self.limits.files
-                    or view["bytes"] >= self.limits.total_bytes
-                    or time.monotonic() > deadline
-                ):
-                    reason = (
-                        "file_budget"
-                        if view["files"] >= self.limits.files
-                        else (
-                            "byte_budget"
-                            if view["bytes"] >= self.limits.total_bytes
-                            else "time_budget"
-                        )
-                    )
-                    view["missing"].add(reason)
-                    stop = True
-                    break
-                view["files"] += 1
-                view["last"] = relative
-                try:
-                    before = self.identity(relative)
-                    view["watched"].append((relative, False, before))
-                    remaining = min(self.limits.file_bytes, self.limits.total_bytes - view["bytes"])
-                    # Charge attempted bytes too, including rejected files.
-                    view["bytes"] += min(before[3], remaining)
-                    text, revision, _ = self.read(relative, max_bytes=remaining)
-                except SourceAccessError as exc:
-                    if exc.reason in {
-                        "sensitive_content",
-                        "conclusion_artifact",
-                        "corpus_denied",
-                        "binary_file",
-                    }:
-                        view["excluded"] += 1
+                for child_idx, (name, is_dir, is_link) in enumerate(sorted(names)):
+                    if token is not None:
+                        token.raise_if_cancelled()
+                    if (
+                        yield_gate is not None
+                        and (child_idx & 63) == 63
+                        and _FS_IO_GATE.has_high_waiters()
+                        and time.monotonic() - slice_started >= _SCAN_SLICE_SECONDS
+                    ):
+                        paused = time.monotonic()
+                        yield_gate()
+                        now = time.monotonic()
+                        deadline += now - paused
+                        slice_started = now
+                    relative = f"{directory}/{name}" if directory else name
+                    if fast_allowed:
+                        if root_excluded:
+                            view["excluded"] += 1
+                            continue
+                        if (
+                            not name
+                            or name in {".", ".."}
+                            or "\x00" in name
+                            or "\\" in name
+                            or "/" in name
+                            or (not directory and len(name) >= 2 and name[1] == ":")
+                        ):
+                            is_allowed = self.allowed(relative)
+                        else:
+                            low = name.lower()
+                            if (
+                                low in _PRIVATE_DIRS
+                                or low in _PRIVATE_NAMES
+                                or low == ".env"
+                                or low.startswith(".env.")
+                                or low.endswith(_FORBIDDEN_SUFFIXES)
+                                or (
+                                    ("_" in low or "-" in low)
+                                    and any(word in low for word in _FORBIDDEN_NAME_WORDS)
+                                )
+                                or (
+                                    excluded_exact
+                                    and (
+                                        relative in excluded_exact
+                                        or relative.startswith(excluded_slash)
+                                    )
+                                )
+                            ):
+                                is_allowed = False
+                            else:
+                                is_allowed = True
                     else:
-                        view["missing"].add(exc.reason)
-                    continue
-                rows: list[tuple[int | None, int | None, str]] = (
-                    [(None, None, relative)] if scope == "files" and query in relative else []
-                )
-                if scope == "text":
-                    for line, value in enumerate(source_lines(text), 1):
-                        value = value.rstrip("\r\n")
-                        column = value.find(query)
-                        if column >= 0:
-                            begin = max(0, column - 100)
-                            rows.append((line, column + 1, value[begin : begin + 512]))
-                            if len(rows) + len(view["matches"]) >= self.limits.matches:
-                                break
-                        if time.monotonic() > deadline:
-                            view["missing"].add("time_budget")
-                            stop = True
-                            break
-                for hit_line, hit_column, snippet in rows:
-                    view["matches"].append(
-                        {
-                            "file": relative,
-                            "line": hit_line,
-                            "column": hit_column,
-                            "text": snippet,
-                            "revision": revision,
-                        }
+                        is_allowed = self.allowed(relative)
+                    if not is_allowed:
+                        view["excluded"] += 1
+                        continue
+                    if prefix and not (
+                        relative == prefix
+                        or relative.startswith(prefix + "/")
+                        or (is_dir and prefix.startswith(relative + "/"))
+                    ):
+                        continue
+                    if is_link:
+                        view["missing"].add("symlink_excluded")
+                        continue
+                    if is_dir:
+                        stack.append(relative)
+                        continue
+                    if (
+                        view["files"] >= self.limits.files
+                        or view["bytes"] >= self.limits.total_bytes
+                        or time.monotonic() > deadline
+                    ):
+                        reason = (
+                            "file_budget"
+                            if view["files"] >= self.limits.files
+                            else (
+                                "byte_budget"
+                                if view["bytes"] >= self.limits.total_bytes
+                                else "time_budget"
+                            )
+                        )
+                        view["missing"].add(reason)
+                        stop = True
+                        break
+                    view["files"] += 1
+                    view["last"] = relative
+                    revision: str | None = None
+                    raw_for_revision: bytes | None = None
+                    text: str | None = None
+                    try:
+                        if fast_dirfd:
+                            text, raw_for_revision = self._scan_read_file_fd(
+                                fd,
+                                name,
+                                relative,
+                                scope=scope,
+                                query=query,
+                                may_overlap_redacted=may_overlap_redacted,
+                                view=view,
+                            )
+                        else:
+                            before = self.identity(relative)
+                            view["watched"].append((relative, False, before))
+                            remaining = min(
+                                self.limits.file_bytes, self.limits.total_bytes - view["bytes"]
+                            )
+                            # Charge attempted bytes too, including rejected files.
+                            view["bytes"] += min(before[3], remaining)
+                            text, revision, _ = self.read(relative, max_bytes=remaining)
+                    except SourceAccessError as exc:
+                        if exc.reason in {
+                            "sensitive_content",
+                            "conclusion_artifact",
+                            "corpus_denied",
+                            "binary_file",
+                        }:
+                            view["excluded"] += 1
+                        else:
+                            view["missing"].add(exc.reason)
+                        continue
+                    rows: list[tuple[int | None, int | None, str]] = (
+                        [(None, None, relative)] if scope == "files" and query in relative else []
                     )
-                if len(view["matches"]) >= self.limits.matches:
-                    view["missing"].add("match_budget")
-                    stop = True
-                    break
+                    if scope == "text" and text is not None and query in text:
+                        if single_line_query and "\r" not in text:
+                            pos = text.find(query)
+                            line_no = 1
+                            counted_to = 0
+                            max_allowed = self.limits.matches - len(view["matches"])
+                            while pos >= 0 and len(rows) < max_allowed:
+                                line_no += text.count("\n", counted_to, pos)
+                                counted_to = pos
+                                line_start = text.rfind("\n", 0, pos) + 1
+                                line_end = text.find("\n", pos)
+                                value = (
+                                    text[line_start:]
+                                    if line_end < 0
+                                    else text[line_start:line_end]
+                                )
+                                column = pos - line_start
+                                begin = max(0, column - 100)
+                                rows.append((line_no, column + 1, value[begin : begin + 512]))
+                                if line_end < 0:
+                                    break
+                                pos = text.find(query, line_end + 1)
+                                if time.monotonic() > deadline:
+                                    view["missing"].add("time_budget")
+                                    stop = True
+                                    break
+                        else:
+                            for line, value in enumerate(source_lines(text), 1):
+                                value = value.rstrip("\r\n")
+                                column = value.find(query)
+                                if column >= 0:
+                                    begin = max(0, column - 100)
+                                    rows.append((line, column + 1, value[begin : begin + 512]))
+                                    if len(rows) + len(view["matches"]) >= self.limits.matches:
+                                        break
+                                if time.monotonic() > deadline:
+                                    view["missing"].add("time_budget")
+                                    stop = True
+                                    break
+                    if rows:
+                        if revision is None:
+                            assert raw_for_revision is not None
+                            revision = hashlib.sha256(raw_for_revision).hexdigest()
+                        for hit_line, hit_column, snippet in rows:
+                            view["matches"].append(
+                                {
+                                    "file": relative,
+                                    "line": hit_line,
+                                    "column": hit_column,
+                                    "text": snippet,
+                                    "revision": revision,
+                                }
+                            )
+                    if len(view["matches"]) >= self.limits.matches:
+                        view["missing"].add("match_budget")
+                        stop = True
+                        break
+            finally:
+                os.close(fd)
         view["matches"].sort(key=lambda row: (row["file"], row["line"] or 0, row["column"] or 0))
         if not self._unchanged(view):
             view["matches"] = []

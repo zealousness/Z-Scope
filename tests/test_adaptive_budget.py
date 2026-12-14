@@ -3,6 +3,34 @@ from zscope.orchestration.budget import RiskBudgetPlanner
 from zscope.orchestration.subagents import SubAgentTicket
 
 
+def test_adaptive_single_endpoint_reaches_inflight_budget(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+    from zscope.framework.llm_client import LLMClient
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    client = LLMClient(
+        api_key="offline-test",
+        base_url="http://adaptive-test.invalid/v1",
+        models=["validator"],
+        global_max_concurrent_requests=16,
+        adaptive_start=True,
+    )
+    try:
+        endpoint = next(iter(client._endpoint_capacity_states.values()))
+        window = client._window(endpoint, "validator")
+        for size in (2, 4, 8, 16):
+            assert window.limit == size
+            states = [client._select_base_url("validator") for _ in range(size)]
+            assert window.in_flight == size
+            assert not client._model_capacity_available(endpoint, "validator")
+            for state in states:
+                client._record_endpoint_success(state, 0.1, "validator")
+                client._release_base_url(state, "validator")
+        assert window.limit == 16
+    finally:
+        client.close()
+
+
 def _planner() -> RiskBudgetPlanner:
     return RiskBudgetPlanner(
         AnalysisConfig(

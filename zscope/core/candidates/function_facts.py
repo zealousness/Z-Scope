@@ -12,10 +12,15 @@ from types import MappingProxyType
 from typing import AbstractSet, Any, Dict, Iterable, Iterator, Literal, Mapping, Sequence
 
 FUNCTION_FACT_SUMMARY_VERSION = "zscope.function-fact-summary.v1"
+_COMPILED_CODE_TOKEN_PATTERN: re.Pattern[str] | None = None
 
 
 def function_source_fragment(
-    body: Mapping[str, Any], *, source_cache: dict[Path, str]
+    body: Mapping[str, Any],
+    *,
+    source_cache: dict[Path, str],
+    bytes_cache: dict[Path, bytes] | None = None,
+    fragment_cache: dict[tuple[Any, ...], tuple[str, int, int]] | None = None,
 ) -> tuple[str, int, int]:
     """Read one exact function body from its native definition location.
 
@@ -30,25 +35,11 @@ def function_source_fragment(
     start_line = int(owner.get("line") or 0)
     if not raw_file or start_line <= 0:
         return "", start_line, start_line
-    path = Path(raw_file)
-    try:
-        if path not in source_cache:
-            source_cache[path] = path.read_bytes().decode("utf-8", errors="replace")
-        text = source_cache[path]
-    except OSError:
-        return "", start_line, start_line
     begin = body.get("definition_start") or {}
     end_location = body.get("definition_end") or {}
-    if begin.get("file") == end_location.get("file") == raw_file:
-        first, last = begin.get("offset"), end_location.get("offset")
-        if isinstance(first, int) and isinstance(last, int) and 0 <= first <= last:
-            encoded = text.encode("utf-8")
-            if encoded[last : last + 1] == b"}":
-                return (
-                    encoded[first : last + 1].decode("utf-8"),
-                    begin["line"],
-                    end_location["line"],
-                )
+    begin_file = begin.get("file")
+    end_file = end_location.get("file")
+    first, last = begin.get("offset"), end_location.get("offset")
     callable_row = body.get("callable")
     callable_row = callable_row if isinstance(callable_row, Mapping) else {}
     location = callable_row.get("location")
@@ -57,6 +48,62 @@ def function_source_fragment(
         name_offset = int(location.get("offset") or 0)
     except (TypeError, ValueError):
         name_offset = 0
+    cache_key: tuple[Any, ...] | None = None
+    if fragment_cache is not None:
+        cache_key = (
+            raw_file,
+            start_line,
+            begin_file,
+            end_file,
+            first if isinstance(first, int) else None,
+            last if isinstance(last, int) else None,
+            begin.get("line"),
+            end_location.get("line"),
+            name_offset,
+        )
+        cached = fragment_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+    def _finish(result: tuple[str, int, int]) -> tuple[str, int, int]:
+        if fragment_cache is not None and cache_key is not None:
+            fragment_cache[cache_key] = result
+        return result
+
+    path = Path(raw_file)
+    if begin_file == end_file == raw_file:
+        if isinstance(first, int) and isinstance(last, int) and 0 <= first <= last:
+            try:
+                if bytes_cache is not None:
+                    encoded = bytes_cache.get(path)
+                    if encoded is None:
+                        encoded = path.read_bytes()
+                        bytes_cache[path] = encoded
+                else:
+                    if path not in source_cache:
+                        source_cache[path] = path.read_bytes().decode("utf-8", errors="replace")
+                    encoded = source_cache[path].encode("utf-8")
+            except OSError:
+                return _finish(("", start_line, start_line))
+            if encoded[last : last + 1] == b"}":
+                return _finish(
+                    (
+                        encoded[first : last + 1].decode("utf-8", errors="replace"),
+                        begin["line"],
+                        end_location["line"],
+                    )
+                )
+    try:
+        raw_bytes = bytes_cache.get(path) if bytes_cache is not None else None
+        if path not in source_cache:
+            if raw_bytes is None:
+                raw_bytes = path.read_bytes()
+                if bytes_cache is not None:
+                    bytes_cache[path] = raw_bytes
+            source_cache[path] = raw_bytes.decode("utf-8", errors="replace")
+        text = source_cache[path]
+    except OSError:
+        return _finish(("", start_line, start_line))
     line_offset = 0
     if start_line > 1:
         cursor = 0
@@ -65,18 +112,25 @@ def function_source_fragment(
             if cursor <= 0:
                 break
         line_offset = max(0, cursor)
-    encoded = text.encode("utf-8")
-    search_from = max(line_offset, len(encoded[:name_offset].decode("utf-8", errors="ignore")))
+    if raw_bytes is not None and name_offset >= 0 and raw_bytes.isascii():
+        name_char_offset = min(name_offset, len(raw_bytes))
+    else:
+        encoded_text = text.encode("utf-8")
+        name_char_offset = len(encoded_text[:name_offset].decode("utf-8", errors="ignore"))
+    search_from = max(line_offset, name_char_offset)
     # Older indexes have only the declaration location. Skip signature
     # parentheses (including default arguments) and braced member initializers.
-    from zscope.semantics.contracts import _CODE_TOKEN_PATTERN
-    import re
+    global _COMPILED_CODE_TOKEN_PATTERN
+    if _COMPILED_CODE_TOKEN_PATTERN is None:
+        from zscope.semantics.contracts import _CODE_TOKEN_PATTERN
+
+        _COMPILED_CODE_TOKEN_PATTERN = re.compile(_CODE_TOKEN_PATTERN)
 
     parens = braces = 0
     initializer = False
     previous = ""
     opening = -1
-    for token_match in re.finditer(_CODE_TOKEN_PATTERN, text[search_from:]):
+    for token_match in _COMPILED_CODE_TOKEN_PATTERN.finditer(text, search_from):
         token = token_match.group()
         if token.isspace() or token.startswith(("//", "/*")):
             continue
@@ -91,7 +145,7 @@ def function_source_fragment(
                 if not braces and not (
                     initializer and (previous.isidentifier() or previous == ">")
                 ):
-                    opening = search_from + token_match.start()
+                    opening = token_match.start()
                     break
                 braces += 1
             elif token == "}":
@@ -102,7 +156,7 @@ def function_source_fragment(
     if opening < 0:
         end = text.find("\n", search_from)
         end = len(text) if end < 0 else end
-        return text[line_offset:end], start_line, start_line
+        return _finish((text[line_offset:end], start_line, start_line))
 
     depth = 0
     index = opening
@@ -141,13 +195,15 @@ def function_source_fragment(
             depth -= 1
             if depth == 0:
                 end = index + 1
-                return (
-                    text[line_offset:end],
-                    start_line,
-                    start_line + text.count("\n", line_offset, end),
+                return _finish(
+                    (
+                        text[line_offset:end],
+                        start_line,
+                        start_line + text.count("\n", line_offset, end),
+                    )
                 )
         index += 1
-    return text[line_offset : min(len(text), opening + 6000)], start_line, start_line
+    return _finish((text[line_offset : min(len(text), opening + 6000)], start_line, start_line))
 
 
 def numbered_source_fragment(source: str, *, start_line: int) -> str:
@@ -200,8 +256,9 @@ class FunctionFactSummary:
         file_path: str,
         source: str,
         program_facts: Mapping[str, Any] | None,
+        copy_facts: bool = True,
     ) -> "FunctionFactSummary":
-        facts = deepcopy(dict(program_facts or {}))
+        facts = deepcopy(dict(program_facts or {})) if copy_facts else dict(program_facts or {})
         stable = json.dumps(facts, ensure_ascii=False, sort_keys=True, default=str)
         return cls(
             analysis_unit_id=analysis_unit_id,
@@ -216,6 +273,10 @@ class FunctionFactSummary:
 
     def facts_copy(self) -> Dict[str, Any]:
         return deepcopy(dict(self.program_facts))
+
+    def facts_view(self) -> Dict[str, Any]:
+        """Shallow top-level copy of immutable program facts for read-only analysis."""
+        return dict(self.program_facts)
 
     def manifest(self) -> Dict[str, Any]:
         return {

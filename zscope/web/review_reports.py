@@ -21,8 +21,11 @@ from ..reporting.issue_markdown import (
     review_revision,
     review_state,
     same_issue_revision,
+    scoped_issue_id,
 )
-from ..reporting.views import findings_for_view
+from ..common.issue_identity import issue_build_context_id
+from ..reporting.views import SUPPRESSED_REPORT_VIEW, findings_for_view
+from ..orchestration.validation_store import PARTIAL_ID_PREFIX
 
 STATIC = Path(__file__).parent / "static"
 MAX_IMPORT_BYTES = 128 * 1024 * 1024
@@ -33,13 +36,19 @@ VIEWS = ("default", "with_needs_review")
 def report_identity(report: dict[str, Any], filename: str) -> str:
     manifest = report.get("run_manifest") or {}
     metadata = report.get("metadata") or {}
-    return digest(
+    identity = digest(
         {
             "scope": str(Path(filename).resolve()),
             "project": manifest.get("project_id") or metadata.get("project_id"),
             "run": manifest.get("run_id") or metadata.get("run_id"),
         }
     )
+    return f"{PARTIAL_ID_PREFIX}{identity}" if report.get("report_status") == "partial" else identity
+
+
+def report_issue_identity(report: dict[str, Any], issue: dict[str, Any]) -> str:
+    identity = issue_identity(issue)
+    return f"{PARTIAL_ID_PREFIX}{identity}" if report.get("report_status") == "partial" else identity
 
 
 def safe_document_path(path: str) -> bool:
@@ -69,6 +78,8 @@ class ReportReviewService:
 
     def catalog(
         self,
+        *,
+        include_suppressed: bool = False,
     ) -> tuple[dict[str, Any], str, dict[str, dict[str, Any]], dict[str, list[str]], set[str]]:
         def _build(
             report: dict[str, Any],
@@ -79,14 +90,19 @@ class ReportReviewService:
             issues: dict[str, dict[str, Any]] = {}
             views: dict[str, list[str]] = {}
             ambiguous: set[str] = set()
-            for view in VIEWS:
+            selected_views: tuple[str, ...] = VIEWS
+            if include_suppressed or report.get("report_status") == "partial":
+                selected_views = (*VIEWS, SUPPRESSED_REPORT_VIEW)
+            for view in selected_views:
                 views[view] = []
+                seen: set[str] = set()
                 for issue in findings_for_view(report, view):
-                    key = issue_identity(issue)
+                    key = report_issue_identity(report, issue)
                     if key in issues and not same_issue_revision(issues[key], issue):
                         ambiguous.add(key)
                     issues.setdefault(key, issue)
-                    if key not in views[view]:
+                    if key not in seen:
+                        seen.add(key)
                         views[view].append(key)
             return report, report_id, issues, views, ambiguous
 
@@ -96,7 +112,7 @@ class ReportReviewService:
         if callable(cached):
             return cast(
                 tuple[dict[str, Any], str, dict[str, dict[str, Any]], dict[str, list[str]], set[str]],
-                cached("review_catalog", _build),
+                cached("review_detail_catalog" if include_suppressed else "review_catalog", _build),
             )
         return _build(self.feedback.load_report())
 
@@ -109,21 +125,39 @@ class ReportReviewService:
         status, payload = self.snippets.snippet_payload(query)
         return payload if status == 200 and payload.get("success") else None
 
-    def issue_report(self, key: str) -> dict[str, Any]:
-        _, report_id, issues, _, ambiguous = self.catalog()
-        if key not in issues:
+    def issue_report(
+        self, key: str, *, build_context_id: str | None = None, view: str | None = None
+    ) -> dict[str, Any]:
+        # Suppressed evidence is readable without adding it to export or import.
+        report, report_id, issues, views, ambiguous = self.catalog(include_suppressed=True)
+        if build_context_id is not None and (
+            key not in issues or issue_build_context_id(issues[key]) != build_context_id
+        ):
+            prefix = PARTIAL_ID_PREFIX if report.get("report_status") == "partial" else ""
+            if prefix and not key.startswith(prefix):
+                raise KeyError("本轮结果已变化，请刷新列表")
+            key = prefix + scoped_issue_id(key.removeprefix(prefix), build_context_id)
+        if (
+            key not in issues
+            or (view is not None and key not in views.get(view, []))
+            or (build_context_id is not None and issue_build_context_id(issues[key]) != build_context_id)
+        ):
             raise KeyError("issue 不存在，请刷新列表")
         if key in ambiguous:
             raise ValueError("issue 身份存在歧义，无法生成可回写报告")
         issue = issues[key]
-        return {
+        result: dict[str, Any] = {
             "report_id": report_id,
             "issue_id": key,
+            "build_context_id": issue_build_context_id(issue),
             "base_revision": review_revision(issue),
-            "markdown": build_document(issue, report_id, snippet_reader=self._snippet),
+            "markdown": build_document(issue, report_id, bound_issue_id=key, snippet_reader=self._snippet),
             "review": review_state(issue),
             "business_review": self.business_review(issue, report_id, key),
         }
+        if report.get("report_status") == "partial" or key in views[SUPPRESSED_REPORT_VIEW]:
+            result["business_review"]["available"] = False
+        return result
 
     def business_review(self, issue: dict[str, Any], report_id: str, key: str) -> dict[str, Any]:
         from ..semantics.business_assumptions import assumption_key, feedback_reuse_problem

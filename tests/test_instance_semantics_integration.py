@@ -50,11 +50,13 @@ def test_real_native_entry_and_validation_helpers_share_exact_snapshot(
         assert context is not None and not context.unavailable
         # The project pass also validates non-entry functions. Their snapshots
         # are admitted lazily from the frozen build and exact native facts.
-        snapshots = {**context.snapshots, **parallel._validation_semantics_snapshots}
-        assert {scope.identity for scope, *_ in seen} == set(snapshots)
+        assert not parallel._validation_semantics_snapshots
+        assert set(context.snapshots) <= {scope.identity for scope, *_ in seen}
+        assert any(scope.identity not in context.snapshots for scope, *_ in seen)
         assert any(deferred is False for _scope, _snapshot, deferred, _local, _global in seen)
         for scope, snapshot, _deferred, _local, global_semantics in seen:
-            assert snapshot is snapshots[scope.identity]
+            if scope.identity in context.snapshots:
+                assert snapshot is context.snapshots[scope.identity]
             assert snapshot.scope == scope
             assert global_semantics is None
         objects = [local for _scope, _snapshot, _deferred, local, _global in seen]

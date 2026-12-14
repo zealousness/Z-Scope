@@ -144,6 +144,7 @@ Web save_validation_feedback
 
 当前 qualification 要求：项目非空、状态为 `proposed/advisory`、至少一个非空 matchable feature、非空 evidence refs，以及 required checks 或 counter conditions 至少一项非空。它尚不核验引用是否可解析、规则版本或特征真实性；不要把它等同于完整设计门禁。
 
+- 同一问题和构建重复提交相同误报理由时复用有效记录及已有抽取任务。撤销后再次提交相同理由会创建新事件，旧记录保留为 `superseded`。后台和 CLI 提交抽取结果时都核对原复核记录，迟到的成功或失败不会覆盖撤销决定。
 - 后台保存 `rebuttal_quality`、追问、带来源的冲突告警和可选的升级草案。只有 `actionable` 且通过 qualification 的提议可成为 `advisory`。追问保存为 `needs_clarification`，源码冲突保存为 `conflict_warning`，提取失败保存为 `proposal_failed`。
 - `--retry-failed` 重试失败记录，`--retry-all` 重新处理符合条件的记录。所有抽取入口排除 `local_only` 和 `superseded`。
 - Pattern schema 接受 `pending_extraction`、`proposal_failed`、`proposed`、`semantic_only`、`advisory`、`stale`、`disabled`、`deprecated`，但 Store 尚非严格的状态迁移图。

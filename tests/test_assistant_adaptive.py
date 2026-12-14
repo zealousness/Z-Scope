@@ -62,6 +62,82 @@ def test_admitted_plan_explicit_choices_and_low_memory(tmp_path, monkeypatch):
     assert plan().state == "needs_attention" and plan().workers["validator_workers"] == 0
 
 
+def test_same_url_pool_plans_and_starts_io_workers_above_cpu_cap(tmp_path, monkeypatch):
+    from zscope.orchestration.scheduler import ScanScheduler
+
+    path = tmp_path / "zscope.yaml"
+    document = {
+        "config_version": 3,
+        "llms": {"default": {"base_urls": ["http://quota.invalid/v1"], "models": ["unit"],
+                              "api_keys": ["key-alpha", "key-bravo", "key-charlie"]}},
+        "project": {"language": "java", "targets": [{"id": "main"}]},
+    }
+    limits = {"cpu_count": 2, "available_memory_bytes": 16 << 30, "task_memory_budget_bytes": 8 << 30}
+    monkeypatch.setattr(adaptive_spec, "resource_limits", lambda: limits)
+    monkeypatch.setattr(indexing_runtime, "resource_limits", lambda: limits)
+
+    def plan():
+        path.write_text(yaml.safe_dump(document), encoding="utf-8")
+        config = ConfigLoader.load(str(path), read_only=True)
+        return adaptive_spec.AdaptiveSpecPlanner().apply(config).workers
+
+    workers = plan()
+    assert workers["llm_max_inflight"] == workers["validator_workers"] == 48
+    with ScanScheduler(entry_workers=workers["entry_workers"], validator_workers=48, investigator_workers=6) as scheduler:
+        assert scheduler.limits.entry_workers == 2
+        assert scheduler.limits.validator_workers == 48
+        assert scheduler.limits.investigator_workers == 6
+    limits["task_memory_budget_bytes"] = 1 << 30
+    workers = plan()
+    assert workers["llm_max_inflight"] == 48 and workers["validator_workers"] == 8
+    with ScanScheduler(entry_workers=2, validator_workers=48, investigator_workers=10) as scheduler:
+        assert scheduler.limits.validator_workers == scheduler.limits.investigator_workers == 8
+    document["concurrency"] = {"llm_max_inflight": 5, "validator_workers": 7, "investigator_workers": 3}
+    workers = plan()
+    assert [workers[field] for field in ("llm_max_inflight", "validator_workers", "investigator_workers")] == [5, 7, 3]
+    document["execution"] = {"max_workers": 4}
+    document["concurrency"] = {"llm_max_inflight": 6}
+    assert plan()["validator_workers"] == 4
+
+
+def test_probe_authenticates_every_slot_and_redacts_provider_echo(tmp_path, monkeypatch, caplog):
+    import httpx
+    from zscope.mcp.assistant import _probe
+
+    keys = ["fixture-probe-key-one", "fixture-probe-key-two", "fixture-probe-key-three"]
+    url = "http://probe.invalid/v1"
+    for i, key in enumerate(keys):
+        monkeypatch.setenv(f"FIXTURE_PROBE_KEY_{i}", key)
+    path = tmp_path / "zscope.yaml"
+    path.write_text(yaml.safe_dump({
+        "config_version": 3,
+        "llms": {"default": {"base_urls": [url], "models": ["unit", "fallback"],
+                              "api_keys": [f"${{FIXTURE_PROBE_KEY_{i}}}" for i in range(3)]}},
+        "project": {"language": "java", "targets": [{"id": "main"}]},
+    }), encoding="utf-8")
+    seen = []
+
+    def handler(request):
+        key = request.headers["Authorization"].removeprefix("Bearer ")
+        seen.append(key)
+        if key == keys[1]:
+            return httpx.Response(429, text="quota error " + " ".join(keys))
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok":true}'}}]})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
+    report = _probe(path)
+    assert sorted(seen) == sorted(keys * 2)
+    assert {row["slot"] for row in report["probes"]} == {1, 2, 3}
+    assert all(row["endpoint"] == url for row in report["probes"])
+    assert len({row["quota_fingerprint"] for row in report["probes"]}) == 3
+    marker = next((tmp_path / ".zscope_jobs").rglob("llm_probe.json"))
+    recorded = marker.read_text(encoding="utf-8") + json.dumps(report) + caplog.text
+    assert not any(key in recorded for key in keys)
+    cfg = ConfigLoader.load(str(path), read_only=True)
+    assert adaptive_spec.AdaptiveSpecPlanner().plan(cfg).workers["llm_max_inflight"] == 32
+
+
 def test_slow_start_latency_cutback_and_ttl(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
 
@@ -146,7 +222,7 @@ def test_adaptive_model_leases_and_weighted_routing(tmp_path, monkeypatch):
     )
     try:
         slow, fast = client._base_url_states
-        a, b = (client._endpoint_capacity_states[state.url] for state in (slow, fast))
+        a, b = (client._endpoint_capacity_states[state.slot_key] for state in (slow, fast))
         client._window(a, "main").rate = 1
         client._window(b, "main").rate = 10
         lease = client._select_base_url("main")
@@ -179,7 +255,7 @@ def test_isolated_slow_call_and_full_model_wait(tmp_path, monkeypatch):
         global_max_concurrent_requests=8,
     )
     state = client._base_url_states[0]
-    window = client._window(client._endpoint_capacity_states[state.url], "m")
+    window = client._window(client._endpoint_capacity_states[state.slot_key], "m")
     window.in_flight = window.limit
     waits = []
     monkeypatch.setattr(
@@ -199,3 +275,20 @@ def test_isolated_slow_call_and_full_model_wait(tmp_path, monkeypatch):
     finally:
         window.in_flight = 0
         client.close()
+
+
+def test_model_window_coalesces_simultaneous_overload_burst(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    w = ModelWindow("http://burst.local/v1", "flash", "quota", 16)
+    w.limit = 16
+
+    # 14 simultaneous in-flight failures from one transient blip halve once (16 -> 8).
+    applied = [w.overload(16, now=100.0 + i * 0.05) for i in range(14)]
+    assert applied[0] is True
+    assert not any(applied[1:])
+    assert w.limit == 8
+    assert w.slow_start is False
+
+    # A sustained overload after the coalescing window still halves again (8 -> 4).
+    assert w.overload(16, now=100.0 + w.OVERLOAD_COALESCE_SECONDS + 0.1) is True
+    assert w.limit == 4

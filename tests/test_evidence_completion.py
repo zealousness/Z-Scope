@@ -275,27 +275,48 @@ def test_legacy_unbound_evidence_completion_rejects_failed_fd_acquisition_branch
     assert deterministic_decision_proof(issue, outcome="reject") is None
 
 
-def test_evidence_completion_confirms_rule_scoped_structured_contract() -> None:
+@pytest.mark.parametrize(
+    ("rule", "kinds"),
+    [
+        ("clang_cfg_unchecked_pointer_backtrack", ["pointer_backtrack", "backtracked_pointer_sink"]),
+        ("clang_cfg_external_length_field_reaches_copy", ["length_field_load", "copy_length_use"]),
+        ("clang_cfg_unchecked_strchr_result", ["strchr_result", "unchecked_pointer_use"]),
+        ("clang_cfg_partial_aggregate_sent_with_sizeof", ["aggregate_decl", "aggregate_send"]),
+        ("clang_cfg_fd_closed_without_owner_invalidation", ["fd_close"]),
+    ],
+)
+def test_local_events_remain_review_evidence_even_with_legacy_proof(rule, kinds) -> None:
     queue = EvidenceCompletionQueue()
+    events = [{"kind": kind, "line": i} for i, kind in enumerate(kinds, 10)]
     issue = {
         "impact_level": "high",
-        "rule": "clang_cfg_unchecked_pointer_backtrack",
+        "rule": rule,
         "evidence_pack": {
             "path": {"complete_in_function": True},
-            "ast_cfg": {
-                "events": [
-                    {"kind": "pointer_backtrack", "line": 10},
-                    {"kind": "backtracked_pointer_sink", "line": 12},
-                ]
-            },
+            "ast_cfg": {"events": [dict(event) for event in events]},
         },
     }
 
+    assert queue._cfg_obligation_confirmation_proof(issue, None) is None
+    assert not queue.complete_prevalidation(issue)
     queue.complete(issue, validator_data={"verdict": "verified"})
+    assert issue["evidence_pack"]["ast_cfg"]["events"] == events
+    assert not issue.get("deterministic_proofs")
 
-    proof = issue["deterministic_proofs"][0]
-    assert proof["outcome"] == "confirm"
-    assert proof["proof_kind"] == "deterministic_cfg_obligation_path"
+    issue["deterministic_proofs"] = [
+        {
+            "outcome": "confirm",
+            "proof_kind": "deterministic_cfg_obligation_path",
+            "facts": ["source_to_sink_complete", "event_path_complete", *kinds],
+            "producer_engine": "clang_ast_cfg_obligation_prover",
+            "fact_ids": ["cfg:10"],
+            "code_hash": "code",
+            "complete": True,
+        }
+    ]
+    assert deterministic_decision_proof(issue, outcome="confirm") is None
+    issue["evidence_pack"]["rule_id"] = issue.pop("rule")
+    assert deterministic_decision_proof(issue, outcome="confirm") is None
 
 
 def test_permission_mode_pattern_requires_validator_semantic_adjudication() -> None:
@@ -1691,8 +1712,11 @@ def test_requested_fact_resolution_dispatches_only_named_fact_kind(monkeypatch) 
     )
 
     assert resolution is not None
-    assert resolution.status == "proven_absent"
-    assert resolution.evidence_delta["provider_outcome"] == "proven_absent"
+    assert resolution.status == "not_found"
+    assert resolution.audit_record()["provider_outcome"] == "not_found"
+    assert resolution.audit_record()["exhaustive"] is False
+    assert not resolution.evidence_delta
+    assert not resolution.evidence_delta_hash
     assert "value_range" in calls
     assert "guard" not in calls
 
@@ -1904,17 +1928,21 @@ def test_required_fact_resolution_closes_all_obligation_kinds_before_v2() -> Non
     assert len(issue["decision_fact_slice"]["facts"]) == 3
 
 
-def test_exhaustive_provider_absence_closes_request_without_minting_positive_fact() -> None:
+@pytest.mark.parametrize(
+    "kind", ["guard_dominance", "value_range", "ownership_transfer", "cleanup_coverage"]
+)
+def test_local_miss_keeps_request_open_without_minting_absence(kind) -> None:
     queue = EvidenceCompletionQueue(enable_v12_providers=False)
     issue = {
         "validation_cluster_uid": "VAL_ABSENT_RANGE",
-        "allowed_missing_fact_kinds": ["value_range"],
-        "obligation_required_fact_kinds": ["value_range"],
-        "missing_fact_kinds": ["value_range"],
+        "allowed_missing_fact_kinds": [kind],
+        "obligation_required_fact_kinds": [kind],
+        "missing_fact_kinds": [kind],
+        "decision_fact_coverage": "partial",
         "decision_fact_slice": {
             "fact_uids": ["FACT_SOURCE"],
             "dependency_code_hashes": ["code-sha"],
-            "missing_fact_kinds": ["value_range"],
+            "missing_fact_kinds": [kind],
             "coverage": "partial",
             "facts": [{"fact_uid": "FACT_SOURCE", "fact_kind": "source"}],
         },
@@ -1922,16 +1950,126 @@ def test_exhaustive_provider_absence_closes_request_without_minting_positive_fac
 
     batch = queue.resolve_required_facts(issue, validator_data={"verdict": "uncertain"})
 
-    assert [value.status for value in batch.resolutions] == ["proven_absent"]
-    absence = next(
-        fact
-        for fact in issue["decision_fact_slice"]["facts"]
-        if fact.get("fact_kind") == "provider_absence"
+    assert [value.status for value in batch.resolutions] == ["not_found"]
+    assert not batch.has_evidence_delta
+    assert issue["evidence_completion_status"] == "not_found"
+    assert issue["validator_fact_resolutions"][0]["exhaustive"] is False
+    assert issue["decision_fact_slice"]["fact_uids"] == ["FACT_SOURCE"]
+    assert issue["decision_fact_slice"]["missing_fact_kinds"] == [kind]
+    assert issue["missing_fact_kinds"] == [kind]
+    assert issue["decision_fact_coverage"] == "partial"
+    assert not issue.get("candidate_promotion_eligible")
+
+
+def test_mixed_provider_results_only_close_the_observed_fact() -> None:
+    queue = EvidenceCompletionQueue()
+    issue = {
+        "allowed_missing_fact_kinds": ["value_range", "guard_dominance"],
+        "missing_fact_kinds": ["value_range"],
+        "decision_fact_slice": {"missing_fact_kinds": ["guard_dominance"]},
+        "dependency_code_hash": "current",
+        "fact_completion_by_kind": {
+            "value_range": [{"fact_uid": "RANGE", "value": "range"}],
+            "guard_dominance": [
+                {
+                    "fact_uid": "MISS",
+                    "provider_outcome": "not_found",
+                    "exhaustive": False,
+                    "resolves_fact_kinds": ["guard_dominance"],
+                }
+            ],
+        },
+    }
+
+    batch = queue.resolve_required_facts(issue, validator_data={"verdict": "uncertain"})
+
+    assert batch.has_evidence_delta
+    assert issue["evidence_delta_hash"] == batch.evidence_delta_hash
+    assert batch.evidence_delta["fact_kinds"] == ["value_range"]
+    assert batch.evidence_delta["evidence_refs"] == ["RANGE"]
+    assert batch.evidence_delta["resolution_statuses"] == [
+        {"fact_kind": "value_range", "status": "resolved"}
+    ]
+    assert issue["decision_fact_slice"]["fact_uids"] == ["RANGE"]
+    assert issue["missing_fact_kinds"] == ["guard_dominance"]
+    assert issue["decision_fact_coverage"] == "partial"
+    assert not issue.get("candidate_promotion_eligible")
+
+
+@pytest.mark.parametrize(
+    ("exhaustive", "build", "accepted"),
+    [(True, "current", True), (False, "current", False), (True, "other", False), (True, "", False)],
+)
+def test_supplied_absence_requires_explicit_exhaustive_coverage(exhaustive, build, accepted) -> None:
+    kind = "cleanup_coverage"
+    issue = {
+        "obligation_required_fact_kinds": [kind],
+        "dependency_code_hash": "source",
+        "build_context_id": "current",
+        "fact_completion_by_kind": {
+            kind: {
+                "fact_kind": "provider_absence",
+                "requested_fact_kind": kind,
+                "provider_outcome": "proven_absent",
+                "exhaustive": exhaustive,
+                "build_context_id": build,
+                "producer_engine": "test_coverage_provider",
+                "resolves_fact_kinds": [kind],
+            }
+        },
+    }
+
+    batch = EvidenceCompletionQueue().resolve_required_facts(
+        issue, validator_data={"verdict": "uncertain"}
     )
-    assert absence["resolves_fact_kinds"] == ["value_range"]
-    assert absence["satisfies_fact_kinds"] == []
-    assert issue["missing_fact_kinds"] == []
-    assert issue["decision_fact_coverage"] == "complete"
+
+    [resolution] = batch.resolutions
+    assert resolution.status == ("proven_absent" if accepted else "not_found")
+    assert resolution.audit_record()["exhaustive"] is accepted
+    assert batch.has_evidence_delta is accepted
+    assert issue["missing_fact_kinds"] == ([] if accepted else [kind])
+
+
+def test_pinned_compiler_layout_resolves_only_the_reported_arithmetic(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from cpp_memory_tools import compiler
+    from test_single_slot_pool import native_index
+
+    source = tmp_path / "size.c"
+    source.write_text("unsigned total(unsigned n) {\n    return n * 8u;\n}\n")
+    commands = tmp_path / "compile_commands.json"
+    commands.write_text(json.dumps([{"directory": str(tmp_path), "file": str(source),
+                                     "arguments": [compiler(), "-c", str(source)]}]))
+    backend, index = native_index(tmp_path, source, commands)
+    try:
+        program = index.get_function_program_facts("total", str(source))
+        build = program["build_context_id"]
+        pinned = SimpleNamespace(pinned_build_context_id=build,
+                                 get_function_program_facts=index.get_function_program_facts)
+        queue = EvidenceCompletionQueue(code_index=pinned)
+        try:
+            for expression, context, expected in [
+                ("n * 8u", build, "resolved"), ("n * 9u", build, "not_found"),
+                ("n * 8u", "foreign", "not_found"),
+            ]:
+                issue = {"function": "total", "file": str(source), "line": 2, "source": expression,
+                         "build_context_id": context, "rule": "arithmetic_size_before_sink",
+                         "validation_mode": "balanced", "missing_fact_kinds": ["type_layout"]}
+                batch = queue.resolve_required_facts(issue, validator_data={})
+                [resolution] = batch.resolutions
+                assert resolution.status == expected
+                if expected == "resolved":
+                    [fact] = issue["decision_fact_slice"]["facts"]
+                    assert fact["result"]["is_unsigned"] and fact["result"]["bits"] > 0
+                    assert fact["function_usr"] == program["function_identity"]["usr"]
+                    assert not issue["missing_fact_kinds"] and not batch.proof_added
+                else:
+                    assert not batch.evidence_delta and issue["missing_fact_kinds"] == ["type_layout"]
+        finally:
+            queue.close(wait=True)
+    finally:
+        backend.close()
 
 
 def test_completed_local_fact_normalizes_event_alias_in_decision_slice() -> None:
@@ -1958,3 +2096,298 @@ def test_completed_local_fact_normalizes_event_alias_in_decision_slice() -> None
 
     assert issue["missing_fact_kinds"] == []
     assert issue["decision_fact_coverage"] == "complete"
+
+
+def test_single_hop_callee_guard_rejects_validated_negative_length(tmp_path) -> None:
+    source_file = tmp_path / "encode_helper.c"
+    source_file.write_text(
+        """
+int prepare_buffer(Ctx *ctx, Packet *pkt, int64_t size, int flags)
+{
+    int ret;
+
+    if (size < 0 || size > MAX_PACKET_SIZE)
+        return AVERROR(EINVAL);
+
+    pkt->size = size;
+    ret = alloc_backing(ctx, pkt, flags);
+    if (ret < 0)
+        goto fail;
+    ret = 0;
+fail:
+    if (ret < 0)
+        free_backing(pkt);
+    return ret;
+}
+
+static int make_refcounted(Ctx *ctx, Packet *pkt)
+{
+    uint8_t *data = pkt->data;
+    int ret;
+
+    if (pkt->buf)
+        return 0;
+
+    pkt->data = NULL;
+    ret = prepare_buffer(ctx, pkt, pkt->size, 0);
+    if (ret < 0)
+        return ret;
+    memcpy(pkt->data, data, pkt->size);
+    return 0;
+}
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    issue = {
+        "rule": "clang_cfg_negative_length_cast_to_size_t",
+        "defect_class": "signed_unsigned",
+        "file_path": str(source_file),
+        "function": "make_refcounted",
+        "line": 31,
+        "source": "c:@S@Packet@FI@size",
+        "sink": "memcpy(pkt->data, data, pkt->size);",
+        "allowed_missing_fact_kinds": ["guard_dominance"],
+        "missing_fact_kinds": ["guard_dominance"],
+        "validation_cluster_uid": "VAL_CALLEE_GUARD_POS",
+        "evidence_pack": {
+            "ast_cfg": {
+                "events": [
+                    {
+                        "kind": "expression",
+                        "line": 31,
+                        "from": {
+                            "kind": "MemberExpr",
+                            "name": "size",
+                            "base": {"kind": "DeclRefExpr", "name": "pkt", "is_pointer": True},
+                        },
+                    }
+                ]
+            }
+        },
+    }
+
+    queue = EvidenceCompletionQueue()
+    assert queue.complete_prevalidation(issue)
+    proof = deterministic_decision_proof(issue, outcome="reject")
+    assert proof is not None
+    assert proof.proof_kind == "guard_dominates_sink"
+    assert proof.producer_engine == "clang_ast_cfg_callee_guard_dominance"
+    assert "callee:prepare_buffer:5:guard" in proof.fact_ids
+
+    # Also verify targeted `resolve_requested_fact("guard_dominance")` resolves with proof.
+    fresh = dict(issue)
+    fresh.pop("deterministic_proofs", None)
+    fresh.pop("evidence_completion_status", None)
+    fresh.pop("evidence_completion_terminal_status", None)
+    fresh.pop("evidence_completion_attempt_count", None)
+    resolution = queue.resolve_requested_fact(
+        fresh,
+        validator_data={
+            "verdict": "uncertain",
+            "missing_fact_request": {
+                "fact_kind": "guard_dominance",
+                "reason": "check whether prepare_buffer validates pkt->size",
+            },
+        },
+    )
+    assert resolution is not None
+    assert resolution.status == "resolved"
+    assert resolution.proof_added is True
+
+
+@pytest.mark.parametrize(
+    "case_name,callee_src,caller_src",
+    [
+        (
+            "unguarded_callee",
+            """
+int helper(Packet *pkt, int64_t size) {
+    pkt->size = size;
+    return alloc_backing(pkt);
+}
+""",
+            """
+int caller(Packet *pkt, void *data) {
+    int ret = helper(pkt, pkt->size);
+    if (ret < 0)
+        return ret;
+    memcpy(pkt->data, data, pkt->size);
+    return 0;
+}
+""",
+        ),
+        (
+            "conjunctive_guard_in_callee",
+            """
+int helper(Packet *pkt, int64_t size, int strict) {
+    if (size < 0 && strict)
+        return -1;
+    return 0;
+}
+""",
+            """
+int caller(Packet *pkt, void *data, int strict) {
+    int ret = helper(pkt, pkt->size, strict);
+    if (ret < 0)
+        return ret;
+    memcpy(pkt->data, data, pkt->size);
+    return 0;
+}
+""",
+        ),
+        (
+            "unsigned_callee_param",
+            """
+int helper(Packet *pkt, size_t size) {
+    if (size < 0)
+        return -1;
+    return 0;
+}
+""",
+            """
+int caller(Packet *pkt, void *data) {
+    int ret = helper(pkt, pkt->size);
+    if (ret < 0)
+        return ret;
+    memcpy(pkt->data, data, pkt->size);
+    return 0;
+}
+""",
+        ),
+        (
+            "early_success_return_before_guard",
+            """
+int helper(Packet *pkt, int64_t size) {
+    if (pkt->cached)
+        return 0;
+    if (size < 0)
+        return -1;
+    return 0;
+}
+""",
+            """
+int caller(Packet *pkt, void *data) {
+    int ret = helper(pkt, pkt->size);
+    if (ret < 0)
+        return ret;
+    memcpy(pkt->data, data, pkt->size);
+    return 0;
+}
+""",
+        ),
+        (
+            "caller_ignores_return_code",
+            """
+int helper(Packet *pkt, int64_t size) {
+    if (size < 0)
+        return -1;
+    return 0;
+}
+""",
+            """
+int caller(Packet *pkt, void *data) {
+    helper(pkt, pkt->size);
+    memcpy(pkt->data, data, pkt->size);
+    return 0;
+}
+""",
+        ),
+        (
+            "conditional_non_dominating_call",
+            """
+int helper(Packet *pkt, int64_t size) {
+    if (size < 0)
+        return -1;
+    return 0;
+}
+""",
+            """
+int caller(Packet *pkt, void *data, int flag) {
+    if (flag) {
+        int ret = helper(pkt, pkt->size);
+        if (ret < 0)
+            return ret;
+    }
+    memcpy(pkt->data, data, pkt->size);
+    return 0;
+}
+""",
+        ),
+        (
+            "mutated_after_callee_call",
+            """
+int helper(Packet *pkt, int64_t size) {
+    if (size < 0)
+        return -1;
+    return 0;
+}
+""",
+            """
+int caller(Packet *pkt, void *data) {
+    int ret = helper(pkt, pkt->size);
+    if (ret < 0)
+        return ret;
+    pkt->size = read_next_size();
+    memcpy(pkt->data, data, pkt->size);
+    return 0;
+}
+""",
+        ),
+    ],
+)
+def test_single_hop_callee_guard_preserves_unguarded_true_positives(
+    case_name, callee_src, caller_src
+) -> None:
+    issue = {
+        "rule": "clang_cfg_negative_length_cast_to_size_t",
+        "defect_class": "signed_unsigned",
+        "function": "caller",
+        "source": "pkt->size",
+        "sink": "memcpy(pkt->data, data, pkt->size);",
+        "issue_code": caller_src,
+    }
+    evidence = {"callee_implementations": {"helper": callee_src}}
+    queue = EvidenceCompletionQueue()
+
+    assert not queue.complete_prevalidation(issue, validation_evidence=evidence), case_name
+    assert deterministic_decision_proof(issue, outcome="reject") is None, case_name
+
+
+def test_single_hop_callee_guard_handles_goto_error_and_upper_bound() -> None:
+    callee_src = """
+int validate_len(int len) {
+    int ret = 0;
+    if (len > MAX_BUF_LEN) {
+        ret = -EINVAL;
+        goto fail;
+    }
+    return 0;
+fail:
+    return ret;
+}
+"""
+    caller_src = """
+int copy_frame(char *dst, const char *src, int len) {
+    if (validate_len(len) < 0)
+        return -1;
+    memcpy(dst, src, len);
+    return 0;
+}
+"""
+    issue = {
+        "rule": "clang_cfg_external_length_field_reaches_copy",
+        "defect_class": "bounds",
+        "function": "copy_frame",
+        "source": "len",
+        "sink": "memcpy(dst, src, len);",
+        "issue_code": caller_src,
+    }
+    evidence = {"callee_implementations": {"validate_len": callee_src}}
+    queue = EvidenceCompletionQueue()
+
+    assert queue.complete_prevalidation(issue, validation_evidence=evidence)
+    proof = deterministic_decision_proof(issue, outcome="reject")
+    assert proof is not None
+    assert proof.proof_kind == "guard_dominates_sink"
+    assert proof.producer_engine == "clang_ast_cfg_callee_guard_dominance"

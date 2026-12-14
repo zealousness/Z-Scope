@@ -47,9 +47,15 @@ def context_symbol_usr(context: Mapping[str, Any]) -> str:
     for body in facts.get("functions", []) or []:
         if not isinstance(body, Mapping) or not body.get("complete"):
             continue
-        owner_usr = str((body.get("owner") or {}).get("usr") or "")
-        if owner_usr:
-            usrs.add(owner_usr)
+        callable_row = body.get("callable")
+        owner_row = body.get("owner")
+        body_usr = str(
+            (callable_row.get("usr") if isinstance(callable_row, Mapping) else "")
+            or (owner_row.get("usr") if isinstance(owner_row, Mapping) else "")
+            or ""
+        )
+        if body_usr:
+            usrs.add(body_usr)
     if len(usrs) == 1:
         return next(iter(usrs))
     return ""

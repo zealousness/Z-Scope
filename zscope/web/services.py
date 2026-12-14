@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 import hashlib
 import os
+import sqlite3
 import threading
-import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import parse_qs
@@ -31,7 +31,7 @@ from ..reporting.views import (
     group_by_severity,
     report_view_summary,
 )
-from ..reporting.issue_markdown import issue_identity
+from ..reporting.issue_markdown import issue_identity, same_issue_revision, scoped_issue_id
 from ..reporting.acceptance import acceptance_coverage, acceptance_for_issue, report_context_for
 from ..rules.query import query_effective_rules, validate_rule_filters
 from ..wiki.control import wiki_query, wiki_status
@@ -659,27 +659,19 @@ class SourceSnippetService:
     def resolve_source_file(self, raw_path: str) -> Optional[Path]:
         if not raw_path:
             return None
-        normalized = raw_path.replace("\\", "/").strip().lstrip("/")
+        normalized = raw_path.replace("\\", "/").strip()
         requested = Path(normalized)
         roots = self.search_roots()
-        candidates: list[Path] = []
-        if requested.is_absolute() and any(is_within(requested, root) for root in roots):
-            candidates.append(requested)
-        for root in roots:
-            candidates.append(root / normalized)
+        candidates = [requested] if requested.is_absolute() else [root / requested for root in roots]
         if normalized.endswith(".ph"):
-            fallback = normalized[:-3] + ".h"
-            for root in roots:
-                candidates.append(root / fallback)
+            candidates += [path.with_suffix(".h") for path in candidates]
 
         for candidate in candidates:
             try:
                 resolved = candidate.resolve()
             except OSError:
                 continue
-            if not resolved.is_file():
-                continue
-            if any(is_within(resolved, root) for root in roots):
+            if any(resolved.is_relative_to(root) for root in roots) and resolved.is_file():
                 return resolved
         return None
 
@@ -761,12 +753,9 @@ class ReportFeedbackService:
     def _report_file_stamp(report_path: Path) -> tuple[Any, ...]:
         stat = report_path.stat()
         digest = ""
-        # Hash small or freshly written files so same-tick, same-size overwrites
-        # never reuse stale cached reports, while resting multi-MB reports avoid I/O.
-        if (
-            stat.st_size <= 1024 * 1024
-            or abs(time.time_ns() - stat.st_mtime_ns) < 1_000_000_000
-        ):
+        # Large reports are atomically replaced. A time-dependent digest would
+        # read the entire file here and invalidate the cache again a second later.
+        if stat.st_size <= 1024 * 1024:
             hasher = hashlib.blake2b(digest_size=16)
             with report_path.open("rb") as handle:
                 while chunk := handle.read(1024 * 1024):
@@ -774,6 +763,7 @@ class ReportFeedbackService:
             digest = hasher.hexdigest()
         return (
             str(report_path.resolve()),
+            stat.st_dev,
             stat.st_ino,
             stat.st_mtime_ns,
             stat.st_ctime_ns,
@@ -788,40 +778,44 @@ class ReportFeedbackService:
             self._derived_cache_key = None
             self._derived_caches.clear()
 
-    def load_report(self) -> Dict[str, Any]:
+    def load_report(self, *, require_report: bool = False) -> Dict[str, Any]:
+        """Only a missing report may use the optional empty fallback."""
         with self._report_cache_lock:
             report_path = Path(self.report_filename)
-            if not report_path.exists():
+            try:
+                cache_key = self._report_file_stamp(report_path)
+            except FileNotFoundError:
                 self.invalidate_report_cache()
+                if require_report:
+                    raise
                 return empty_report()
-            cache_key = self._report_file_stamp(report_path)
             if self._report_cache_key == cache_key and self._report_cache is not None:
                 return self._report_cache
+            # Drop the previous generation's index before building its replacement.
+            self.invalidate_report_cache()
             try:
-                from ..reporting.json_io import read_report
+                from ..reporting.json_io import LARGE_REPORT_BYTES, read_report, require_findings_report
 
-                raw_report = read_report(report_path)
-            except json.JSONDecodeError as exc:
-                try:
-                    raw_report = json.loads(
-                        strip_json_code_fence(report_path.read_text(encoding="utf-8"))
-                    )
-                except json.JSONDecodeError:
-                    print(f"Warning: failed to parse report JSON: {exc}")
-                    self.invalidate_report_cache()
-                    return empty_report()
-            report = raw_report if isinstance(raw_report, dict) else empty_report()
+                raw_report = read_report(report_path, indexed=True)
+            except json.JSONDecodeError:
+                if report_path.stat().st_size >= LARGE_REPORT_BYTES:
+                    raise
+                text = report_path.read_text(encoding="utf-8")
+                if not text.lstrip().startswith("```"):
+                    raise
+                from ..reporting.shared_objects import decode_storage
+
+                raw_report = decode_storage(json.loads(strip_json_code_fence(text)))
+            report = require_findings_report(raw_report)
             self._report_cache_key = cache_key
             self._report_cache = report
-            self._derived_cache_key = None
-            self._derived_caches.clear()
             return report
 
     def cached_report_value(
-        self, namespace: str, builder: Callable[[Dict[str, Any]], Any]
+        self, namespace: str, builder: Callable[[Dict[str, Any]], Any], *, require_report: bool = False
     ) -> Any:
         with self._report_cache_lock:
-            report = self.load_report()
+            report = self.load_report(require_report=require_report)
             key = self._report_cache_key
             if key is None:
                 return builder(report)
@@ -841,6 +835,16 @@ class ReportFeedbackService:
 
     @staticmethod
     def _lightweight_report(report: Dict[str, Any]) -> Dict[str, Any]:
+        def summary_fields(value: Any) -> Any:
+            # Both sections also contain the full scan trace and per-call logs.
+            if isinstance(value, dict):
+                return {
+                    name: field
+                    for name, field in value.items()
+                    if not isinstance(field, (dict, list))
+                }
+            return value
+
         report_views = report.get("report_views")
         compact_views: Dict[str, Any] = {}
         if isinstance(report_views, dict):
@@ -861,9 +865,9 @@ class ReportFeedbackService:
             "finding_status": report.get("finding_status"),
             "completeness": report.get("completeness"),
             "scan_outcome": report.get("scan_outcome"),
-            "summary": report.get("summary"),
+            "summary": summary_fields(report.get("summary")),
             "report_views": compact_views,
-            "run_manifest": report.get("run_manifest"),
+            "run_manifest": summary_fields(report.get("run_manifest")),
             "needs_review_governance": report.get("needs_review_governance"),
             "metadata": {
                 "report_view_summary": metadata.get("report_view_summary"),
@@ -875,7 +879,6 @@ class ReportFeedbackService:
     def selected_view_payload(self, path: str) -> Dict[str, Any]:
         from urllib.parse import urlparse
 
-        report = self.load_report()
         view = selected_report_view(path)
         query = parse_qs(urlparse(path).query)
         full_report = str((query.get("full_report") or [""])[0]).lower() in {
@@ -883,8 +886,45 @@ class ReportFeedbackService:
             "true",
             "yes",
         }
-        result = self.project_report(report, self.report_filename, view=view, full_report=full_report)
+
+        def project(report: Dict[str, Any]) -> Dict[str, Any]:
+            # Coverage is independent of the active tab. In particular its deferred
+            # count requires a pass over the whole terminal-state collection.
+            coverage = self._derived_caches.get("coverage")
+            payload = self.project_report(
+                report, self.report_filename, view=view, coverage=coverage
+            )
+            if report is self._report_cache:
+                self._derived_caches["coverage"] = payload["coverage"]
+            return payload
+
+        try:
+            if full_report:
+                result = self.project_report(
+                    self.load_report(require_report=True), self.report_filename, view=view, full_report=True
+                )
+            else:
+                result = self.cached_report_value("findings:" + view, project, require_report=True)
+        except FileNotFoundError:
+            return {
+                **self.project_report(empty_report(), self.report_filename, view=view),
+                "report_available": False,
+                "report_status": "missing",
+                "report_id": None,
+                "partial": False,
+            }
+        from ..orchestration.validation_store import PARTIAL_ID_PREFIX
+
+        partial = result["report_id"].startswith(PARTIAL_ID_PREFIX)
+        result = {
+            **result,
+            "report_available": not partial,
+            "report_status": "partial" if partial else "available",
+            "partial": partial,
+        }
         if view == SUPPRESSED_REPORT_VIEW:
+            # Origin reviews can change without replacing the report.
+            result = {**result, "findings": [dict(item) for item in result["findings"]]}
             self.add_origin_rebuttals(result["findings"])
         return result
 
@@ -907,9 +947,10 @@ class ReportFeedbackService:
         *,
         view: str = "with_needs_review",
         full_report: bool = False,
+        coverage: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Project an already bound report without consulting the live file."""
-        from .review_reports import report_identity
+        from .review_reports import report_identity, report_issue_identity
 
         findings = findings_for_view(report, view)
         context = report_context_for(report)
@@ -918,7 +959,9 @@ class ReportFeedbackService:
         report_id = report_identity(report, report_filename)
         projected = [
             dict(
-                item, issue_id=issue_identity(original), report_id=report_id, acceptance=acceptance
+                item, issue_id=report_issue_identity(report, original), report_id=report_id,
+                build_context_id=issue_build_context_id(original),
+                acceptance=acceptance,
             )
             for original, item, acceptance in zip(findings, projected, acceptances)
         ]
@@ -926,7 +969,7 @@ class ReportFeedbackService:
             "report": report if full_report else cls._lightweight_report(report),
             "findings": projected,
             "report_id": report_id,
-            "coverage": acceptance_coverage(report),
+            "coverage": coverage if coverage is not None else acceptance_coverage(report),
             "view": view,
             "views": report_view_summary(report),
         }
@@ -1130,26 +1173,23 @@ class ReportFeedbackService:
                             **quality_fields,
                             "created_at": utc_now(),
                         }
-                        self.review_memory_store.save_record(record)
-                        result["review_memory_records"] += 1
                         review_config = getattr(self.project_config, "review_memory", None)
-                        if (
+                        enqueue = (
                             review_config is not None
                             and review_config.mode in {"extract", "active"}
                             and review_config.extraction == "auto_extract"
                             and not local_only
-                        ):
-                            job = self.review_memory_store.create_extraction_job([review_id])
-                        else:
-                            job = None
+                        )
+                        saved, job_id = self.review_memory_store.save_feedback(record, enqueue=enqueue)
+                        result["review_memory_records"] += 1
                         result["review_memory_items"].append(
                             {
-                                "review_id": review_id,
-                                "extraction_status": record["status"],
-                                **quality_fields,
+                                "review_id": saved["review_id"],
+                                "extraction_status": saved["status"],
+                                **{key: saved.get(key, value) for key, value in quality_fields.items()},
                                 **(
-                                    {"extraction_status": "queued", "job_id": job["job_id"]}
-                                    if job
+                                    {"extraction_status": "queued", "job_id": job_id}
+                                    if job_id
                                     else {}
                                 ),
                             }
@@ -1237,13 +1277,19 @@ class ReportFeedbackService:
         self, updates: list[Any], *, strict_identity: bool = False
     ) -> Dict[str, Any]:
         snapshot_store = self.snapshot_store
+        result: Dict[str, Any] = {
+            "snapshot_available": bool(snapshot_store),
+            "snapshot_dir": str(getattr(snapshot_store, "snapshot_dir", "")),
+            "final_reports_scanned": 0,
+            "final_reports_updated": 0,
+            "final_reports_conflicted": 0,
+            "final_reports_failed": 0,
+            "issues_updated": 0,
+            "pending": False,
+            "unsynced": [],
+        }
         if not snapshot_store:
-            return {
-                "snapshot_available": False,
-                "final_reports_scanned": 0,
-                "final_reports_updated": 0,
-                "issues_updated": 0,
-            }
+            return result
 
         key_updates = {
             ((issue_identity(issue), issue_build_context_id(issue)) if strict_identity else issue_key(issue)): normalize_validation(
@@ -1253,7 +1299,7 @@ class ReportFeedbackService:
             if isinstance(issue, dict)
         }
         dedup_updates = {
-            str(issue.get("dedup_key")): normalize_validation(issue)
+            (str(issue.get("dedup_key")), issue_build_context_id(issue)): normalize_validation(issue)
             for issue in updates
             if isinstance(issue, dict) and issue.get("dedup_key")
         }
@@ -1267,8 +1313,8 @@ class ReportFeedbackService:
                 update = key_updates[key]
             elif not strict_identity:
                 dedup_key = target.get("dedup_key")
-                if dedup_key and str(dedup_key) in dedup_updates:
-                    update = dedup_updates[str(dedup_key)]
+                if dedup_key:
+                    update = dedup_updates.get((str(dedup_key), issue_build_context_id(target)))
             if not update:
                 return False
             status, reasoning, rebuttal = update
@@ -1310,30 +1356,56 @@ class ReportFeedbackService:
                         changed += apply_to_issue_list(bucket)
             return changed
 
-        result: Dict[str, Any] = {
-            "snapshot_available": True,
-            "snapshot_dir": str(getattr(snapshot_store, "snapshot_dir", "")),
-            "final_reports_scanned": 0,
-            "final_reports_updated": 0,
-            "issues_updated": 0,
-        }
+        def pending(target: str, status: str) -> None:
+            result[f"final_reports_{status}"] += 1
+            result["pending"] = True
+            result["unsynced"].append({"target": target, "status": status})
+
         snapshot_dir = getattr(snapshot_store, "snapshot_dir", None)
         if not snapshot_dir:
             return result
-        for final_path in Path(snapshot_dir).glob("*_final.json"):
+        from ..reporting.json_io import read_report, write_json_atomic
+        from ..snapshots.store import SnapshotStore
+
+        errors = (OSError, ValueError, RuntimeError, TypeError, AttributeError, sqlite3.Error)
+        try:
+            versions: Dict[str, tuple[str, str]] = getattr(snapshot_store, "final_report_versions", dict)()
+            # Include all captured pointers even if their files are retired concurrently.
+            standalone = {
+                path.name for path in Path(snapshot_dir).glob("*_final.json")
+                if not SnapshotStore.is_versioned_final_report(path.name)
+            }
+        except errors:
+            pending("snapshot_index", "failed")
+            return result
+        for name in sorted(versions.keys() | standalone):
+            final_path = Path(snapshot_dir) / name
+            version = versions.get(name)
             result["final_reports_scanned"] += 1
             try:
-                from ..reporting.json_io import read_report
-
-                report = read_report(final_path)
-            except (OSError, json.JSONDecodeError):
+                report = (
+                    snapshot_store.load_final_report(version[0])
+                    if version
+                    else read_report(final_path)
+                )
+                if not isinstance(report, dict):
+                    pending(name, "failed")
+                    continue
+                changed_count = apply_to_report(report)
+                if not changed_count:
+                    continue
+                if version:
+                    if not snapshot_store.save_final_report(
+                        version[0], report, expected_generation=version[1], expected_final_file=name
+                    ):
+                        pending(name, "conflicted")
+                        continue
+                else:
+                    # Older standalone reports have no snapshot index or cache entry.
+                    write_json_atomic(final_path, report)
+            except errors:
+                pending(name, "failed")
                 continue
-            changed_count = apply_to_report(report)
-            if not changed_count:
-                continue
-            final_path.write_text(
-                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
             result["final_reports_updated"] += 1
             result["issues_updated"] += changed_count
         return result
@@ -1342,26 +1414,43 @@ class ReportFeedbackService:
     def _feedback_targets(report: Dict[str, Any], requested: set[str]) -> Dict[str, Dict[str, Any]]:
         default = findings_for_view(report, DEFAULT_REPORT_VIEW)
         inclusive = findings_for_view(report, WITH_NEEDS_REVIEW_REPORT_VIEW)
-        suppressed = findings_for_view(report, SUPPRESSED_REPORT_VIEW)
         views = report.get("report_views")
-        if isinstance(views, dict) and isinstance(views.get(WITH_NEEDS_REVIEW_REPORT_VIEW), dict):
-            return {issue_identity(item): item for item in [*default, *inclusive, *suppressed]}
+        explicit = isinstance(views, dict) and isinstance(
+            views.get(WITH_NEEDS_REVIEW_REPORT_VIEW), dict
+        )
+        originals = list(default)
+        if explicit:
+            originals.extend(inclusive)
+        else:
+            observations = (report.get("metadata") or {}).get("audit_observations") or []
+            originals.extend(obs for obs in observations if isinstance(obs, dict))
+        targets: Dict[str, Dict[str, Any]] = {}
+        for original in originals:
+            key = issue_identity(original)
+            if key not in requested:
+                continue
+            previous = targets.setdefault(key, original)
+            if not same_issue_revision(previous, original):
+                raise ValueError("问题身份有歧义，请重新载入报告")
+        for folded in findings_for_view(report, SUPPRESSED_REPORT_VIEW):
+            if issue_identity(folded) in targets:
+                raise ValueError("问题已抑制或身份有歧义，请刷新后核对")
+        if explicit:
+            return targets
 
         # Older reports synthesize the inclusive view on read. Its canonical dedup_key
         # may differ from the one stored in the original finding and its snapshots.
         from ..common.issue_identity import deduplicate_issues
 
-        observations = (report.get("metadata") or {}).get("audit_observations") or []
-        originals = [*default, *suppressed, *(obs for obs in observations if isinstance(obs, dict))]
-        targets = {issue_identity(item): item for item in originals}
         missing = (requested - targets.keys()) & {issue_identity(item) for item in inclusive}
         if missing:
             for original in originals:
                 canonical = deduplicate_issues([dict(original)])[0]
                 alias = issue_identity(canonical)
                 if alias in missing:
-                    if alias in targets and issue_identity(targets[alias]) != issue_identity(
-                        original
+                    if alias in targets and (
+                        issue_identity(targets[alias]) != issue_identity(original)
+                        or not same_issue_revision(targets[alias], original)
                     ):
                         raise ValueError("问题身份有歧义，请重新载入报告")
                     targets[alias] = original
@@ -1388,30 +1477,30 @@ class ReportFeedbackService:
                 from .review_reports import report_identity
 
                 report_id = report_identity(report, self.report_filename)
-                authoritative = self._feedback_targets(
-                    report,
-                    {
-                        item["issue_id"]
-                        for item in updates
-                        if isinstance(item, dict) and item.get("issue_id")
-                    },
-                )
-                resolved = []
+                requested = set()
                 for item in updates:
                     if not isinstance(item, dict) or not item.get("issue_id"):
-                        resolved.append(item)
-                        continue
+                        raise ValueError("缺少问题身份，请刷新报告")
+                    requested.add(item["issue_id"])
+                    requested.add(scoped_issue_id(item["issue_id"], issue_build_context_id(item)))
+                authoritative = self._feedback_targets(report, requested)
+                resolved = []
+                seen = set()
+                for item in updates:
                     if "report_id" in item and item["report_id"] != report_id:
                         raise ValueError("报告已变化，请重新载入")
-                    current = authoritative.get(item["issue_id"])
-                    if current is not None and "build_context_id" in item:
-                        build = issue_build_context_id(item)
-                        if issue_build_context_id(current) != build:
-                            current = next((row for name in (DEFAULT_REPORT_VIEW, WITH_NEEDS_REVIEW_REPORT_VIEW, SUPPRESSED_REPORT_VIEW)
-                                for row in findings_for_view(report, name) if issue_identity(row) == item["issue_id"]
-                                and issue_build_context_id(row) == build), None)
-                    if current is None:
-                        raise ValueError("issue 不存在，请刷新报告")
+                    key = item["issue_id"]
+                    current = authoritative.get(key)
+                    build = item.get("build_context_id")
+                    if build and (current is None or issue_build_context_id(current) != build):
+                        key = scoped_issue_id(key, build)
+                        current = authoritative.get(key)
+                    if current is None or (build is not None and issue_build_context_id(current) != build):
+                        raise ValueError("issue 不存在或构建不匹配，请刷新报告")
+                    identity = issue_identity(current)
+                    if identity in seen:
+                        raise ValueError("同一问题与构建重复提交")
+                    seen.add(identity)
                     merged = dict(current)
                     for field in ("validation_status", "user_rebuttal"):
                         if field in item:
@@ -1419,9 +1508,9 @@ class ReportFeedbackService:
                     merged["validation_source"] = "human"
                     saved_items.append(
                         {
-                            "issue_id": item["issue_id"],
+                            "issue_id": key,
                             "report_id": report_id,
-                            **({"build_context_id": issue_build_context_id(current)} if "build_context_id" in item else {}),
+                            "build_context_id": issue_build_context_id(current),
                             "validation_status": normalize_validation(merged)[0],
                             "user_rebuttal": merged.get("user_rebuttal"),
                             "validation_source": "human",
@@ -1440,6 +1529,10 @@ class ReportFeedbackService:
                     "snapshot_dir": str(getattr(self.snapshot_store, "snapshot_dir", "")),
                     "final_reports_scanned": 0,
                     "final_reports_updated": 0,
+                    "final_reports_conflicted": 0,
+                    "final_reports_failed": 0,
+                    "pending": True,
+                    "unsynced": [],
                     "issues_updated": 0,
                     "skipped": True,
                     "skip_reason": "persist_snapshots=false",
@@ -1464,6 +1557,7 @@ class ReportFeedbackService:
             "state_db_persisted": bool(feedback_result.get("db_available")),
             "feedback_persistence": feedback_result,
             "snapshot_persistence": snapshot_result,
+            "snapshot_sync_pending": snapshot_result["pending"],
             "review_memory": review_memory_result,
         }
 
@@ -1491,12 +1585,13 @@ def selected_report_view(path: str) -> str:
     return view
 
 
-def issue_key(issue: Dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+def issue_key(issue: Dict[str, Any]) -> tuple[Any, Any, Any, Any, str]:
     return (
         issue_key_part(issue.get("id")),
         issue_key_part(issue.get("function")),
         issue_key_part(issue.get("location")),
         issue_key_part(issue.get("subcategory")),
+        issue_build_context_id(issue),
     )
 
 

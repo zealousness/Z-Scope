@@ -191,6 +191,8 @@ class InvestigationSession:
         from ...rules.validation_obligations import RULE_EFFECT_CONDITIONS
 
         self.rule_conditions = RULE_EFFECT_CONDITIONS.get(str(obligation.get("rule_id") or ""), ())
+        self.positive_conditions = obligation.get("positive_conditions") or ()
+        self.counter_conditions = obligation.get("counterfact_kinds") or ()
         self.candidate_uid = str(
             self.input_data.get("finding_uid") or obligation.get("candidate_uid") or ""
         )
@@ -208,6 +210,9 @@ class InvestigationSession:
         self.allowed_refs = set(catalog) if isinstance(catalog, dict) else set()
         decision_facts = self.evidence_slice.get("decision_facts")
         decision_facts = decision_facts if isinstance(decision_facts, dict) else {}
+        self.required_fact_kinds = set(input_data.get(
+            "required_investigation_fact_kinds", decision_facts.get("missing_fact_kinds")
+        ) or ())
         self.input_fact_records = current_input_fact_records(
             catalog or {}, decision_facts, self.build_context_id
         )
@@ -388,10 +393,17 @@ class InvestigationSession:
                 f"Candidate subject UID: {self.subject_uid}. "
                 "Follow relevant callers, callees, object transfers and lifecycle endpoints "
                 "without waiting for a named provider. To refute this obligation, record a "
-                "counterexample with the exact subject_uid and claim_scope. Universal cleanup "
+                "counterexample with the exact subject_uid and claim_scope. For a local refutation "
+                "name the refuted positive condition and cite the site read and any directly "
+                "used definitions. Cite supplementary context in the decision. Universal cleanup "
                 "or protection claims also need cleanup_coverage or lockset/happens_before "
                 "facts for that scope. Keep unrelated root causes as investigation leads.\n"
             )
+            if self.required_fact_kinds:
+                session_directive += (
+                    "For verified, record and cite evidence for each open fact kind: "
+                    + ", ".join(sorted(self.required_fact_kinds)) + ".\n"
+                )
         if self.input_data.get("balanced_followup_kind") == "caller_contract":
             session_directive += (
                 "Resolve the caller contract for the same object. Use the compiler's observed "
@@ -613,6 +625,8 @@ class InvestigationSession:
 
     def _prepare_fact(self, args: Any) -> Dict[str, Any]:
         """先核对这条说法及其来源。核对通过后，调用方才会把它记入调查记录。"""
+        from ...core.validation.condition_tasks import supports_verified_fact
+
         error = validate_function_arguments(self.fact_tool_schema["function"]["parameters"], args)
         if error:
             return {"success": False, "error": error}
@@ -699,7 +713,9 @@ class InvestigationSession:
         if not locations or not all(dependencies):
             return {"success": False, "error": "source dependency or location missing"}
         fact["satisfies_fact_kinds"] = (
-            [] if fact.get("condition_outcome") == "refuted" else [fact_kind]
+            [fact_kind] if supports_verified_fact(
+                fact, self.positive_conditions, self.counter_conditions
+            ) else []
         )
         identity = {
             **fact,
@@ -1405,6 +1421,11 @@ class InvestigationSession:
                 source_lines = source["code"].splitlines()
                 offset = start - source["start_line"]
                 candidate_code = "\n".join(source_lines[offset : offset + end - start + 1])
+                if scoped and record.get("read_receipt") and line and start <= line <= end:
+                    record["candidate_function_span"] = {
+                        "candidate_uid": self.candidate_uid, "file": candidate["file"],
+                        "start_line": start, "end_line": end,
+                    }
                 short_defs.update(
                     (definition_key(macro), macro)
                     for macro in self._prefetch_macros(read_tool, access, records, candidate, candidate_code)
@@ -1434,6 +1455,13 @@ class InvestigationSession:
                 rank = 1 if record["macro"]["form"] == "function_like" else 2
             return rank, record["file"], record["start_line"], record.get("symbol_id") or record["name"]
 
+        direct_targets = set()
+        if scoped and candidate and any(item["kind"] != "macro" for item in short_defs.values()):
+            direct_targets = {
+                row["usr"] for row in scoped.get_callees(candidate["usr"])
+                if row.get("usr") and row.get("call_type") == "direct"
+                and row.get("build_context_id") == self.build_context_id
+            }
         for record in sorted(short_defs.values(), key=read_order):
             start, end = record["start_line"], record["end_line"]
             size = end - start + 1
@@ -1442,7 +1470,15 @@ class InvestigationSession:
             if definitions >= _PREFETCH_MAX_DEFINITIONS or lines + size > _PREFETCH_MAX_LINES:
                 continue
             before = self.local_prefetch_queries
-            read_definition(record)
+            result = read_definition(record)
+            observation = self.tool_fact_catalog.get(result.get("evidence_ref") or "")
+            source = (result.get("data") or {}).get("source") or {}
+            if (scoped and candidate and self.candidate_uid and observation and observation.get("read_receipt")
+                    and (record["kind"] == "macro" or record.get("usr") in direct_targets)
+                    and source.get("start_line") == start and source.get("end_line") == end
+                    and source.get("file") == record["file"] and not source.get("truncated")):
+                # Navigation hints alone cannot make an unrelated definition a local dependency.
+                observation["local_dependency_of"] = self.candidate_uid
             if self.local_prefetch_queries > before:
                 definitions += 1
                 lines += size
@@ -1701,6 +1737,24 @@ class InvestigationSession:
                         [*self.investigation_facts, *new_facts.values()],
                     ):
                         return {"valid": False, "error": "Verified contradicts refuted required conditions."}
+            if (parsed.verdict == "verified" and self.pass_kind == "investigation_synthesis"
+                    and self.input_data.get("autonomous_validation") is True):
+                cited = set(refs)
+                resolved = {
+                    kind
+                    for fact in [*self.investigation_facts, *(f for f, _ in confirmed + inline)]
+                    if fact["fact_uid"] in cited
+                    for kind in fact["satisfies_fact_kinds"]
+                }
+                remaining = sorted(self.required_fact_kinds - resolved)
+                if remaining:
+                    return {
+                        "valid": False,
+                        "missing_fact_kinds": remaining,
+                        "error": "Verified still needs cited facts for " + ", ".join(remaining)
+                        + ". Cite a recorded FACT_V3 or record each supported kind from current "
+                        "reads. If evidence is unavailable, finish uncertain.",
+                    }
             for fact, args in confirmed:
                 self._register_fact(fact, args)
                 if self.conditions is not None:

@@ -314,3 +314,25 @@ def test_invalid_utf8_external_symlink_and_size_are_rejected(tmp_path: Path) -> 
     assert issues["bad.md"] == "invalid_utf8"
     assert issues["outside.md"] == "symlink_outside_project_root"
     assert issues["large.md"] == "max_file_bytes_exceeded"
+
+
+def test_discover_markdown_excludes_zscope_runtime_dirs_and_root_reports(tmp_path: Path) -> None:
+    (tmp_path / "README.md").write_text("# Real project doc\n", encoding="utf-8")
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    # Non-root report.md stays visible as a project document.
+    (docs / "report.md").write_text("# Design report\n", encoding="utf-8")
+    # Z-SCOPE generated outputs at project root and under .zscope_jobs must be excluded.
+    (tmp_path / "zscope_batch_report.md").write_text("# Generated batch report\n", encoding="utf-8")
+    (tmp_path / "zscope_batch_report_task1.md").write_text("# Generated task report\n", encoding="utf-8")
+    (tmp_path / "report.md").write_text("# Generated single report\n", encoding="utf-8")
+    job_run = tmp_path / ".zscope_jobs" / "job_123" / "run_456"
+    job_run.mkdir(parents=True)
+    (job_run / "instance-report.md").write_text("# Generated instance report\n", encoding="utf-8")
+    dot_zscope = tmp_path / ".zscope"
+    dot_zscope.mkdir()
+    (dot_zscope / "notes.md").write_text("# Internal state\n", encoding="utf-8")
+
+    result = discover_markdown(tmp_path)
+    discovered = {item.relative_path for item in result.files}
+    assert discovered == {"README.md", "docs/report.md"}

@@ -12,7 +12,8 @@ from typing import Any, Sequence
 from uuid import uuid4
 
 from ..framework.llm_client import LLMClient
-from ..wiki.compiler import LLMWikiCompilerProvider, WikiCompiler, build_ingest_workset
+from ..tools.contracts import page_result
+from ..wiki.compiler import CompilerChunkTimeout, LLMWikiCompilerProvider, WikiCompiler, build_ingest_plan
 from ..wiki.control import open_knowledge_service, wiki_status
 from ..wiki.ingestion.registry import DOC_KINDS, ImportRegistry
 from ..wiki.maintenance import SourceDelta, WikiWriterLock, compare_manifests
@@ -20,6 +21,48 @@ from ..wiki.source_index import SourceIndex
 from ..wiki.source_manifest import build_source_manifest
 from ..wiki.store.revision_store import WikiStore, resolve_project_state_root, resolve_state_child
 from .services import WikiControlService
+
+
+def _conflict_rows(store: WikiStore, revision_id: str):
+    for (raw,) in store.connection.execute(
+        "SELECT constraint_json FROM constraints WHERE revision_id=? ORDER BY constraint_id",
+        (revision_id,),
+    ):
+        row = json.loads(raw)
+        if row.get("status") == "conflicted":
+            yield row
+
+
+def _conflict_groups(rows, sources):
+    # Use the compiler's links, including one-way links, without merging distinct scopes.
+    links = {key: set() for key in rows}
+    for key, row in rows.items():
+        for other in row.get("conflicts_with", ()):
+            if other in rows:
+                links[key].add(other)
+                links[other].add(key)
+
+    def location(item):
+        refs = item["source_refs"]
+        source = sources.get(refs[0], {}) if refs else {}
+        return source.get("relative_path", ""), source.get("start_line", 0), item["constraint_id"]
+
+    groups = []
+    seen = set()
+    for key, row in rows.items():
+        if key in seen:
+            continue
+        items = []
+        pending = {key}
+        while pending:
+            current = pending.pop()
+            seen.add(current)
+            pending.update(links[current] - seen)
+            item = rows[current]
+            items.append({field: item[field] for field in ("constraint_id", "statement", "source_refs")})
+        items.sort(key=location)
+        groups.append({"subject": row["subject"], "kind": row["kind"], "items": items})
+    return sorted(groups, key=lambda group: (-len(group["items"]), group["kind"]))
 
 
 class WikiService(WikiControlService):
@@ -65,9 +108,14 @@ class WikiService(WikiControlService):
 
     def overview(self):
         active = self.wiki.mode != "off"
+        status = wiki_status(self.root, state_dir=self.wiki.state_dir)
+        sources_current = None
         records = list(self.registry.records().values()) if active else []
         documents = []
         if active:
+            manifest = self._manifest()
+            if status["available"]:
+                sources_current = status["active"]["source_manifest_digest"] == manifest.source_manifest_digest
             managed = {
                 self.registry.path(row["normalized_relpath"]).relative_to(self.root).as_posix()
                 for row in records
@@ -78,14 +126,15 @@ class WikiService(WikiControlService):
                     "relative_path": row.relative_path,
                     "size_bytes": row.size_bytes,
                 }
-                for row in self._manifest().accepted
+                for row in manifest.accepted
                 if row.relative_path not in managed
             ]
         with self.lock:
             task = dict(self.task)
         return {
             "mode": self.wiki.mode,
-            "status": wiki_status(self.root, state_dir=self.wiki.state_dir),
+            "status": status,
+            "sources_current": sources_current,
             "vision_ready": bool(self.config and self.wiki.vision_llm_ref),
             "imports": records,
             "documents": documents,
@@ -101,12 +150,42 @@ class WikiService(WikiControlService):
         conflicts = 0
         if status["available"]:
             with WikiStore(self.state, read_only=True) as store:
-                for (raw,) in store.connection.execute(
-                    "SELECT constraint_json FROM constraints WHERE revision_id=?",
-                    (status["active"]["revision_id"],),
-                ):
-                    conflicts += json.loads(raw).get("status") == "conflicted"
+                conflicts = sum(1 for _ in _conflict_rows(store, status["active"]["revision_id"]))
         return {"attention": attention, "conflicts": conflicts}
+
+    def conflicts(self):
+        # Review the published snapshot behind the badge, even when live documents
+        # have changed. Runtime knowledge still goes through open_knowledge_service.
+        status = wiki_status(self.root, state_dir=self.wiki.state_dir)
+        if not status["available"]:
+            return {"revision_id": None, "updated_at": None, "count": 0, "groups": [], "sources": {}}
+        revision = status["active"]
+        revision_id = revision["revision_id"]
+        sources = {}
+        with WikiStore(self.state, read_only=True) as store:
+            rows = {row["constraint_id"]: row for row in _conflict_rows(store, revision_id)}
+            for ref_id in sorted({ref for row in rows.values() for ref in row["source_refs"]}):
+                record = store.connection.execute(
+                    "SELECT ref_json FROM document_refs WHERE revision_id=? AND ref_id=?",
+                    (revision_id, ref_id),
+                ).fetchone()
+                if record:
+                    ref = json.loads(record[0])
+                    sources[ref_id] = {
+                        key: ref[key]
+                        for key in (
+                            "relative_path", "original_filename", "heading_path", "start_line",
+                            "end_line", "page_range", "page_start", "page_end", "excerpt",
+                        )
+                        if key in ref
+                    }
+        return {
+            "revision_id": revision_id,
+            "updated_at": revision["updated_at"],
+            "count": len(rows),
+            "groups": _conflict_groups(rows, sources),
+            "sources": sources,
+        }
 
     @contextmanager
     def _vision_for(self, filenames):
@@ -290,6 +369,8 @@ class WikiService(WikiControlService):
     def _compile(self):
         try:
             outcome = self._compile_revision()
+        except CompilerChunkTimeout:
+            outcome = {"status": "failed", "error": "知识库编译超过 max_wall_seconds 时间上限，未发布本轮结果。"}
         except TimeoutError:
             outcome = {"status": "failed", "error": "编译器正被占用，请稍后重试。"}
         except Exception as exc:
@@ -326,8 +407,8 @@ class WikiService(WikiControlService):
             delta = compare_manifests(previous or {}, manifest)
             if active and self.config and self.wiki.compiler_enabled:
                 # A project initially compiled offline still needs its first model pass.
-                compiler = store.revision_metadata(active["revision_id"]).get("compiler") or {}
-                if compiler.get("kind") == "deterministic":
+                previous_compiler = store.revision_metadata(active["revision_id"]).get("compiler") or {}
+                if previous_compiler.get("kind") == "deterministic":
                     pending = compare_manifests({}, manifest)
                     delta = SourceDelta(pending.added_source_ids, (), delta.removed_source_ids)
             if active and not (
@@ -358,8 +439,15 @@ class WikiService(WikiControlService):
                 client = LLMClient.from_profile(self.config, profile)
                 stack.callback(client.close)
                 provider = LLMWikiCompilerProvider(client, max_tokens=self.wiki.compiler_max_tokens)
+            compiler = WikiCompiler.from_config(self.config, provider)
             with self.lock:
                 self.task["stage"] = "compiling"
+                if provider is not None:
+                    self.task["compiler_limits"] = {
+                        "wiki_compiler_workers": compiler.max_workers,
+                        "context_window": compiler.context_tokens,
+                        "max_tokens": compiler.completion_tokens,
+                    }
             if active is None:
                 skeleton = store.build_skeleton(self.root, manifest)
                 rid = skeleton.revision_id
@@ -367,9 +455,9 @@ class WikiService(WikiControlService):
                 rid = active["revision_id"]
             if provider is not None:
                 store.brief_client = client
-            workset = build_ingest_workset(
+                store.brief_max_tokens = self.wiki.compiler_max_tokens
+            plan = build_ingest_plan(
                 manifest,
-                source_index=index,
                 base_revision_id=rid,
                 added_source_ids=delta.added_source_ids,
                 changed_source_ids=delta.changed_source_ids,
@@ -378,14 +466,30 @@ class WikiService(WikiControlService):
                 max_constraints=self.wiki.max_constraints,
                 max_wall_seconds=self.wiki.max_wall_seconds,
             )
-            result = store.compile_and_apply(self.root, manifest, workset, WikiCompiler(provider))
+            result = store.compile_and_apply(self.root, manifest, plan, compiler)
             outcome = {
                 "status": "completed",
                 "revision_id": result.revision_id,
                 "outcome": result.outcome,
             }
-            if result.outcome in {"extraction_failed", "source_rejected"}:
-                outcome.update(status="failed", error="模型未完成文档抽取，已保留上个可用版本。")
+            if compiler.planning_failure:
+                failure = compiler.planning_failure
+                path = next(
+                    doc.relative_path for doc in manifest.accepted if doc.source_id == failure["source_id"]
+                )
+                outcome.update(
+                    status="failed",
+                    stage="chunk_planning",
+                    failure={**failure, "relative_path": path},
+                    error=(
+                        f"文档分块失败，{path} 第 {failure['start_line']}–{failure['end_line']} 行"
+                        f"预计需要 {failure['estimated_tokens']} token，单节输入上限为 "
+                        f"{failure['input_budget_tokens']} token。请缩短该节或调整上下文窗口和输出上限。"
+                        "已保留上个可用版本。"
+                    ),
+                )
+            elif result.outcome in {"extraction_failed", "source_rejected"}:
+                outcome.update(status="failed", stage="extraction", error="模型未完成文档抽取，已保留上个可用版本。")
             return outcome
 
     def handle(self, method, route, data):
@@ -394,6 +498,8 @@ class WikiService(WikiControlService):
         if method == "GET" and route == ["overview"]:
             return self.overview()
         self._require_enabled()
+        if method == "GET" and route == ["conflicts"]:
+            return self.conflicts()
         if method == "POST" and route == ["imports", "upload"]:
             return self.upload(data)
         if method == "GET" and route == ["rebuild"]:
@@ -453,8 +559,13 @@ class WikiService(WikiControlService):
                     raise ValueError("未知 doc_kind")
                 if module_hint is not None and (not isinstance(module_hint, str) or len(module_hint) > 300):
                     raise ValueError("module_hint 须为不超过 300 字的文本")
-                return {
-                    "results": knowledge.search_sections(query.strip(), doc_kind=doc_kind, module_hint=module_hint)[:25],
-                    "coverage": reason,
-                }
+                offset, limit = data.get("offset", 0), data.get("limit", 25)
+                if type(offset) is not int or offset < 0:
+                    raise ValueError("offset 须为非负整数")
+                if type(limit) is not int or not 1 <= limit <= 100:
+                    raise ValueError("limit 须为 1 至 100 的整数")
+                items = knowledge.search_sections(query.strip(), doc_kind=doc_kind, module_hint=module_hint)
+                results = items[offset : offset + limit]
+                page = page_result(offset, limit, len(results), len(items))
+                return {**page, "truncated": page["has_more"], "results": results, "coverage": reason}
         raise KeyError("未知知识库接口")

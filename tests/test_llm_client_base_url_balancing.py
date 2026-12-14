@@ -66,6 +66,48 @@ def _isolate_process_capacity_state(monkeypatch) -> None:
     )
 
 
+def test_same_url_routes_independent_credentials_and_quarantines_only_rate_limited_key(
+    tmp_path, monkeypatch, caplog,
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    url = "http://same-quota.invalid/v1"
+    keys = ("fixture-slot-credential-A", "fixture-slot-credential-B", "fixture-slot-credential-C")
+    client = LLMClient(base_url=url, api_keys=keys, models=["unit"], adaptive_start=True, max_retries=0)
+    initial = threading.Barrier(3)
+    seen = []
+    lock = threading.Lock()
+
+    def post(_url, *, headers, **_kwargs):
+        assert _url == url + "/chat/completions"
+        key = headers["Authorization"].removeprefix("Bearer ")
+        with lock:
+            first = key not in seen
+            seen.append(key)
+        if first:
+            initial.wait(timeout=4)
+        if key == keys[0]:
+            return _FakeResponse(status_code=429, text=f"quota for {key}", headers={"Retry-After": "10"})
+        return _FakeResponse()
+
+    monkeypatch.setattr(requests.Session, "post", lambda self, url, **kwargs: post(url, **kwargs))
+    try:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futures = [pool.submit(client.chat_completion, [{"role": "user", "content": "fixture"}]) for _ in keys]
+            assert all(future.result(timeout=6)["choices"] for future in futures)
+        assert set(seen[:3]) == set(keys)
+        assert seen.count(keys[0]) == 1
+        buckets = [client._endpoint_capacity_states[slot.slot_key] for slot in client._base_url_states]
+        assert [bucket.overload_events for bucket in buckets] == [1, 0, 0]
+        assert client._window(buckets[0], "unit").limit == 1
+        assert all(client._window(bucket, "unit").limit >= 2 for bucket in buckets[1:])
+        assert buckets[0].cooldown_until > time.monotonic()
+        assert [bucket.cooldown_until for bucket in buckets[1:]] == [0, 0]
+        assert len(client.endpoint_capacity_snapshot()) == 3
+        assert not any(key in caplog.text for key in keys)
+    finally:
+        client.close()
+
+
 def test_llm_client_balances_base_urls_by_recent_load(monkeypatch) -> None:
     client = LLMClient(
         api_key="test",
@@ -423,8 +465,8 @@ def test_llm_client_transport_disconnect_triggers_aimd_and_cooldown(
         max_retries=0,
         global_max_concurrent_requests=4,
     )
-    capacity = client._endpoint_capacity_states[shared_url]
     endpoint = client._base_url_states[0]
+    capacity = client._endpoint_capacity_states[endpoint.slot_key]
     capacity.success_streak = 11
     calls = 0
 
@@ -513,7 +555,7 @@ def test_llm_client_usage_snapshot_tracks_provider_coverage_and_survives_failure
     monkeypatch.setattr(
         client,
         "_curl_chat_completion",
-        lambda _url, _payload: (
+        lambda _url, _payload, **_kwargs: (
             {"role": "assistant", "content": "ok"},
             "stop",
             {
@@ -878,6 +920,46 @@ def test_llm_client_aimd_never_reduces_below_two(caplog) -> None:
     )
 
 
+def test_rate_limited_wait_observes_cancellation_without_slot_release(monkeypatch):
+    from zscope.common.cancellation import (
+        CancellationError,
+        CancellationToken,
+        bind_cancellation_token,
+    )
+
+    url = "http://cancel-quota.invalid/v1"
+    client = LLMClient(
+        api_key="test", base_url=url, models=["unit"], base_url_rate_limit_per_minute=1
+    )
+    client._release_base_url(client._select_base_url())
+    token = CancellationToken()
+    waiting = threading.Event()
+    condition = client._base_url_condition
+    wait = condition.wait
+
+    def observe_wait(timeout):
+        waiting.set()
+        return wait(timeout)
+
+    def select():
+        with bind_cancellation_token(token):
+            return client._select_base_url()
+
+    monkeypatch.setattr(condition, "wait", observe_wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(select)
+        try:
+            assert waiting.wait(timeout=2)
+            token.cancel("quota-stop")
+            with pytest.raises(CancellationError, match="quota-stop"):
+                pending.result(timeout=1)
+            state = client.endpoint_capacity_snapshot()[url]
+            assert state["in_flight"] == 0
+            assert state["recent_requests"] == 1
+        finally:
+            client.close()
+
+
 def test_llm_client_shares_rate_budget_across_clients() -> None:
     shared_url = f"http://shared-rate-{uuid.uuid4().hex}.example/v1"
     client_a = LLMClient(
@@ -898,7 +980,7 @@ def test_llm_client_shares_rate_budget_across_clients() -> None:
     selected_b = client_b._select_base_url()
     client_b._release_base_url(selected_b)
 
-    endpoint = client_b._endpoint_capacity_states[shared_url]
+    endpoint = client_b._endpoint_capacity_states[selected_b.slot_key]
     assert client_b.endpoint_capacity_snapshot()[shared_url]["recent_requests"] == 2
     assert client_b._has_minute_capacity(endpoint) is False
 
@@ -967,6 +1049,91 @@ class _SseResponse:
 
     def close(self):
         pass
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "null_item",
+        "numeric_id",
+        "object_args",
+        "numeric_name",
+        "bad_function",
+        "bad_list",
+        "bad_index",
+        "bad_type",
+        None,
+    ],
+)
+def test_streamed_tool_batch_is_validated_before_execution(monkeypatch, damage):
+    from unittest.mock import Mock
+
+    client = LLMClient(
+        api_key="test",
+        base_url="http://tool-stream.invalid/v1",
+        models=["unit"],
+        max_retries=0,
+        retry_until_available=True,
+    )
+    client._transport = "requests"
+    first = {
+        "index": 0,
+        "id": "call_",
+        "type": "function",
+        "function": {"name": "ec", "arguments": '{"q":'},
+    }
+    last = {"index": 0, "id": "1", "function": {"name": "ho", "arguments": '"ok"}'}}
+    tail = [last]
+    if damage == "null_item":
+        tail.append(None)
+    elif damage == "numeric_id":
+        last["id"] = 1
+    elif damage == "object_args":
+        first["function"]["arguments"] = {"q": "ok"}
+        last["function"]["arguments"] = ""
+    elif damage == "numeric_name":
+        last["function"]["name"] = 42
+    elif damage == "bad_function":
+        tail.append({"index": 0, "function": "invalid"})
+    elif damage == "bad_list":
+        tail = {"unexpected": last}
+    elif damage == "bad_index":
+        last["index"] = False
+    elif damage == "bad_type":
+        first["type"] = "invalid"
+        last["type"] = "function"
+
+    def chunk(calls, finish=None):
+        choice = {"delta": {"tool_calls": calls}, "finish_reason": finish}
+        return "data: " + json.dumps({"choices": [choice]})
+
+    session = Mock()
+    session.post.side_effect = [
+        _SseResponse([chunk([first]), chunk(tail, "tool_calls")]),
+        _FakeResponse(),
+    ]
+    monkeypatch.setattr(client, "_session_for_thread", lambda: session)
+    execute = Mock(spec=lambda name, args: None, return_value="ok")
+
+    def converse():
+        return client.run_conversation_with_tools(
+            messages=[{"role": "user", "content": "start"}],
+            tools_schema=[{"type": "function", "function": {"name": "echo"}}],
+            tool_executor=execute,
+            max_iterations=3,
+        )
+
+    try:
+        if damage:
+            with pytest.raises(RuntimeError, match="All models failed"):
+                converse()
+            execute.assert_not_called()
+            assert session.post.call_count == 1
+        else:
+            assert converse()["finish_reason"] == "stop"
+            execute.assert_called_once_with("echo", {"q": "ok"})
+    finally:
+        client.close()
 
 
 def test_streamed_function_name_fragments_preserve_numeric_tool_order():

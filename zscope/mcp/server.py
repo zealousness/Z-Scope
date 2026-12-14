@@ -52,6 +52,9 @@ def handle_jsonrpc_request(
                     "tools": {},
                 },
             }
+            instructions = getattr(provider, "instructions", None)
+            if isinstance(instructions, str) and instructions:
+                result["instructions"] = instructions
             if remote_experimental:
                 result["serverInfo"]["experimental"] = True
                 result["_meta"] = {

@@ -10,6 +10,7 @@ from ...framework.llm_client import LLMClient
 from ...orchestration.specs import SpecRegistry
 from ..schema import get_schema_registry
 from .changeset import validate_changeset
+from .chunker import CompilerChunkBudgetExceeded
 from .compiler import program_summary
 from .workset import build_llm_input_projection
 
@@ -27,7 +28,11 @@ class LLMWikiCompilerProvider:
 
     def __init__(self, llm_client: LLMClient, *, max_tokens: Optional[int] = None) -> None:
         self.llm_client = llm_client
-        self.max_tokens = None if max_tokens is None else max(256, int(max_tokens))
+        self.max_tokens = None if max_tokens is None else int(max_tokens)
+        if self.max_tokens is not None:
+            if self.max_tokens < 1:
+                raise ValueError("compiler_max_tokens must be positive")
+            self.max_tokens = min(self.max_tokens, getattr(llm_client, "max_tokens", None) or self.max_tokens)
 
     @classmethod
     def _final_tool_schema(cls) -> Dict[str, Any]:
@@ -94,7 +99,16 @@ class LLMWikiCompilerProvider:
             candidate["compiler"] = self._compiler_metadata()
             return {"valid": True, "payload": validate_changeset(candidate, workset)}
         except Exception as exc:
-            return {"valid": False, "error": str(exc)}
+            error = str(exc)
+            if "constraint subject escapes workset" in error:
+                project_id = str(workset.get("project_id", ""))
+                error = (
+                    f"{error}. Fix or drop only the offending subject_id(s): use an exact "
+                    "backticked identifier from the text (as <name>, api:<name>, symbol:<name>, "
+                    "or path:<relpath>), a verbatim module:/topic:/type:/config: declaration "
+                    f"from the text, or project:{project_id}."
+                )
+            return {"valid": False, "error": error}
 
     @staticmethod
     def _changeset_from_terminal_payload(
@@ -216,6 +230,12 @@ class LLMWikiCompilerProvider:
             "terminal_tool_required": True,
             "max_identical_invalid_terminal_calls": MAX_ATTEMPTS,
             "max_invalid_terminal_calls": MAX_ATTEMPTS,
+            "on_terminal_length_retry": lambda: None,
+            "terminal_length_retry_instruction": (
+                "The previous emit_project_constraints tool call was truncated at the output "
+                "token limit. Keep reasoning very brief and call emit_project_constraints once "
+                "with only the highest-value, concise constraints (or an empty array if none fit)."
+            ),
         }
         if self.max_tokens is not None:
             request["max_tokens"] = self.max_tokens
@@ -236,10 +256,12 @@ class LLMWikiCompilerProvider:
         value = result.get("terminal_tool_payload")
         if not result.get("terminal_tool_valid") or not isinstance(value, Mapping):
             reason = result.get("terminal_loop_guard_reason") or result.get("finish_reason")
-            raise ValueError(
-                "Compiler did not submit a valid final tool payload"
-                + (f": {reason}" if reason else "")
+            message = "Compiler did not submit a valid final tool payload" + (
+                f": {reason}" if reason else ""
             )
+            if result.get("finish_reason") == "length" or result.get("truncated"):
+                raise CompilerChunkBudgetExceeded(message)
+            raise ValueError(message)
         value = dict(value)
         value["compiler"] = self._compiler_metadata()
         return validate_changeset(value, workset)

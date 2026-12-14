@@ -13,6 +13,7 @@ from functools import lru_cache
 import re
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
+from ...semantics.build_scope import current_build_id
 from ...semantics.models import LocalPatternSemantics
 from .cpp_domains.models import CodeLine
 from .cpp_domains.compiled_structure import structure_body
@@ -85,6 +86,8 @@ def current_compiler_intrinsic_names(program_facts: Any) -> frozenset[str]:
             if not isinstance(callee, dict):
                 continue
             emitted_name = str(callee.get("name") or callee.get("qualified_name") or "")
+            if not emitted_name.startswith("__"):
+                continue
             name = re.sub(r"_(?:1|2|4|8|16)$", "", emitted_name)
             if name not in _COMPILER_INTRINSIC_OPERATIONS:
                 continue
@@ -179,6 +182,39 @@ def _builtin_pattern_roles() -> Dict[str, frozenset[str]]:
     return {name: frozenset(values) for name, values in roles.items()}
 
 
+@lru_cache(maxsize=64)
+def _compiled_consumer_api_re(denied: frozenset[str]) -> re.Pattern[str]:
+    names = {n for n in (set(_builtin_pattern_roles()) | set(denied)) if n}
+    return re.compile(
+        r"(?:(?<=\\b)|(?<![A-Za-z0-9_\\]))(?:"
+        + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+        + r")(?![A-Za-z0-9_])"
+    )
+
+
+def _semantics_pattern_cache_version(semantics: LocalPatternSemantics) -> tuple[Any, ...]:
+    contracts = semantics.contracts
+    # These are the fields consumed by find(), effects_trusted, and the
+    # return-carrier filter. Snapshot them without hashing unused evidence.
+    return (
+        contracts.build_context_id or current_build_id(),
+        tuple(
+            (contract.symbol, contract.role, contract.carrier.kind,
+             contract.source == "builtin_defaults", contract.effects_trusted)
+            for contract in contracts.contracts
+        ),
+        frozenset(contracts.shadowed_symbols),
+        frozenset(semantics.allocators),
+        frozenset(semantics.calloc_allocators),
+        frozenset(semantics.reallocators),
+        frozenset(semantics.deallocators),
+        frozenset(semantics.recv_sources),
+        frozenset(semantics.send_sinks),
+        frozenset(semantics.lock_apis),
+        frozenset(semantics.unlock_apis),
+    )
+
+
 def _consumer_api_pattern(
     pattern: str,
     semantics: LocalPatternSemantics,
@@ -193,6 +229,25 @@ def _consumer_api_pattern(
         return expand_api_pattern(pattern, semantics) if expand_slots else pattern
     if r"\s*\(" not in pattern:
         return pattern
+    intrinsics_key = (
+        exact_compiler_intrinsics
+        if isinstance(exact_compiler_intrinsics, frozenset)
+        else frozenset(exact_compiler_intrinsics)
+    )
+    version = _semantics_pattern_cache_version(semantics)
+    cache_key = (pattern, expand_slots, intrinsics_key)
+    cache_state = getattr(semantics, "_consumer_api_pattern_cache_state", None)
+    if cache_state is None or cache_state[0] != version:
+        cache_dict: Dict[tuple[str, bool, frozenset[str]], str] = {}
+        try:
+            setattr(semantics, "_consumer_api_pattern_cache_state", (version, cache_dict))
+        except Exception:
+            cache_dict = {}
+    else:
+        cache_dict = cache_state[1]
+        cached = cache_dict.get(cache_key)
+        if cached is not None:
+            return cached
     slots = {
         "malloc": ("allocators", "allocator"),
         "calloc": ("calloc_allocators", "calloc"),
@@ -204,8 +259,8 @@ def _consumer_api_pattern(
         "pthread_mutex_unlock": ("unlock_apis", "unlock"),
     }
     roots = _builtin_pattern_roles()
-    denied = semantics.contracts.shadowed_symbols
-    native_intrinsics = set(exact_compiler_intrinsics)
+    denied = frozenset(semantics.contracts.shadowed_symbols)
+    native_intrinsics = intrinsics_key
 
     def replace(match: re.Match[str]) -> str:
         name = match[0]
@@ -236,24 +291,21 @@ def _consumer_api_pattern(
         return "(?!)" if name in denied else name
 
     # Normalize the historical grouped spellings before checking each exact root.
-    pattern = pattern.replace(
+    normalized = pattern.replace(
         "pthread_cond_(?:timed)?wait", "(?:pthread_cond_wait|pthread_cond_timedwait)"
     )
-    pattern = pattern.replace(
+    normalized = normalized.replace(
         "pthread_(?:mutex|cond|rwlock)_init",
         "(?:pthread_mutex_init|pthread_cond_init|pthread_rwlock_init)",
     )
-    pattern = pattern.replace("mem(?:cpy|move)", "(?:memcpy|memmove)")
-    pattern = pattern.replace("__builtin_ctz(?:ll)?", "(?:__builtin_ctz|__builtin_ctzll)")
-    pattern = pattern.replace("v(?:f)?printf", "(?:vprintf|vfprintf)")
-    names = set(roots) | set(denied)
-    return re.sub(
-        r"(?:(?<=\\b)|(?<![A-Za-z0-9_]))(?:"
-        + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
-        + r")(?![A-Za-z0-9_])",
-        replace,
-        pattern,
-    )
+    normalized = normalized.replace("mem(?:cpy|move)", "(?:memcpy|memmove)")
+    normalized = normalized.replace("__builtin_ctz(?:ll)?", "(?:__builtin_ctz|__builtin_ctzll)")
+    normalized = normalized.replace("v(?:f)?printf", "(?:vprintf|vfprintf)")
+    compiled = _compiled_consumer_api_re(denied)
+    result = compiled.sub(replace, normalized)
+    if len(cache_dict) < 4096:
+        cache_dict[cache_key] = result
+    return result
 
 
 class RegexCandidateGenerator(
@@ -356,12 +408,23 @@ class RegexCandidateGenerator(
             name for name in self._size_type_names if name != "char" and name != "unsigned char"
         )
 
+    def _current_intrinsics(self) -> frozenset[str]:
+        facts = self.program_facts
+        cached_facts = getattr(self, "_cached_intrinsics_facts", None)
+        cached_value = getattr(self, "_cached_intrinsics_value", None)
+        if cached_facts is facts and facts is not None and isinstance(cached_value, frozenset):
+            return cached_value
+        value = current_compiler_intrinsic_names(facts)
+        self._cached_intrinsics_facts = facts
+        self._cached_intrinsics_value = value
+        return value
+
     def _semantic_api_pattern(self, pattern: str) -> str:
         return _consumer_api_pattern(
             pattern,
             self.semantics,
             self.restrict_to_semantics,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self.program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     def _literal_api_pattern(self, pattern: str) -> str:
@@ -370,7 +433,7 @@ class RegexCandidateGenerator(
             self.semantics,
             self.restrict_to_semantics,
             expand_slots=False,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self.program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     def _semantic_call_allowed(self, name: str, *roles: str) -> bool:
@@ -379,7 +442,7 @@ class RegexCandidateGenerator(
             self.restrict_to_semantics,
             name,
             *roles,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self.program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     def _bound_api_calls(self, text: str, roles: set[str]) -> List[Tuple[str, str]]:

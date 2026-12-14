@@ -121,6 +121,7 @@ def test_streamable_http_initialize_marks_remote_mcp_experimental(
     assert response.headers["X-ZScope-Experimental-MCP"] == "streamable-http"
     assert payload["result"]["serverInfo"]["experimental"] is True
     assert payload["result"]["_meta"]["zscope/remoteExperimental"] is True
+    assert "instructions" not in payload["result"]
 
 
 def test_streamable_http_tools_list_uses_provider_policy(

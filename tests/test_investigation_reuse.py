@@ -55,7 +55,7 @@ class QueryTransport:
         self.requests = []
         self.compact = compact
 
-    def __call__(self, url, payload):
+    def __call__(self, url, payload, **_kwargs):
         self.calls += 1
         self.requests.append(deepcopy(payload))
         messages = payload["messages"]
@@ -328,7 +328,7 @@ def test_current_model_can_correct_conflicting_terminal_request(tmp_path):
             self.sent_conflict = False
             self.received_correction = False
 
-        def __call__(self, url, payload):
+        def __call__(self, url, payload, **_kwargs):
             message, finish, usage = super().__call__(url, payload)
             call = message["tool_calls"][0]["function"]
             if call["name"] == "emit_validator_result_v3":
@@ -369,7 +369,7 @@ def test_raw_tool_refs_require_fact_registration_and_cannot_escape_via_history(t
         premature = False
         received_correction = False
 
-        def __call__(self, url, payload):
+        def __call__(self, url, payload, **_kwargs):
             message, finish, usage = super().__call__(url, payload)
             call = message["tool_calls"][0]["function"]
             self.received_correction |= any(
@@ -419,7 +419,7 @@ class NativeQueryTransport:
         self.base = _ArtifactReuseTransport()
         self.calls = 0
 
-    def __call__(self, url, payload):
+    def __call__(self, url, payload, **_kwargs):
         self.calls += 1
         tools = {tool["function"]["name"] for tool in payload.get("tools", [])}
         if "emit_contract_summary" in tools:

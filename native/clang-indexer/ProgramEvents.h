@@ -11,6 +11,8 @@ class ProgramEvents : public RecursiveASTVisitor<ProgramEvents> {
   CandidateStructure structure;
   llvm::DenseMap<const Stmt *, bool> macroFlags;
   std::set<std::tuple<std::string, std::string, std::string>> emittedScopes;
+  const FunctionDecl *currentFunction = nullptr;
+  Location currentFunctionLoc;
   // Only immutable, internal-linkage tables with explicit function initializers.
   // No pointer chasing, writable table or incomplete target set is inferred.
   void closedTargets(const CallExpr *call, Object &identity) {
@@ -54,6 +56,26 @@ class ProgramEvents : public RecursiveASTVisitor<ProgramEvents> {
   }
 public:
   explicit ProgramEvents(State &value) : state(value), structure(value) {}
+  bool TraverseDecl(Decl *decl) {
+    const auto *previousFunction = currentFunction;
+    const auto previousLocation = currentFunctionLoc;
+    if (const auto *fn = dyn_cast_or_null<FunctionDecl>(decl)) {
+      if (fn->doesThisDeclarationHaveABody() && !fn->isImplicit()) {
+        auto loc = state.location(fn->getLocation());
+        if (state.allowed(loc.file)) {
+          currentFunction = fn;
+          currentFunctionLoc = loc;
+        } else {
+          currentFunction = nullptr;
+          currentFunctionLoc = {};
+        }
+      }
+    }
+    const bool result = RecursiveASTVisitor::TraverseDecl(decl);
+    currentFunction = previousFunction;
+    currentFunctionLoc = previousLocation;
+    return result;
+  }
   bool VisitFunctionDecl(FunctionDecl *decl) {
     if (!decl->doesThisDeclarationHaveABody() || decl->isImplicit()) return true;
     auto loc = state.location(decl->getLocation());
@@ -277,7 +299,7 @@ public:
         }
       }
     }
-    state.emitProgramFunction(Object{{"kind", "program_function"}, {"owner", state.owner(loc)},
+    state.emitProgramFunction(Object{{"kind", "program_function"}, {"owner", state.ownerFor(decl, loc)},
       {"callable", state.target(decl)}, {"linkage_facts_version", "zscope.c-linkage.v1"},
       {"definition_start", state.location(decl->getBeginLoc()).json()},
       {"definition_end", state.location(decl->getBody()->getEndLoc()).json()},
@@ -918,7 +940,7 @@ private:
 
   void access(const Expr *expr, const ValueDecl *decl, const char *storage) {
     auto loc = state.location(expr->getExprLoc());
-    auto owner = state.owner(loc);
+    auto owner = currentFunction ? state.ownerFor(currentFunction, currentFunctionLoc) : state.owner(loc);
     if (!state.allowed(loc.file) || owner.empty()) return;
     std::string kind = "read";
     auto parents = state.context->getParents(*expr);

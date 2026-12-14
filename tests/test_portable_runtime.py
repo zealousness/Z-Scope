@@ -292,3 +292,71 @@ def test_language_templates_hide_tool_configuration_and_examples(filename):
         "/path/to/joern",
     ):
         assert text not in source
+
+
+@pytest.mark.parametrize("tool_name", ["clang", "clang++", "clang-18", "clang++-18"])
+@pytest.mark.parametrize("cc1_mode", ["-cc1", "-cc1as"])
+def test_dispatch_preserves_clang_cc1_first_argument(tmp_path, monkeypatch, tool_name, cc1_mode):
+    import runpy
+    import sys
+
+    root, manifest = bundle(tmp_path, monkeypatch)
+    manifest["target_triple"] = "x86_64-linux-gnu"
+    manifest["executables"] = {tool_name: "tools/llvm18/bin/clang"}
+    (root / "bundle.json").write_text(json.dumps(manifest))
+    captured = []
+
+    class Executed(Exception):
+        pass
+
+    def execute(path, arguments):
+        captured.append((path, arguments))
+        raise Executed
+
+    monkeypatch.setattr(os, "execv", execute)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["dispatch.py", tool_name, cc1_mode, "-triple", "x86_64-unknown-linux-gnu", "-help"],
+    )
+    with pytest.raises(Executed):
+        runpy.run_path(str(Path(__file__).parents[1] / "scripts/portable/dispatch.py"))
+    assert captured == [
+        (
+            str(root / "tools/llvm18/bin/clang"),
+            [
+                str(root / "tools/llvm18/bin/clang"),
+                cc1_mode,
+                "-triple",
+                "x86_64-unknown-linux-gnu",
+                "-help",
+            ],
+        )
+    ]
+
+
+def test_dispatch_still_injects_driver_flags_for_normal_clang(tmp_path, monkeypatch):
+    import runpy
+    import sys
+
+    root, manifest = bundle(tmp_path, monkeypatch)
+    manifest["target_triple"] = "x86_64-linux-gnu"
+    manifest["executables"] = {"clang": "tools/llvm18/bin/clang"}
+    (root / "bundle.json").write_text(json.dumps(manifest))
+    captured = []
+
+    class Executed(Exception):
+        pass
+
+    def execute(path, arguments):
+        captured.append((path, arguments))
+        raise Executed
+
+    monkeypatch.setattr(os, "execv", execute)
+    monkeypatch.setattr(sys, "argv", ["dispatch.py", "clang", "-c", "sample.c"])
+    with pytest.raises(Executed):
+        runpy.run_path(str(Path(__file__).parents[1] / "scripts/portable/dispatch.py"))
+    argv = captured[0][1]
+    assert argv[1].startswith("--sysroot=")
+    assert any(arg.startswith("--gcc-toolchain=") for arg in argv)
+    assert argv[-2:] == ["-c", "sample.c"]

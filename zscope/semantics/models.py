@@ -25,6 +25,8 @@ MERGE_ATTRS = (
     "command_sinks",
     "callback_registrars",
     "ownership_transfers",
+    "thread_creators",
+    "thread_releasers",
 )
 
 
@@ -48,6 +50,8 @@ class LocalPatternSemantics:
     command_sinks: Dict[str, List[str]] = field(default_factory=dict)
     callback_registrars: Dict[str, List[str]] = field(default_factory=dict)
     ownership_transfers: Dict[str, List[str]] = field(default_factory=dict)
+    thread_creators: Dict[str, List[str]] = field(default_factory=dict)
+    thread_releasers: Dict[str, List[str]] = field(default_factory=dict)
     contracts: ContractRegistry = field(default_factory=ContractRegistry)
 
     def add_api(self, category: str, name: str, source: str) -> None:
@@ -67,6 +71,8 @@ class LocalPatternSemantics:
             "command_sink": self.command_sinks,
             "callback_register": self.callback_registrars,
             "ownership_transfer": self.ownership_transfers,
+            "thread_create": self.thread_creators,
+            "thread_release": self.thread_releasers,
         }.get(category)
         if target is None:
             return
@@ -93,6 +99,8 @@ class LocalPatternSemantics:
                 "io_acquire",
                 "io_release",
                 "ownership_transfer",
+                "thread_create",
+                "thread_release",
             }
             and known
             and not any(c.effects_trusted for c in known)
@@ -212,6 +220,8 @@ CATEGORY_BY_ATTR = {
     "command_sinks": "command_sink",
     "callback_registrars": "callback_register",
     "ownership_transfers": "ownership_transfer",
+    "thread_creators": "thread_create",
+    "thread_releasers": "thread_release",
 }
 
 _CATEGORY_ATTRS = {
@@ -230,6 +240,8 @@ _CATEGORY_ATTRS = {
     "command_sink": "command_sinks",
     "callback_register": "callback_registrars",
     "ownership_transfer": "ownership_transfers",
+    "thread_create": "thread_creators",
+    "thread_release": "thread_releasers",
 }
 
 

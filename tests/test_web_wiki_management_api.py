@@ -2,8 +2,10 @@
 
 import base64
 import io
+import os
+import subprocess
 import time
-from threading import Event
+from threading import Barrier, Event, Lock
 
 import pytest
 import yaml
@@ -11,6 +13,10 @@ from docx import Document
 
 from test_web_projects import create, http, library
 from test_wiki_ingestion_multiformat import _pdf
+from test_wiki_revision_store import _provider_result, write_large_wiki_corpus
+from zscope.wiki.compiler import WikiCompiler, build_ingest_plan
+from zscope.wiki.lint import lint_revision
+from zscope.wiki.store.revision_store import WikiStore
 
 
 def test_upload_preview_rebuild_search_and_isolation(http, library, tmp_path):
@@ -149,6 +155,250 @@ def wait_for_compile(http, project):
             return task
         time.sleep(0.05)
     pytest.fail("Wiki rebuild did not finish")
+
+
+@pytest.mark.parametrize("workers", [1, 2, None])
+def test_rebuild_respects_compiler_concurrency_and_output_limit(
+    http, library, tmp_path, monkeypatch, workers
+):
+    from test_wiki_llm_compiler import FakeLLM
+
+    root = tmp_path / "workers"
+    project = create(library, root)["project_id"]
+    path = root / "zscope.yaml"
+    document = yaml.safe_load(path.read_text())
+    document["project"]["wiki"].update(
+        compiler_enabled=True, compiler_max_tokens=64, project_brief_enabled=True
+    )
+    document.pop("execution", None)
+    document["concurrency"] = {} if workers is None else {"wiki_compiler_workers": workers}
+    path.write_text(yaml.safe_dump(document))
+    for i in range(4):
+        (root / f"guide{i}.md").write_text(f"# Policy {i}\n\nDocument the queue contract.\n")
+    expected = workers or 4
+    barrier, lock = Barrier(expected, timeout=5), Lock()
+    active = peak = 0
+    requests = []
+    brief_requests = []
+
+    class Model(FakeLLM):
+        def chat_completion(self, **kwargs):
+            brief_requests.append(kwargs["max_tokens"])
+            return {"choices": [{"message": {"content": '{"entries":[]}'}}]}
+
+        def run_conversation_with_tools(self, messages, **kwargs):
+            nonlocal active, peak
+            with lock:
+                requests.append(kwargs["max_tokens"])
+                active += 1
+                peak = max(peak, active)
+            try:
+                barrier.wait()
+                return super().run_conversation_with_tools(messages, **kwargs)
+            finally:
+                with lock:
+                    active -= 1
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("zscope.web.wiki_service.LLMClient.from_profile", lambda *_: Model())
+    assert http("/api/wiki/rebuild", project=project, method="POST", payload={})[0] == 202
+    task = wait_for_compile(http, project)
+    assert task["status"] == "completed", task
+    assert task["compiler_limits"]["wiki_compiler_workers"] == peak == expected
+    assert requests == [64] * 4
+    assert brief_requests == [64]
+    library.close()
+
+
+@pytest.mark.parametrize(
+    "profile_window,override,expected",
+    [(192000, None, "completed"), (32768, 192000, "completed"), (None, None, "chunk_planning"),
+     (192000, 32768, "chunk_planning"), (192000, None, "extraction")],
+)
+def test_rebuild_plans_with_selected_model_window(
+    http, library, tmp_path, monkeypatch, profile_window, override, expected
+):
+    from test_wiki_llm_compiler import FakeLLM
+
+    root = tmp_path / "window"
+    project = create(library, root)["project_id"]
+    path = root / "zscope.yaml"
+    document = yaml.safe_load(path.read_text())
+    document["project"]["wiki"].update(compiler_enabled=True, project_brief_enabled=False)
+    path.write_text(yaml.safe_dump(document))
+    (root / "README.md").write_text("# Policy\n\n" + "Queue must wait. " * 100)
+    calls = []
+
+    class Model(FakeLLM):
+        context_window = profile_window
+        model_context_windows = {"fake-wiki-model": override} if override else {}
+        max_tokens = 32768
+
+        def run_conversation_with_tools(self, messages, **kwargs):
+            calls.append(kwargs)
+            if expected == "extraction":
+                raise ValueError("private model details")
+            return super().run_conversation_with_tools(messages, **kwargs)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("zscope.web.wiki_service.LLMClient.from_profile", lambda *_: Model())
+    assert http("/api/wiki/rebuild", project=project, method="POST", payload={})[0] == 202
+    task = wait_for_compile(http, project)
+    assert task["compiler_limits"]["context_window"] == (override or profile_window or 32768)
+    assert task["compiler_limits"]["max_tokens"] == 32768
+    if expected == "chunk_planning":
+        assert not calls and task["status"] == "failed" and task["stage"] == expected
+        failure = task["failure"]
+        assert failure["relative_path"] == "README.md" and "README.md" in task["error"]
+        assert failure["estimated_tokens"] > failure["input_budget_tokens"] == 0
+    else:
+        assert len(calls) == 1 and "max_tokens" not in calls[0]
+        if expected == "extraction":
+            assert task["status"] == "failed" and task["stage"] == expected
+            assert "private model details" not in str(task)
+        else:
+            assert task["status"] == expected, task
+    library.close()
+
+
+@pytest.mark.skipif(not os.environ.get("ZSCOPE_UI_PLAYWRIGHT_MODULE"), reason="Requires local Playwright")
+def test_wiki_search_loads_next_page_in_browser(http, library, tmp_path):
+    root = tmp_path / "wiki-pages"
+    project = create(library, root)["project_id"]
+    (root / "README.md").write_text(
+        "\n".join(f"## Contract {i}\n\nMeetingbook entry {i}.\n" for i in range(31))
+    )
+    script = """
+    const assert = require('node:assert/strict');
+    const {chromium} = require(process.env.ZSCOPE_UI_PLAYWRIGHT_MODULE);
+    (async () => {
+      const browser = await chromium.launch({executablePath:process.env.ZSCOPE_UI_CHROMIUM});
+      try {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(10000);
+        await page.goto(process.argv[1]);
+        await page.getByRole('navigation',{name:'主导航'}).getByRole('button',{name:/项目知识库/}).click();
+        const query = page.getByRole('textbox',{name:'检索词'});
+        await query.fill('Meetingbook');
+        await query.press('Enter');
+        await page.getByText('已显示 25 / 31 条命中').waitFor();
+        const more = page.getByRole('button',{name:'加载更多',exact:true});
+        await more.click();
+        await page.getByText('已显示 31 / 31 条命中').waitFor();
+        assert.equal(new Set(await page.locator('.wiki-hit').allTextContents()).size, 31);
+        assert.equal(await more.isVisible(), false);
+        await query.fill('other');
+        assert.equal(await page.locator('.wiki-hit').count(), 0);
+      } finally { await browser.close(); }
+    })().catch(error => { console.error(error); process.exitCode=1; });
+    """
+    try:
+        result = subprocess.run(
+            ["node", "-e", script, f"http://127.0.0.1:{http.port}/?project={project}"],
+            text=True, capture_output=True, timeout=50,
+        )
+        assert result.returncode == 0, result.stderr
+    finally:
+        library.close()
+
+
+def test_rebuild_publishes_large_wiki_corpus(http, library, tmp_path):
+    root = tmp_path / "large-wiki"
+    project = create(library, root)["project_id"]
+    write_large_wiki_corpus(root)
+    config_path = root / "zscope.yaml"
+    document = yaml.safe_load(config_path.read_text())
+    document["project"]["wiki"]["compiler_enabled"] = False
+    config_path.write_text(yaml.safe_dump(document))
+    try:
+        assert http("/api/wiki/rebuild", project=project, method="POST", payload={})[0] == 202
+        result = wait_for_compile(http, project)
+        assert result["status"] == "completed", result
+        assert result["outcome"] == "background_only"
+        state = root / document["project"]["wiki"].get("state_dir", ".zscope_knowledge/wiki")
+        with WikiStore(state, read_only=True) as store:
+            assert store.active_revision()["revision_id"] == result["revision_id"]
+            assert len(store.revision_manifest()["accepted"]) == 64
+            assert lint_revision(store).passed
+    finally:
+        library.close()
+
+
+def test_wiki_conflicts_show_published_groups_and_sources_even_when_stale(http, library, tmp_path):
+    root = tmp_path / "conflicts"
+    project = create(library, root)["project_id"]
+    (root / "docs").mkdir()
+    # Same subject and kind, but separate conflict groups per module and one uncontested rule.
+    limits = {"alpha": [10, 20, 30], "beta": [40, 50], "gamma": [60]}
+    statements = {}
+    for module, values in limits.items():
+        for value in values:
+            path = f"docs/{value}.md"
+            statements[path] = f"Inputs must be at most {value}."
+            (root / path).write_text(
+                f"# Contract\n\nFor `parse_byte` in module:{module}, {statements[path]}\n"
+            )
+
+    def provider(workset):
+        path = workset["source_ref_catalog"][0]["relative_path"]
+        result = _provider_result(workset, "api:parse_byte")
+        result["constraint_proposals"][0]["statement"] = statements[path]
+        return result
+
+    def get(route):
+        code, body = http("/api/wiki/" + route, project=project)
+        assert code == 200, body
+        return body
+
+    try:
+        empty = get("conflicts")
+        assert empty["count"] == get("badges")["conflicts"] == 0
+        assert empty["groups"] == [] and empty["sources"] == {}
+        assert get("overview")["sources_current"] is None
+
+        wiki = library.context(project).wiki
+        manifest = wiki._manifest()
+        with WikiStore(wiki.state) as store:
+            published = store.compile_and_apply(
+                root, manifest, build_ingest_plan(manifest), WikiCompiler(provider)
+            )
+        assert get("overview")["sources_current"] is True
+        data = get("conflicts")
+        assert data["revision_id"] == published.revision_id and data["updated_at"]
+        assert data["count"] == get("badges")["conflicts"] == 5
+        assert len(data["groups"]) == 2
+        groups = []
+        ids = set()
+        for group in data["groups"]:
+            assert group["subject"] and group["kind"] == "input_range"
+            paths = set()
+            for item in group["items"]:
+                ids.add(item["constraint_id"])
+                [ref] = item["source_refs"]
+                source = data["sources"][ref]
+                path = source["relative_path"]
+                paths.add(path)
+                assert item["statement"] == statements[path]
+                assert item["statement"] in source["excerpt"]
+                assert source["heading_path"] == ["Contract"]
+                assert (source["start_line"], source["end_line"]) == (1, 3)
+            groups.append(paths)
+        assert len(ids) == data["count"]
+        assert {"docs/10.md", "docs/20.md", "docs/30.md"} in groups
+        assert {"docs/40.md", "docs/50.md"} in groups
+
+        (root / "docs/10.md").write_text("# Revised contract\n")
+        assert get("overview")["sources_current"] is False
+        assert get("constraints")["constraints"] == []
+        stale = get("conflicts")
+        assert stale["count"] == get("badges")["conflicts"] == data["count"]
+        assert stale["groups"] == data["groups"] and stale["sources"] == data["sources"]
+    finally:
+        library.close()
 
 
 def test_offline_brief_pins_and_tampered_preview(http, library, tmp_path, monkeypatch):

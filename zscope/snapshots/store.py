@@ -1182,12 +1182,29 @@ class SnapshotStore:
 
         return snapshot_file
 
+    def final_report_versions(self) -> Dict[str, tuple[str, str]]:
+        """Map committed final filenames to the entry and snapshot generation they belong to."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT final_report_file, index_name, snapshot_file FROM snapshots "
+                "WHERE final_report_file IS NOT NULL AND final_report_file <> ''"
+            )
+            return {filename: (index_name, generation) for filename, index_name, generation in rows}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def is_versioned_final_report(filename: str) -> bool:
+        return re.search(r"\.[0-9a-f]{32}_final\.json$", filename) is not None
+
     def save_final_report(
         self,
         index_name: str,
         final_report: Dict[str, Any],
         *,
         expected_generation: Optional[str] = None,
+        expected_final_file: Optional[str] = None,
     ) -> bool:
         index_name = str(index_name or "").strip()
         expected = expected_generation or self.observed_generation(index_name)
@@ -1212,7 +1229,11 @@ class SnapshotStore:
                     "SELECT snapshot_file, final_report_file FROM snapshots WHERE index_name=?",
                     (index_name,),
                 ).fetchone()
-                if not row or row[0] != expected:
+                if (
+                    not row
+                    or row[0] != expected
+                    or (expected_final_file is not None and row[1] != expected_final_file)
+                ):
                     conflict_dir = self.snapshot_dir / "conflicts"
                     conflict_dir.mkdir(exist_ok=True)
                     conflict_file = conflict_dir / final_file

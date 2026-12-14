@@ -98,6 +98,9 @@ class WorkflowExecutor:
                 self.cancellation_token.raise_if_cancelled()
             self._begin_step(step)
             try:
+                if not step.required and handler_key(step) not in self.handlers:
+                    self._finish_step(step, "skipped")
+                    continue
                 should_stop = self._execute_step(state, step)
                 if self.cancellation_token is not None:
                     self.cancellation_token.raise_if_cancelled()

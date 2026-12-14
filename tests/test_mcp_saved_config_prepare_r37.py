@@ -455,6 +455,7 @@ def test_exact_tools_and_resources_for_all_profiles(tmp_path, monkeypatch, profi
                 "zscope.jobs.resume",
                 "zscope.wiki.status",
                 "zscope.wiki.query",
+                "zscope.wiki.read_section",
             }
         )
     elif profile == "read_only":
@@ -467,7 +468,7 @@ def test_exact_tools_and_resources_for_all_profiles(tmp_path, monkeypatch, profi
         len(tools)
         == len(expected_tools)
         == {
-            "default": 18,
+            "default": 19,
             "read_only": 7,
             "candidate_blind": 5,
         }[profile]

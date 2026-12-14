@@ -697,10 +697,42 @@ class DecisionFactGraphCache:
     while unrelated projects and later scans cannot reuse stale facts.
     """
 
-    def __init__(self, max_entries: int = 4096) -> None:
+    DEFAULT_MAX_BYTES = 128 * 1024 * 1024
+
+    def __init__(self, max_entries: int = 4096, max_bytes: int = DEFAULT_MAX_BYTES) -> None:
         self.max_entries = max(1, int(max_entries or 4096))
+        self.max_bytes = max(1024, int(max_bytes or self.DEFAULT_MAX_BYTES))
         self._items: "OrderedDict[str, DecisionFactGraph]" = OrderedDict()
+        self._entry_bytes: Dict[str, int] = {}
+        self._total_bytes = 0
         self._lock = RLock()
+
+    @property
+    def total_bytes(self) -> int:
+        with self._lock:
+            return self._total_bytes
+
+    @staticmethod
+    def _estimate_graph_bytes(graph: DecisionFactGraph) -> int:
+        size = 512
+        for fact in getattr(graph, "facts", ()) or ():
+            size += 256
+            size += len(str(getattr(fact, "summary", "") or ""))
+            size += len(str(getattr(fact, "code_snippet", "") or ""))
+            size += len(str(getattr(fact, "file", "") or ""))
+            size += len(str(getattr(fact, "function", "") or ""))
+            payload = getattr(fact, "payload", None)
+            if isinstance(payload, Mapping):
+                size += 128 + 96 * len(payload)
+        for edge in getattr(graph, "edges", ()) or ():
+            size += 192 + len(str(getattr(edge, "evidence", "") or ""))
+        return size
+
+    def clear(self) -> None:
+        with self._lock:
+            self._items.clear()
+            self._entry_bytes.clear()
+            self._total_bytes = 0
 
     @staticmethod
     def key_for(issue: Mapping[str, Any]) -> str:
@@ -759,8 +791,15 @@ class DecisionFactGraphCache:
                 self._items.move_to_end(key)
                 return existing
             self._items[key] = graph
-            while len(self._items) > self.max_entries:
-                self._items.popitem(last=False)
+            entry_size = self._estimate_graph_bytes(graph)
+            previous_size = self._entry_bytes.get(key, 0)
+            self._entry_bytes[key] = entry_size
+            self._total_bytes += entry_size - previous_size
+            while len(self._items) > self.max_entries or (
+                len(self._items) > 1 and self._total_bytes > self.max_bytes
+            ):
+                evicted_key, _ = self._items.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - self._entry_bytes.pop(evicted_key, 0))
             return graph
 
 

@@ -299,7 +299,7 @@ kbd { display:inline-block; min-width:20px; padding:0 5px; border:1px solid var(
 .ui-card-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }
 .ui-finding-card .finding-card-title { margin:0; font-size:13.5px; font-weight:600; line-height:1.5; color:var(--ui-gray-900); }
 .ui-card-meta { display:flex; flex-wrap:nowrap; align-items:center; gap:8px; margin:0; min-width:0; font-size:var(--ui-font-12); color:var(--ui-gray-500); }
-.ui-card-meta code { flex:0 1 auto; max-width:62%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:12px ui-monospace,Consolas,monospace; color:var(--ui-gray-700); }
+.ui-card-meta code { flex:0 0 auto; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font:12px ui-monospace,Consolas,monospace; color:var(--ui-gray-700); }
 .ui-card-meta span { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ui-variant-tag { flex:0 0 auto !important; padding:0 6px; border-radius:var(--ui-radius-4); background:var(--ui-gray-100); font-size:11px; }
 .markdown-workspace .ui-detail-head { display:grid; gap:8px; padding:14px 20px 12px; }
@@ -424,3 +424,14 @@ kbd { display:inline-block; min-width:20px; padding:0 5px; border:1px solid var(
 
 .ui-chart-legend { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--ui-space-8); }
 @media (max-width:480px) { .ui-chart-legend { grid-template-columns:minmax(0,1fr); } }
+/* Acceptance follow-ups: desktop-only primitives detail, compact filters, mobile top bar and drawer. */
+.sem-detail .sem-back { display:none; }
+.sem-filters select { flex:0 0 auto; min-width:8.5em; white-space:nowrap; }
+.ui-topbar-actions .wb-button { white-space:nowrap; }
+.ui-nav-close { display:none; }
+@media(max-width:1099px) { .sem-grid.is-detail .sem-detail .sem-back { display:inline-flex; } }
+@media(max-width:767px) {
+  .ui-nav-close { display:grid; place-items:center; position:absolute; top:14px; right:12px; width:32px; height:32px; border:1px solid var(--ui-line); border-radius:var(--ui-radius-6, 6px); background:var(--ui-panel); color:var(--ui-gray-700, #3d5476); font-size:20px; line-height:1; cursor:pointer; }
+  .ui-topbar-actions { gap:6px; }
+  .ui-topbar-actions .wb-button { padding:6px 9px; }
+}

@@ -4,14 +4,20 @@ Supports concurrent analysis of multiple functions using thread pool.
 """
 
 import concurrent.futures
+import gc
 import hashlib
 import json
+from ..common.io_timing import WindowTiming
 from ..common.scan_profile import current_profile, timed
 import logging
+import os
+import queue
 import re
 import threading
 import time
 import uuid
+from collections import OrderedDict, deque
+from contextlib import closing, nullcontext
 from copy import copy, deepcopy
 from pathlib import Path
 from typing import (
@@ -28,7 +34,7 @@ from typing import (
     Tuple,
 )
 from dataclasses import dataclass, field, replace
-from functools import partial
+from functools import lru_cache, partial
 
 if TYPE_CHECKING:
     from .instance_semantics_context import InstanceSemanticsContext
@@ -45,18 +51,13 @@ from ..config.function_entry import FunctionEntry, entry_root_context
 from ..config.user_config_store import UserConfigStore
 from ..core.candidates.evidence import SemanticOverlayCompiler
 from ..core.candidates.decision_facts import DecisionFactGraphCache
+from ..core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
 from ..core.candidates.function_facts import (
     LinkedAccessScopes,
-    FunctionFactSummary,
     StatusCalleeFacts,
-    function_source_fragment,
-    numbered_source_fragment,
 )
-from ..core.candidates.clang_ast_cfg import ClangAstCfgCandidateGenerator
-from ..core.candidates.regex import RegexCandidateGenerator
 from ..core.candidates.graph import GraphCandidateGenerator
 from ..core.candidates.adapters import (
-    clang_native_matcher_candidates_from_program_facts,
     dedupe_rule_candidates,
     merge_unified_evidence_candidates,
 )
@@ -72,11 +73,18 @@ from ..semantics.inference import LocalPatternSemanticBuilder
 from ..semantics.models import LocalPatternSemantics
 from ..semantics.instance_semantics import (
     ORIGIN_SYSTEM_RECEIPT,
+    _effect_payload_for_static_worker,
     materialize_effect_semantics,
 )
 from ..snapshots.store import SnapshotStore
+from ..retrieval.build_context import input_validation_pass
 from ..retrieval.code_index import CodeIndex
-from ..retrieval.indexing_identity import atomic_json
+from ..retrieval.indexing_runtime import (
+    admitted_fast_static_workers,
+    process_rss,
+    process_tree_rss,
+    resource_limits,
+)
 from ..retrieval.instance_index import (
     GAP_INSTANCE_NOT_ANALYZED,
     InstanceAnalysisOutcome,
@@ -99,6 +107,7 @@ from ..common.issue_identity import (
     deduplicate_semantic_issues_programmatic,
     deduplicate_issues,
     flatten_issue_text,
+    issue_build_context_id,
     issue_call_path_signature,
     issue_resource_signature,
     issue_rank,
@@ -117,6 +126,7 @@ from ..common.cancellation import (
     CancellationError,
     CancellationToken,
     bind_cancellation_token,
+    current_cancellation_token,
 )
 from ..reporting.views import (
     build_report_views,
@@ -129,6 +139,35 @@ from ..reporting.schema import apply_report_schema_v2, coalesce_terminal_candida
 from ..reporting.assembler import ReportAssembler
 from ..rules.extensions import preflight_rules
 from ..rules.catalog import serialize_effective_rules
+from .fast_static_build import (
+    _FAST_STATIC_CACHE_SCHEMA,
+    CandidateGroup,
+    FastStaticBuildRunner,
+    _fast_analysis_unit_id,
+    _read_fast_static_cache,
+    _write_fast_static_cache,
+    build_telemetry,
+    fast_static_cache_root,
+    maybe_unlinked_factory_view,
+    merge_build_telemetry,
+    source_is_in_project,
+    unlinked_occurrences,
+)
+from .fast_static_routes import OrderedBuildRoutes, RouteRows
+from .validation_store import ValidationKey, ValidationResult, ValidationRun
+from .validation_diagnostics import ResumeSummary, checkpoint_hashes, mismatch_reason
+from .validation_memory import (
+    log_validation_memory,
+    maybe_trim_allocator,
+    track_validation_objects,
+)
+from .fast_static_worker import (
+    BuildResult,
+    BuildTask,
+    WorkerInitConfig,
+    ordered_build_results,
+    scope_from_payload,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -149,9 +188,6 @@ _ENTRY_EXPOSURE_WEIGHTS = {
 }
 
 _PROJECT_KNOWLEDGE_UNSET = object()
-_FAST_STATIC_CACHE_SCHEMA = "zscope.fast-static-cache.v14"
-_FAST_STATIC_CACHE_DIRECTORY = (".zscope_knowledge", "fast-static", "v14")
-_FAST_STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
 
 def _unwrapped_coverage_source(code_index: Any) -> Any:
@@ -168,12 +204,6 @@ def _unwrapped_coverage_source(code_index: Any) -> Any:
         if base is not None:
             return base
     return code_index
-
-
-def _integer_or_zero(value: Any) -> int:
-    """Preserve the runtime's permissive metadata coercion with a typed edge."""
-
-    return int(value or 0)
 
 
 def _llm_client_usage_snapshots(
@@ -211,131 +241,6 @@ class _ScanLLMClients(dict[str, LLMClient]):
                 return None
             self._usage_claimed = True
             return deepcopy(self._initial_usage)
-
-
-def _semantic_contract_observation_rows(events: Iterable[Any]) -> List[Dict[str, Any]]:
-    """Compact exact call-site contract resolutions for post-score diagnosis."""
-
-    rows: Dict[str, Dict[str, Any]] = {}
-    for value in events:
-        if not isinstance(value, Mapping):
-            continue
-        symbol_value = value.get("symbol")
-        symbol = symbol_value if isinstance(symbol_value, Mapping) else {}
-        verification_value = value.get("verification")
-        verification = verification_value if isinstance(verification_value, Mapping) else {}
-        row = {
-            "name": str(symbol.get("name") or ""),
-            "usr": str(symbol.get("usr") or ""),
-            "role": str(value.get("role") or ""),
-            "applicability": str(value.get("applicability") or "unknown"),
-            "effects_trusted": bool(value.get("effects_trusted")),
-            "source": str(value.get("source") or ""),
-            "project_semantics_id": str(verification.get("project_semantics_id") or ""),
-            "build_context_id": str(value.get("build_context_id") or ""),
-            "call_ordinal": int(value.get("call_ordinal") or 0),
-        }
-        identity = json.dumps(row, ensure_ascii=False, sort_keys=True)
-        rows[identity] = row
-    return [rows[key] for key in sorted(rows)]
-
-
-def _semantic_contract_reference_rows(
-    context: Mapping[str, Any], registry: Any
-) -> List[Dict[str, Any]]:
-    """Exact contract-bearing callees referenced by one native function body.
-
-    This is deliberately weaker than :func:`trace_calls`: a current native
-    CallExpr/macro-reference receipt proves that the interface occurs in the
-    function, but it does not prove a path guard or that the effect applies.
-    Keeping the two observations separate lets the post-score audit distinguish
-    an interface-discovery gap from the conservative source parser stopping at
-    a loop or switch without granting execution semantics from a name match.
-    """
-
-    from ..semantics.build_scope import context_build_id, context_symbol_usr
-
-    facts_value = context.get("program_facts")
-    facts = facts_value if isinstance(facts_value, Mapping) else {}
-    if facts.get("complete") is not True or facts.get("reason"):
-        return []
-    build_context_id = context_build_id(context)
-    caller_usr = context_symbol_usr(context)
-    if not build_context_id or not caller_usr:
-        return []
-    scoped = registry.for_context(context)
-    references: Dict[tuple[str, str, str], Dict[str, Any]] = {}
-
-    def add(name: str, usr: str, kind: str, line: Any = 0) -> None:
-        if not name or not usr:
-            return
-        for contract in scoped.find_for_call(name, usr=usr):
-            role = str(contract.role or "")
-            verification = (
-                contract.verification if isinstance(contract.verification, Mapping) else {}
-            )
-            row = {
-                "name": name,
-                "usr": usr,
-                "role": role,
-                "effects_trusted": bool(contract.effects_trusted),
-                "source": str(contract.source or ""),
-                "project_semantics_id": str(verification.get("project_semantics_id") or ""),
-                "build_context_id": build_context_id,
-                "reference_kind": kind,
-                "line": int(line or 0),
-            }
-            references[(usr, role, kind)] = row
-
-    bodies = [
-        body
-        for body in facts.get("functions", []) or []
-        if isinstance(body, Mapping) and body.get("complete") is True
-    ]
-    if len(bodies) == 1:
-        owner_value = bodies[0].get("owner")
-        owner = owner_value if isinstance(owner_value, Mapping) else {}
-        if str(owner.get("usr") or "") == caller_usr:
-            for event in bodies[0].get("events", []) or []:
-                if not isinstance(event, Mapping) or event.get("event_kind") != "call":
-                    continue
-                callee_value = event.get("callee")
-                callee = callee_value if isinstance(callee_value, Mapping) else {}
-                location_value = event.get("location")
-                location = location_value if isinstance(location_value, Mapping) else {}
-                add(
-                    str(callee.get("name") or ""),
-                    str(callee.get("usr") or ""),
-                    "call",
-                    location.get("line"),
-                )
-
-    for value in facts.get("referenced_macros", []) or []:
-        if not isinstance(value, Mapping):
-            continue
-        identity_value = value.get("function_identity")
-        identity = identity_value if isinstance(identity_value, Mapping) else {}
-        if (
-            str(identity.get("usr") or "") != caller_usr
-            or str(identity.get("build_context_id") or "") != build_context_id
-        ):
-            continue
-        add(
-            str(value.get("name") or value.get("qualified_name") or ""),
-            str(value.get("usr") or ""),
-            "macro_reference",
-            value.get("line"),
-        )
-    return [references[key] for key in sorted(references)]
-
-
-def _semantic_contract_trace_status(context: Mapping[str, Any], registry: Any) -> str:
-    """Report whether the path-aware source trace covered the whole body."""
-
-    from ..semantics.contract_compiler import read_source_facts
-
-    facts = read_source_facts(context, registry.for_context(context))
-    return "complete" if facts.complete else "source_parser_incomplete"
 
 
 class _InstanceEntryLookupIndex(ScopedCodeIndex):
@@ -505,8 +410,7 @@ class _InstanceEntryLookupIndex(ScopedCodeIndex):
     def call_model_status(self, name: str, caller: str = "", record: Any = None) -> str:
         """Exclude only an actually called, currently authorized standard root."""
         from ..semantics.instance_semantics import (
-            ORIGIN_SYSTEM_RECEIPT,
-            materialize_effect_semantics,
+                    materialize_effect_semantics,
         )
 
         context = self._lookup_semantics_context
@@ -864,6 +768,10 @@ class ParallelAnalyzer:
         self._validation_semantics_snapshots: Dict[str, "InstanceSemanticsSnapshot"] = {}
         self._validation_semantics_receipts: Dict[str, bytes] = {}
         self._validation_semantics_fact_receipts: Dict[str, bytes] = {}
+        self._validation_authority_context: Optional["InstanceSemanticsContext"] = None
+        self._validation_authority: Optional[Dict[str, Any]] = None
+        self._validation_contracts_by_build: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
+        self._validation_scratch_lock = threading.RLock()
         # Only successful admission registers historical work. Keep the exact
         # result object so a later execution at the same key cannot inherit it.
         # This is process-local accounting, never an authority from metadata.
@@ -872,6 +780,7 @@ class ParallelAnalyzer:
         self._last_global_model_stats: Optional[Dict[str, Any]] = None
         self._global_modeling_succeeded = False
         self._global_validation_state: Dict[str, Any] = {}
+        self.validation_run: ValidationRun | None = None
         self._global_validation_duration_seconds = 0.0
         self._project_fact_pass_state: Dict[str, Any] = {}
         self._hierarchical_static_inputs: Optional[Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]] = None
@@ -1103,6 +1012,7 @@ class ParallelAnalyzer:
                     "detail": f"{type(exc).__name__}: {exc}",
                 }
             )
+        indexed_unrepresented: List[Tuple[str, Dict[str, Any]]] = []
         for context in contexts:
             if not isinstance(context, dict):
                 continue
@@ -1123,6 +1033,123 @@ class ParallelAnalyzer:
                     }
                 )
                 continue
+            indexed_unrepresented.append((build_id, context))
+
+        # Fast bulk SQLite path: fetch minimal file_path candidates per missing
+        # build instead of decompressing every program_function blob in the DB.
+        bulk_owners: Dict[str, Tuple[str, str, int, str]] | None = None
+        if indexed_unrepresented:
+            from ..retrieval.knowledge_db import KnowledgeDB
+
+            backend = getattr(self.code_index, "_backend", None)
+            clang_backend = getattr(backend, "_clang", None) or backend
+            native_db = getattr(clang_backend, "db", None) or getattr(clang_backend, "_db", None)
+            if isinstance(native_db, KnowledgeDB):
+                try:
+                    missing_map = {bid: ctx for bid, ctx in indexed_unrepresented}
+                    conn = native_db._conn
+                    rows_by_build: Dict[str, List[Tuple[str, str, Any]]] = {
+                        bid: [] for bid in missing_map
+                    }
+                    missing_ids = sorted(missing_map)
+                    for offset in range(0, len(missing_ids), 400):
+                        chunk = missing_ids[offset : offset + 400]
+                        ph = ",".join("?" for _ in chunk)
+                        sql = (
+                            "SELECT f.context_id, f.file_path, f.owner_usr, f.blob_id, f.data, "
+                            "b.encoding, b.raw_bytes, b.payload "
+                            "FROM compilation_facts f LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id "
+                            f"WHERE f.context_id IN ({ph}) AND f.kind='program_function'"
+                        )
+                        for db_row in conn.execute(sql, chunk):
+                            cid = str(db_row["context_id"] or "")
+                            rows_by_build[cid].append(
+                                (
+                                    str(db_row["file_path"] or ""),
+                                    str(db_row["owner_usr"] or ""),
+                                    db_row,
+                                )
+                            )
+                    bulk_owners = {}
+                    blob_owner_cache: Dict[str, Tuple[str, str, int, str] | None] = {}
+                    for build_id, context in indexed_unrepresented:
+                        candidates = rows_by_build.get(build_id, [])
+                        # Group by file_path in ascending order and decode only the
+                        # smallest file_path bucket that yields an in-project owner.
+                        candidates.sort(key=lambda item: (item[0], item[1]))
+                        owners_found: List[Tuple[str, str, int, str]] = []
+                        selected_file: str | None = None
+                        for fp, _usr_hint, db_row in candidates:
+                            if selected_file is not None and fp and fp != selected_file:
+                                break
+                            blob_id = str(db_row["blob_id"] or "")
+                            if blob_id and blob_id in blob_owner_cache:
+                                parsed_owner = blob_owner_cache[blob_id]
+                            else:
+                                hydrated = native_db.hydrate_fact_row(db_row)
+                                owner = hydrated.get("owner") if isinstance(hydrated, dict) else None
+                                owner = owner if isinstance(owner, dict) else {}
+                                callable_row = (
+                                    hydrated.get("callable") if isinstance(hydrated, dict) else None
+                                )
+                                callable_row = callable_row if isinstance(callable_row, dict) else {}
+                                c_usr = str(callable_row.get("usr") or "")
+                                usr = c_usr or str(owner.get("usr") or "")
+                                name = (
+                                    str(
+                                        callable_row.get("qualified_name")
+                                        or callable_row.get("name")
+                                        or owner.get("name")
+                                        or ""
+                                    )
+                                    if c_usr
+                                    else str(owner.get("name") or "")
+                                )
+                                source = str(owner.get("file") or context.get("source") or "")
+                                try:
+                                    line = int(owner.get("line") or 0)
+                                except (TypeError, ValueError):
+                                    line = 0
+                                parsed_owner = (
+                                    (source, usr, line, name)
+                                    if (usr and name and source and line > 0 and self._source_is_in_project(source))
+                                    else None
+                                )
+                                if blob_id and owner.get("file"):
+                                    blob_owner_cache[blob_id] = parsed_owner
+                            if parsed_owner is not None:
+                                owners_found.append(parsed_owner)
+                                if selected_file is None and fp:
+                                    selected_file = fp
+                        if owners_found:
+                            bulk_owners[build_id] = sorted(set(owners_found))[0]
+                except Exception:
+                    bulk_owners = None
+
+        for build_id, context in indexed_unrepresented:
+            if bulk_owners is not None:
+                picked = bulk_owners.get(build_id)
+                if picked is None:
+                    gaps.append(
+                        {
+                            "build_context_id": build_id,
+                            "reason": "project_function_receipt_missing",
+                        }
+                    )
+                    continue
+                source, usr, _line, name = picked
+                result.append(
+                    InstanceScope(
+                        build_context_id=build_id,
+                        usr=usr,
+                        identity=f"{build_id}:{usr}",
+                        source=source,
+                        function_names=(name,),
+                        selected_by="fast_static_project_context",
+                    )
+                )
+                represented.add(build_id)
+                continue
             try:
                 rows = (
                     list(facts_getter(build_id, kinds=("program_function",)) or [])
@@ -1142,8 +1169,20 @@ class ParallelAnalyzer:
             for row in rows:
                 owner = row.get("owner") if isinstance(row, dict) else None
                 owner = owner if isinstance(owner, dict) else {}
-                usr = str(owner.get("usr") or "")
-                name = str(owner.get("name") or "")
+                callable_row = row.get("callable") if isinstance(row, dict) else None
+                callable_row = callable_row if isinstance(callable_row, dict) else {}
+                c_usr = str(callable_row.get("usr") or "")
+                usr = c_usr or str(owner.get("usr") or "")
+                name = (
+                    str(
+                        callable_row.get("qualified_name")
+                        or callable_row.get("name")
+                        or owner.get("name")
+                        or ""
+                    )
+                    if c_usr
+                    else str(owner.get("name") or "")
+                )
                 source = str(owner.get("file") or context.get("source") or "")
                 try:
                     line = int(owner.get("line") or 0)
@@ -1198,127 +1237,204 @@ class ParallelAnalyzer:
             raise ValueError(failed[scope.build_context_id])
         return context.snapshot(scope)
 
+    _VALIDATION_CONTRACTS_MAX_BUILDS = 64
+    _STREAMING_COMMIT_EVERY_SCOPES = 32
+    _STREAMING_COMMIT_INTERVAL_SECONDS = 30.0
+    _PRESSURE_FULL_GC_INTERVAL_SECONDS = 300.0
+
+    def _scratch_lock(self) -> threading.RLock:
+        lock = getattr(self, "_validation_scratch_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._validation_scratch_lock = lock
+        return lock
+
     def _validation_semantic_snapshot(self, scope: InstanceScope) -> "InstanceSemanticsSnapshot":
-        """Return an exact snapshot without freezing the whole project eagerly.
-
-        The initial batch manifest freezes entry scopes plus one build
-        representative.  Project-wide fast discovery can emit a candidate for
-        any other function in that build.  Materialize only those candidate
-        scopes from the already-frozen authority and the build representative's
-        effect template, after issuing a fresh exact native admission before
-        and after construction.  This preserves ``BuildContext + USR`` binding
-        without retaining thousands of heavyweight snapshots.
-        """
-
-        from .instance_semantics_context import (
-            InstanceSemanticsContext,
-            _batch_input_admissions,
-        )
-        from ..config.project_semantics import compiled_project_contracts
-        from ..semantics.instance_semantics import (
-            SemanticsUnavailable,
-            build_instance_semantics,
-        )
-
-        context = getattr(self, "_instance_semantics_context", None)
-        if not isinstance(context, InstanceSemanticsContext):
-            raise ValueError("instance_semantics_batch_not_frozen")
-        try:
+        self._prepare_validation_semantic_window([scope])
+        context = self._instance_semantics_context
+        assert context is not None
+        if scope.identity in context.snapshots:
             return context.snapshot(scope)
-        except ValueError as exc:
-            if str(exc) != "instance_semantics_missing":
-                raise
-        cached = self._validation_semantics_snapshots.get(scope.identity)
-        if cached is not None:
-            if cached.scope != scope:
-                raise ValueError("validation_semantics_scope_changed")
-            return cached
+        with self._scratch_lock():
+            return self._validation_semantics_snapshots[scope.identity]
 
-        template = next(
-            (
-                snapshot
-                for snapshot in context.snapshots.values()
-                if snapshot.scope.build_context_id == scope.build_context_id
-            ),
-            None,
+    def _prepare_validation_semantic_window(self, scopes: Sequence[InstanceScope]) -> None:
+        """Freeze new exact candidate scopes from this batch's existing build authority."""
+        from .instance_semantics_context import _batch_input_admissions
+        from ..config.project_semantics import (
+            compiled_project_contracts,
+            enrich_derived_interface_pairs,
+            runtime_semantics,
+            validate_project_semantics,
         )
-        if template is None:
-            raise ValueError("validation_semantics_build_template_missing")
-        admissions, failures = _batch_input_admissions(self.code_index, [scope])
-        admission = admissions.get(scope.identity)
-        if admission is None:
-            raise ValueError(
-                failures.get(scope.identity, "validation_semantics_exact_input_unavailable")
+        from ..semantics.instance_semantics import SemanticsUnavailable, build_instance_semantics
+
+        context = self._instance_semantics_context
+        if context is None:
+            raise ValueError("instance_semantics_batch_not_frozen")
+        missing: list[InstanceScope] = []
+        with self._scratch_lock():
+            for scope in scopes:
+                if scope.identity in context.snapshots or scope.identity in context.unavailable:
+                    context.snapshot(scope)
+                    continue
+                cached = self._validation_semantics_snapshots.get(scope.identity)
+                if cached is None:
+                    missing.append(scope)
+                elif cached.scope != scope:
+                    raise ValueError("validation_semantics_scope_changed")
+            if not missing:
+                return
+            if self._validation_authority_context is not context:
+                document = json.loads(bytes(context.effective_project_document))
+                prepared = validate_project_semantics(runtime_semantics(document))
+                prepared["interfaces"] = enrich_derived_interface_pairs(prepared["interfaces"])
+                self._validation_authority = prepared
+                self._validation_contracts_by_build.clear()
+                self._validation_authority_context = context
+            authority = self._validation_authority
+
+        with input_validation_pass():
+            admissions, failures = _batch_input_admissions(self.code_index, missing)
+        built = {}
+        for scope in missing:
+            self._cancellation_token.raise_if_cancelled()
+            admission = admissions.get(scope.identity)
+            if admission is None:
+                raise ValueError(
+                    failures.get(scope.identity, "validation_semantics_exact_input_unavailable")
+                )
+            build = scope.build_context_id
+            templates = context.snapshots_by_build.get(build)
+            if not templates:
+                raise ValueError("validation_semantics_build_template_missing")
+            with self._scratch_lock():
+                contracts = self._validation_contracts_by_build.get(build)
+                if contracts is not None and isinstance(self._validation_contracts_by_build, OrderedDict):
+                    self._validation_contracts_by_build.move_to_end(build)
+            if contracts is None:
+                assert authority is not None
+                contracts = compiled_project_contracts(
+                    authority,
+                    build_context_id=build,
+                    _prepared_document=authority,
+                )
+                with self._scratch_lock():
+                    self._validation_contracts_by_build[build] = contracts
+                    if isinstance(self._validation_contracts_by_build, OrderedDict):
+                        self._validation_contracts_by_build.move_to_end(build)
+                    while len(self._validation_contracts_by_build) > self._VALIDATION_CONTRACTS_MAX_BUILDS:
+                        if isinstance(self._validation_contracts_by_build, OrderedDict):
+                            self._validation_contracts_by_build.popitem(last=False)
+                        else:
+                            self._validation_contracts_by_build.pop(
+                                next(iter(self._validation_contracts_by_build)), None
+                            )
+            value = build_instance_semantics(
+                scope=scope,
+                scoped_index=wrap_scoped_code_index(self.code_index, scope),
+                workbook=context.workbook,
+                dependencies=context.dependencies,
+                project_contracts_override=contracts,
+                _input_admission=admission,
+                _build_template=templates[0],
             )
-        document = json.loads(bytes(context.effective_project_document))
-        contracts = compiled_project_contracts(
-            document,
-            build_context_id=scope.build_context_id,
-        )
-        value = build_instance_semantics(
-            scope=scope,
-            scoped_index=wrap_scoped_code_index(self.code_index, scope),
-            workbook=context.workbook,
-            dependencies=context.dependencies,
-            project_contracts_override=contracts,
-            _input_admission=admission,
-            _build_template=template,
-        )
-        if isinstance(value, SemanticsUnavailable):
-            raise ValueError(value.reason)
-        post_admissions, post_failures = _batch_input_admissions(self.code_index, [scope])
-        post = post_admissions.get(scope.identity)
-        if post is None:
-            raise ValueError(
-                post_failures.get(scope.identity, "validation_semantics_exact_input_changed")
-            )
-        if bytes(post.context_receipt) != bytes(admission.context_receipt) or bytes(
-            post.program_facts
-        ) != bytes(admission.program_facts):
-            raise ValueError("validation_semantics_exact_input_changed")
-        self._validation_semantics_snapshots[scope.identity] = value
-        self._validation_semantics_receipts[scope.identity] = bytes(admission.context_receipt)
-        self._validation_semantics_fact_receipts[scope.identity] = bytes(admission.program_facts)
-        return value
+            if isinstance(value, SemanticsUnavailable):
+                raise ValueError(value.reason)
+            built[scope.identity] = value
+
+        with input_validation_pass():
+            post_admissions, post_failures = _batch_input_admissions(self.code_index, missing)
+        for identity, admission in admissions.items():
+            post = post_admissions.get(identity)
+            if post is None:
+                raise ValueError(
+                    post_failures.get(identity, "validation_semantics_exact_input_changed")
+                )
+            if (
+                bytes(post.context_receipt) != bytes(admission.context_receipt)
+                or bytes(post.program_facts) != bytes(admission.program_facts)
+            ):
+                raise ValueError("validation_semantics_exact_input_changed")
+        with self._scratch_lock():
+            for identity, value in built.items():
+                admission = admissions[identity]
+                self._validation_semantics_snapshots[identity] = value
+                self._validation_semantics_receipts[identity] = bytes(admission.context_receipt)
+                self._validation_semantics_fact_receipts[identity] = bytes(admission.program_facts)
+
+    def release_validation_scratch(self) -> None:
+        with self._scratch_lock():
+            self._validation_semantics_snapshots.clear()
+            self._validation_semantics_receipts.clear()
+            self._validation_semantics_fact_receipts.clear()
+            self._validation_authority_context = None
+            self._validation_authority = None
+            self._validation_contracts_by_build.clear()
 
     def _validation_snapshot_is_frozen(self, snapshot: "InstanceSemanticsSnapshot") -> bool:
         context = self._instance_semantics_context
         if context is not None and context.is_frozen(snapshot):
             return True
-        return self._validation_semantics_snapshots.get(snapshot.scope.identity) is snapshot
+        with self._scratch_lock():
+            return self._validation_semantics_snapshots.get(snapshot.scope.identity) is snapshot
 
     def _require_validation_snapshot_current(
         self, scope: InstanceScope, snapshot: "InstanceSemanticsSnapshot"
     ) -> None:
-        """Recheck the exact candidate scope at each Validator boundary."""
+        self._require_validation_window_current([(scope, snapshot)])
 
+    def _require_validation_window_current(
+        self, scopes: Sequence[tuple[InstanceScope, "InstanceSemanticsSnapshot"]]
+    ) -> None:
+        """Re-read exact derived facts together at each scheduling or verdict boundary."""
         from .instance_semantics_context import _batch_input_admissions
         from ..semantics.instance_semantics import authorized_standard_headers_current
 
         context = self._instance_semantics_context
-        if context is not None and context.is_frozen(snapshot):
-            if snapshot.scope != scope:
-                raise ValueError("validation_semantics_scope_changed")
+        derived: list[tuple[InstanceScope, "InstanceSemanticsSnapshot"]] = []
+        expected_receipts: dict[str, tuple[Optional[bytes], Optional[bytes]]] = {}
+        with self._scratch_lock():
+            for scope, snapshot in scopes:
+                if snapshot.scope != scope:
+                    raise ValueError("validation_semantics_scope_changed")
+                if context is not None and context.is_frozen(snapshot):
+                    continue
+                if self._validation_semantics_snapshots.get(scope.identity) is not snapshot:
+                    raise ValueError("validation_semantics_snapshot_not_frozen")
+                derived.append((scope, snapshot))
+                expected_receipts[scope.identity] = (
+                    self._validation_semantics_receipts.get(scope.identity),
+                    self._validation_semantics_fact_receipts.get(scope.identity),
+                )
+        if not derived:
             return
-        if self._validation_semantics_snapshots.get(scope.identity) is not snapshot:
-            raise ValueError("validation_semantics_snapshot_not_frozen")
-        context_receipt = self._validation_semantics_receipts.get(scope.identity)
-        fact_receipt = self._validation_semantics_fact_receipts.get(scope.identity)
-        admissions, failures = _batch_input_admissions(self.code_index, [scope])
-        current = admissions.get(scope.identity)
-        if current is None:
-            raise ValueError(
-                failures.get(scope.identity, "validation_semantics_exact_input_not_current")
+
+        with input_validation_pass():
+            admissions, failures = _batch_input_admissions(
+                self.code_index, [scope for scope, _ in derived]
             )
-        if (
-            context_receipt is None
-            or fact_receipt is None
-            or bytes(current.context_receipt) != context_receipt
-            or bytes(current.program_facts) != fact_receipt
-        ):
-            raise ValueError("validation_semantics_exact_input_not_current")
-        if not authorized_standard_headers_current(snapshot):
-            raise ValueError("validation_semantics_standard_headers_not_current")
+            for scope, snapshot in derived:
+                current = admissions.get(scope.identity)
+                if current is None:
+                    raise ValueError(
+                        failures.get(scope.identity, "validation_semantics_exact_input_not_current")
+                    )
+                expected_ctx, expected_facts = expected_receipts[scope.identity]
+                if (
+                    bytes(current.context_receipt) != expected_ctx
+                    or bytes(current.program_facts) != expected_facts
+                ):
+                    raise ValueError("validation_semantics_exact_input_not_current")
+                if not authorized_standard_headers_current(snapshot):
+                    raise ValueError("validation_semantics_standard_headers_not_current")
+
+    def require_current_instance_scope(self, scope: InstanceScope) -> None:
+        context = self._instance_semantics_context
+        if context is None:
+            raise ValueError("instance_semantics_batch_not_frozen")
+        context.snapshot(scope)
+        context.require_all({scope.build_context_id})
 
     @timed("instance_input_checks_s")
     def require_current_instance_inputs(self) -> None:
@@ -1336,14 +1452,31 @@ class ParallelAnalyzer:
                     gaps.append(gap)
         try:
             context.require_all()
-        except ValueError:
+        except ValueError as exc:
+            cause = exc.__cause__
+            cause_text = str(cause or exc)
+            logger.warning(
+                "[instance-inputs] require_all failed (%s); cause=%r",
+                exc,
+                cause,
+            )
+            if cause_text in {
+                "instance_semantics_dependencies_changed",
+                "instance_semantics_project_file_changed",
+                "job_runtime_output_foreign_or_replaced_scope",
+                "job_runtime_output_binding_not_captured",
+            } or type(cause).__name__ == "JobError":
+                raise
             builds = {scope.build_context_id for scope in context.scopes.values()}
             failed = {}
-            for build in builds:
-                try:
-                    context.require_all({build})
-                except ValueError as exc:
-                    failed[build] = str(exc.__cause__ or exc)
+            from ..retrieval.build_context import input_validation_pass
+
+            with input_validation_pass():
+                for build in builds:
+                    try:
+                        context.require_all({build})
+                    except ValueError as build_exc:
+                        failed[build] = str(build_exc.__cause__ or build_exc)
             if not builds or set(failed) == builds:
                 raise
             self._unavailable_instance_builds = failed
@@ -1433,9 +1566,7 @@ class ParallelAnalyzer:
         }
         self._batch_instance_scoped = True
         self._instance_scopes_by_build = {}
-        self._validation_semantics_snapshots = {}
-        self._validation_semantics_receipts = {}
-        self._validation_semantics_fact_receipts = {}
+        self.release_validation_scratch()
         for _entry, scope in scoped_entries:
             if scope is None:
                 continue
@@ -1449,7 +1580,261 @@ class ParallelAnalyzer:
         self._instance_entry_owners = self._current_instance_owner_aliases(batch)
         if self._uses_scoped_fast_static_pass():
             self._run_scoped_fast_static_pass(scoped_entries)
+            log_validation_memory(self, "fast_static_end")
         return batch
+
+    def export_prevalidation_plan(
+        self,
+        batch: "InstanceWorkBatch",
+        *,
+        recovery: Any,
+        producer_run_id: str,
+        detach_records: bool = True,
+    ) -> Any:
+        """Export the complete neutral pre-validation batch state for cross-attempt recovery.
+
+        Must be called after every planned instance has settled and BEFORE
+        ``validate_instance_batch`` freezes the ledger or runs any Validator.
+        """
+        from dataclasses import asdict, fields as dataclass_fields
+        from .jobs.prevalidation_plan import (
+            PreValidationPlanMiss,
+            PreValidationPlanPayload,
+            SUPPORTED_PREVALIDATION_DEPTHS,
+        )
+
+        depth = resolve_scan_depth(self.base_config)
+        if depth not in SUPPORTED_PREVALIDATION_DEPTHS:
+            return PreValidationPlanMiss(reason=f"unsupported_scan_depth:{depth}")
+        try:
+            with batch.admission_lock, self._candidate_ledger._lock:
+                if batch.analyzer is not self or batch.validation_state != "NOT_STARTED":
+                    raise ValueError("prevalidation_plan_batch_not_open")
+                context = self._instance_semantics_context
+                if context is None or recovery.semantics_digest != context.manifest_digest():
+                    raise ValueError("prevalidation_plan_semantics_mismatch")
+                wanted = {item.identity for item in batch.instances}
+                if not wanted or batch.settled_instances != wanted:
+                    raise ValueError("prevalidation_plan_instances_incomplete")
+                self.require_current_instance_inputs()
+                records = self._candidate_ledger.export_all_pending_records(detach=detach_records)
+                entry_results: Dict[str, Dict[str, Any]] = {}
+                result_field_names = tuple(f.name for f in dataclass_fields(ParallelAnalysisResult))
+                for key, res in sorted(batch.results.items()):
+                    if res.error or res.verdict == "error":
+                        raise ValueError("prevalidation_plan_entry_result_error")
+                    if res.issues or res.audit_observations or res.suppressed or res.candidate_terminal_states:
+                        raise ValueError("prevalidation_plan_entry_result_not_neutral")
+                    if detach_records:
+                        entry_results[key] = asdict(res)
+                    else:
+                        entry_results[key] = {
+                            name: getattr(res, name) for name in result_field_names
+                        }
+                scopes_by_build: Dict[str, List[Dict[str, Any]]] = {
+                    str(bid): [scope.to_payload() for scope in scope_list]
+                    for bid, scope_list in sorted(self._instance_scopes_by_build.items())
+                }
+                ledger_meta = {
+                    "project_id": str(self._candidate_ledger.project_id or ""),
+                    "project_root": str(self._candidate_ledger.project_root or ""),
+                    "revision": str(self._candidate_ledger.revision or ""),
+                }
+                return PreValidationPlanPayload(
+                    producer_run_id=str(producer_run_id),
+                    identity=recovery,
+                    scan_depth=depth,
+                    planned_identities=tuple(sorted(wanted)),
+                    ledger_meta=ledger_meta,
+                    records=records,
+                    entry_results=entry_results,
+                    instance_scopes_by_build=scopes_by_build,
+                    fast_static_scan_state=dict(self._fast_static_scan_state),
+                    fast_project_scope_gaps=list(getattr(self, "_fast_project_scope_gaps", [])),
+                    entry_hydration_gaps=list(getattr(self, "_entry_hydration_gaps", [])),
+                )
+        except Exception as exc:
+            return PreValidationPlanMiss(reason=str(exc))
+
+    def open_restored_prevalidation_batch(
+        self,
+        plan: Any,
+        admitted: Any,
+    ) -> "InstanceWorkBatch":
+        """Open a scan-scope batch directly from a verified neutral pre-validation plan.
+
+        Skips ``[fast-static]`` and per-entry analysis while preserving exact
+        ledger records, scope routing, entry results, and fail-closed currency
+        verification before and after restoration.
+        """
+        from dataclasses import fields as dataclass_fields
+        from .jobs.prevalidation_plan import PreValidationPlanAccepted
+
+        if not isinstance(admitted, PreValidationPlanAccepted):
+            raise ValueError("prevalidation_plan_accepted_required")
+        condition = self._lifecycle_condition()
+        with condition:
+            if getattr(self, "_closed", False):
+                raise RuntimeError("ParallelAnalyzer is closed")
+            if self._active_batch_thread is not None:
+                raise RuntimeError("ParallelAnalyzer already has an active batch")
+            self._active_batch_thread = threading.get_ident()
+        try:
+            self._begin_llm_usage_batch()
+            self.freeze_instance_semantics(plan)
+            scoped_entries = self._current_instance_entries(plan)
+            planned_ids = {
+                scope.identity for _entry, scope in scoped_entries if scope is not None
+            }
+            if sorted(planned_ids) != list(admitted.payload.planned_identities):
+                raise ValueError("prevalidation_plan_restored_identities_mismatch")
+
+            self._last_materialized_entries = [entry for entry, _scope in scoped_entries]
+            self._restored_result_costs = {}
+            self._interrupted = False
+            self._deadline_exceeded = False
+            self._cancellation_token = CancellationToken(
+                parent=self._parent_cancellation_token,
+                timeout_seconds=None,
+            )
+            self._candidate_ledger = CandidateLedger(
+                project_id=str(
+                    admitted.payload.ledger_meta.get("project_id")
+                    or getattr(self.base_config.project, "project_id", "")
+                    or self.base_config.project.project_root.name
+                ),
+                project_root=str(self.base_config.project.project_root),
+                revision=str(
+                    admitted.payload.ledger_meta.get("revision")
+                    or Analyzer._git_commit_sha(self.base_config.project.project_root)
+                ),
+            )
+            restored_count = self._candidate_ledger.restore_all_pending_records(
+                admitted.payload.records
+            )
+            self._decision_fact_cache = DecisionFactGraphCache()
+            self._validation_result_cache = ValidationResultCache(
+                max_entries=getattr(self.base_config.analysis, "validation_cache_entries", 4096)
+            )
+            self._global_validation_state = {}
+            self._global_validation_duration_seconds = 0.0
+            self._hierarchical_discovery_done = False
+            self._hierarchical_static_inputs = None
+            self._hierarchical_supplements = {}
+            self._hierarchical_discovery_result = {}
+            self._fast_static_scan_state = dict(admitted.payload.fast_static_scan_state)
+            self._fast_project_scope_gaps = list(admitted.payload.fast_project_scope_gaps)
+            self._entry_hydration_gaps = list(admitted.payload.entry_hydration_gaps)
+            self._project_fact_pass_state = {
+                "enabled": False,
+                "status": "skipped",
+                "reason": "instance_scope_isolated",
+            }
+            self._shared_local_pattern_semantics = None
+            self._shared_semantic_overlay = None
+            self._active_discovery_state = {
+                "enabled": False,
+                "profile": resolve_scan_depth(self.base_config),
+                "status": "skipped",
+                "reason": "instance_scope_isolated",
+            }
+            self._batch_instance_scoped = True
+            self.release_validation_scratch()
+            restored_scopes_by_build: Dict[str, List[InstanceScope]] = {}
+            for bid, raw_scopes in admitted.payload.instance_scopes_by_build.items():
+                restored_scopes_by_build[str(bid)] = [
+                    scope_from_payload(sc) for sc in raw_scopes
+                ]
+            for _entry, scope in scoped_entries:
+                if scope is None:
+                    continue
+                bucket = restored_scopes_by_build.setdefault(scope.build_context_id, [])
+                if all(existing.identity != scope.identity for existing in bucket):
+                    bucket.append(scope)
+            self._instance_scopes_by_build = restored_scopes_by_build
+
+            expected_result_fields = {item.name for item in dataclass_fields(ParallelAnalysisResult)}
+            restored_results: Dict[str, ParallelAnalysisResult] = {}
+            entry_by_identity = {
+                scope.identity: (entry, scope)
+                for entry, scope in scoped_entries
+                if scope is not None
+            }
+            for result_key, raw_row in admitted.payload.entry_results.items():
+                if set(raw_row.keys()) != expected_result_fields:
+                    raise ValueError("prevalidation_plan_result_fields_mismatch")
+                res = ParallelAnalysisResult(**deepcopy(raw_row))
+                if res.error or res.verdict == "error" or res.issues:
+                    raise ValueError("prevalidation_plan_restored_result_invalid")
+                restored_results[result_key] = res
+                pair = entry_by_identity.get(res.instance_identity)
+                if pair is not None:
+                    entry_obj, scope_obj = pair
+                    alias = entry_obj.identity_key(self.base_config.project.project_root)
+                    self._restored_result_costs[result_key] = (
+                        res,
+                        {
+                            "accounting_scope": "historical_producer_work",
+                            "entry_key": result_key,
+                            "entry_identity": alias,
+                            "instance_identity": scope_obj.identity,
+                            "build_context_id": scope_obj.build_context_id,
+                            "usr": scope_obj.usr,
+                            "source": scope_obj.source,
+                            "producer_job_id": admitted.receipt.job_id,
+                            "producer_run_id": admitted.receipt.producer_run_id,
+                            "producer_attempt_no": 0,
+                            "event_seq": admitted.receipt.seq,
+                            "artifact_path": str(admitted.receipt.artifact_path),
+                            "content_sha256": admitted.receipt.content_sha256,
+                            "metrics": self._result_cost_metrics(res),
+                            "entry_budget": {
+                                "seconds": res.entry_budget_seconds,
+                                "exceeded": res.entry_budget_exceeded,
+                                "overrun_seconds": res.entry_budget_overrun_seconds,
+                                "exhaustion_policy": res.budget_exhaustion_policy,
+                            },
+                            "validation_performance": deepcopy(
+                                res.metadata.get("validation_performance", {})
+                            ),
+                        },
+                    )
+            expected_keys = {
+                self._scoped_result_key(entry, scope) for entry, scope in scoped_entries
+            }
+            if set(restored_results.keys()) != expected_keys:
+                raise ValueError("prevalidation_plan_result_keys_mismatch")
+
+            self._scheduler = ScanScheduler(
+                entry_workers=self.max_workers,
+                validator_workers=self.base_config.concurrency.validator_workers,
+                investigator_workers=self.base_config.concurrency.investigator_workers,
+            )
+            batch = InstanceWorkBatch(self, plan=plan, scoped_entries=scoped_entries)
+            batch.results.update(restored_results)
+            batch.settled_instances.update(planned_ids)
+            batch.restored_instances.update(planned_ids)
+            self._instance_entry_owners = self._current_instance_owner_aliases(batch)
+            self._last_instance_results = dict(batch.results)
+            self.require_current_instance_inputs()
+            logger.info(
+                "[prevalidation-plan] fast-restored instances=%d records=%d scopes=%d from run=%s",
+                len(planned_ids),
+                restored_count,
+                sum(len(v) for v in self._instance_scopes_by_build.values()),
+                admitted.receipt.producer_run_id,
+            )
+            return batch
+        except BaseException:
+            active_scheduler = getattr(self, "_scheduler", None)
+            if active_scheduler is not None:
+                try:
+                    active_scheduler.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+                self._scheduler = None
+            self._release_batch_lifetime()
+            raise
 
     def _current_instance_entries(
         self, plan: Any
@@ -1466,7 +1851,7 @@ class ParallelAnalyzer:
         """
 
         entries: List[Tuple[FunctionEntry, Optional[InstanceScope]]] = []
-        self._entry_hydration_gaps: List[Dict[str, Any]] = []
+        self._entry_hydration_gaps = []
         self.require_current_instance_inputs()
         for instance in list(getattr(plan, "instances", []) or []):
             scope = instance_scope_from_entry_instance(instance)
@@ -1612,30 +1997,36 @@ class ParallelAnalyzer:
                 entry, scope = futures[future]
                 key = self._scoped_result_key(entry, scope)
                 try:
-                    batch.results[key] = future.result()
-                    self._restored_result_costs.pop(key, None)
+                    result = future.result()
                 except concurrent.futures.CancelledError:
                     logger.warning("instance analysis cancelled: %s", scope.identity)
                     cancelled = True
+                    continue
                 except Exception as exc:  # one instance failure stays local
                     if self._cancellation_token.is_cancelled():
                         # The token stopped this instance; it is not a verdict.
                         cancelled = True
                         continue
                     logger.error("instance analysis error for %s: %s", scope.identity, exc)
-                    batch.results[key] = ParallelAnalysisResult(
+                    result = ParallelAnalysisResult(
                         function_name=entry.function_name,
                         verdict="error",
                         error=str(exc),
                         diff_focus=entry.diff_focus,
                     )
+                # A concurrent recovery swaps both dictionaries under this
+                # lock. Never keep a reference across the wait for a worker.
+                with batch.admission_lock:
+                    batch.results[key] = result
                     self._restored_result_costs.pop(key, None)
         except concurrent.futures.TimeoutError:
             cancelled = True
-        self._last_instance_results = dict(batch.results)
+        with batch.admission_lock:
+            results = dict(batch.results)
+            self._last_instance_results = results
         if cancelled or self._cancellation_token.is_cancelled():
             raise CancellationError(self._cancellation_token.reason or "cancelled")
-        return dict(batch.results)
+        return dict(results)
 
     def validate_instance_batch(self, batch: "InstanceWorkBatch") -> None:
         """Run the scan-level validation queue once over the frozen ledger."""
@@ -1651,8 +2042,21 @@ class ParallelAnalyzer:
                 self.require_current_instance_inputs()
                 if self._global_validation_state.get("validation_queue_drained") is not True:
                     raise ValueError("instance_validation_queue_not_drained")
+                validation_run = getattr(self, "validation_run", None)
+                if validation_run is not None:
+                    self._cancellation_token.raise_if_cancelled()
+                    work_token = current_cancellation_token()
+                    if work_token is not None:
+                        work_token.raise_if_cancelled()
+                    validation_run.finish(drained=True)
             except BaseException:
                 batch.validation_state = "ABORTED"
+                validation_run = getattr(self, "validation_run", None)
+                if validation_run is not None:
+                    try:
+                        validation_run.finish(drained=False)
+                    except Exception:
+                        logger.exception("Could not mark this validation attempt interrupted")
                 raise
             batch.validation_state = "DONE"
 
@@ -1686,7 +2090,6 @@ class ParallelAnalyzer:
             with batch.admission_lock, self._candidate_ledger._lock:
                 if batch.analyzer is not self or batch.validation_state != "NOT_STARTED":
                     raise ValueError("instance_export_generation_not_open")
-                self.require_current_instance_inputs()
                 context = self._instance_semantics_context
                 if context is None or recovery.semantics_digest != context.manifest_digest():
                     raise ValueError("instance_export_semantics_manifest_mismatch")
@@ -1696,6 +2099,7 @@ class ParallelAnalyzer:
                     if scope is not None and scope.identity == identity
                 )
                 assert scope is not None
+                self.require_current_instance_scope(scope)
                 snapshot = context.snapshot(scope)
                 result = batch.results.get(self._scoped_result_key(entry, scope))
                 if result is None or result.error or result.verdict == "error":
@@ -1760,7 +2164,7 @@ class ParallelAnalyzer:
                     "diagnostic_gaps": gap_strings,
                 }
                 raw = FrozenJSON(canonical_bytes(outcome))
-                self.require_current_instance_inputs()
+                self.require_current_instance_scope(scope)
                 return InstanceResultPayload(
                     schema="zscope.instance-result.v1",
                     producer_run_id=producer_run_id,
@@ -1781,13 +2185,13 @@ class ParallelAnalyzer:
         with batch.admission_lock:
             if batch.analyzer is not self or batch.validation_state != "NOT_STARTED":
                 raise ValueError("instance_collection_generation_not_open")
-            self.require_current_instance_inputs()
             entry, scope = next(
                 (entry, scope)
                 for entry, scope in batch.scoped_entries
                 if scope is not None and scope.identity == identity
             )
             assert scope is not None
+            self.require_current_instance_scope(scope)
             snapshot = self._frozen_instance_semantic_snapshot(scope)
             result = batch.results.get(self._scoped_result_key(entry, scope))
             tracker = result.instance_collection if result is not None else None
@@ -1831,7 +2235,6 @@ class ParallelAnalyzer:
         with batch.admission_lock, self._candidate_ledger._lock:
             if batch.analyzer is not self or batch.validation_state != "NOT_STARTED":
                 raise ValueError("instance_restore_generation_not_open")
-            self.require_current_instance_inputs()
             context = self._instance_semantics_context
             if context is None:
                 raise ValueError("instance_restore_semantics_missing")
@@ -1845,6 +2248,7 @@ class ParallelAnalyzer:
             if allowed.get(payload.instance.identity) != payload.instance:
                 raise ValueError("instance_restore_not_in_current_plan")
             scope = context.scopes[payload.instance.identity]
+            self.require_current_instance_scope(scope)
             snapshot = context.snapshot(scope)
             if payload.identity.semantics_digest != context.manifest_digest():
                 raise ValueError("instance_restore_semantics_manifest_mismatch")
@@ -2005,7 +2409,7 @@ class ParallelAnalyzer:
                     ),
                 },
             )
-            self.require_current_instance_inputs()
+            self.require_current_instance_scope(scope)
             # Commit ledger, results and accounting without fallible work in between.
             self._candidate_ledger._records = staged
             batch.results = staged_results
@@ -2022,15 +2426,21 @@ class ParallelAnalyzer:
             ]
             outcomes: List[InstanceAnalysisOutcome] = []
             instances_by_id = {item.identity: item for item in batch.instances}
+            ordered_results: dict[str, ParallelAnalysisResult] = {}
             for entry, scope in batch.scoped_entries:
                 if scope is None:
                     continue
+                key = self._scoped_result_key(entry, scope)
+                if key in batch.results:
+                    ordered_results[key] = batch.results[key]
                 outcomes.append(
                     self._instance_outcome(
                         instances_by_id[scope.identity], entry, scope, batch.results, snapshot
                     )
                 )
-            self._last_instance_results = dict(batch.results)
+            # Worker completion order must not change report iteration order.
+            ordered_results.update(batch.results)
+            self._last_instance_results = ordered_results
             return InstanceAnalysisReport(
                 status="analyzed",
                 outcomes=outcomes,
@@ -2293,9 +2703,7 @@ class ParallelAnalyzer:
         instance_scoped = any(scope is not None for _entry, scope in scoped_entries)
         self._batch_instance_scoped = instance_scoped
         self._instance_scopes_by_build = {}
-        self._validation_semantics_snapshots = {}
-        self._validation_semantics_receipts = {}
-        self._validation_semantics_fact_receipts = {}
+        self.release_validation_scratch()
         for _entry, scope in scoped_entries:
             if scope is None:
                 continue
@@ -2325,6 +2733,7 @@ class ParallelAnalyzer:
                     }
                     if self._uses_scoped_fast_static_pass():
                         self._run_scoped_fast_static_pass(scoped_entries)
+                        log_validation_memory(self, "fast_static_end")
                 elif self.base_config.project.language != "java":
                     if self.semantic_result is None:
                         self._global_modeling_succeeded = self._run_global_modeling(entries)
@@ -2639,7 +3048,9 @@ class ParallelAnalyzer:
         """
 
         instance_scoped = bool(getattr(self, "_batch_instance_scoped", False))
+        validation_run = getattr(self, "validation_run", None)
         if instance_scoped:
+            log_validation_memory(self, "analyzing_instances_end")
             self.require_current_instance_inputs()
             self._run_hierarchical_discovery()
         # Discovery and optional snapshot observations are complete. Seal the ledger before
@@ -2658,7 +3069,10 @@ class ParallelAnalyzer:
             evidence = deepcopy(
                 record.ticket.evidence if isinstance(record.ticket.evidence, dict) else {}
             )
-            issue = deepcopy(evidence.pop("candidate_payload", {}) or {})
+            # ``evidence`` was just deep-copied above; avoid a second full
+            # deepcopy of ``candidate_payload``.
+            raw_payload = evidence.pop("candidate_payload", None)
+            issue = raw_payload if isinstance(raw_payload, dict) else {}
             if not issue:
                 # Candidate payloads are persisted with every v3 obligation.
                 # Retain a minimally reportable diagnostic rather than
@@ -2687,6 +3101,9 @@ class ParallelAnalyzer:
             if supplement:
                 evidence["hierarchical_supplement"] = deepcopy(supplement)
             issue.setdefault("code_snippet", record.ticket.context_slice)
+            canonical_occurrence_uids = sorted(
+                {str(uid) for uid in record.occurrence_uids if str(uid)}
+            )
             issue.update(
                 {
                     "candidate_schema_version": record.schema_version,
@@ -2698,8 +3115,10 @@ class ParallelAnalyzer:
                     "decision_evidence_hash": record.decision_evidence_hash,
                     "validation_cluster_uid": record.validation_cluster_uid,
                     "context_signature": record.context_signature,
-                    "occurrence_uid": (record.occurrence_uids[0] if record.occurrence_uids else ""),
-                    "occurrence_uids": list(record.occurrence_uids),
+                    "occurrence_uid": (
+                        canonical_occurrence_uids[0] if canonical_occurrence_uids else ""
+                    ),
+                    "occurrence_uids": canonical_occurrence_uids,
                     "call_paths": [list(path) for path in record.call_paths],
                     "entry_paths": [list(path) for path in record.call_paths],
                     "entry_identity": (
@@ -2736,6 +3155,8 @@ class ParallelAnalyzer:
             pending.append(issue)
 
         if not pending:
+            if validation_run is not None:
+                validation_run.start(0, [])
             self._global_validation_state = {
                 "pending_new_issues": [],
                 "issues": [],
@@ -2768,6 +3189,9 @@ class ParallelAnalyzer:
             )
 
         if not pending:
+            if validation_run is not None:
+                validation_run.start(len(all_pending), [])
+                self._commit_unscoped_validation(validation_run, fast_deferred)
             empty_state: Dict[str, Any] = {
                 "pending_new_issues": [],
                 "issues": [],
@@ -2788,11 +3212,6 @@ class ParallelAnalyzer:
         if instance_scoped:
             groups, ungrouped = self._instance_validation_groups(pending)
 
-        helper = (
-            self._instance_validation_helper(groups[0][0])
-            if groups
-            else (None if instance_scoped else self._base_validation_helper())
-        )
         ledger_records = list(self._candidate_ledger.records())
         raw_occurrence_count = sum(len(record.occurrence_uids) for record in ledger_records)
         eligible_records = [
@@ -2840,79 +3259,45 @@ class ParallelAnalyzer:
             "fast_validation_admission": fast_admission,
         }
         started = time.monotonic()
+        validator_workers = (
+            self._scheduler.limits.validator_workers
+            if self._scheduler is not None
+            else self.base_config.concurrency.validator_workers
+        )
         logger.info(
-            "[validation-queue] start unique_groups=%d raw_occurrences=%d",
+            "[validation-queue] start unique_groups=%d raw_occurrences=%d "
+            "validator_workers=%d llm_max_inflight=%d",
             len(pending),
             raw_occurrence_count,
+            validator_workers,
+            self.base_config.concurrency.llm_max_inflight,
         )
-        if groups:
-            # One adjudication per obligation, in its own exact build scope.
-            def require_current(
-                scope: InstanceScope,
-                snapshot: "InstanceSemanticsSnapshot",
-                analyzer: Analyzer,
-            ) -> None:
-                self._require_validation_snapshot_current(scope, snapshot)
-                analyzer._require_instance_semantics_current()
-
-            def scoped_groups() -> (
-                Iterable[tuple[ValidationRunner, List[Dict[str, Any]], Callable[[], None]]]
-            ):
-                for index, (scope, issues) in enumerate(groups):
-                    group_helper = helper if index == 0 else self._instance_validation_helper(scope)
-                    assert group_helper is not None
-                    group_snapshot = group_helper._instance_semantics_snapshot
-                    assert group_snapshot is not None
-
-                    yield (
-                        group_helper.validation_runner,
-                        issues,
-                        partial(require_current, scope, group_snapshot, group_helper),
-                    )
-
-            all_groups_drained = True
-            if self._scheduler is not None:
-                ValidationRunner.run_scheduled_scopes(state, scoped_groups(), self._scheduler)
-                all_groups_drained = state["validation_queue_drained"] is True
-            else:
-                for runner, issues, check_scope in scoped_groups():
-                    check_scope()
-                    state["pending_new_issues"] = list(issues)
-                    state["validation_queue_drained"] = False
-                    runner.run(state)
-                    check_scope()
-                    all_groups_drained = (
-                        all_groups_drained and state.get("validation_queue_drained") is True
-                    )
+        if instance_scoped:
+            log_validation_memory(
+                self, "validation_queue_start", state={"pending": all_pending, "groups": groups}
+            )
+            self._run_instance_validation_windows(
+                state, groups, validator_workers=validator_workers, started=started,
+                total_obligations=len(all_pending),
+            )
             for issue in ungrouped:
-                state["observations"].append(issue)
                 issue["validation_status"] = "needs_review"
                 issue["validation_attempted"] = False
                 issue["needs_review_sub_state"] = "exact_validation_scope_unavailable"
                 self._candidate_ledger.mark_issue_terminal(
                     issue, disposition="needs_review", status="needs_review"
                 )
+                state["observations"].append(issue)
             if ungrouped:
                 state["notes"].append(
                     "instance validation gap: "
                     f"{len(ungrouped)} obligation(s) had no exact scheduled scope"
                 )
-            state["validation_queue_drained"] = all_groups_drained
-        elif instance_scoped:
-            for issue in ungrouped:
-                issue["validation_status"] = "needs_review"
-                issue["validation_attempted"] = False
-                issue["needs_review_sub_state"] = "exact_validation_scope_unavailable"
-                self._candidate_ledger.mark_issue_terminal(
-                    issue, disposition="needs_review", status="needs_review"
-                )
-                state["observations"].append(issue)
-            state["notes"].append("instance validation gap: no current exact scope for obligations")
+            if validation_run is not None:
+                self._commit_unscoped_validation(validation_run, fast_deferred + ungrouped)
             state["pending_new_issues"] = []
-            state["validation_queue_drained"] = True
         else:
-            assert helper is not None
-            helper.validation_runner.run(state)
+            self._base_validation_helper().validation_runner.run(state)
         if instance_scoped:
             self.require_current_instance_inputs()
         if not instance_scoped and self.semantic_result is not None:
@@ -3286,6 +3671,702 @@ class ParallelAnalyzer:
             project_knowledge_service=self.project_knowledge_service,
         )
 
+    def _streaming_admission_limits(self, validator_workers: int) -> tuple[int, int, bool]:
+        """Return ``(max_active_scopes, max_active_obligations, under_memory_pressure)``.
+
+        Dual-capped by effective LLM endpoint capacity and live Linux/cgroup
+        memory availability from ``indexing_runtime.resource_limits()``.
+        """
+        workers = max(1, int(validator_workers or 1))
+        endpoint_cap: Optional[int] = None
+        clients = getattr(self, "_shared_llm_clients", None)
+        val_client = (
+            (clients.get("validation") or clients.get("default"))
+            if isinstance(clients, Mapping)
+            else None
+        )
+        if val_client is not None and hasattr(val_client, "endpoint_capacity_snapshot"):
+            try:
+                snap = val_client.endpoint_capacity_snapshot()
+                if isinstance(snap, Mapping) and snap:
+                    total_cap = sum(
+                        int(info.get("max_concurrent_requests", 0) or 0)
+                        for info in snap.values()
+                        if isinstance(info, Mapping)
+                    )
+                    if total_cap > 0:
+                        endpoint_cap = total_cap
+            except Exception:
+                endpoint_cap = None
+        effective_workers = (
+            min(workers, max(4, endpoint_cap)) if endpoint_cap is not None else workers
+        )
+        if workers <= 1:
+            scope_cap = 1
+            obligation_cap = 4
+        elif workers <= 4:
+            scope_cap = max(4, min(16, effective_workers * 4))
+            obligation_cap = max(effective_workers * 3, 16)
+        else:
+            scope_cap = max(8, min(64, effective_workers * 2))
+            obligation_cap = max(effective_workers * 3, 16)
+
+        # Host/cgroup headroom already accounts for our heap. An absolute
+        # RSS threshold is only useful when neither source is available.
+        avail = resource_limits().get("available_memory_bytes")
+        if isinstance(avail, int):
+            severe_pressure = avail < 2560 * 1024**2
+            moderate_pressure = avail < 5 * 1024**3
+        else:
+            rss = process_rss(os.getpid())
+            severe_pressure = isinstance(rss, int) and rss >= 18 * 1024**3
+            moderate_pressure = isinstance(rss, int) and rss >= 15 * 1024**3
+        if severe_pressure:
+            scope_cap = min(scope_cap, 4)
+            obligation_cap = min(obligation_cap, max(8, effective_workers))
+        elif moderate_pressure:
+            scope_cap = min(scope_cap, max(8, scope_cap // 2))
+            obligation_cap = min(obligation_cap, max(16, effective_workers * 2))
+        return scope_cap, obligation_cap, bool(severe_pressure or moderate_pressure)
+
+    def _run_instance_validation_windows(
+        self,
+        state: Dict[str, Any],
+        groups: List[Tuple[InstanceScope, List[Dict[str, Any]]]],
+        *,
+        validator_workers: int,
+        started: float,
+        total_obligations: int | None = None,
+    ) -> None:
+        groups.sort(
+            key=lambda group: max(
+                ValidationRunner._issue_queue_score(issue, self.base_config)
+                for issue in group[1]
+            ),
+            reverse=True,
+        )
+        validation_run = getattr(self, "validation_run", None)
+        restored: set[str] = set()
+        profile = getattr(getattr(self.base_config, "scan_token_usage_ledger", None), "profile", None)
+        commit_every_scopes = max(1, int(getattr(self, "_STREAMING_COMMIT_EVERY_SCOPES", 32)))
+        commit_interval_s = max(
+            1.0, float(getattr(self, "_STREAMING_COMMIT_INTERVAL_SECONDS", 30.0))
+        )
+        last_full_gc_at: float | None = None
+
+        def _full_gc_due(pressure: bool) -> bool:
+            return pressure and (
+                last_full_gc_at is None
+                or time.monotonic() - last_full_gc_at >= self._PRESSURE_FULL_GC_INTERVAL_SECONDS
+            )
+
+        def _collect_window(full: bool) -> None:
+            nonlocal last_full_gc_at
+            # A progress log is not a reason to traverse the long-lived
+            # project heap. Leave automatic generational GC enabled throughout.
+            if full:
+                gc.collect()
+                maybe_trim_allocator(force=True)
+                last_full_gc_at = time.monotonic()
+            else:
+                gc.collect(0)
+
+        def _sample_limits() -> tuple[int, int, bool]:
+            scopes, obligations, pressure = self._streaming_admission_limits(validator_workers)
+            limits = {
+                "commit_every_scopes": commit_every_scopes,
+                "commit_interval_seconds": commit_interval_s,
+                "max_active_scopes": scopes,
+                "max_active_obligations": obligations,
+                "under_memory_pressure": pressure,
+            }
+            state["streaming_limits"] = limits
+            if validation_run is not None:
+                validation_run.streaming_limits = limits
+            return scopes, obligations, pressure
+
+        def _slot_summary() -> str:
+            clients = getattr(self, "_shared_llm_clients", None)
+            val_client = (
+                (clients.get("validation") or clients.get("default"))
+                if isinstance(clients, Mapping)
+                else None
+            )
+            if val_client is not None and hasattr(val_client, "endpoint_capacity_snapshot"):
+                snap = val_client.endpoint_capacity_snapshot()
+                slot_parts = [
+                    f"s{idx}={info.get('total_requests', 0)}/lim{info.get('max_concurrent_requests', 0)}/ov{info.get('overload_events', 0)}"
+                    for idx, info in enumerate(snap.values(), start=1)
+                ]
+                if slot_parts:
+                    return " slots=" + ",".join(slot_parts)
+            return ""
+
+        try:
+            resumed: list[ValidationResult] = []
+            if validation_run is not None:
+                restored, resumed = self._restore_validation_windows(state, groups, validation_run)
+
+            outstanding = [
+                (scope, issues) for scope, issues in groups if scope.identity not in restored
+            ]
+            resumed_scope_count = len(groups) - len(outstanding)
+            initial_scope_cap = 0
+            if outstanding and self._scheduler is not None:
+                initial_scope_cap, _, _ = _sample_limits()
+                logger.info(
+                    "[validation-queue] streaming_limits %s", json.dumps(state["streaming_limits"])
+                )
+            if validation_run is not None:
+                assert total_obligations is not None
+                validation_run.start(total_obligations, resumed)
+                del resumed
+            if not outstanding:
+                _collect_window(self._streaming_admission_limits(validator_workers)[2])
+                state["pending_new_issues"] = []
+                state["validation_queue_drained"] = True
+                log_validation_memory(
+                    self,
+                    "window_end",
+                    after_gc=True,
+                    state={
+                        "window": 1,
+                        "issues": state["issues"],
+                        "observations": state["observations"],
+                        "suppressed": state.get("suppressed", []),
+                    },
+                )
+                return
+
+            if self._scheduler is None:
+                # Non-scheduler fallback: sequential per-scope execution with immediate release.
+                all_drained = True
+                stats: dict[int, dict[str, Any]] = {}
+                if validation_run is not None:
+                    state["_validation_checkpoint_stats"] = stats
+                committed_scopes = resumed_scope_count
+                for idx, (scope, issues) in enumerate(outstanding, start=1):
+                    self._cancellation_token.raise_if_cancelled()
+                    starts = {
+                        bucket: len(state.get(bucket, []))
+                        for bucket in ("issues", "observations", "suppressed")
+                    }
+                    if validation_run is not None:
+                        state["_validation_checkpoint_bucket_starts"] = starts
+                    self._prepare_validation_semantic_window([scope])
+                    analyzer = self._instance_validation_helper(scope)
+                    snapshot = analyzer._instance_semantics_snapshot
+                    assert snapshot is not None
+                    scoped_keys: dict[int, ValidationKey] = {}
+                    scoped_hashes: dict[str, str] = {}
+                    if validation_run is not None:
+                        scoped_keys, scoped_hashes = self._validation_keys(
+                            validation_run, analyzer, snapshot, issues
+                        )
+                    runner = analyzer.validation_runner
+                    try:
+                        self._require_validation_snapshot_current(scope, snapshot)
+                        analyzer._require_instance_semantics_current()
+                        state["pending_new_issues"] = list(issues)
+                        state["validation_queue_drained"] = False
+                        runner.run(state)
+                        self._require_validation_snapshot_current(scope, snapshot)
+                        analyzer._require_instance_semantics_current()
+                        all_drained = all_drained and state.get("validation_queue_drained") is True
+                    finally:
+                        runner.close()
+                        close_helper = getattr(analyzer, "close", None)
+                        if callable(close_helper):
+                            close_helper()
+                    if validation_run is not None and all_drained:
+                        self._require_validation_window_current([(scope, snapshot)])
+                        self._cancellation_token.raise_if_cancelled()
+                        buckets = {
+                            id(issue): bucket
+                            for bucket, start in starts.items()
+                            for issue in state.get(bucket, [])[start:]
+                        }
+                        results = [
+                            ValidationResult(
+                                scoped_keys[id(issue)],
+                                issue,
+                                stats.pop(id(issue), {}),
+                                buckets.get(id(issue), ""),
+                                scoped_hashes,
+                            )
+                            for issue in issues
+                        ]
+                        if any(
+                            not r.disposition or r.disposition == "interrupted" for r in results
+                        ):
+                            raise ValueError("validation_window_contains_unsettled_obligation")
+                        validation_run.commit(results)
+                    with self._scratch_lock():
+                        self._validation_semantics_snapshots.pop(scope.identity, None)
+                        self._validation_semantics_receipts.pop(scope.identity, None)
+                        self._validation_semantics_fact_receipts.pop(scope.identity, None)
+                    committed_scopes += 1
+                    if idx % 32 == 0 or idx == len(outstanding):
+                        _, _, pressure = self._streaming_admission_limits(validator_workers)
+                        _collect_window(_full_gc_due(pressure))
+                state["validation_queue_drained"] = all_drained
+                return
+
+            # Bounded streaming scheduler path with low-watermark background pre-warming
+            # and single-writer micro-batch WAL commits.
+            prewarm_batch_size = min(16, max(4, initial_scope_cap))
+            prewarm_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=2)
+            prewarm_stop = threading.Event()
+            prewarm_token = current_cancellation_token() or self._cancellation_token
+
+            def _prewarm_worker() -> None:
+                try:
+                    with bind_cancellation_token(prewarm_token):
+                        cursor = 0
+                        total_out = len(outstanding)
+                        while cursor < total_out and not prewarm_stop.is_set():
+                            if prewarm_token.is_cancelled():
+                                return
+                            batch = outstanding[cursor : cursor + prewarm_batch_size]
+                            cursor += len(batch)
+                            self._prepare_validation_semantic_window(
+                                [scope for scope, _issues in batch]
+                            )
+                            while not prewarm_stop.is_set():
+                                if prewarm_token.is_cancelled():
+                                    return
+                                try:
+                                    prewarm_queue.put(("batch", batch), timeout=0.05)
+                                    break
+                                except queue.Full:
+                                    continue
+                        while not prewarm_stop.is_set():
+                            try:
+                                prewarm_queue.put(("done", None), timeout=0.05)
+                                break
+                            except queue.Full:
+                                continue
+                except CancellationError:
+                    return
+                except BaseException as exc:
+                    while not prewarm_stop.is_set():
+                        try:
+                            prewarm_queue.put(("error", exc), timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
+
+            prewarm_thread = threading.Thread(
+                target=_prewarm_worker,
+                name="zscope-validation-prewarm",
+                daemon=True,
+            )
+            prewarm_thread.start()
+
+            stats_map: dict[int, dict[str, Any]] = {}
+            if validation_run is not None:
+                state["_validation_checkpoint_stats"] = stats_map
+
+            # Track active helpers separately from settled-but-uncommitted metadata so
+            # heavy Analyzer/ScopedCodeIndex objects are released immediately on close.
+            active_helpers: Dict[int, Any] = {}
+            scope_meta: Dict[
+                int,
+                tuple[
+                    InstanceScope,
+                    "InstanceSemanticsSnapshot",
+                    dict[int, ValidationKey],
+                    dict[str, str],
+                ],
+            ] = {}
+            pending_commit: List[
+                tuple[InstanceScope, "InstanceSemanticsSnapshot", List[ValidationResult]]
+            ] = []
+            last_commit_at = time.monotonic()
+            flush_count = 0
+            committed_scopes = resumed_scope_count
+            interval_timing = WindowTiming(profile, validator_workers)
+            interval_scopes = 0
+            interval_items = 0
+            interval_prep_s = 0.0
+            report_window_no = resumed_scope_count // commit_every_scopes if resumed_scope_count else 0
+
+            def _next_prewarmed_scopes() -> (
+                Iterable[tuple[ValidationRunner, List[Dict[str, Any]], Callable[[], None]] | None]
+            ):
+                nonlocal interval_prep_s
+                scope_idx = 0
+                while True:
+                    wait_started = time.monotonic()
+                    prewarm_token.raise_if_cancelled()
+                    try:
+                        kind, payload = prewarm_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        # Return control for timed commits and already submitted work.
+                        interval_prep_s += time.monotonic() - wait_started
+                        yield None
+                        continue
+                    interval_prep_s += time.monotonic() - wait_started
+                    if kind == "done":
+                        break
+                    if kind == "error":
+                        raise payload
+                    for scope, issues in payload:
+                        prewarm_token.raise_if_cancelled()
+                        analyzer = self._instance_validation_helper(scope)
+                        snapshot = analyzer._instance_semantics_snapshot
+                        assert snapshot is not None
+                        scoped_keys: dict[int, ValidationKey] = {}
+                        scoped_hashes: dict[str, str] = {}
+                        if validation_run is not None:
+                            scoped_keys, scoped_hashes = self._validation_keys(
+                                validation_run, analyzer, snapshot, issues
+                            )
+                        active_helpers[scope_idx] = analyzer
+                        scope_meta[scope_idx] = (scope, snapshot, scoped_keys, scoped_hashes)
+                        runner = analyzer.validation_runner
+                        check_fn = analyzer._require_instance_semantics_current
+                        del analyzer, snapshot
+                        yield (runner, issues, check_fn)
+                        del runner, check_fn
+                        scope_idx += 1
+
+            def _require_admitted_current(indices: List[int]) -> None:
+                pairs = [
+                    (scope_meta[idx][0], scope_meta[idx][1])
+                    for idx in indices
+                    if idx in scope_meta
+                ]
+                if pairs:
+                    self._require_validation_window_current(pairs)
+
+            def _on_scope_closed(scope_idx: int) -> None:
+                helper = active_helpers.pop(scope_idx, None)
+                if helper is not None:
+                    close_helper = getattr(helper, "close", None)
+                    if callable(close_helper):
+                        close_helper()
+
+            def _on_scope_settled(
+                scope_idx: int,
+                issues: List[Dict[str, Any]],
+                scope_state: Dict[str, Any],
+            ) -> None:
+                nonlocal interval_scopes, interval_items
+                meta = scope_meta.pop(scope_idx, None)
+                if meta is None:
+                    return
+                scope, snapshot, scoped_keys, scoped_hashes = meta
+                scope_results: List[ValidationResult] = []
+                if validation_run is not None:
+                    buckets = {
+                        id(issue): bucket
+                        for bucket in ("issues", "observations", "suppressed")
+                        for issue in scope_state.get(bucket, [])
+                    }
+                    scope_results = [
+                        ValidationResult(
+                            scoped_keys[id(issue)],
+                            issue,
+                            stats_map.pop(id(issue), {}),
+                            buckets.get(id(issue), ""),
+                            scoped_hashes,
+                        )
+                        for issue in issues
+                    ]
+                    if any(
+                        not r.disposition or r.disposition == "interrupted" for r in scope_results
+                    ):
+                        raise ValueError("validation_window_contains_unsettled_obligation")
+                pending_commit.append((scope, snapshot, scope_results))
+                interval_scopes += 1
+                interval_items += len(issues)
+
+            def _should_flush_commit() -> bool:
+                if not pending_commit:
+                    return False
+                if len(pending_commit) >= commit_every_scopes:
+                    return True
+                return (time.monotonic() - last_commit_at) >= commit_interval_s
+
+            def _on_wave_elapsed(phase_name: str, seconds: float) -> None:
+                if phase_name in interval_timing.phases:
+                    interval_timing.phases[phase_name] += max(0.0, seconds)
+
+            def _on_flush_commit(is_final: bool) -> None:
+                nonlocal last_commit_at, flush_count, committed_scopes
+                nonlocal interval_timing, interval_scopes, interval_items, interval_prep_s, report_window_no
+                cur_scope_cap, cur_obl_cap, pressure = _sample_limits()
+                if pending_commit:
+                    commit_pairs = [(sc, sn) for sc, sn, _ in pending_commit]
+                    commit_results = [res for _, _, rs in pending_commit for res in rs]
+                    self._require_validation_window_current(commit_pairs)
+                    if validation_run is not None:
+                        if any(
+                            not r.disposition or r.disposition == "interrupted"
+                            for r in commit_results
+                        ):
+                            raise ValueError("validation_window_contains_unsettled_obligation")
+                        with interval_timing.phase("commit_s"):
+                            validation_run.commit(commit_results)
+                    # Only release per-scope semantic receipts after durable WAL commit succeeds.
+                    with self._scratch_lock():
+                        for sc, _sn in commit_pairs:
+                            self._validation_semantics_snapshots.pop(sc.identity, None)
+                            self._validation_semantics_receipts.pop(sc.identity, None)
+                            self._validation_semantics_fact_receipts.pop(sc.identity, None)
+                    pending_commit.clear()
+                    committed_scopes += len(commit_pairs)
+                    flush_count += 1
+                    last_commit_at = time.monotonic()
+
+                pressure_gc_due = interval_scopes > 0 and _full_gc_due(pressure)
+                should_report = (
+                    (is_final and interval_scopes > 0)
+                    or pressure_gc_due
+                    or interval_scopes >= max(64, commit_every_scopes * 2)
+                )
+                if should_report:
+                    report_window_no += 1
+                    interval_timing.phases["prep_s"] = interval_prep_s
+                    with interval_timing.phase("gc_s"):
+                        _collect_window(pressure_gc_due)
+                    rss = process_rss(os.getpid())
+                    logger.info(
+                        "[validation-queue] window_timing %s",
+                        json.dumps(
+                            {
+                                "window": report_window_no,
+                                "mode": "streaming",
+                                "gc_generation": 2 if pressure_gc_due else 0,
+                                "microbatch_flushes": flush_count,
+                                "scopes": interval_scopes,
+                                "outstanding_scopes": interval_scopes,
+                                "items": interval_items,
+                                **interval_timing.payload(),
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                    log_validation_memory(
+                        self,
+                        "window_end",
+                        after_gc=True,
+                        state={
+                            "window": report_window_no,
+                            "issues": state["issues"],
+                            "observations": state["observations"],
+                            "suppressed": state.get("suppressed", []),
+                        },
+                    )
+                    logger.info(
+                        "[validation-queue] progress completed_groups=%d/%d confirmed=%d "
+                        "review=%d elapsed=%.2fs rss_mb=%s%s",
+                        committed_scopes,
+                        len(groups),
+                        len(state["issues"]),
+                        len(state["observations"]),
+                        time.monotonic() - started,
+                        f"{rss / (1024 * 1024):.1f}" if rss is not None else "unknown",
+                        _slot_summary(),
+                    )
+                    interval_timing = WindowTiming(profile, validator_workers)
+                    interval_scopes = 0
+                    interval_items = 0
+                    interval_prep_s = 0.0
+                elif not is_final and flush_count > 0:
+                    rss = process_rss(os.getpid())
+                    logger.info(
+                        "[validation-queue] microbatch_commit flushes=%d completed_groups=%d/%d "
+                        "interval_scopes=%d interval_items=%d scope_cap=%d obl_cap=%d pressure=%s "
+                        "elapsed=%.2fs rss_mb=%s%s",
+                        flush_count,
+                        committed_scopes,
+                        len(groups),
+                        interval_scopes,
+                        interval_items,
+                        cur_scope_cap,
+                        cur_obl_cap,
+                        pressure,
+                        time.monotonic() - started,
+                        f"{rss / (1024 * 1024):.1f}" if rss is not None else "unknown",
+                        _slot_summary(),
+                    )
+
+            def _dynamic_scope_cap() -> int:
+                cap, _obl, _pressure = self._streaming_admission_limits(validator_workers)
+                return cap
+
+            def _dynamic_obligation_cap() -> int:
+                _cap, obl, _pressure = self._streaming_admission_limits(validator_workers)
+                return obl
+
+            try:
+                with bind_cancellation_token(prewarm_token):
+                    ValidationRunner.run_scheduled_scopes(
+                        state,
+                        _next_prewarmed_scopes(),
+                        self._scheduler,
+                        streaming=True,
+                        max_active_scopes=_dynamic_scope_cap,
+                        max_active_obligations=_dynamic_obligation_cap,
+                        require_admitted_current=_require_admitted_current,
+                        on_scope_settled=_on_scope_settled,
+                        should_flush_commit=_should_flush_commit,
+                        on_flush_commit=_on_flush_commit,
+                        on_scope_closed=_on_scope_closed,
+                        on_wave_elapsed=_on_wave_elapsed,
+                    )
+            finally:
+                prewarm_stop.set()
+                while not prewarm_queue.empty():
+                    try:
+                        prewarm_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                prewarm_thread.join(timeout=5.0)
+                for helper in list(active_helpers.values()):
+                    close_helper = getattr(helper, "close", None)
+                    if callable(close_helper):
+                        close_helper()
+                active_helpers.clear()
+        finally:
+            state.pop("_validation_checkpoint_stats", None)
+            state.pop("_validation_checkpoint_bucket_starts", None)
+            self.release_validation_scratch()
+
+    @staticmethod
+    def _validation_group_issue_sort_key(
+        issue: dict[str, Any],
+    ) -> tuple[str, str, str, str, tuple[str, ...]]:
+        return (
+            str(issue.get("obligation_uid") or ""),
+            str(issue.get("evidence_hash") or ""),
+            str(issue.get("decision_evidence_hash") or ""),
+            str(issue.get("context_signature") or ""),
+            tuple(sorted({str(uid) for uid in (issue.get("occurrence_uids") or ()) if str(uid)})),
+        )
+
+    @staticmethod
+    def _validation_keys(
+        run: ValidationRun, analyzer: Analyzer, snapshot: "InstanceSemanticsSnapshot",
+        issues: list[dict[str, Any]],
+    ) -> tuple[dict[int, ValidationKey], dict[str, str]]:
+        # Group planning can share mirror evidence and investigation budgets.
+        # Bind all members so changing one cannot leave an obsolete alias, while
+        # canonicalizing arrival-order-dependent occurrence and member ordering.
+        members = [
+            (
+                str(issue["obligation_uid"]),
+                issue.get("evidence_hash"),
+                issue.get("decision_evidence_hash"),
+                issue.get("context_signature"),
+                sorted({str(uid) for uid in (issue.get("occurrence_uids") or ()) if str(uid)}),
+                (issue.get("evidence_pack") or {}).get("hierarchical_supplement"),
+            )
+            for issue in issues
+        ]
+        members.sort(
+            key=lambda item: (
+                item[0],
+                str(item[1] or ""),
+                str(item[2] or ""),
+                str(item[3] or ""),
+                tuple(item[4]),
+                ValidationRunner._stable_hash(item[5]),
+            )
+        )
+        validator = analyzer.validation_runner.checkpoint_model_identity()
+        identity = ValidationRunner._stable_hash({"validator": validator, "members": members})
+        keys = {
+            id(issue): ValidationKey(
+                str(issue["obligation_uid"]), issue_build_context_id(issue),
+                str(issue.get("evidence_hash") or ""), str(issue.get("decision_evidence_hash") or ""),
+                str(issue.get("context_signature") or ""), snapshot.digest, run.input_revision, identity,
+            )
+            for issue in issues
+        }
+        return keys, checkpoint_hashes(snapshot, validator, ValidationRunner._stable_hash(members))
+
+    def _restore_validation_windows(
+        self, state: dict[str, Any], groups: list[tuple[InstanceScope, list[dict[str, Any]]]],
+        run: ValidationRun,
+    ) -> tuple[set[str], list[ValidationResult]]:
+        previous = run.previous_results()
+        restored: set[str] = set()
+        resumed: list[ValidationResult] = []
+        summary = ResumeSummary(previous)
+        for scope, issues in groups:
+            missing = sum(issue["obligation_uid"] not in previous for issue in issues)
+            if missing:
+                summary.reasons["missing_members"] += missing
+                if missing < len(issues):
+                    summary.reasons["incomplete_scope"] += len(issues) - missing
+                continue
+            self._cancellation_token.raise_if_cancelled()
+            analyzer = self._instance_validation_helper(scope)
+            snapshot = analyzer._instance_semantics_snapshot
+            assert snapshot is not None
+            keys, hashes = self._validation_keys(run, analyzer, snapshot, issues)
+            matches = [
+                next((result for result in previous[issue["obligation_uid"]] if result.key == keys[id(issue)]), None)
+                for issue in issues
+            ]
+            # Keep the original short-circuit order. A sibling skipped because its
+            # group failed has not itself been proven to have stale feedback.
+            failed = next((
+                index for index, result in enumerate(matches)
+                if result is None or not analyzer.validation_runner.checkpoint_feedback_current(result.issue)
+            ), None)
+            if failed is None:
+                self._require_validation_snapshot_current(scope, snapshot)
+                analyzer._require_instance_semantics_current()
+                for issue, result in zip(issues, matches):
+                    assert result is not None
+                    issue.clear()
+                    issue.update(result.issue)
+                    if result.bucket:
+                        state.setdefault(result.bucket, []).append(issue)
+                    self._candidate_ledger.mark_issue_terminal(
+                        issue, disposition=result.disposition, status=result.status,
+                    )
+                    analyzer.validation_runner.restore_checkpoint_stats(state, result.stats)
+                    resumed.append(result)
+                restored.add(scope.identity)
+                state["validation_group_count"] = state.get("validation_group_count", 0) + len(issues)
+            else:
+                for index, (issue, match) in enumerate(zip(issues, matches)):
+                    if match is None:
+                        reason = mismatch_reason(
+                            keys[id(issue)], hashes, previous[issue["obligation_uid"]]
+                        )
+                    else:
+                        reason = "changed_feedback" if index == failed else "scope_member_mismatch"
+                    summary.reasons[reason] += 1
+            self._validation_semantics_snapshots.pop(scope.identity, None)
+            self._validation_semantics_receipts.pop(scope.identity, None)
+            self._validation_semantics_fact_receipts.pop(scope.identity, None)
+        logger.info(
+            "[validation-queue] resume_summary %s",
+            json.dumps(summary.payload(len(resumed)), sort_keys=True),
+        )
+        return restored, resumed
+
+    @staticmethod
+    def _commit_unscoped_validation(run: ValidationRun, issues: list[dict[str, Any]]) -> None:
+        if issues:
+            run.commit([
+                ValidationResult(
+                    ValidationKey(
+                        issue["obligation_uid"], issue_build_context_id(issue),
+                        issue.get("evidence_hash", ""), issue.get("decision_evidence_hash", ""),
+                        issue.get("context_signature", ""), "", run.input_revision, "",
+                    ),
+                    {**issue, "candidate_disposition": "needs_review"}, {}, "observations",
+                )
+                for issue in issues
+            ])
+
     def _instance_validation_helper(self, scope: InstanceScope) -> Analyzer:
         """A validation helper pinned to one exact instance build scope.
 
@@ -3298,7 +4379,7 @@ class ParallelAnalyzer:
         snapshot = self._validation_semantic_snapshot(scope)
         context = self._instance_semantics_context
         assert context is not None
-        return Analyzer(
+        helper = Analyzer(
             self.base_config,
             semantic_result=None,
             artifact_reuse_enabled=getattr(self, "_artifact_reuse_enabled", True),
@@ -3335,6 +4416,8 @@ class ParallelAnalyzer:
             # turn the one-pass scanner back into entry/candidate-scaled IO.
             instance_semantics_current=self._validation_snapshot_is_frozen,
         )
+        track_validation_objects(self, helper)
+        return helper
 
     def _scope_for_pending_issue(self, issue: Dict[str, Any]) -> Optional[InstanceScope]:
         """The exact scheduled scope an obligation belongs to, or ``None``."""
@@ -3387,7 +4470,13 @@ class ParallelAnalyzer:
                 ungrouped.append(issue)
                 continue
             grouped.setdefault(scope.identity, (scope, []))[1].append(issue)
-        return [grouped[key] for key in sorted(grouped)], ungrouped
+        return [
+            (
+                grouped[key][0],
+                sorted(grouped[key][1], key=self._validation_group_issue_sort_key),
+            )
+            for key in sorted(grouped)
+        ], ungrouped
 
     @staticmethod
     def _validator_v3_outcome_summary(issues: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -3532,184 +4621,40 @@ class ParallelAnalyzer:
             and resolve_scan_depth(self.base_config) in {"fast", "balanced", "deep"}
         )
 
-    @staticmethod
-    def _fast_analysis_unit_id(*parts: str) -> str:
-        material = json.dumps(
-            ["zscope.fast-static-scan.v1", *[str(part or "") for part in parts]],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        return hashlib.sha256(material).hexdigest()
+    def _source_is_in_project(self, source: str) -> bool:
+        return source_is_in_project(self.base_config.project.project_root, source)
 
-    def _fast_static_cache_root(self) -> Tuple[Optional[Path], str]:
-        """Return a project-contained cache root without following symlinks.
-
-        Cache availability is never evidence authority.  An unwritable or
-        redirected cache therefore makes the run cold instead of weakening
-        candidate identity or failing the scan.
-        """
-
-        try:
-            root = Path(self.base_config.project.project_root).resolve()
-            cursor = root
-            for part in _FAST_STATIC_CACHE_DIRECTORY:
-                cursor = cursor / part
-                if cursor.exists() and cursor.is_symlink():
-                    return None, "cache_path_symlink"
-            cursor.mkdir(parents=True, exist_ok=True)
-            resolved = cursor.resolve()
-            resolved.relative_to(root)
-            return resolved, ""
-        except (OSError, RuntimeError, ValueError) as exc:
-            return None, f"cache_root_unavailable:{type(exc).__name__}"
-
-    def _fast_static_cache_identity(
-        self,
-        *,
-        build_context_id: str,
-        function_scope: InstanceScope,
-        wrapper_context: Mapping[str, Any],
-        build_context: Mapping[str, Any],
-        semantic_overlay: Mapping[str, Any],
-        callee_digests: Optional[Mapping[str, Any]] = None,
-    ) -> str:
-        effective = getattr(self.base_config, "effective_rules", None)
-        provenance = getattr(effective, "provenance", None)
-        payload = {
-            "schema": _FAST_STATIC_CACHE_SCHEMA,
-            "build_context_id": build_context_id,
-            "usr": function_scope.usr,
-            "source": function_scope.source,
-            "function": wrapper_context.get("func_name"),
-            "signature": wrapper_context.get("signature"),
-            "start_line": wrapper_context.get("start_line"),
-            "end_line": wrapper_context.get("end_line"),
-            "source_text": wrapper_context.get("code"),
-            "status_callee_facts": callee_digests or {},
-            # Program facts carry the current AST/CFG/type/macro/native input
-            # receipts.  The context adds compiler, target, dependency and
-            # native tool identity, so a different compile variant cannot hit.
-            "program_facts": wrapper_context.get("program_facts"),
-            "build_context": dict(build_context),
-            "effective_rules_sha256": str(getattr(provenance, "effective_sha256", "") or ""),
-            "runtime_analysis": vars(self.base_config.analysis),
-            # Only the instance materialized overlay is authoritative here;
-            # workbook/model proposals are not allowed into this fast path.
-            "semantic_overlay": dict(semantic_overlay),
-        }
-        material = json.dumps(
-            payload,
-            sort_keys=True,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            default=str,
-        ).encode("utf-8")
-        return hashlib.sha256(material).hexdigest()
-
-    @staticmethod
-    def _read_fast_static_cache(
-        path: Path,
-        *,
-        cache_key: str,
-        build_context_id: str,
-        unit_kind: str,
-        unit_identity: str,
-    ) -> Optional[List[Dict[str, Any]]]:
-        try:
-            if path.is_symlink() or not path.is_file():
-                return None
-            if path.stat().st_size > _FAST_STATIC_CACHE_MAX_BYTES:
-                return None
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError, TypeError):
-            return None
-        if not isinstance(payload, dict):
-            return None
-        if (
-            payload.get("schema") != _FAST_STATIC_CACHE_SCHEMA
-            or payload.get("cache_key") != cache_key
-            or payload.get("build_context_id") != build_context_id
-            or payload.get("unit_kind") != unit_kind
-            or payload.get("unit_identity") != unit_identity
-        ):
-            return None
-        candidates = payload.get("candidates")
-        if not isinstance(candidates, list) or any(
-            not isinstance(candidate, dict) for candidate in candidates
-        ):
-            return None
-        return [deepcopy(candidate) for candidate in candidates]
-
-    @staticmethod
-    def _write_fast_static_cache(
-        path: Path,
-        *,
-        cache_key: str,
-        build_context_id: str,
-        unit_kind: str,
-        unit_identity: str,
-        candidates: Sequence[Mapping[str, Any]],
-    ) -> None:
-        atomic_json(
-            path,
-            {
-                "schema": _FAST_STATIC_CACHE_SCHEMA,
-                "cache_key": cache_key,
-                "build_context_id": build_context_id,
-                "unit_kind": unit_kind,
-                "unit_identity": unit_identity,
-                "candidates": [deepcopy(dict(candidate)) for candidate in candidates],
-            },
+    def _fast_route_project_body(self, function: str, file_hint: str) -> bool:
+        query: Dict[str, Any] = {"max_lines": 1, "warn_missing": False}
+        if file_hint:
+            query["file_path"] = file_hint
+        impl = self.code_index.get_function_impl(function, **query)
+        return bool(
+            isinstance(impl, dict)
+            and self._source_is_in_project(str(impl.get("file") or file_hint or ""))
         )
 
-    def _fast_static_graph_cache_identity(
-        self,
-        *,
-        build_context_id: str,
-        build_context: Mapping[str, Any],
-        function_cache_keys: Sequence[str],
-        semantic_overlay: Mapping[str, Any],
-        link_receipts: Sequence[Mapping[str, Any]],
-    ) -> str:
-        effective = getattr(self.base_config, "effective_rules", None)
-        provenance = getattr(effective, "provenance", None)
-        payload = {
-            "schema": _FAST_STATIC_CACHE_SCHEMA,
-            "unit_kind": "graph",
-            "build_context_id": build_context_id,
-            "build_context": dict(build_context),
-            "function_cache_keys": sorted(str(item) for item in function_cache_keys),
-            "semantic_overlay": dict(semantic_overlay),
-            "link_receipts": [dict(item) for item in link_receipts],
-            "effective_rules_sha256": str(getattr(provenance, "effective_sha256", "") or ""),
-            "runtime_analysis": vars(self.base_config.analysis),
-        }
-        material = json.dumps(
-            payload,
-            sort_keys=True,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            default=str,
-        ).encode("utf-8")
-        return hashlib.sha256(material).hexdigest()
-
-    def _source_is_in_project(self, source: str) -> bool:
-        if not source:
-            return False
-        try:
-            root = Path(self.base_config.project.project_root).resolve()
-            path = Path(source)
-            if not path.is_absolute():
-                path = root / path
-            path.resolve().relative_to(root)
-            return True
-        except (OSError, ValueError, RuntimeError):
-            return False
+    def _fast_route_callees(self, function: str) -> Tuple[Tuple[str, str], ...]:
+        # Attribution uses the project's navigation graph, including links
+        # beyond one compilation unit.
+        rows = self.code_index.get_callees(function, limit=1_000_000)
+        return tuple(
+            (
+                str(row.get("name") or row.get("callee_name") or "").strip(),
+                str(row.get("filename") or row.get("file") or ""),
+            )
+            for row in rows or []
+            if isinstance(row, dict)
+        )
 
     def _fast_reachability_routes(
         self,
         scoped_entries: Sequence[Tuple[FunctionEntry, Optional[InstanceScope]]],
         function_names: Set[str],
+        *,
+        project_body: Callable[[str, str], bool],
+        callee_rows: Callable[[str], Tuple[Tuple[str, str], ...]],
+        is_project_path: Callable[[str], bool],
     ) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
         """Compute entry attribution without using it to drive discovery."""
 
@@ -3721,16 +4666,9 @@ class ParallelAnalyzer:
             if function in project_body_cache:
                 return project_body_cache[function]
             try:
-                query: Dict[str, Any] = {"max_lines": 1, "warn_missing": False}
-                if file_hint:
-                    query["file_path"] = file_hint
-                impl = self.code_index.get_function_impl(function, **query)
+                result = project_body(function, file_hint)
             except Exception:
-                impl = None
-            result = bool(
-                isinstance(impl, dict)
-                and self._source_is_in_project(str(impl.get("file") or file_hint or ""))
-            )
+                result = False
             project_body_cache[function] = result
             return result
 
@@ -3738,10 +4676,10 @@ class ParallelAnalyzer:
             if scope is None:
                 continue
             entry_identity = entry.identity_key(self.base_config.project.project_root)
-            pending: List[Tuple[str, List[str]]] = [(entry.function_name, [entry.function_name])]
+            pending = deque([(entry.function_name, [entry.function_name])])
             seen: Set[str] = set()
             while pending:
-                function, call_path = pending.pop(0)
+                function, call_path = pending.popleft()
                 if function in seen:
                     continue
                 seen.add(function)
@@ -3753,10 +4691,7 @@ class ParallelAnalyzer:
                         }
                     )
                 try:
-                    # Navigation is project/link-group scoped.  A TU-scoped
-                    # facade intentionally hides the very cross-TU edges that
-                    # attribution is meant to follow.
-                    callees = self.code_index.get_callees(function, limit=1_000_000)
+                    callees = callee_rows(function)
                 except Exception as exc:
                     unclosed_edges.append(
                         {
@@ -3767,20 +4702,16 @@ class ParallelAnalyzer:
                         }
                     )
                     continue
-                for row in callees or []:
-                    if not isinstance(row, dict):
-                        continue
-                    callee = str(row.get("name") or row.get("callee_name") or "").strip()
+                for callee, declared_file in callees:
                     if not callee or callee in call_path:
                         continue
                     if callee in function_names:
                         pending.append((callee, [*call_path, callee]))
                         continue
-                    declared_file = str(row.get("filename") or row.get("file") or "")
                     if has_project_body(callee, declared_file):
                         pending.append((callee, [*call_path, callee]))
                         continue
-                    if declared_file and self._source_is_in_project(declared_file):
+                    if declared_file and is_project_path(declared_file):
                         unclosed_edges.append(
                             {
                                 "entry_identity": entry_identity,
@@ -3968,155 +4899,6 @@ class ParallelAnalyzer:
                 projected.contracts.pairs.append(value)
         return projected, records
 
-    @staticmethod
-    def _compile_fast_native_wrapper_contracts(
-        *,
-        build_context_id: str,
-        semantics: LocalPatternSemantics,
-        overlay: Dict[str, Any],
-        functions: Sequence[
-            Tuple[
-                InstanceScope,
-                Dict[str, Any],
-                Dict[str, Any],
-                str,
-                FunctionFactSummary,
-            ]
-        ],
-    ) -> Dict[str, Any]:
-        """Publish verified native or source-composed effects for the current build."""
-        from ..semantics.contract_compiler import _combine_wrapper_contracts
-        from ..semantics.contracts import ApiContract, code_tokens, digest
-        from ..semantics.native_wrappers import infer_native_wrapper
-
-        accepted: Set[str] = set()
-        rejected_identities: Dict[str, Dict[str, Any]] = {}
-        authorized_identities: Dict[str, Dict[str, Any]] = {}
-        passes = 0
-        for _ in range(max(1, len(functions))):
-            passes += 1
-            changed = False
-            for scope, _impl, context, unit_id, _fact_summary in functions:
-                try:
-                    inference = infer_native_wrapper(context, semantics.contracts)
-                    wrapper_rows = _combine_wrapper_contracts(
-                        context, semantics.contracts, inference
-                    )
-                except Exception as exc:
-                    reason = f"compiler_error:{type(exc).__name__}"
-                    identity = f"{build_context_id}:{scope.usr}"
-                    rejected_identities[identity] = {
-                        "analysis_unit_id": unit_id,
-                        "build_context_id": build_context_id,
-                        "usr": scope.usr,
-                        "function": str(context.get("func_name") or ""),
-                        "file": str(context.get("file_path") or scope.source or ""),
-                        "reasons": [reason],
-                    }
-                    continue
-                if inference["reasons"]:
-                    identity = f"{build_context_id}:{scope.usr}"
-                    reasons = sorted({str(value) for value in inference["reasons"] if value})
-                    rejected_identities[identity] = {
-                        "analysis_unit_id": unit_id,
-                        "build_context_id": build_context_id,
-                        "usr": scope.usr,
-                        "function": str(context.get("func_name") or ""),
-                        "file": str(context.get("file_path") or scope.source or ""),
-                        "reasons": reasons,
-                    }
-                native_rows = []
-                for row in wrapper_rows:
-                    if not isinstance(row, dict):
-                        continue
-                    symbol = row.get("symbol")
-                    if isinstance(symbol, dict) and not symbol.get("usr"):
-                        row = dict(row, symbol={**symbol, "usr": scope.usr})
-                    verification = row.get("verification")
-                    verification = verification if isinstance(verification, dict) else {}
-                    source_composed = (
-                        verification.get("method") == "source_composition"
-                        and verification.get("source_hash") == digest(code_tokens(context["code"]))
-                        and verification.get("mapping_verified") is True
-                    )
-                    contract = ApiContract.from_row({"contract": row})
-                    if contract is None:
-                        identity = f"{build_context_id}:{scope.usr}"
-                        rejected_identities[identity] = {
-                            "analysis_unit_id": unit_id,
-                            "build_context_id": build_context_id,
-                            "usr": scope.usr,
-                            "function": str(context.get("func_name") or ""),
-                            "file": str(context.get("file_path") or scope.source or ""),
-                            "reasons": ["contract_decode_failed"],
-                        }
-                        continue
-                    evidence = contract.evidence if isinstance(contract.evidence, list) else []
-                    exact_receipt = any(
-                        isinstance(item, dict)
-                        and str(item.get("function_usr") or "") == scope.usr
-                        and str(item.get("build_context_id") or "") == build_context_id
-                        and bool(item.get("native_input_hash"))
-                        for item in evidence
-                    )
-                    if (
-                        contract.symbol.build_context_id != build_context_id
-                        or contract.symbol.usr != scope.usr
-                        or not (source_composed or exact_receipt)
-                        or not contract.effects_trusted
-                    ):
-                        identity = f"{build_context_id}:{scope.usr}"
-                        rejected_identities[identity] = {
-                            "analysis_unit_id": unit_id,
-                            "build_context_id": build_context_id,
-                            "usr": scope.usr,
-                            "function": str(context.get("func_name") or ""),
-                            "file": str(context.get("file_path") or scope.source or ""),
-                            "reasons": ["native_receipt_not_exact"],
-                        }
-                        continue
-                    # Structurally equivalent wrappers remain distinct native
-                    # authorities.  For example ``_safe_malloc`` and
-                    # ``_str_dup`` are both allocator contracts, but consumers
-                    # must be authorized against the exact wrapper USR in the
-                    # current BuildContext.
-                    native_rows.append((contract, f"{scope.usr}:{digest(contract.structural())}"))
-                for contract, identity in native_rows:
-                    if identity in accepted:
-                        continue
-                    semantics.contracts.add(contract)
-                    semantics.add_api(contract.role, contract.symbol.name, contract.source)
-                    accepted.add(identity)
-                    wrapper_identity = f"{build_context_id}:{scope.usr}"
-                    authorized_identities[wrapper_identity] = {
-                        "analysis_unit_id": unit_id,
-                        "build_context_id": build_context_id,
-                        "usr": scope.usr,
-                        "function": str(context.get("func_name") or ""),
-                        "file": str(context.get("file_path") or scope.source or ""),
-                        "role": contract.role,
-                    }
-                    rejected_identities.pop(wrapper_identity, None)
-                    changed = True
-            if not changed:
-                break
-        overlay["contract_version"] = semantics.contracts.version
-        overlay["api_contracts"] = [
-            contract.to_dict() for contract in semantics.contracts.contracts
-        ]
-        overlay["api_pairs"] = [pair.to_dict() for pair in semantics.contracts.pairs]
-        rejected_by_reason: Dict[str, int] = {}
-        for record in rejected_identities.values():
-            for reason in record.get("reasons") or []:
-                rejected_by_reason[str(reason)] = rejected_by_reason.get(str(reason), 0) + 1
-        return {
-            "authorized": len(authorized_identities),
-            "authorized_identities": list(authorized_identities.values()),
-            "rejected_by_reason": dict(sorted(rejected_by_reason.items())),
-            "rejected_identities": list(rejected_identities.values()),
-            "fixed_point_passes": passes,
-        }
-
     @timed("static_candidate_pass_s")
     def _run_scoped_fast_static_pass(
         self,
@@ -4136,21 +4918,7 @@ class ParallelAnalyzer:
             "activated": False,
             "status": "running",
             "unique_function_instances": 0,
-            "local_analysis_executions": 0,
-            "local_engine_executions": {
-                "cpp_clang_cfg": 0,
-                "cpp_regex": 0,
-                "cpp_graph_view": 0,
-                "cpp_clang_matcher": 0,
-                "extension_provider": 0,
-            },
-            "duplicate_local_executions": 0,
-            "unique_graph_units": 0,
-            "graph_analysis_units": 0,
-            "backend_analysis_units": 0,
-            "link_group_graph_units": 0,
-            "link_group_scc_count": 0,
-            "analysis_units": [],
+            **build_telemetry(),
             "planned_build_contexts": [],
             "completed_build_contexts": [],
             "link_coverage": {
@@ -4164,22 +4932,6 @@ class ParallelAnalyzer:
                 "degraded_units": [],
                 "by_build_context": {},
             },
-            "semantic_authorization": {
-                "authorized": 0,
-                "authorized_identities": [],
-                "rejected_by_reason": {},
-                "rejected_identities": [],
-                "project_contracts_authorized": 0,
-                "project_authorized_identities": [],
-                "by_build_context": {},
-                "wrapper_contracts_authorized": 0,
-                "wrapper_authorized_identities": [],
-                "wrapper_rejected_by_reason": {},
-                "wrapper_rejected_identities": [],
-                "wrapper_fixed_point_passes": 0,
-                "link_group_projected_contracts": 0,
-                "link_group_projected_identities": [],
-            },
             "candidate_funnel": {
                 "raw": 0,
                 "dedup": 0,
@@ -4188,26 +4940,6 @@ class ParallelAnalyzer:
                 "confirmed": 0,
                 "rejected": 0,
                 "needs_review": 0,
-            },
-            "cache": {
-                "status": "initializing",
-                "cold_misses": 0,
-                "hot_hits": 0,
-                "local_cold_misses": 0,
-                "local_hot_hits": 0,
-                "graph_cold_misses": 0,
-                "graph_hot_hits": 0,
-                "invalid_entries": 0,
-                "write_failures": 0,
-                "reused_candidate_count": 0,
-            },
-            "rule_execution": {
-                "executed_functions": 0,
-                "executed_by_rule": {},
-                "cache_reused_by_rule": {},
-                "emitted_by_rule": {},
-                "skipped_with_reason": {},
-                "declared_fact_prerequisites": {},
             },
             "validation_obligations": builtin_obligation_coverage(),
             "planning_gaps": [
@@ -4228,7 +4960,7 @@ class ParallelAnalyzer:
             for rule_state in effective_rules.rules
             if rule_state.state == "enabled"
         }
-        cache_root, cache_reason = self._fast_static_cache_root()
+        cache_root, cache_reason = fast_static_cache_root(self.base_config.project.project_root)
         if cache_root is None:
             state["cache"]["status"] = "unavailable"
             state["cache"]["reason"] = cache_reason
@@ -4250,7 +4982,6 @@ class ParallelAnalyzer:
                 if all(item.identity != scope.identity for item in existing):
                     existing.append(scope)
         buffered: List[Tuple[Analyzer, Dict[str, Any], List[Dict[str, Any]]]] = []
-        seen_units: Set[str] = set()
         project_routes: Dict[str, List[Dict[str, Any]]] = {}
         all_builds = set(getattr(self, "_fast_project_build_context_ids", []) or representatives)
         state["planned_build_contexts"] = sorted(all_builds)
@@ -4330,12 +5061,13 @@ class ParallelAnalyzer:
                         "llm_calls": 0,
                         "complete_coverage_proven": False,
                     }
-                    for build, data in {
-                        snapshot.scope.build_context_id: json.loads(
-                            bytes(snapshot.effect_payload)
-                        ).get("automatic_derivation", {})
-                        for snapshot in semantics_context.snapshots.values()
+                    for build, snapshot in {
+                        snap.scope.build_context_id: snap
+                        for snap in semantics_context.snapshots.values()
                     }.items()
+                    for data in (
+                        json.loads(bytes(snapshot.effect_payload)).get("automatic_derivation", {}),
+                    )
                 },
                 "dispatchers": {
                     status: sum(
@@ -4364,6 +5096,7 @@ class ParallelAnalyzer:
         link_receipts_by_build: Dict[str, List[Dict[str, Any]]] = {}
         link_groups: List[Dict[str, Any]] = []
         linked = None
+        linked_factory = None
         try:
             linked_factory = getattr(self.code_index, "linked_targets", None)
             linked = linked_factory() if callable(linked_factory) else None
@@ -4403,1028 +5136,418 @@ class ParallelAnalyzer:
             and set(str(value) for value in group.get("members") or []).issubset(representatives)
             for member in group.get("members") or []
         }
+        linked_target_builds = {
+            str(member)
+            for target in list(getattr(linked, "targets", []) or [])
+            if isinstance(target, dict) and len(target.get("members") or ()) > 1
+            for member in (target.get("members") or ())
+            if str(member) in representatives
+        }
+        use_usr_fallback = (
+            not link_groups
+            and not getattr(linked, "diagnostics", [])
+            and len(representatives) <= 64
+        )
+        keep_all_builds = use_usr_fallback or resolve_scan_depth(self.base_config) == "deep"
+        cross_tu_builds: Set[str] = (
+            set(representatives)
+            if keep_all_builds
+            else (linked_graph_builds | linked_target_builds)
+        )
+        streamed_unlinked_builds = [
+            bid for bid in sorted(representatives) if bid not in cross_tu_builds
+        ]
         build_runtime: Dict[str, Dict[str, Any]] = {}
-        used_status_link_targets: dict[str, set[str]] = {}
+        prepared_builds: Set[str] = set()
+        all_project_functions: Set[str] = set()
+        streamed_unlinked_occurrences: Dict[
+            Tuple[str, str, str],
+            List[Tuple[str, Any, Mapping[str, Any], InstanceScope]],
+        ] = {}
+        streamed_unlinked_counts: Dict[Tuple[str, str, str], int] = {}
+        streamed_unlinked_meta: Dict[str, Dict[str, Any]] = {}
+        shared_registrar: Optional[Analyzer] = None
+        def _release_scoped_index(index_obj: Any) -> None:
+            backing = getattr(index_obj, "__dict__", None)
+            if not isinstance(backing, dict):
+                return
+            for key in ("_program_rows", "_fact_queries", "_scope_gaps"):
+                container = backing.get(key)
+                if isinstance(container, (dict, list)):
+                    container.clear()
 
         def record_build_failure(build: str, exc: Exception) -> None:
             build_runtime.pop(build, None)
+            prepared_builds.discard(build)
             logger.exception("[fast-static] build context %s failed", build)
             state["failures"].append(
                 {"build_context_id": build, "reason": f"{type(exc).__name__}: {exc}"}
             )
 
-        for build_context_id in sorted(representatives):
-            self._cancellation_token.raise_if_cancelled()
-            build_started = time.monotonic()
-            entries_for_build = by_build.get(build_context_id, [])
-            representative_scope = representatives[build_context_id]
-            if entries_for_build:
-                representative_entry = entries_for_build[0][0]
-                representative_identity = representative_entry.identity_key(
-                    self.base_config.project.project_root
+        ordered_routes = OrderedBuildRoutes(
+            project_routes, all_project_functions, state["link_coverage"]["unclosed_edges"]
+        )
+        project_body = lru_cache(maxsize=32768)(self._fast_route_project_body)
+        callee_rows = lru_cache(maxsize=32768)(self._fast_route_callees)
+        is_project_path = lru_cache(maxsize=32768)(self._source_is_in_project)
+
+        def stage_routes(
+            build: str,
+            entries_for_build: Sequence[Tuple[FunctionEntry, InstanceScope]],
+            function_names: Set[str],
+        ) -> RouteRows:
+            discovered, unclosed = self._fast_reachability_routes(
+                [(entry, scope) for entry, scope in entries_for_build],
+                function_names,
+                project_body=project_body,
+                callee_rows=callee_rows,
+                is_project_path=is_project_path,
+            )
+            return ordered_routes.stage(build, function_names, discovered, unclosed)
+
+        def collect_routes(
+            entries_for_build: Sequence[Tuple[FunctionEntry, InstanceScope]],
+            function_names: Set[str],
+        ) -> RouteRows:
+            routes = stage_routes("", entries_for_build, function_names)
+            ordered_routes.commit("")
+            return routes
+
+        def plan_worker_routes(build: str, function_names: Set[str]) -> RouteRows:
+            return stage_routes(build, by_build.get(build, ()), function_names)
+
+        runner = FastStaticBuildRunner(
+            config=self.base_config,
+            code_index=self.code_index,
+            state=state,
+            cache_root=cache_root,
+            materialize=lambda scope: materialize_effect_semantics(
+                self._frozen_instance_semantic_snapshot(scope)
+            ),
+            make_helper=self._instance_validation_helper,
+            cancellation_token=self._cancellation_token,
+            collect_routes=collect_routes,
+            record_build_failure=record_build_failure,
+            linked_graph_builds=linked_graph_builds,
+            link_receipts_by_build=link_receipts_by_build,
+            linked_factory=linked_factory,
+        )
+        runner.validation_scopes = self._instance_scopes_by_build
+        runner.prepared_builds = prepared_builds
+        runner.observed_system_interfaces = observed_system_interfaces
+        used_status_link_targets = runner.used_status_link_targets
+
+        def _prepare_build_runtime(build_context_id: str) -> Optional[Dict[str, Any]]:
+            return runner.prepare(
+                build_context_id,
+                by_build.get(build_context_id, ()),
+                representatives[build_context_id],
+            )
+
+        def buffer_candidates(
+            scope: InstanceScope,
+            identity: str,
+            merged: List[Dict[str, Any]],
+            helper: Optional[Analyzer] = None,
+        ) -> None:
+            nonlocal shared_registrar
+            if not merged:
+                return
+            if shared_registrar is None:
+                shared_registrar = helper or self._instance_validation_helper(scope)
+            buffered.append(
+                (
+                    shared_registrar,
+                    {
+                        "candidate_ledger": self._candidate_ledger,
+                        "entry_identity": identity,
+                        "run_id": self.run_id,
+                    },
+                    merged,
                 )
-            else:
-                representative_entry = FunctionEntry(
-                    str((representative_scope.function_names or (representative_scope.usr,))[0]),
-                    file_path=representative_scope.source or None,
+            )
+
+        def finish_build(
+            build_context_id: str, runtime: Dict[str, Any], groups: List[CandidateGroup]
+        ) -> None:
+            merged = runner.finish(build_context_id, runtime, groups)
+            if merged:
+                buffer_candidates(
+                    runtime["representative_scope"],
+                    runtime["representative_identity"],
+                    merged,
+                    runtime["helper"],
                 )
-                representative_identity = f"__project_static__:{build_context_id}"
+
+        def _execute_build_runtime(
+            build_context_id: str,
+            runtime: Dict[str, Any],
+            *,
+            access_peers: LinkedAccessScopes,
+            exact_callees: StatusCalleeFacts,
+            lock_registries: Dict[str, Any],
+        ) -> None:
+            groups = runner.execute_local(
+                build_context_id,
+                runtime,
+                access_peers=access_peers,
+                exact_callees=exact_callees,
+                lock_registries=lock_registries,
+            )
+            if groups is not None:
+                finish_build(build_context_id, runtime, groups)
+
+        preloader = getattr(self.code_index, "preload_build_facts", None)
+        total_builds = len(representatives)
+        processed_builds = 0
+        initial_gaps: Dict[str, Set[str]] = {}
+        for gap in state["planning_gaps"]:
+            if gap.get("build_context_id") and gap.get("usr"):
+                initial_gaps.setdefault(gap["build_context_id"], set()).add(gap["usr"])
+
+        def retain_factory_views(
+            build: str, runtime: Dict[str, Any], *, count_occurrences: bool
+        ) -> None:
+            kept = False
+            for occurrence, view, facts, scope in unlinked_occurrences(runtime):
+                if count_occurrences:
+                    streamed_unlinked_counts[occurrence] = (
+                        streamed_unlinked_counts.get(occurrence, 0) + 1
+                    )
+                if maybe_unlinked_factory_view(view):
+                    streamed_unlinked_occurrences.setdefault(occurrence, []).append(
+                        (build, view, facts, scope)
+                    )
+                    kept = True
+            if kept:
+                streamed_unlinked_meta[build] = {
+                    key: runtime[key]
+                    for key in (
+                        "representative_scope",
+                        "representative_identity",
+                        "helper",
+                        "semantics",
+                        "overlay",
+                    )
+                }
+            _release_scoped_index(runtime["scoped_index"])
+            _release_scoped_index(runtime["helper"].code_index)
+
+        def run_streamed_in_owner(build: str) -> None:
+            with (
+                input_validation_pass(),
+                preloader(build) if callable(preloader) else nullcontext(),
+            ):
+                runtime = _prepare_build_runtime(build)
+                if runtime is None:
+                    return
+                groups = runner.execute_unlinked(build, runtime, initial_gaps.get(build, ()))
+                if groups is not None:
+                    finish_build(build, runtime, groups)
+                retain_factory_views(build, runtime, count_occurrences=True)
+
+        def make_task(build: str) -> Optional[BuildTask]:
+            scope = representatives[build]
             try:
-                snapshot = self._frozen_instance_semantic_snapshot(representative_scope)
-                semantics, overlay = materialize_effect_semantics(snapshot)
-                scoped_index = wrap_scoped_code_index(self.code_index, representative_scope)
-                build_contexts = list(scoped_index.get_build_contexts() or [])
-                if len(build_contexts) != 1:
-                    raise RuntimeError("scoped_build_context_missing_or_ambiguous")
-                build_context = dict(build_contexts[0])
-                inventory_getter = getattr(scoped_index, "list_function_instances", None)
-                function_scopes = (
-                    list(inventory_getter() or []) if callable(inventory_getter) else []
+                effect_payload = _effect_payload_for_static_worker(
+                    self._frozen_instance_semantic_snapshot(scope)
                 )
-                # The scheduled entry itself is always a real instance even if
-                # an older third-party facade cannot enumerate the whole TU.
-                # ``EntryInstance.identity`` is a report/navigation identity
-                # and may use a different textual key than the native
-                # inventory.  The execution identity is exactly
-                # ``(BuildContext, USR)``; keying by the display identity (or
-                # source spelling) would execute one function twice.
-                inventory = {
-                    (scope.build_context_id, scope.usr): scope
-                    for scope in function_scopes
-                    if scope.build_context_id and scope.usr
-                }
-                for _entry, scope in entries_for_build:
-                    inventory.setdefault((scope.build_context_id, scope.usr), scope)
-                project_scopes = [
-                    scope
-                    for scope in inventory.values()
-                    if self._source_is_in_project(scope.source)
-                ]
-                project_scopes.sort(key=lambda scope: (scope.source, scope.usr, scope.identity))
-                if not project_scopes:
-                    raise RuntimeError("scoped_function_inventory_empty")
-                validation_scopes = self._instance_scopes_by_build.setdefault(build_context_id, [])
-                known_validation_scope_ids = {scope.identity for scope in validation_scopes}
-                for function_scope in project_scopes:
-                    if function_scope.identity not in known_validation_scope_ids:
-                        validation_scopes.append(function_scope)
-                        known_validation_scope_ids.add(function_scope.identity)
-
-                helper = self._instance_validation_helper(representative_scope)
-                origins = overlay.get("symbol_origins") if isinstance(overlay, dict) else {}
-                if isinstance(origins, dict):
-                    for symbol_identity, reason in origins.items():
-                        text_reason = str(reason or "")
-                        if text_reason == ORIGIN_SYSTEM_RECEIPT:
-                            state["semantic_authorization"]["authorized"] += 1
-                            state["semantic_authorization"]["authorized_identities"].append(
-                                {
-                                    "build_context_id": build_context_id,
-                                    "symbol_identity": str(symbol_identity),
-                                    "origin": text_reason,
-                                }
-                            )
-                        else:
-                            rejected = state["semantic_authorization"]["rejected_by_reason"]
-                            rejected[text_reason or "unknown"] = (
-                                rejected.get(text_reason or "unknown", 0) + 1
-                            )
-                            state["semantic_authorization"]["rejected_identities"].append(
-                                {
-                                    "build_context_id": build_context_id,
-                                    "symbol_identity": str(symbol_identity),
-                                    "reason": text_reason or "unknown",
-                                }
-                            )
-                raw_project_contract_rows = (
-                    overlay.get("project_contracts", []) if isinstance(overlay, dict) else []
-                )
-                project_contract_rows = (
-                    raw_project_contract_rows if isinstance(raw_project_contract_rows, list) else []
-                )
-                for project_contract in project_contract_rows:
-                    if not isinstance(project_contract, dict):
-                        continue
-                    raw_symbol = project_contract.get("symbol")
-                    symbol = raw_symbol if isinstance(raw_symbol, dict) else {}
-                    raw_verification = project_contract.get("verification")
-                    verification = raw_verification if isinstance(raw_verification, dict) else {}
-                    state["semantic_authorization"]["project_authorized_identities"].append(
-                        {
-                            "build_context_id": build_context_id,
-                            "project_semantics_id": str(
-                                verification.get("project_semantics_id") or ""
-                            ),
-                            "name": str(symbol.get("name") or ""),
-                            "usr": str(symbol.get("usr") or ""),
-                            "role": str(project_contract.get("role") or ""),
-                            "authority": str(verification.get("authority") or ""),
-                        }
-                    )
-
-                function_names = {
-                    str(scope.function_names[0])
-                    for scope in project_scopes
-                    if scope.function_names and str(scope.function_names[0])
-                }
-                discovered_routes, unclosed = self._fast_reachability_routes(
-                    [(entry, scope) for entry, scope in entries_for_build],
-                    function_names,
-                )
-                for function, rows in discovered_routes.items():
-                    current = project_routes.setdefault(function, [])
-                    known = {json.dumps(row, sort_keys=True, ensure_ascii=False) for row in current}
-                    for row in rows:
-                        identity = json.dumps(row, sort_keys=True, ensure_ascii=False)
-                        if identity not in known:
-                            current.append(dict(row))
-                            known.add(identity)
-                routes = {
-                    function: list(project_routes.get(function) or [])
-                    for function in function_names
-                }
-                state["link_coverage"]["unclosed_edges"].extend(unclosed)
-
-                local_started = time.monotonic()
-                function_work: List[
-                    Tuple[
-                        InstanceScope,
-                        Dict[str, Any],
-                        Dict[str, Any],
-                        str,
-                        FunctionFactSummary,
-                    ]
-                ] = []
-                source_cache: Dict[Path, str] = {}
-                for function_scope in project_scopes:
-                    unit_id = self._fast_analysis_unit_id(build_context_id, function_scope.usr)
-                    if unit_id in seen_units:
-                        state["duplicate_local_executions"] += 1
-                        continue
-                    seen_units.add(unit_id)
-                    function = str(
-                        (function_scope.function_names or (representative_entry.function_name,))[0]
-                    )
-                    function_index = wrap_scoped_code_index(self.code_index, function_scope)
-                    program_facts = function_index.get_function_program_facts(
-                        function_scope.usr,
-                        function_scope.source,
-                        build_context_id=build_context_id,
-                    )
-                    bodies = (
-                        [
-                            value
-                            for value in program_facts.get("functions", []) or []
-                            if isinstance(value, Mapping)
-                        ]
-                        if isinstance(program_facts, Mapping)
-                        else []
-                    )
-                    exact_bodies = []
-                    for body in bodies:
-                        owner_value = body.get("owner")
-                        owner = owner_value if isinstance(owner_value, Mapping) else {}
-                        if str(owner.get("usr") or "") == function_scope.usr:
-                            exact_bodies.append(body)
-                    if (
-                        not isinstance(program_facts, Mapping)
-                        or program_facts.get("complete") is not True
-                        or len(exact_bodies) != 1
-                        or exact_bodies[0].get("complete") is not True
-                    ):
-                        reason = str(
-                            (
-                                program_facts.get("reason")
-                                if isinstance(program_facts, Mapping)
-                                else ""
-                            )
-                            or "program_facts_incomplete"
-                        )
-                        state["planning_gaps"].append(
-                            {
-                                "build_context_id": build_context_id,
-                                "analysis_unit_id": unit_id,
-                                "usr": function_scope.usr,
-                                "reason": reason,
-                            }
-                        )
-                        program_facts = {
-                            "complete": False,
-                            "build_context_id": build_context_id,
-                            "reason": reason,
-                            "function_identity": {
-                                "build_context_id": build_context_id,
-                                "usr": function_scope.usr,
-                            },
-                            "functions": [],
-                        }
-                    body = exact_bodies[0] if len(exact_bodies) == 1 else {}
-                    owner_value = body.get("owner")
-                    owner = owner_value if isinstance(owner_value, Mapping) else {}
-                    callable_value = body.get("callable")
-                    callable_row = callable_value if isinstance(callable_value, Mapping) else {}
-                    code, start_line, end_line = function_source_fragment(
-                        body, source_cache=source_cache
-                    )
-                    if not code.strip():
-                        source_impl = function_index.get_function_impl(
-                            function,
-                            file_path=function_scope.source,
-                            max_lines=None,
-                            include_context=False,
-                        )
-                        if (
-                            not source_impl
-                            or source_impl.get("truncated")
-                            or not source_impl.get("code")
-                        ):
-                            source_impl = self.code_index.get_function_impl(
-                                function,
-                                file_path=function_scope.source,
-                                max_lines=None,
-                                include_context=False,
-                            )
-                            if (
-                                source_impl
-                                and owner.get("line")
-                                and not (
-                                    int(source_impl.get("start_line") or 0)
-                                    <= owner["line"]
-                                    <= int(source_impl.get("end_line") or 0)
-                                )
-                            ):
-                                source_impl = None
-                        if source_impl and not source_impl.get("truncated"):
-                            code = re.sub(
-                                r"(?m)^\s*\d+\s*\| ?", "", str(source_impl.get("code") or "")
-                            )
-                            start_line = int(source_impl.get("start_line") or 1)
-                            end_line = start_line + len(code.splitlines()) - 1
-                    if not code.strip():
-                        state["analysis_units"].append(
-                            {
-                                "schema_version": "zscope.function-fact-summary.v1",
-                                "analysis_unit_id": unit_id,
-                                "build_context_id": build_context_id,
-                                "usr": function_scope.usr,
-                                "function": function,
-                                "file": str(owner.get("file") or function_scope.source),
-                                "execution_status": "skipped_with_reason",
-                                "skip_reason": "function_source_unavailable",
-                                "candidate_count": 0,
-                                "executed_rule_ids": [],
-                            }
-                        )
-                        state["planning_gaps"].append(
-                            {
-                                "build_context_id": build_context_id,
-                                "analysis_unit_id": unit_id,
-                                "usr": function_scope.usr,
-                                "reason": "function_source_unavailable",
-                            }
-                        )
-                        continue
-                    native_name = str(owner.get("name") or function)
-                    source_file = str(owner.get("file") or function_scope.source)
-                    numbered_code = numbered_source_fragment(code, start_line=start_line)
-                    impl = {
-                        "func_name": native_name,
-                        "index_name": native_name,
-                        "file": source_file,
-                        "signature": str(
-                            callable_row.get("canonical_signature")
-                            or callable_row.get("signature")
-                            or ""
+            except ValueError:
+                return None
+            return BuildTask(
+                scope.to_payload(),
+                tuple(
+                    (
+                        FunctionEntry(
+                            entry.function_name,
+                            file_path=entry.file_path,
+                            signature=entry.signature,
                         ),
-                        "code": numbered_code,
-                        "start_line": start_line,
-                        "end_line": end_line,
-                        "is_static": not bool(callable_row.get("external_linkage", True)),
-                        "is_macro": False,
-                        "truncated": False,
-                        "source_authority": "native_program_function",
-                    }
-                    if isinstance(program_facts, Mapping):
-                        for native_function in program_facts.get("functions", []) or []:
-                            if not isinstance(native_function, Mapping):
-                                continue
-                            for event in native_function.get("events", []) or []:
-                                if not isinstance(event, Mapping):
-                                    continue
-                                callee = event.get("callee")
-                                if (
-                                    not isinstance(callee, Mapping)
-                                    or callee.get("is_system_header") is not True
-                                ):
-                                    continue
-                                system_name = str(
-                                    callee.get("name") or callee.get("qualified_name") or ""
-                                ).strip()
-                                if system_name:
-                                    observed_system_interfaces.add(system_name)
-                    fact_summary = FunctionFactSummary.create(
-                        analysis_unit_id=unit_id,
-                        build_context_id=build_context_id,
-                        usr=function_scope.usr,
-                        function=function,
-                        file_path=str(impl.get("file") or function_scope.source),
-                        source=code,
-                        program_facts=(program_facts if isinstance(program_facts, Mapping) else {}),
+                        entry_scope.to_payload(),
                     )
-                    wrapper_context = {
-                        "func_name": function,
-                        "index_name": str(impl.get("index_name") or function),
-                        "file_path": str(impl.get("file") or function_scope.source),
-                        "start_line": _integer_or_zero(impl.get("start_line")),
-                        "end_line": _integer_or_zero(impl.get("end_line")),
-                        "signature": str(impl.get("signature") or ""),
-                        "is_static": bool(impl.get("is_static")),
-                        "is_macro": False,
-                        "code": str(impl.get("code") or ""),
-                        "project_root": str(self.base_config.project.project_root),
-                        "build_context_id": build_context_id,
-                        "program_facts": program_facts,
-                    }
-                    function_work.append(
-                        (function_scope, impl, wrapper_context, unit_id, fact_summary)
+                    for entry, entry_scope in by_build.get(build, ())
+                ),
+                effect_payload,
+                tuple(sorted(initial_gaps.get(build, ()))),
+                tuple(link_receipts_by_build.get(build, ())),
+            )
+
+        def merge_worker_result(build: str, result: BuildResult) -> bool:
+            scope = representatives[build]
+            entries_for_build = by_build.get(build, ())
+            scopes = [scope_from_payload(payload) for payload in result.validation_scopes]
+            if result.build_context_id != build or any(
+                item.build_context_id != build for item in scopes
+            ):
+                return False
+            helper: Optional[Analyzer] = None
+            if result.unlinked_factory_hit:
+                # Replay only the native graph views retained by the
+                # project-wide C++ factory cleanup pass.
+                with (
+                    input_validation_pass(),
+                    preloader(build) if callable(preloader) else nullcontext(),
+                ):
+                    factory_helper = self._instance_validation_helper(scope)
+                    replay = FastStaticBuildRunner(
+                        config=self.base_config,
+                        code_index=self.code_index,
+                        state=build_telemetry(),
+                        cache_root=cache_root,
+                        materialize=runner.materialize,
+                        make_helper=lambda _: factory_helper,
+                        cancellation_token=self._cancellation_token,
+                        collect_routes=lambda *_: {},
+                        record_build_failure=lambda _build, _exc: None,
+                        linked_graph_builds=set(),
+                        link_receipts_by_build={},
+                        linked_factory=linked_factory,
                     )
-                    state["analysis_units"].append(
-                        {
-                            **fact_summary.manifest(),
-                            "execution_status": "planned",
-                            "candidate_count": 0,
-                            "executed_rule_ids": [],
-                        }
+                    factory_runtime = replay.prepare(build, entries_for_build, scope)
+                if factory_runtime is None:
+                    return False
+                retain_factory_views(build, factory_runtime, count_occurrences=False)
+                helper = factory_helper
+            ordered_routes.commit(build)
+            for occurrence, count in result.occurrence_counts.items():
+                streamed_unlinked_counts[occurrence] = (
+                    streamed_unlinked_counts.get(occurrence, 0) + count
+                )
+            merge_build_telemetry(state, result.telemetry)
+            runner.seen_units.update(result.seen_units)
+            observed_system_interfaces.update(result.observed_system_interfaces)
+            used_status_link_targets[build] = result.used_status_link_targets
+            prepared_builds.add(build)
+            validation_scopes = self._instance_scopes_by_build.setdefault(build, [])
+            known = {existing.identity for existing in validation_scopes}
+            validation_scopes.extend(item for item in scopes if item.identity not in known)
+            if result.merged_candidates:
+                _, identity = runner.representative_entry(build, entries_for_build, scope)
+                buffer_candidates(scope, identity, result.merged_candidates, helper)
+            return True
+
+        workers = admitted_fast_static_workers(
+            len(streamed_unlinked_builds), self.base_config.concurrency.fast_static_workers
+        )
+        if streamed_unlinked_builds:
+            logger.info(
+                "[fast-static] unlinked_builds=%d fast_static_workers=%d configured_limit=%s",
+                len(streamed_unlinked_builds), workers,
+                self.base_config.concurrency.fast_static_workers or "auto",
+            )
+        worker_init = (
+            WorkerInitConfig.from_scan(
+                self.base_config,
+                self.code_index,
+                cache_root,
+                revision=self._candidate_ledger.revision,
+            )
+            if workers > 1
+            else None
+        )
+
+        # Phase 1 gives workers the ordered route prefix before candidate
+        # annotation. The owner publishes each finished build in that order.
+        streamed = (
+            ordered_build_results(
+                streamed_unlinked_builds,
+                make_task,
+                worker_init,
+                workers,
+                self._cancellation_token,
+                plan_routes=plan_worker_routes,
+                commit_result=merge_worker_result,
+                reset_routes=ordered_routes.reset,
+            )
+            if worker_init is not None
+            else ((build, None, 1) for build in streamed_unlinked_builds)
+        )
+        with closing(streamed):
+            for build_context_id, result, active_workers in streamed:
+                self._cancellation_token.raise_if_cancelled()
+                if result is None:
+                    run_streamed_in_owner(build_context_id)
+                processed_builds += 1
+                if processed_builds % 50 == 0:
+                    runner.shared_source_cache.clear()
+                    runner.shared_bytes_cache.clear()
+                    gc.collect()
+                    available = resource_limits()["available_memory_bytes"]
+                    tree_rss = process_tree_rss(os.getpid())
+                    logger.info(
+                        "[fast-static] streamed %d/%d builds (workers=%d dedup_candidates=%d "
+                        "unlinked_kept=%d avail_mb=%s tree_rss_mb=%s) elapsed=%.1fs",
+                        processed_builds,
+                        total_builds,
+                        active_workers,
+                        state["candidate_funnel"]["dedup"],
+                        len(streamed_unlinked_meta),
+                        available // 1024**2 if available is not None else "unknown",
+                        tree_rss // 1024**2 if tree_rss is not None else "unknown",
+                        time.monotonic() - started,
                     )
 
-                wrapper_summary = self._compile_fast_native_wrapper_contracts(
-                    build_context_id=build_context_id,
-                    semantics=semantics,
-                    overlay=overlay,
-                    functions=function_work,
-                )
-                semantic_state = state["semantic_authorization"]
-                semantic_state["wrapper_contracts_authorized"] += int(wrapper_summary["authorized"])
-                semantic_state["wrapper_authorized_identities"].extend(
-                    dict(value)
-                    for value in wrapper_summary.get("authorized_identities") or []
-                    if isinstance(value, dict)
-                )
-                semantic_state["wrapper_fixed_point_passes"] += int(
-                    wrapper_summary["fixed_point_passes"]
-                )
-                wrapper_rejected = semantic_state["wrapper_rejected_by_reason"]
-                for reason, count in wrapper_summary["rejected_by_reason"].items():
-                    wrapper_rejected[reason] = wrapper_rejected.get(reason, 0) + int(count)
-                semantic_state["wrapper_rejected_identities"].extend(
-                    dict(value)
-                    for value in wrapper_summary.get("rejected_identities") or []
-                    if isinstance(value, dict)
-                )
-
-                graph_view_builder = GraphCandidateGenerator(
-                    scoped_index,
-                    semantics,
-                    semantic_overlay=overlay,
-                    rule_policy=self.base_config.effective_rules.policy,
-                    restrict_to_semantics=True,
-                )
-                prepared_graph_views: List[Tuple[Any, Dict[str, Any]]] = []
-                for function_scope, impl, _context, _unit_id, fact_summary in function_work:
-                    function = str(
-                        (function_scope.function_names or (representative_entry.function_name,))[0]
-                    )
-                    exact_facts = fact_summary.facts_copy()
-                    if not exact_facts.get("complete"):
-                        continue
-                    view = graph_view_builder.prepare_function_view(
-                        function,
-                        impl,
-                        program_facts=exact_facts,
-                    )
-                    if view is None:
-                        raise RuntimeError(f"graph_view_unavailable:{function_scope.identity}")
-                    if view.identity != (build_context_id, function_scope.usr):
-                        raise RuntimeError(f"graph_view_owner_mismatch:{function_scope.identity}")
-                    prepared_graph_views.append((view, exact_facts))
-
-                prepared_at = time.monotonic()
-                build_runtime[build_context_id] = {
-                    "build_prepare_seconds": prepared_at - build_started,
-                    "local_prepare_seconds": prepared_at - local_started,
-                    "build_context": build_context,
-                    "scoped_index": scoped_index,
-                    "representative_entry": representative_entry,
-                    "routes": routes,
-                    "function_work": function_work,
-                    "helper": helper,
-                    "semantics": semantics,
-                    "overlay": overlay,
-                    "function_names": set(function_names),
-                    "scopes_by_usr": {scope.usr: scope for scope in project_scopes},
-                    "representative_scope": representative_scope,
-                    "representative_identity": representative_identity,
-                    "function_cache_keys": [],
-                    "prepared_graph_views": prepared_graph_views,
-                }
-
-            except CancellationError:
-                raise
-            except Exception as exc:
-                record_build_failure(build_context_id, exc)
+        # Phase 2: Prepare and execute multi-TU linked builds together so cross-TU
+        # access peers, status callees, lock registries, and link-group graph rules
+        # observe every closed member build.
+        for build_context_id in sorted(cross_tu_builds):
+            with (
+                input_validation_pass(),
+                preloader(build_context_id) if callable(preloader) else nullcontext(),
+            ):
+                runtime = _prepare_build_runtime(build_context_id)
+            if runtime is not None:
+                build_runtime[build_context_id] = runtime
 
         gap_usrs_by_build: dict[str, set[str]] = {}
         for gap in state["planning_gaps"]:
             if gap.get("build_context_id") and gap.get("usr"):
                 gap_usrs_by_build.setdefault(gap["build_context_id"], set()).add(gap["usr"])
-        from ..core.candidates.cpp_domains.compiled_structure import bind_window_effects
 
-        lock_registries = {build: runtime["semantics"].contracts for build, runtime in build_runtime.items()}
+        lock_registries = {
+            build: runtime["semantics"].contracts for build, runtime in build_runtime.items()
+        }
         access_peers = LinkedAccessScopes(
             (row[4] for runtime in build_runtime.values() for row in runtime["function_work"]),
-            getattr(linked, "targets", ()) if not state["link_coverage"].get("diagnostic")
-            and all(row.get("status") == "current" for row in getattr(linked, "diagnostics", ())) else (),
+            getattr(linked, "targets", ())
+            if not state["link_coverage"].get("diagnostic")
+            and all(row.get("status") == "current" for row in getattr(linked, "diagnostics", ()))
+            else (),
             set(build_runtime),
         )
         exact_callees = StatusCalleeFacts(
             (row[4] for runtime in build_runtime.values() for row in runtime["function_work"]),
             link_targets=(
-                getattr(linked, "targets", ()) if not state["link_coverage"].get("diagnostic") else ()
+                getattr(linked, "targets", ())
+                if not state["link_coverage"].get("diagnostic")
+                else ()
             ),
             link_diagnostics=getattr(linked, "diagnostics", ()),
             healthy_builds=set(build_runtime),
             gap_usrs_by_build=gap_usrs_by_build,
         )
 
-        unit_manifest = {
-            str(row.get("analysis_unit_id") or ""): row
-            for row in state["analysis_units"]
-            if isinstance(row, dict)
-        }
-        local_rule_ids = sorted(
-            rule_state.descriptor.id
-            for rule_state in effective_rules.rules
-            if rule_state.state == "enabled"
-            and rule_state.descriptor.engine
-            in {"cpp_regex", "cpp_clang_cfg", "cpp_clang_matcher"}
-        )
-
         for build_context_id in sorted(build_runtime):
-            self._cancellation_token.raise_if_cancelled()
-            execution_started = time.monotonic()
-            runtime = build_runtime[build_context_id]
-            try:
-                function_work = runtime["function_work"]
-                representative_entry = runtime["representative_entry"]
-                representative_scope = runtime["representative_scope"]
-                representative_identity = runtime["representative_identity"]
-                build_context = runtime["build_context"]
-                scoped_index = runtime["scoped_index"]
-                helper = runtime["helper"]
-                semantics = runtime["semantics"]
-                overlay = runtime["overlay"]
-                function_names = runtime["function_names"]
-                routes = runtime["routes"]
-                raw_for_build: List[Dict[str, Any]] = []
-                consumed_targets: set[str] = set()
-                used_status_link_targets[build_context_id] = consumed_targets
-                summaries_by_usr = {owner.usr: summary for owner, _, _, _, summary in function_work}
-                function_cache_keys: List[str] = runtime["function_cache_keys"]
-                for (
-                    function_scope,
-                    impl,
-                    _wrapper_context,
-                    unit_id,
-                    fact_summary,
-                ) in function_work:
-                    self._cancellation_token.raise_if_cancelled()
-                    function = str(
-                        (function_scope.function_names or (representative_entry.function_name,))[0]
-                    )
-                    linked_scopes, access_target_ids = access_peers.for_function(fact_summary)
-                    effects, lock_target_ids = bind_window_effects(
-                        fact_summary.program_facts, linked_scopes, exact_callees, lock_registries
-                    )
-                    access_context: dict[str, Any] = {}
-                    if linked_scopes:
-                        access_context["linked_access_scopes"] = linked_scopes
-                    if effects:
-                        access_context["window_effects"] = effects
-                    if access_context:
-                        _wrapper_context = {**_wrapper_context, "program_facts": {
-                            **fact_summary.program_facts, **access_context}}
-                    consumed_targets.update(access_target_ids | lock_target_ids)
-                    consumed_targets.update(exact_callees.used_target_ids(fact_summary))
-                    cache_key = self._fast_static_cache_identity(
-                        callee_digests=exact_callees.dependencies(fact_summary),
-                        build_context_id=build_context_id,
-                        function_scope=function_scope,
-                        wrapper_context=_wrapper_context,
-                        build_context=build_context,
-                        semantic_overlay=overlay,
-                    )
-                    cache_path = cache_root / f"{cache_key}.json" if cache_root else None
-                    function_cache_keys.append(cache_key)
-                    findings = (
-                        self._read_fast_static_cache(
-                            cache_path,
-                            cache_key=cache_key,
-                            build_context_id=build_context_id,
-                            unit_kind="function",
-                            unit_identity=function_scope.usr,
-                        )
-                        if cache_path is not None
-                        else None
-                    )
-                    cache_hit = findings is not None
-                    semantic_contract_events: List[Dict[str, Any]] = []
-                    semantic_contract_references: List[Dict[str, Any]] = []
-                    semantic_contract_trace_status = "unavailable"
-                    if findings is None:
-                        if cache_path is not None and cache_path.exists():
-                            state["cache"]["invalid_entries"] += 1
-
-                        def current_function_facts(
-                            name: str, file_path: str = "", *, build_context_id: str = ""
-                        ) -> Dict[str, Any]:
-                            # The caller is looked up by its scoped name. A callee must match an
-                            # exact USR among the functions compiled for this BuildContext.
-                            if (
-                                build_context_id
-                                and build_context_id != fact_summary.build_context_id
-                            ):
-                                return self.code_index.get_function_program_facts(
-                                    name, file_path, build_context_id=build_context_id
-                                )
-                            if name == function and (
-                                not file_path
-                                or file_path
-                                in {
-                                    fact_summary.file_path,
-                                    str(impl.get("file") or function_scope.source),
-                                }
-                            ):
-                                current = fact_summary.facts_copy()
-                                current.update(access_context)
-                                return current
-                            summary = summaries_by_usr.get(name)
-                            if summary is None:
-                                by_name = [
-                                    s
-                                    for s in summaries_by_usr.values()
-                                    if s.function == name
-                                    and (not file_path or s.file_path == file_path)
-                                ]
-                                summary = by_name[0] if len(by_name) == 1 else None
-                            if summary is None:
-                                return {
-                                    "complete": False,
-                                    "reason": "callee_not_in_build",
-                                    "functions": [],
-                                }
-                            return summary.facts_copy()
-
-                        if callable(linked_factory):
-                            setattr(current_function_facts, "linked_targets", linked_factory)
-                        generator = ClangAstCfgCandidateGenerator(
-                            program_facts_provider=current_function_facts,
-                            semantics=semantics,
-                            semantic_overlay=overlay,
-                            tooling_evidence_provider=helper._clang_tooling_evidence_for,
-                            rule_policy=self.base_config.effective_rules.policy,
-                            restrict_to_semantics=True,
-                        )
-                        findings = generator.generate_issues(
-                            function,
-                            str(impl.get("code") or ""),
-                            str(impl.get("file") or function_scope.source),
-                            allowed_skills=None,
-                        )
-                        # Fast owns one project-level function analysis unit,
-                        # but that unit must execute every enabled local
-                        # deterministic engine.  Historically the telemetry
-                        # declared cpp_regex rules as executed while this path
-                        # only ran the Clang CFG facade, which silently dropped
-                        # several high-signal pre-MR checks (double free,
-                        # recursive lookup under a held lock, stale fd, ...).
-                        regex_generator = RegexCandidateGenerator(
-                            program_facts_provider=current_function_facts,
-                            callee_facts_provider=exact_callees,
-                            semantics=semantics,
-                            rule_policy=self.base_config.effective_rules.policy,
-                            restrict_to_semantics=True,
-                        )
-                        findings.extend(
-                            regex_generator.generate_issues(
-                                function,
-                                str(impl.get("code") or ""),
-                                str(impl.get("file") or function_scope.source),
-                                allowed_skills=None,
-                            )
-                        )
-                        state["local_engine_executions"]["cpp_clang_cfg"] += 1
-                        state["local_engine_executions"]["cpp_regex"] += 1
-                        semantic_contract_events = _semantic_contract_observation_rows(
-                            generator.last_semantic_events
-                        )
-                        semantic_contract_references = _semantic_contract_reference_rows(
-                            _wrapper_context, semantics.contracts
-                        )
-                        semantic_contract_trace_status = _semantic_contract_trace_status(
-                            _wrapper_context, semantics.contracts
-                        )
-                        findings.extend(
-                            clang_native_matcher_candidates_from_program_facts(
-                                function,
-                                str(impl.get("file") or function_scope.source),
-                                fact_summary.facts_copy(),
-                                generator.semantics,
-                                restrict_to_semantics=True,
-                                rule_policy=self.base_config.effective_rules.policy,
-                            )
-                        )
-                        findings.extend(
-                            helper._clang_tooling_matcher_candidates_from_evidence(
-                                function,
-                                str(impl.get("file") or function_scope.source),
-                                helper._clang_tooling_evidence_for(
-                                    func_name=function,
-                                    file_path=str(impl.get("file") or function_scope.source),
-                                    start_line=_integer_or_zero(impl.get("start_line")),
-                                    end_line=_integer_or_zero(impl.get("end_line")),
-                                ),
-                                rule_policy=self.base_config.effective_rules.policy,
-                            )
-                        )
-                        state["local_engine_executions"]["cpp_clang_matcher"] += 1
-                        extension_state = {
-                            "entry_func": function,
-                            "entry_identity": representative_identity,
-                            "impl_result": impl,
-                            "engine_capabilities": {},
-                            "failed_deterministic_work": [],
-                        }
-                        findings.extend(helper._detect_extension_rule_candidates(extension_state))
-                        state["local_engine_executions"]["extension_provider"] += 1
-                        findings = helper._apply_candidate_validation_budget(
-                            dedupe_rule_candidates(findings)
-                        )
-                        state["cache"]["cold_misses"] += 1
-                        state["cache"]["local_cold_misses"] += 1
-                        state["local_analysis_executions"] += 1
-                        state["rule_execution"]["executed_functions"] += 1
-                        if cache_path is not None:
-                            try:
-                                self._write_fast_static_cache(
-                                    cache_path,
-                                    cache_key=cache_key,
-                                    build_context_id=build_context_id,
-                                    unit_kind="function",
-                                    unit_identity=function_scope.usr,
-                                    candidates=findings,
-                                )
-                            except (OSError, TypeError, ValueError):
-                                state["cache"]["write_failures"] += 1
-                    else:
-                        state["cache"]["hot_hits"] += 1
-                        state["cache"]["local_hot_hits"] += 1
-                        state["cache"]["reused_candidate_count"] += len(findings)
-                        try:
-                            semantic_contract_events = _semantic_contract_observation_rows(
-                                semantics.contracts.trace_calls(_wrapper_context)
-                            )
-                            semantic_contract_references = _semantic_contract_reference_rows(
-                                _wrapper_context, semantics.contracts
-                            )
-                            semantic_contract_trace_status = _semantic_contract_trace_status(
-                                _wrapper_context, semantics.contracts
-                            )
-                        except (KeyError, TypeError, ValueError) as exc:
-                            semantic_contract_trace_status = f"unavailable:{type(exc).__name__}"
-                    manifest = unit_manifest.get(unit_id)
-                    if manifest is not None:
-                        manifest["execution_status"] = "cache_reused" if cache_hit else "executed"
-                        manifest["candidate_count"] = len(findings)
-                        manifest["executed_rule_ids"] = list(local_rule_ids)
-                        manifest["semantic_contract_trace_status"] = semantic_contract_trace_status
-                        manifest["semantic_contract_events"] = semantic_contract_events
-                        manifest["semantic_contract_references"] = semantic_contract_references
-                    if not cache_hit:
-                        executed = state["rule_execution"]["executed_by_rule"]
-                        for rule_state in effective_rules.rules:
-                            if rule_state.state != "enabled":
-                                continue
-                            if rule_state.descriptor.engine not in {
-                                "cpp_regex",
-                                "cpp_clang_cfg",
-                                "cpp_clang_matcher",
-                            }:
-                                continue
-                            rule_id = rule_state.descriptor.id
-                            executed[rule_id] = executed.get(rule_id, 0) + 1
-                    else:
-                        reused = state["rule_execution"]["cache_reused_by_rule"]
-                        for rule_state in effective_rules.rules:
-                            if rule_state.state != "enabled":
-                                continue
-                            if rule_state.descriptor.engine not in {
-                                "cpp_regex",
-                                "cpp_clang_cfg",
-                                "cpp_clang_matcher",
-                            }:
-                                continue
-                            rule_id = rule_state.descriptor.id
-                            reused[rule_id] = reused.get(rule_id, 0) + 1
-                    attribution = list(routes.get(function) or [])
-                    reachability: Dict[str, Any] = {
-                        "status": "reachable" if attribution else "unknown",
-                        "reachable": True if attribution else None,
-                        "entries": sorted({str(row["entry_identity"]) for row in attribution}),
-                        "call_paths": [list(row["call_path"]) for row in attribution],
-                    }
-                    if not attribution:
-                        reachability["coverage_gap"] = "entry_path_not_closed_in_current_graph"
-                    for issue in findings:
-                        issue["build_context_id"] = build_context_id
-                        issue["analysis_unit_id"] = unit_id
-                        # Validation must reopen the exact function instance
-                        # that produced the candidate. Binding every issue to
-                        # the build's representative entry made other source
-                        # files and anonymous-namespace functions impossible
-                        # to resolve despite current native facts.
-                        issue["validation_scope_identity"] = function_scope.identity
-                        issue["reachability_attribution"] = reachability
-                        issue["entry_identity"] = (
-                            reachability["entries"][0]
-                            if reachability["entries"]
-                            else representative_identity
-                        )
-                        issue["call_path"] = (
-                            list(reachability["call_paths"][0])
-                            if reachability["call_paths"]
-                            else []
-                        )
-                        issue["fast_static_scan_v1"] = True
-                    annotated = helper._annotate_candidate_issues(
-                        findings,
-                        checker=helper._local_candidate_checker(),
-                        path_kind="fast_project_function_static",
-                    )
-                    raw_for_build.extend(annotated)
-                state["timings_seconds"][f"{build_context_id}:local"] = round(
-                    runtime["local_prepare_seconds"] + (time.monotonic() - execution_started), 4
+            with input_validation_pass():
+                _execute_build_runtime(
+                    build_context_id,
+                    build_runtime[build_context_id],
+                    access_peers=access_peers,
+                    exact_callees=exact_callees,
+                    lock_registries=lock_registries,
                 )
-
-                graph_started = time.monotonic()
-                graph_unit_id = self._fast_analysis_unit_id(build_context_id, "graph")
-                graph_delegated = build_context_id in linked_graph_builds
-                graph_cache_key = self._fast_static_graph_cache_identity(
-                    build_context_id=build_context_id,
-                    build_context=build_context,
-                    function_cache_keys=function_cache_keys,
-                    semantic_overlay=overlay,
-                    link_receipts=link_receipts_by_build.get(build_context_id, ()),
-                )
-                graph_cache_path = (
-                    cache_root / f"graph-{graph_cache_key}.json" if cache_root else None
-                )
-                graph_findings = (
-                    []
-                    if graph_delegated
-                    else (
-                        self._read_fast_static_cache(
-                            graph_cache_path,
-                            cache_key=graph_cache_key,
-                            build_context_id=build_context_id,
-                            unit_kind="graph",
-                            unit_identity=graph_unit_id,
-                        )
-                        if graph_cache_path is not None
-                        else None
-                    )
-                )
-                graph_cache_hit = not graph_delegated and graph_findings is not None
-                if graph_findings is None:
-                    if graph_cache_path is not None and graph_cache_path.exists():
-                        state["cache"]["invalid_entries"] += 1
-                    graph_generator = GraphCandidateGenerator(
-                        scoped_index,
-                        semantics,
-                        semantic_overlay=overlay,
-                        rule_policy=self.base_config.effective_rules.policy,
-                        restrict_to_semantics=True,
-                    )
-                    graph_findings = graph_generator.generate_for_prepared_views(
-                        build_runtime[build_context_id]["prepared_graph_views"],
-                        include_view_rules=True,
-                        include_batch_rules=True,
-                        collect_semantic_events=False,
-                    )
-                    graph_findings = dedupe_rule_candidates(graph_findings)
-                    state["graph_analysis_units"] += 1
-                    state["cache"]["cold_misses"] += 1
-                    state["cache"]["graph_cold_misses"] += 1
-                    if graph_cache_path is not None:
-                        try:
-                            self._write_fast_static_cache(
-                                graph_cache_path,
-                                cache_key=graph_cache_key,
-                                build_context_id=build_context_id,
-                                unit_kind="graph",
-                                unit_identity=graph_unit_id,
-                                candidates=graph_findings,
-                            )
-                        except (OSError, TypeError, ValueError):
-                            state["cache"]["write_failures"] += 1
-                else:
-                    state["cache"]["hot_hits"] += 1
-                    state["cache"]["graph_hot_hits"] += 1
-                    state["cache"]["reused_candidate_count"] += len(graph_findings)
-                all_routes = [
-                    row for function in sorted(routes) for row in routes.get(function, [])
-                ]
-                graph_reachability: Dict[str, Any] = {
-                    "status": "reachable" if all_routes else "unknown",
-                    "reachable": True if all_routes else None,
-                    "entries": sorted({str(row["entry_identity"]) for row in all_routes}),
-                    "call_paths": [list(row["call_path"]) for row in all_routes],
-                }
-                if not all_routes:
-                    graph_reachability["coverage_gap"] = "entry_path_not_closed_in_current_graph"
-                if not graph_delegated:
-                    state["unique_graph_units"] += 1
-                    for issue in graph_findings:
-                        issue["build_context_id"] = build_context_id
-                        issue["analysis_unit_id"] = graph_unit_id
-                        owner_scope = build_runtime[build_context_id]["scopes_by_usr"].get(
-                            issue.get("function_usr")
-                        )
-                        if owner_scope is None:
-                            raise ValueError("missing graph candidate owner")
-                        issue["validation_scope_identity"] = owner_scope.identity
-                        issue["reachability_attribution"] = graph_reachability
-                        issue["entry_identity"] = representative_identity
-                        issue["fast_static_scan_v1"] = True
-                    raw_for_build.extend(
-                        helper._annotate_candidate_issues(
-                            graph_findings,
-                            checker=helper._graph_candidate_checker(),
-                            path_kind="fast_project_graph_static",
-                        )
-                    )
-                    graph_rule_counter = state["rule_execution"][
-                        "cache_reused_by_rule" if graph_cache_hit else "executed_by_rule"
-                    ]
-                    graph_rule_ids: List[str] = []
-                    for rule_state in effective_rules.rules:
-                        if (
-                            rule_state.state == "enabled"
-                            and rule_state.descriptor.engine == "cpp_graph"
-                        ):
-                            rule_id = rule_state.descriptor.id
-                            graph_rule_ids.append(rule_id)
-                            graph_rule_counter[rule_id] = graph_rule_counter.get(rule_id, 0) + 1
-                    state["analysis_units"].append(
-                        {
-                            "analysis_unit_id": graph_unit_id,
-                            "build_context_id": build_context_id,
-                            "usr": "",
-                            "file": str(representative_scope.source or ""),
-                            "function": "__translation_unit_graph__",
-                            "execution_status": ("cache_reused" if graph_cache_hit else "executed"),
-                            "candidate_count": len(graph_findings),
-                            "executed_rule_ids": sorted(graph_rule_ids),
-                        }
-                    )
-                state["timings_seconds"][f"{build_context_id}:graph"] = round(
-                    time.monotonic() - graph_started, 4
-                )
-
-                backend_started = time.monotonic()
-                backend_state = {
-                    "entry_func": representative_entry.function_name,
-                    "entry_identity": representative_identity,
-                    "impl_result": {},
-                    "engine_capabilities": {},
-                    "failed_deterministic_work": [],
-                }
-                backend_findings = helper._detect_instance_backend_signals(
-                    backend_state,
-                    entry_func=representative_entry.function_name,
-                    reachable_funcs=set(function_names),
-                )
-                backend_unit_id = self._fast_analysis_unit_id(build_context_id, "backend")
-                for issue in backend_findings:
-                    issue["build_context_id"] = build_context_id
-                    issue["analysis_unit_id"] = backend_unit_id
-                    issue["validation_scope_identity"] = representative_scope.identity
-                    issue["reachability_attribution"] = graph_reachability
-                    issue["entry_identity"] = representative_identity
-                    issue["fast_static_scan_v1"] = True
-                raw_for_build.extend(
-                    helper._annotate_candidate_issues(
-                        dedupe_rule_candidates(backend_findings),
-                        checker=helper._backend_signal_checker(),
-                        path_kind="backend_signal",
-                    )
-                )
-                state["backend_analysis_units"] += 1
-                state["analysis_units"].append(
-                    {
-                        "analysis_unit_id": backend_unit_id,
-                        "build_context_id": build_context_id,
-                        "usr": "",
-                        "file": str(representative_scope.source or ""),
-                        "function": "__backend_signals__",
-                        "execution_status": "executed",
-                        "candidate_count": len(backend_findings),
-                        "executed_rule_ids": sorted(
-                            {
-                                str(issue.get("rule_id") or issue.get("rule") or "")
-                                for issue in backend_findings
-                                if str(issue.get("rule_id") or issue.get("rule") or "")
-                            }
-                        ),
-                    }
-                )
-                state["timings_seconds"][f"{build_context_id}:backend"] = round(
-                    time.monotonic() - backend_started, 4
-                )
-                capabilities = helper._engine_capabilities()
-                degraded_units: List[Dict[str, Any]] = []
-                for name, details in capabilities.items():
-                    if not isinstance(details, dict):
-                        continue
-                    capability_status = str(details.get("status") or "").lower()
-                    detail = str(details.get("detail") or "").lower()
-                    degraded = capability_status in {
-                        "partial",
-                        "degraded",
-                        "failed",
-                        "interrupted",
-                        "unavailable",
-                        "fallback",
-                    }
-                    # A scoped SVF exclusion is a declared coverage gap when
-                    # the producer did not return an exact instance result.
-                    if (
-                        name == "svf_taint_query"
-                        and capability_status == "excluded"
-                        and detail
-                        and not detail.startswith("complete:")
-                    ):
-                        degraded = True
-                    if degraded:
-                        degraded_units.append(
-                            {
-                                "engine": str(name),
-                                "status": capability_status or "unknown",
-                                "reason": str(details.get("reason") or ""),
-                                "detail": str(details.get("detail") or ""),
-                            }
-                        )
-                state["backend_health"]["by_build_context"][build_context_id] = {
-                    "degraded": bool(degraded_units),
-                    "units": degraded_units,
-                }
-                state["backend_health"]["degraded_units"].extend(
-                    {"build_context_id": build_context_id, **item} for item in degraded_units
-                )
-                state["backend_health"]["degraded"] = bool(
-                    state["backend_health"]["degraded_units"]
-                )
-
-                state["candidate_funnel"]["raw"] += len(raw_for_build)
-                merged = merge_unified_evidence_candidates(
-                    raw_for_build,
-                    enabled=helper._candidate_backend_profile() == "unified",
-                )
-                merged = dedupe_rule_candidates(merged)
-                state["candidate_funnel"]["dedup"] += len(merged)
-                emitted = state["rule_execution"]["emitted_by_rule"]
-                for issue in merged:
-                    rule_id = str(issue.get("rule_id") or issue.get("rule") or "")
-                    if rule_id:
-                        emitted[rule_id] = emitted.get(rule_id, 0) + 1
-                buffered.append(
-                    (
-                        helper,
-                        {
-                            "candidate_ledger": self._candidate_ledger,
-                            "entry_identity": representative_identity,
-                            "run_id": self.run_id,
-                        },
-                        merged,
-                    )
-                )
-                state["timings_seconds"][f"{build_context_id}:total"] = round(
-                    runtime["build_prepare_seconds"] + (time.monotonic() - execution_started), 4
-                )
-                state["completed_build_contexts"].append(build_context_id)
-            except CancellationError:
-                raise
-            except Exception as exc:
-                record_build_failure(build_context_id, exc)
+            processed_builds += 1
+        runner.shared_source_cache.clear()
+        runner.shared_bytes_cache.clear()
+        logger.info(
+            "[fast-static] finished %d/%d builds (streamed=%d linked=%d dedup=%d) elapsed=%.1fs",
+            processed_builds,
+            total_builds,
+            len(streamed_unlinked_builds),
+            len(build_runtime),
+            state["candidate_funnel"]["dedup"],
+            time.monotonic() - started,
+        )
 
         # A final executable link is not always available for pre-MR library
         # scans.  Preserve that formal coverage gap, but still join the one
@@ -5437,7 +5560,11 @@ class ParallelAnalyzer:
         prepared_occurrences: Dict[
             Tuple[str, str, str],
             List[Tuple[str, Any, Mapping[str, Any], InstanceScope]],
-        ] = {}
+        ] = {
+            key: list(rows)
+            for key, rows in streamed_unlinked_occurrences.items()
+            if streamed_unlinked_counts.get(key, 0) == len(rows)
+        }
         for runtime_build_id, runtime in build_runtime.items():
             if runtime_build_id in linked_graph_builds:
                 continue
@@ -5447,6 +5574,9 @@ class ParallelAnalyzer:
                 if not isinstance(scope, InstanceScope):
                     continue
                 occurrence_key = (str(view.name), str(view.file_path), str(view.signature))
+                streamed_unlinked_counts[occurrence_key] = (
+                    streamed_unlinked_counts.get(occurrence_key, 0) + 1
+                )
                 prepared_occurrences.setdefault(occurrence_key, []).append(
                     (runtime_build_id, view, facts, scope)
                 )
@@ -5454,28 +5584,36 @@ class ParallelAnalyzer:
         # variant ambiguity, not a wildcard.  Exclude it rather than mixing
         # evidence across compiler variants.
         unique_unlinked = [
-            rows[0] for rows in prepared_occurrences.values() if len(rows) == 1
+            rows[0]
+            for key, rows in prepared_occurrences.items()
+            if len(rows) == 1 and streamed_unlinked_counts.get(key, 1) == 1
         ]
-        if unique_unlinked:
-            first_build = unique_unlinked[0][0]
-            first_runtime = build_runtime[first_build]
-            project_graph = GraphCandidateGenerator(
-                wrap_scoped_code_index(
-                    self.code_index,
-                    first_runtime["representative_scope"],
-                ),
-                first_runtime["semantics"],
-                semantic_overlay=first_runtime["overlay"],
-                rule_policy=self.base_config.effective_rules.policy,
-                restrict_to_semantics=True,
-            )
-            project_findings = project_graph.generate_unlinked_factory_cleanup_candidates(
-                [(view, facts) for _build, view, facts, _scope in unique_unlinked]
-            )
+        has_any_unique_unlinked = bool(unique_unlinked) or any(
+            count == 1 for count in streamed_unlinked_counts.values()
+        )
+        if has_any_unique_unlinked:
+            unlinked_runtime_lookup = {**streamed_unlinked_meta, **build_runtime}
+            project_findings: List[Dict[str, Any]] = []
+            if unique_unlinked:
+                first_build = unique_unlinked[0][0]
+                first_runtime = unlinked_runtime_lookup[first_build]
+                project_graph = GraphCandidateGenerator(
+                    wrap_scoped_code_index(
+                        self.code_index,
+                        first_runtime["representative_scope"],
+                    ),
+                    first_runtime["semantics"],
+                    semantic_overlay=first_runtime["overlay"],
+                    rule_policy=self.base_config.effective_rules.policy,
+                    restrict_to_semantics=True,
+                )
+                project_findings = project_graph.generate_unlinked_factory_cleanup_candidates(
+                    [(view, facts) for _build, view, facts, _scope in unique_unlinked]
+                )
             unlinked_owners = {
                 (build, view.usr): (build, scope) for build, view, _facts, scope in unique_unlinked
             }
-            project_unit_id = self._fast_analysis_unit_id(
+            project_unit_id = _fast_analysis_unit_id(
                 "project-unlinked", "factory-member-lifecycle"
             )
             annotated_project: List[Dict[str, Any]] = []
@@ -5486,7 +5624,7 @@ class ParallelAnalyzer:
                 if sink_owner is None:
                     continue
                 sink_build, sink_scope = sink_owner
-                runtime = build_runtime[sink_build]
+                runtime = unlinked_runtime_lookup[sink_build]
                 helper = runtime["helper"]
                 evidence_pack = issue.get("evidence_pack")
                 if isinstance(evidence_pack, dict):
@@ -5541,7 +5679,7 @@ class ParallelAnalyzer:
             project_candidates = dedupe_rule_candidates(annotated_project)
             if project_candidates:
                 sink_build = str(project_candidates[0].get("build_context_id") or "")
-                runtime = build_runtime[sink_build]
+                runtime = unlinked_runtime_lookup[sink_build]
                 state["candidate_funnel"]["raw"] += len(annotated_project)
                 state["candidate_funnel"]["dedup"] += len(project_candidates)
                 emitted = state["rule_execution"]["emitted_by_rule"]
@@ -5651,9 +5789,9 @@ class ParallelAnalyzer:
             sccs = self._fast_link_group_sccs(function_names)
             state["link_group_scc_count"] += len(sccs)
             first_runtime = build_runtime[members[0]]
-            graph_unit_id = self._fast_analysis_unit_id("link-group", target_id)
+            graph_unit_id = _fast_analysis_unit_id("link-group", target_id)
             group_build_id = f"link-group:{target_id}"
-            group_cache_key = self._fast_static_graph_cache_identity(
+            group_cache_key = runner._fast_static_graph_cache_identity(
                 build_context_id=group_build_id,
                 build_context={
                     "target_id": target_id,
@@ -5698,7 +5836,7 @@ class ParallelAnalyzer:
             )
             try:
                 group_findings = (
-                    self._read_fast_static_cache(
+                    _read_fast_static_cache(
                         group_cache_path,
                         cache_key=group_cache_key,
                         build_context_id=group_build_id,
@@ -5788,7 +5926,7 @@ class ParallelAnalyzer:
                             ] = "entry_path_not_closed_in_current_graph"
                         issue["fast_static_scan_v1"] = True
                     if group_cache_path is not None:
-                        self._write_fast_static_cache(
+                        _write_fast_static_cache(
                             group_cache_path,
                             cache_key=group_cache_key,
                             build_context_id=group_build_id,
@@ -5882,12 +6020,12 @@ class ParallelAnalyzer:
         # from all inventories is retained only when the current index can
         # still prove that its definition belongs to this project; ordinary
         # system calls (for example GetLastError) are not project gaps.
-        all_project_functions = {
+        all_project_functions.update(
             str(function)
             for runtime in build_runtime.values()
             for function in runtime.get("function_names") or []
             if str(function)
-        }
+        )
         genuinely_unclosed: List[Dict[str, Any]] = []
         for row in state["link_coverage"]["unclosed_edges"]:
             if not isinstance(row, dict):
@@ -5929,7 +6067,7 @@ class ParallelAnalyzer:
                 str(row.get("analysis_unit_id") or ""),
             ),
         )
-        state["unique_function_instances"] = len(seen_units)
+        state["unique_function_instances"] = len(runner.seen_units)
         state["semantic_catalog"]["observed_system_interfaces"] = sorted(observed_system_interfaces)
         state["semantic_catalog"]["observed_unclassified_system_interfaces"] = sorted(
             observed_system_interfaces - catalog_classified_names
@@ -6001,8 +6139,9 @@ class ParallelAnalyzer:
         self.require_current_instance_inputs()
         unavailable_builds = getattr(self, "_unavailable_instance_builds", {})
         for build, reason in unavailable_builds.items():
-            if build in build_runtime:
-                build_runtime.pop(build)
+            if build in prepared_builds or build in build_runtime:
+                build_runtime.pop(build, None)
+                prepared_builds.discard(build)
                 state["failures"].append({"build_context_id": build, "reason": reason})
         failed_builds = {
             row["build_context_id"] for row in state["failures"] if row.get("build_context_id")
@@ -6053,18 +6192,20 @@ class ParallelAnalyzer:
                         or ""
                     )
                     attribution = list(project_routes.get(function) or [])
-                    reachability = {
+                    entries_list = sorted({str(row["entry_identity"]) for row in attribution})
+                    call_paths_list = [list(row["call_path"]) for row in attribution]
+                    reachability: Dict[str, Any] = {
                         "status": "reachable" if attribution else "unknown",
                         "reachable": True if attribution else None,
-                        "entries": sorted({str(row["entry_identity"]) for row in attribution}),
-                        "call_paths": [list(row["call_path"]) for row in attribution],
+                        "entries": entries_list,
+                        "call_paths": call_paths_list,
                     }
                     if not attribution:
                         reachability["coverage_gap"] = "entry_path_not_closed_in_current_graph"
                     candidate["reachability_attribution"] = reachability
                     if attribution:
-                        candidate["entry_identity"] = reachability["entries"][0]
-                        candidate["call_path"] = list(reachability["call_paths"][0])
+                        candidate["entry_identity"] = entries_list[0]
+                        candidate["call_path"] = list(call_paths_list[0])
                 helper._register_candidate_issues(
                     register_state,
                     candidates,
@@ -6408,8 +6549,7 @@ class ParallelAnalyzer:
                 ),
             )
             clients[name] = LLMClient(
-                api_key=llm_cfg.api_key,
-                base_url=getattr(llm_cfg, "base_urls", None) or llm_cfg.base_url,
+                endpoint_slots=llm_cfg.endpoint_slots,
                 models=llm_cfg.models,
                 timeout=effective_timeout,
                 max_retries=llm_cfg.max_retries,
@@ -7001,8 +7141,11 @@ class ParallelAnalyzer:
         }
         self._cancellation_token.raise_if_cancelled()
         duration = time.monotonic() - started
+        signature = FunctionEntry.normalize_signature(entry.signature)
         metadata = {
             **scope_metadata,
+            "entry_identity": entry_identity,
+            "entry_signature": signature,
             "instance_semantics": snapshot.authority_policy,
             "instance_semantics_schema": snapshot.schema,
             "instance_semantics_digest": snapshot.digest,
@@ -7024,7 +7167,7 @@ class ParallelAnalyzer:
             verdict="no_issue_found",
             entry_identity=entry_identity,
             entry_file_path=entry.normalized_file_path(self.base_config.project.project_root),
-            entry_signature=FunctionEntry.normalize_signature(entry.signature),
+            entry_signature=signature,
             duration_seconds=duration,
             diff_focus=entry.diff_focus,
             metadata=metadata,
@@ -7564,6 +7707,7 @@ class ParallelAnalyzer:
             "provider_delta_count": 0,
             "provider_no_evidence_gain_count": 0,
             "provider_resolved_count": 0,
+            "provider_not_found_count": 0,
             "provider_proven_absent_count": 0,
             "provider_unsupported_count": 0,
             "provider_failure_count": 0,
@@ -7650,6 +7794,9 @@ class ParallelAnalyzer:
                         validator_telemetry["provider_delta_count"] += 1
                     if value == "resolved":
                         validator_telemetry["provider_resolved_count"] += 1
+                    elif value == "not_found":
+                        validator_telemetry["provider_not_found_count"] += 1
+                        validator_telemetry["provider_no_evidence_gain_count"] += 1
                     elif value == "proven_absent":
                         validator_telemetry["provider_proven_absent_count"] += 1
                     elif value == "unsupported":
@@ -7712,9 +7859,6 @@ class ParallelAnalyzer:
         )
         total_duration += global_validation_duration
         total_duration += active_discovery_duration
-        total_duration += float(
-            (fast_static_state.get("timings_seconds") or {}).get("static_total", 0.0) or 0.0
-        )
         batch_wall_seconds = round(float(getattr(self, "_last_batch_wall_seconds", 0.0) or 0.0), 2)
         effective_speedup = (total_duration / batch_wall_seconds) if batch_wall_seconds > 0 else 0.0
         worker_utilization = (
@@ -7940,6 +8084,8 @@ class ParallelAnalyzer:
                 global_validation_state.get("validator_verdict_transitions") or {}
             ),
         }
+        if "streaming_limits" in global_validation_state:
+            global_validation_report["streaming_limits"] = global_validation_state["streaming_limits"]
         combined_report = {
             "rule_catalog": (
                 serialize_effective_rules(effective_rules) if effective_rules is not None else {}

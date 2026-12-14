@@ -366,7 +366,11 @@ def _verify_factory_issued(snapshot: InstanceSemanticsSnapshot) -> None:
 
 
 def _issue_instance_input_admission(
-    *, scope: InstanceScope, context: Mapping[str, Any], program_facts: Mapping[str, Any]
+    *,
+    scope: InstanceScope,
+    context: Mapping[str, Any],
+    program_facts: Mapping[str, Any],
+    _context_receipt: FrozenJSON | None = None,
 ) -> _InstanceInputAdmission:
     """Mint an exact admission only after the coordinator's batch verifier.
 
@@ -375,10 +379,15 @@ def _issue_instance_input_admission(
     native bytes before using it.
     """
 
+    receipt = (
+        _context_receipt
+        if _context_receipt is not None
+        else _canonical_bytes([dict(context)])
+    )
     admission = _InstanceInputAdmission(
         scope_identity=scope.identity,
         build_context_id=scope.build_context_id,
-        context_receipt=_canonical_bytes([dict(context)]),
+        context_receipt=receipt,
         program_facts=_canonical_bytes(dict(program_facts)),
     )
     with _ISSUER_LOCK:
@@ -488,12 +497,13 @@ def builtin_semantics_fingerprint() -> Dict[str, str]:
     }
 
 
-def _effect_payload(
+def _effect_payload_dict(
     denied: Iterable[str],
     origins: Mapping[str, str],
     standard_declaration_files: Iterable[Path] = (),
     project_contracts: Iterable[Mapping[str, Any]] = (),
-) -> FrozenJSON:
+    digest_file: Any = None,
+) -> Dict[str, Any]:
     hidden = set(denied)
     data = _builtin_effect_data()
     models = {
@@ -505,7 +515,8 @@ def _effect_payload(
         ]
         for key, rows in data["checker_models"].items()
     }
-    payload: Dict[str, Any] = {
+    hash_file = digest_file if callable(digest_file) else file_digest
+    return {
         "schema": INSTANCE_SEMANTICS_SCHEMA,
         "authority_policy": AUTHORITY_POLICY,
         "builtin_source": DEFAULT_SEMANTICS_SOURCE,
@@ -521,11 +532,28 @@ def _effect_payload(
         "shadowed_symbols": sorted(hidden),
         "symbol_origins": {str(name): str(status) for name, status in origins.items()},
         "standard_declaration_files": {
-            str(path): file_digest(path) for path in sorted(set(standard_declaration_files))
+            str(path): hash_file(path) for path in sorted(set(standard_declaration_files))
         },
         "project_contracts": [dict(row) for row in project_contracts],
     }
-    return _canonical_bytes(payload)
+
+
+def _effect_payload(
+    denied: Iterable[str],
+    origins: Mapping[str, str],
+    standard_declaration_files: Iterable[Path] = (),
+    project_contracts: Iterable[Mapping[str, Any]] = (),
+    digest_file: Any = None,
+) -> FrozenJSON:
+    return _canonical_bytes(
+        _effect_payload_dict(
+            denied,
+            origins,
+            standard_declaration_files,
+            project_contracts=project_contracts,
+            digest_file=digest_file,
+        )
+    )
 
 
 def _builtin_root_universe() -> List[str]:
@@ -558,6 +586,11 @@ def _pinned_context_record(
     scoped_index: ScopedCodeIndex, scope: InstanceScope
 ) -> Optional[Dict[str, Any]]:
     try:
+        get_one = getattr(scoped_index, "get_build_context", None)
+        if callable(get_one) and scope.build_context_id:
+            one = get_one(scope.build_context_id)
+            if isinstance(one, dict) and str(one.get("build_context_id") or "") == scope.build_context_id:
+                return dict(one)
         contexts = scoped_index.get_build_contexts()
     except Exception:
         return None
@@ -711,12 +744,16 @@ def _builtin_origin_status(
     receipts: list[dict[str, Any]],
     project_roots: set[Path],
     standard_files: set[Path],
+    defined_symbols: set[str] | None = None,
 ) -> str:
     """Classify just this symbol using the declarations observed by Clang."""
-    try:
-        facts = scoped_index.get_function_program_facts(name, "")
-    except Exception:
-        facts = {}
+    if defined_symbols is not None and name not in defined_symbols:
+        facts: dict[str, Any] = {"functions": [], "reason": "function_identity_not_found"}
+    else:
+        try:
+            facts = scoped_index.get_function_program_facts(name, "")
+        except Exception:
+            facts = {}
     for body in facts.get("functions") or []:
         location = (body.get("owner") or {}).get("file") or (body.get("location") or {}).get("file")
         if location and any(
@@ -822,6 +859,72 @@ def _verify_snapshot(snapshot: InstanceSemanticsSnapshot) -> None:
         raise ValueError("instance semantics digest mismatch")
 
 
+class _WorkbookAdvisoryError(ValueError):
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+@lru_cache(maxsize=8)
+def _compile_workbook_advisory(
+    workbook: FrozenWorkbookRows,
+) -> Tuple[FrozenJSON, Tuple[FrozenJSON, ...]]:
+    """Compile the immutable workbook advisory payload once per frozen workbook.
+
+    All scopes in a scan share the same immutable ``FrozenWorkbookRows``; sharing
+    the resulting immutable ``FrozenJSON`` avoids duplicating multi-megabyte
+    advisory bytes across thousands of ``InstanceSemanticsSnapshot`` instances.
+    """
+    try:
+        external = [_strict_json_loads(row) for row in workbook.external_rows]
+        paired = [_strict_json_loads(row) for row in workbook.paired_rows]
+        other = [_strict_json_loads(row) for row in workbook.other_advisory_rows]
+    except ValueError as exc:
+        raise _WorkbookAdvisoryError("workbook_row_not_canonical_json") from exc
+    for row in (*external, *paired, *other):
+        if not isinstance(row, dict):
+            raise _WorkbookAdvisoryError("workbook_row_not_an_object")
+
+    manual_external: List[JSONValue] = []
+    manual_paired: List[JSONValue] = []
+    manual_other: List[JSONValue] = []
+    excluded_rows: List[FrozenJSON] = []
+    for group, manual_target in (
+        (external, manual_external),
+        (paired, manual_paired),
+        (other, manual_other),
+    ):
+        for row in group:
+            if _row_is_inferred(row):
+                excluded_rows.append(
+                    _canonical_bytes(
+                        {
+                            "reason": INFERRED_EXCLUSION_REASON,
+                            "authority_policy": AUTHORITY_POLICY,
+                            "row": row,
+                        }
+                    )
+                )
+            else:
+                manual_target.append(row)
+
+    advisory_payload = _canonical_bytes(
+        {
+            "schema": INSTANCE_SEMANTICS_SCHEMA,
+            "authority_policy": AUTHORITY_POLICY,
+            "advisory_authority": ADVISORY_AUTHORITY,
+            "native_instance_verified": False,
+            "builtin_source_authority": "packaged_factory_only",
+            "external_functions": manual_external,
+            "paired_functions": manual_paired,
+            "other_advisory": manual_other,
+            "excluded_inferred_count": len(excluded_rows),
+            "exclusion_reason": INFERRED_EXCLUSION_REASON,
+        }
+    )
+    return advisory_payload, tuple(excluded_rows)
+
+
 def build_instance_semantics(
     *,
     scope: InstanceScope,
@@ -831,6 +934,9 @@ def build_instance_semantics(
     project_contracts_override: Sequence[Mapping[str, Any]] | None = None,
     _input_admission: _InstanceInputAdmission | None = None,
     _build_template: InstanceSemanticsSnapshot | None = None,
+    _source_cache: dict[Path, str] | None = None,
+    _bytes_cache: dict[Path, bytes] | None = None,
+    _fragment_cache: dict[tuple[Any, ...], tuple[str, int, int]] | None = None,
 ) -> Union[InstanceSemanticsSnapshot, SemanticsUnavailable]:
     """Freeze builtin effects and manual advisory for one exact instance.
 
@@ -907,66 +1013,22 @@ def build_instance_semantics(
 
     # -- workbook rows: strict decode, then manual advisory vs excluded ---
     try:
-        external = [_strict_json_loads(row) for row in workbook.external_rows]
-        paired = [_strict_json_loads(row) for row in workbook.paired_rows]
-        other = [_strict_json_loads(row) for row in workbook.other_advisory_rows]
-    except ValueError:
-        return SemanticsUnavailable("workbook_row_not_canonical_json")
-    for row in (*external, *paired, *other):
-        if not isinstance(row, dict):
-            return SemanticsUnavailable("workbook_row_not_an_object")
-
-    manual_external: List[JSONValue] = []
-    manual_paired: List[JSONValue] = []
-    manual_other: List[JSONValue] = []
-    excluded_rows: List[FrozenJSON] = []
-    for group, manual_target in (
-        (external, manual_external),
-        (paired, manual_paired),
-        (other, manual_other),
-    ):
-        for row in group:
-            if _row_is_inferred(row):
-                excluded_rows.append(
-                    _canonical_bytes(
-                        {
-                            "reason": INFERRED_EXCLUSION_REASON,
-                            "authority_policy": AUTHORITY_POLICY,
-                            "row": row,
-                        }
-                    )
-                )
-            else:
-                manual_target.append(row)
-
-    advisory_payload = _canonical_bytes(
-        {
-            "schema": INSTANCE_SEMANTICS_SCHEMA,
-            "authority_policy": AUTHORITY_POLICY,
-            "advisory_authority": ADVISORY_AUTHORITY,
-            "native_instance_verified": False,
-            "builtin_source_authority": "packaged_factory_only",
-            "external_functions": manual_external,
-            "paired_functions": manual_paired,
-            "other_advisory": manual_other,
-            "excluded_inferred_count": len(excluded_rows),
-            "exclusion_reason": INFERRED_EXCLUSION_REASON,
-        }
-    )
+        advisory_payload, excluded_rows = _compile_workbook_advisory(workbook)
+    except _WorkbookAdvisoryError as exc:
+        return SemanticsUnavailable(exc.reason)
 
     from ..config.project_semantics import compiled_project_contracts, empty_project_semantics
 
     try:
-        project_document = _strict_json_loads(workbook.project_document)
-        if project_document == {}:
-            project_document = empty_project_semantics()
-        project_contracts = (
-            [dict(row) for row in project_contracts_override]
-            if project_contracts_override is not None
-            else compiled_project_contracts(
+        if project_contracts_override is not None:
+            project_contracts = [dict(row) for row in project_contracts_override]
+        else:
+            project_document = _strict_json_loads(workbook.project_document)
+            if project_document == {}:
+                project_document = empty_project_semantics()
+            project_contracts = compiled_project_contracts(
                 project_document, build_context_id=scope.build_context_id
             )
-        )
     except Exception:
         return SemanticsUnavailable("project_semantics_compile_failed")
     if _build_template is None:
@@ -999,21 +1061,64 @@ def build_instance_semantics(
         for symbol, target in receipts:
             grouped.setdefault(symbol, []).append(target)
         standard_files: set[Path] = set()
+        defined_symbols: set[str] | None = None
+        base_index = scoped_index.base_index()
+        backend = getattr(base_index, "_backend", None)
+        backend = getattr(backend, "_clang", None) or backend
+        db = getattr(backend, "_db", None)
+        conn = getattr(db, "_conn", None) if db is not None else None
+        if conn is not None and scoped_index._context_status() == "current":
+            try:
+                defined_symbols = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT DISTINCT symbol FROM compilation_facts "
+                        "WHERE context_id=? AND kind='program_function'",
+                        (scope.build_context_id,),
+                    )
+                    if row[0]
+                }
+            except Exception:
+                defined_symbols = None
         origins = {
             name: _builtin_origin_status(
-                scoped_index, name, grouped.get(name, []), project_roots, standard_files
+                scoped_index,
+                name,
+                grouped.get(name, []),
+                project_roots,
+                standard_files,
+                defined_symbols=defined_symbols,
             )
             for name in _builtin_root_universe()
         }
         denied = sorted(name for name, status in origins.items() if status in _SHADOW_ORIGINS)
-        effect_payload = _effect_payload(
-            denied, origins, standard_files, project_contracts=project_contracts
-        )
+        from ..retrieval.build_context import active_input_validator
         from .automatic import derive_build_payload
 
-        automatic_payload = _strict_json_loads(effect_payload)
+        validator = active_input_validator(pinned)
+        automatic_payload = _effect_payload_dict(
+            denied,
+            origins,
+            standard_files,
+            project_contracts=project_contracts,
+            digest_file=validator.file_digest if validator is not None else None,
+        )
+        # An explicit review applies to its exact compiled definition. Also
+        # withhold dependents by excluding the definition before the worklist.
+        excluded_usrs = frozenset(
+            variant["usr"]
+            for entry in _strict_json_loads(workbook.project_document).get("interfaces", [])
+            if entry.get("status") in {"rejected", "stale"}
+            for variant in entry.get("variants", [])
+            if variant.get("build_context_id") == scope.build_context_id and variant.get("usr")
+        )
         automatic_payload["automatic_derivation"] = derive_build_payload(
-            scoped_index, automatic_payload
+            scoped_index,
+            automatic_payload,
+            excluded_usrs=excluded_usrs,
+            source_cache=_source_cache,
+            bytes_cache=_bytes_cache,
+            fragment_cache=_fragment_cache,
         )
         # The whole TU, including non-entry wrappers, belongs to this build.
         # Recheck its current dependencies after reading/deriving their bodies.
@@ -1059,6 +1164,222 @@ def build_instance_semantics(
     )
 
 
+def serialize_instance_semantics_snapshot(
+    snapshot: InstanceSemanticsSnapshot,
+    *,
+    context_receipt_sha256: str,
+    program_facts_sha256: str,
+) -> Tuple[Dict[str, Any], str, bytes]:
+    """Serialize a factory-issued snapshot for verifiable cross-process re-issuance.
+
+    Returns ``(metadata_record, effect_sha256, effect_payload_bytes)`` so a
+    caller can deduplicate identical build-level ``effect_payload`` blobs across
+    scopes.  Requires ``snapshot`` to have been factory-issued in this process.
+    """
+    _verify_snapshot(snapshot)
+    if not _is_sha256_hex(context_receipt_sha256) or not _is_sha256_hex(program_facts_sha256):
+        raise ValueError("invalid_native_receipt_digest")
+    effect_bytes = bytes(snapshot.effect_payload)
+    effect_sha = _sha256_hex(effect_bytes)
+    record: Dict[str, Any] = {
+        "schema": snapshot.schema,
+        "authority_policy": snapshot.authority_policy,
+        "scope": snapshot.scope.to_payload(),
+        "dependencies": {
+            "compiler_version": snapshot.dependencies.compiler_version,
+            "standard_api_version": snapshot.dependencies.standard_api_version,
+            "builtin_payload_sha256": snapshot.dependencies.builtin_payload_sha256,
+            "business_answers_sha256": snapshot.dependencies.business_answers_sha256,
+            "effective_policy_sha256": snapshot.dependencies.effective_policy_sha256,
+        },
+        "workbook_sha256": snapshot.workbook_sha256,
+        "effect_sha256": effect_sha,
+        "digest": snapshot.digest,
+        "context_receipt_sha256": context_receipt_sha256,
+        "program_facts_sha256": program_facts_sha256,
+    }
+    return record, effect_sha, effect_bytes
+
+
+def reissue_instance_semantics_snapshot(
+    persisted: Mapping[str, Any],
+    *,
+    effect_payload_bytes: bytes,
+    scope: InstanceScope,
+    workbook: FrozenWorkbookRows,
+    dependencies: SemanticsDependencies,
+    _input_admission: _InstanceInputAdmission,
+    _verified_effects: Optional[Dict[str, FrozenJSON]] = None,
+    _compiled_advisory: Optional[Tuple[FrozenJSON, Tuple[FrozenJSON, ...]]] = None,
+    _builtin_fingerprint: Optional[Mapping[str, Any]] = None,
+    _builtin_data: Optional[Mapping[str, Any]] = None,
+) -> Union[InstanceSemanticsSnapshot, SemanticsUnavailable]:
+    """Verifiable re-issuance protocol for persisted snapshots across processes.
+
+    Never bypasses ``_ISSUED_SNAPSHOTS``: the caller must supply a live
+    process-local ``_InstanceInputAdmission`` minted by the coordinator's batch
+    verifier against the current ``CodeIndex``.  This factory verifies:
+    1. Live ``_input_admission`` provenance and exact scope/build match;
+    2. Exact SHA-256 match of live ``context_receipt`` and ``program_facts``;
+    3. Exact match of ``dependencies`` against the live packaged builtin factory;
+    4. Exact match of ``workbook.workbook_sha256`` and fresh re-derivation of
+       ``advisory_payload`` / ``excluded_rows`` from the live ``workbook``;
+    5. Canonical ``effect_payload`` structure, builtin package fields, and live
+       on-disk SHA-256 of every referenced standard declaration header;
+    6. Exact recomputed snapshot SHA-256 ``digest`` equality.
+
+    Only after all six checks pass does this function register the snapshot into
+    ``_ISSUED_SNAPSHOTS``.  Any mismatch returns ``SemanticsUnavailable``.
+    """
+    if not isinstance(persisted, Mapping):
+        return SemanticsUnavailable("persisted_snapshot_malformed")
+    if not isinstance(workbook, FrozenWorkbookRows):
+        return SemanticsUnavailable("frozen_workbook_rows_required")
+    if not isinstance(dependencies, SemanticsDependencies):
+        return SemanticsUnavailable("semantics_dependencies_required")
+    if not isinstance(_input_admission, _InstanceInputAdmission):
+        return SemanticsUnavailable("instance_input_admission_required")
+    if not scope.build_context_id or not scope.usr or not scope.identity:
+        return SemanticsUnavailable("inexact_instance_scope")
+    try:
+        _verify_input_admission(_input_admission, scope)
+    except Exception:
+        return SemanticsUnavailable("instance_input_admission_invalid")
+
+    live_ctx_sha = _sha256_hex(bytes(_input_admission.context_receipt))
+    live_facts_sha = _sha256_hex(bytes(_input_admission.program_facts))
+    if (
+        persisted.get("context_receipt_sha256") != live_ctx_sha
+        or persisted.get("program_facts_sha256") != live_facts_sha
+    ):
+        return SemanticsUnavailable("persisted_native_inputs_mismatch")
+
+    if (
+        persisted.get("schema") != INSTANCE_SEMANTICS_SCHEMA
+        or persisted.get("authority_policy") != AUTHORITY_POLICY
+        or persisted.get("scope") != scope.to_payload()
+        or persisted.get("workbook_sha256") != workbook.workbook_sha256
+    ):
+        return SemanticsUnavailable("persisted_snapshot_coordinate_mismatch")
+
+    for label, value in (
+        ("builtin_payload_sha256", dependencies.builtin_payload_sha256),
+        ("business_answers_sha256", dependencies.business_answers_sha256),
+        ("effective_policy_sha256", dependencies.effective_policy_sha256),
+    ):
+        if not _is_sha256_hex(value):
+            return SemanticsUnavailable(f"invalid_dependency_digest:{label}")
+    if not _is_sha256_hex(workbook.workbook_sha256):
+        return SemanticsUnavailable("invalid_workbook_digest")
+    fingerprint = (
+        _builtin_fingerprint
+        if _builtin_fingerprint is not None
+        else builtin_semantics_fingerprint()
+    )
+    if dependencies.compiler_version != fingerprint["compiler_version"]:
+        return SemanticsUnavailable("stale_compiler_version")
+    if dependencies.standard_api_version != fingerprint["standard_api_version"]:
+        return SemanticsUnavailable("stale_standard_api_version")
+    if dependencies.builtin_payload_sha256 != fingerprint["builtin_payload_sha256"]:
+        return SemanticsUnavailable("stale_builtin_payload")
+
+    expected_deps = {
+        "compiler_version": dependencies.compiler_version,
+        "standard_api_version": dependencies.standard_api_version,
+        "builtin_payload_sha256": dependencies.builtin_payload_sha256,
+        "business_answers_sha256": dependencies.business_answers_sha256,
+        "effective_policy_sha256": dependencies.effective_policy_sha256,
+    }
+    if persisted.get("dependencies") != expected_deps:
+        return SemanticsUnavailable("persisted_dependencies_mismatch")
+
+    if not isinstance(effect_payload_bytes, bytes) or not effect_payload_bytes:
+        return SemanticsUnavailable("persisted_effect_payload_missing")
+    effect_sha = _sha256_hex(effect_payload_bytes)
+    if persisted.get("effect_sha256") != effect_sha:
+        return SemanticsUnavailable("persisted_effect_sha_mismatch")
+
+    effect_payload: Optional[FrozenJSON] = (
+        _verified_effects.get(effect_sha) if _verified_effects is not None else None
+    )
+    if effect_payload is None:
+        try:
+            decoded_effect = _strict_json_loads(FrozenJSON(effect_payload_bytes))
+        except Exception:
+            return SemanticsUnavailable("persisted_effect_payload_malformed")
+        if not isinstance(decoded_effect, dict):
+            return SemanticsUnavailable("persisted_effect_payload_not_object")
+        if _canonical_bytes(decoded_effect) != effect_payload_bytes:
+            return SemanticsUnavailable("persisted_effect_payload_noncanonical")
+        builtin_data = (
+            _builtin_data if _builtin_data is not None else _builtin_effect_data()
+        )
+        if (
+            decoded_effect.get("schema") != INSTANCE_SEMANTICS_SCHEMA
+            or decoded_effect.get("authority_policy") != AUTHORITY_POLICY
+            or decoded_effect.get("builtin_source") != DEFAULT_SEMANTICS_SOURCE
+            or decoded_effect.get("compiler_version") != CONTRACT_COMPILER_VERSION
+            or decoded_effect.get("standard_api_version") != STANDARD_API_VERSION
+            or decoded_effect.get("c_linux_catalog_version") != CATALOG_VERSION
+            or decoded_effect.get("type_aliases") != builtin_data["type_aliases"]
+            or decoded_effect.get("roles") != builtin_data["roles"]
+            or decoded_effect.get("contracts") != builtin_data["contracts"]
+            or decoded_effect.get("pairs") != builtin_data["pairs"]
+            or decoded_effect.get("checker_only_roots") != builtin_data["checker_only_roots"]
+        ):
+            return SemanticsUnavailable("persisted_effect_builtin_mismatch")
+        headers = decoded_effect.get("standard_declaration_files")
+        if not isinstance(headers, dict):
+            return SemanticsUnavailable("persisted_standard_headers_missing")
+        from ..retrieval import indexing_identity
+
+        for raw_path, digest in headers.items():
+            path = Path(str(raw_path))
+            if (
+                not path.is_absolute()
+                or not isinstance(digest, str)
+                or not _is_sha256_hex(digest)
+                or indexing_identity.pass_file_digest(path) != digest
+            ):
+                return SemanticsUnavailable("persisted_standard_headers_not_current")
+        effect_payload = FrozenJSON(effect_payload_bytes)
+        if _verified_effects is not None:
+            _verified_effects[effect_sha] = effect_payload
+
+    if _compiled_advisory is not None:
+        advisory_payload, excluded_rows = _compiled_advisory
+    else:
+        try:
+            advisory_payload, excluded_rows = _compile_workbook_advisory(workbook)
+        except _WorkbookAdvisoryError as exc:
+            return SemanticsUnavailable(exc.reason)
+
+    expected_digest = _snapshot_digest(
+        scope=scope,
+        dependencies=dependencies,
+        workbook_sha256=workbook.workbook_sha256,
+        effect_payload=effect_payload,
+        advisory_payload=advisory_payload,
+        excluded_rows=tuple(excluded_rows),
+    )
+    if persisted.get("digest") != expected_digest:
+        return SemanticsUnavailable("persisted_snapshot_digest_mismatch")
+
+    return _register_issued(
+        InstanceSemanticsSnapshot(
+            schema=INSTANCE_SEMANTICS_SCHEMA,
+            authority_policy=AUTHORITY_POLICY,
+            scope=scope,
+            dependencies=dependencies,
+            workbook_sha256=workbook.workbook_sha256,
+            effect_payload=effect_payload,
+            advisory_payload=advisory_payload,
+            excluded_rows=tuple(excluded_rows),
+            digest=expected_digest,
+        )
+    )
+
+
 # ── Consumer-side materialization ──
 
 
@@ -1086,34 +1407,105 @@ def compose_linked_automatic_templates(
     linked = linked_factory() if callable(linked_factory) else None
     if len(by_build) < 2 or linked is None or not callable(getattr(linked, "resolve", None)):
         return result
-    payloads = {b: _strict_json_loads(s.effect_payload) for b, s in by_build.items()}
     exports: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    for build, payload in payloads.items():
+    exported_usr_counts: dict[str, int] = {}
+    for build, snapshot in by_build.items():
+        payload = _strict_json_loads(snapshot.effect_payload)
         exports[build] = {}
         for row in payload["automatic_derivation"]["contracts"]:
             # Only original local proofs can be exported. Never re-export a
             # previous consumer projection as though it were a definition.
             if not row["verification"].get("definition_build_context_id"):
-                exports[build].setdefault(row["symbol"]["usr"], []).append(row)
-    contexts = {c["build_context_id"]: c for c in code_index.get_build_contexts()}
+                usr = row["symbol"]["usr"]
+                if usr not in exports[build]:
+                    exported_usr_counts[usr] = exported_usr_counts.get(usr, 0) + 1
+                exports[build].setdefault(usr, []).append(row)
+    all_exported_usrs = set(exported_usr_counts)
+    if all_exported_usrs and callable(getattr(linked, "preload_definition_builds", None)):
+        linked.preload_definition_builds(all_exported_usrs)
+    contexts = (
+        {c["build_context_id"]: c for c in code_index.get_build_contexts()}
+        if all_exported_usrs
+        else {}
+    )
+    backend = getattr(code_index, "_backend", None)
+    backend = getattr(backend, "_clang", None) or backend
+    native_db = getattr(backend, "_db", None)
+    has_native_call_table = native_db is not None
+    bulk_called_by_build: dict[str, set[str]] | None = None
+    if all_exported_usrs and has_native_call_table:
+        from ..retrieval.knowledge_db import KnowledgeDB
+
+        if isinstance(native_db, KnowledgeDB):
+            try:
+                conn = native_db._conn
+                build_list = sorted(by_build)
+                bulk_called_by_build = {b: set() for b in build_list}
+                blob_target_cache: dict[str, str] = {}
+                for offset in range(0, len(build_list), 400):
+                    chunk = build_list[offset : offset + 400]
+                    ph = ",".join("?" for _ in chunk)
+                    sql = (
+                        "SELECT f.context_id, f.blob_id, f.data, b.encoding, b.raw_bytes, b.payload "
+                        "FROM compilation_facts f LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id "
+                        f"WHERE f.context_id IN ({ph}) AND f.kind='call'"
+                    )
+                    for db_row in conn.execute(sql, chunk):
+                        cid = str(db_row["context_id"] or "")
+                        blob_id = str(db_row["blob_id"] or "")
+                        if blob_id and blob_id in blob_target_cache:
+                            target_usr = blob_target_cache[blob_id]
+                        else:
+                            hydrated = native_db.hydrate_fact_row(db_row)
+                            target_usr = str((hydrated.get("target") or {}).get("usr") or "")
+                            if blob_id:
+                                blob_target_cache[blob_id] = target_usr
+                        if target_usr and target_usr in all_exported_usrs:
+                            bulk_called_by_build[cid].add(target_usr)
+            except Exception:
+                bulk_called_by_build = None
     checked: set[str] = set()
     updated: dict[str, FrozenJSON] = {}
-    for build, payload in payloads.items():
+    for build, snapshot in by_build.items():
+        payload = _strict_json_loads(snapshot.effect_payload)
         automatic = payload["automatic_derivation"]
         imports: list[dict[str, Any]] = []
         gaps: list[dict[str, str]] = []
-        try:
-            functions = code_index.get_compilation_facts(build, kinds=("program_function",))
-        except (OSError, ValueError, KeyError) as exc:
-            functions = []
-            gaps.append({"reason": "caller_inventory_unavailable", "detail": str(exc)})
-        called = {
-            str((event.get("callee") or {}).get("usr") or "")
-            for body in functions
-            for event in body.get("events", [])
-            if event.get("event_kind") == "call"
+        foreign_exported_usrs = {
+            usr
+            for usr in all_exported_usrs
+            if exported_usr_counts[usr] > (1 if usr in exports[build] else 0)
         }
-        for usr in sorted(called & {u for b, rows in exports.items() if b != build for u in rows}):
+        if not foreign_exported_usrs:
+            automatic["linked_imports"] = 0
+            automatic["link_gaps"] = []
+            automatic["link_target_ids"] = []
+            automatic["scope"] = "exact_build_native_bodies_and_resolved_exports"
+            updated[build] = _canonical_bytes(payload)
+            continue
+        called: set[str] = set()
+        try:
+            if bulk_called_by_build is not None:
+                called = bulk_called_by_build.get(build, set())
+            elif has_native_call_table:
+                call_rows = code_index.get_compilation_facts(build, kinds=("call",))
+                called = {
+                    str((row.get("target") or {}).get("usr") or "")
+                    for row in call_rows
+                    if isinstance(row, Mapping)
+                }
+            else:
+                functions = code_index.get_compilation_facts(build, kinds=("program_function",))
+                called = {
+                    str((event.get("callee") or {}).get("usr") or "")
+                    for body in functions
+                    for event in body.get("events", [])
+                    if event.get("event_kind") == "call"
+                }
+        except (OSError, ValueError, KeyError) as exc:
+            called = set()
+            gaps.append({"reason": "caller_inventory_unavailable", "detail": str(exc)})
+        for usr in sorted(called & foreign_exported_usrs):
             resolved = linked.resolve(build, usr)
             if not resolved.get("complete"):
                 gaps.append(
@@ -1310,7 +1702,18 @@ def _validate_effect_payload(payload: Any) -> None:
             or contract.verification.get("authority") != "native_current"
             or contract.verification.get("identity_verified") is not True
             or not contract.verification.get("native_input_hash")
-            or not contract.verification.get("proof_dependencies")
+            or not (
+                contract.verification.get("proof_dependencies")
+                or (
+                    contract.verification.get("method") == "source_protocol"
+                    and contract.verification.get("discovery_origin") == "independent_protocol"
+                    and contract.verification.get("domain_record_usr")
+                    and contract.resource_domain
+                    and contract.pairs
+                    and all(contract.verification.get("protocol_peers", {}).get(peer.usr)
+                            for peer in contract.pairs)
+                )
+            )
         ):
             raise ValueError("effect payload automatic contract has invalid authority")
 
@@ -1350,8 +1753,20 @@ def materialize_effect_semantics(
     ``ValueError``; it never materializes a partial guess.
     """
 
+    return _materialize_effect_payload(snapshot.scope, _effect_payload_for_static_worker(snapshot))
+
+
+def _effect_payload_for_static_worker(snapshot: InstanceSemanticsSnapshot) -> FrozenJSON:
+    """Export only the effects of a verified snapshot over the private spawn pipe."""
     _verify_snapshot(snapshot)
-    payload = _strict_json_loads(snapshot.effect_payload)
+    return snapshot.effect_payload
+
+
+def _materialize_effect_payload(
+    scope: InstanceScope, effect_payload: FrozenJSON
+) -> Tuple[LocalPatternSemantics, Dict[str, JSONValue]]:
+    """Decode verified effects in the owning scan or its trusted static worker."""
+    payload = _strict_json_loads(effect_payload)
     _validate_effect_payload(payload)
 
     shadowed = {str(name) for name in payload["shadowed_symbols"]}
@@ -1373,7 +1788,7 @@ def materialize_effect_semantics(
     # The call-site USR check remains mandatory in ``find_for_call``; this
     # binding only makes the already-authorized records visible to the
     # instance consumer and never turns an unknown build into a wildcard.
-    semantics.contracts.build_context_id = snapshot.scope.build_context_id
+    semantics.contracts.build_context_id = scope.build_context_id
     semantics.type_aliases.update(
         {str(alias): str(base) for alias, base in payload["type_aliases"].items()}
     )
@@ -1394,7 +1809,7 @@ def materialize_effect_semantics(
     automatic_contracts: list[ApiContract] = []
     for row in payload["automatic_derivation"]["contracts"]:
         contract = ApiContract.from_row({"contract": row})
-        if contract is None or contract.symbol.build_context_id != snapshot.scope.build_context_id:
+        if contract is None or contract.symbol.build_context_id != scope.build_context_id:
             raise ValueError("effect payload automatic contract crossed build contexts")
         automatic_contracts.append(contract)
     project_contracts: list[ApiContract] = []
@@ -1408,7 +1823,7 @@ def materialize_effect_semantics(
         )
         if contract is None:
             raise ValueError("effect payload project contract did not compile")
-        if contract.symbol.build_context_id != snapshot.scope.build_context_id:
+        if contract.symbol.build_context_id != scope.build_context_id:
             raise ValueError("effect payload project contract crossed build contexts")
         project_contracts.append(contract)
     from .automatic import pair_native_wrappers

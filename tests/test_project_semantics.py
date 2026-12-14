@@ -1906,6 +1906,85 @@ def test_reviewed_macro_rebind_resolves_project_interface_root(tmp_path: Path) -
     assert rebound["interfaces"][1]["variants"][0]["build_context_id"] == "current-build"
 
 
+def test_rebind_multi_tu_header_macro_binds_each_consumer_to_own_definition(
+    tmp_path: Path,
+) -> None:
+    header = tmp_path / "wrappers.h"
+    header.write_text("#define ALLOC_TYPED(n) calloc((n), 1)\n", encoding="utf-8")
+    document = _document(tmp_path)
+    macro = document["interfaces"][0]
+    macro["id"] = "project:macro:ALLOC_TYPED"
+    macro["selector"].update(
+        kind="macro",
+        name="ALLOC_TYPED",
+        file="wrappers.h",
+        signature="#define ALLOC_TYPED(n)",
+        usr="c:wrappers.h@0@macro@ALLOC_TYPED",
+    )
+    macro["derived_from"] = ["builtin:calloc"]
+    macro["variants"] = [
+        {
+            "target_id": "range",
+            "build_context_id": "old-build",
+            "usr": "c:wrappers.h@0@macro@ALLOC_TYPED",
+            "signature": "#define ALLOC_TYPED(n)",
+            "file": "wrappers.h",
+            "source_sha256": _sha(header.read_bytes()),
+            "evidence_sha256": "c" * 64,
+            "native_input_hash": "d" * 64,
+            "identity_status": "exact",
+        }
+    ]
+    facts_by_build = {
+        "build-a": [
+            {
+                "kind": "macro",
+                "name": "ALLOC_TYPED",
+                "usr": "c:wrappers.h@0@macro@ALLOC_TYPED",
+                "definition": "#define ALLOC_TYPED(n) calloc((n), 1)",
+                "begin": {"file": str(header)},
+            }
+        ],
+        "build-b": [
+            {
+                "kind": "macro",
+                "name": "ALLOC_TYPED",
+                "usr": "c:wrappers.h@0@macro@ALLOC_TYPED",
+                "definition": "#define ALLOC_TYPED(n) calloc((n), 2)",
+                "begin": {"file": str(header)},
+            }
+        ],
+    }
+
+    class FakeIndex:
+        @staticmethod
+        def get_build_contexts():
+            return [{"build_context_id": "build-a"}, {"build_context_id": "build-b"}]
+
+        @staticmethod
+        def get_compilation_facts(build, *, kinds=()):
+            return facts_by_build[build]
+
+        @staticmethod
+        def linked_targets():
+            return SimpleNamespace(targets=[])
+
+    rebound, audit = rebind_project_semantics(
+        document,
+        project_root=tmp_path,
+        target_id="range",
+        code_index=FakeIndex(),
+    )
+    assert audit["ready"] is True
+    variants = {
+        v["build_context_id"]: v for v in rebound["interfaces"][0]["variants"]
+    }
+    assert set(variants) == {"build-a", "build-b"}
+    assert variants["build-a"]["definition_build_context_id"] == "build-a"
+    assert variants["build-b"]["definition_build_context_id"] == "build-b"
+    assert variants["build-a"]["native_input_hash"] != variants["build-b"]["native_input_hash"]
+
+
 def test_unclosed_pointer_call_is_coverage_gap_not_unconfirmable_row(tmp_path: Path) -> None:
     scope = InstanceScope(
         build_context_id="build-a",
@@ -2449,3 +2528,215 @@ def test_reviewed_overloads_rebind_only_the_unchanged_definition(tmp_path):
         assert [row["id"] for row in audit["contracts"]] == ["project:long"]
     finally:
         backend.close()
+
+
+def test_rebind_transitive_wrapper_and_safe_partial_compilation(tmp_path: Path) -> None:
+    """Multi-hop wrappers rebind via transitive callees, and unresolved rows stay safe to compile."""
+    src = tmp_path / "pool.c"
+    src.write_text(
+        "static void pool_free_impl(void *p) { free(p); }\n"
+        "void pool_uninit(void *p) { pool_free_impl(p); }\n",
+        encoding="utf-8",
+    )
+    src_sha = _sha(src.read_bytes())
+    document = empty_project_semantics()
+    document["interfaces"] = [
+        {
+            "id": "project:pool_uninit",
+            "primitive": False,
+            "basis": "derived_wrapper",
+            "status": "confirmed",
+            "selector": {
+                "kind": "function",
+                "name": "pool_uninit",
+                "file": "pool.c",
+                "usr": "c:@F@pool_uninit",
+                "signature": "void (void *)",
+            },
+            "effects": [
+                {
+                    "role": "deallocator",
+                    "operation": "free",
+                    "domain": "resource",
+                    "carrier": {"root": "argument", "index": 0, "dereference": 0, "members": [], "phase": "pre"},
+                    "strength": "must_under_guard",
+                    "resource_family": "malloc",
+                    "protocol": {},
+                }
+            ],
+            "cases": [{"when": {"op": "true"}, "effect": "applies"}],
+            "otherwise": "unknown",
+            "pairs": [],
+            "derived_from": ["builtin:free"],
+            "variants": [
+                {
+                    "target_id": "main",
+                    "build_context_id": "old-build",
+                    "usr": "c:@F@pool_uninit",
+                    "signature": "void (void *)",
+                    "file": "pool.c",
+                    "source_sha256": src_sha,
+                    "evidence_sha256": "a" * 64,
+                    "native_input_hash": "b" * 64,
+                    "identity_status": "exact",
+                }
+            ],
+        },
+        {
+            "id": "project:missing_fn",
+            "primitive": False,
+            "basis": "derived_wrapper",
+            "status": "confirmed",
+            "selector": {
+                "kind": "function",
+                "name": "missing_fn",
+                "file": "pool.c",
+                "usr": "c:@F@missing_fn",
+                "signature": "void (void *)",
+            },
+            "effects": [
+                {
+                    "role": "deallocator",
+                    "operation": "free",
+                    "domain": "resource",
+                    "carrier": {"root": "argument", "index": 0, "dereference": 0, "members": [], "phase": "pre"},
+                    "strength": "must_under_guard",
+                    "resource_family": "malloc",
+                    "protocol": {},
+                }
+            ],
+            "cases": [{"when": {"op": "true"}, "effect": "applies"}],
+            "otherwise": "unknown",
+            "pairs": [],
+            "derived_from": ["builtin:free"],
+            "variants": [
+                {
+                    "target_id": "main",
+                    "build_context_id": "old-build",
+                    "usr": "c:@F@missing_fn",
+                    "signature": "void (void *)",
+                    "file": "pool.c",
+                    "source_sha256": src_sha,
+                    "evidence_sha256": "c" * 64,
+                    "native_input_hash": "d" * 64,
+                    "identity_status": "exact",
+                }
+            ],
+        },
+    ]
+
+    definition = {
+        "kind": "program_function",
+        "owner": {"name": "pool_uninit", "usr": "c:@F@pool_uninit", "file": str(src)},
+        "callable": {"canonical_signature": "void (void *)", "external_linkage": True},
+        "events": [{"event_kind": "call", "callee": {"name": "pool_free_impl"}}],
+    }
+
+    class FakeIndex:
+        @staticmethod
+        def get_build_contexts():
+            return [{"build_context_id": "cur-build"}]
+
+        @staticmethod
+        def get_compilation_facts(build, *, kinds=()):
+            return [definition]
+
+        @staticmethod
+        def get_callees(name, limit=64):
+            if name == "pool_free_impl":
+                return [{"name": "free"}]
+            return []
+
+        @staticmethod
+        def linked_targets():
+            return SimpleNamespace(targets=[])
+
+    rebound, audit = rebind_project_semantics(
+        document, project_root=tmp_path, target_id="main", code_index=FakeIndex()
+    )
+    assert audit["unresolved"] == ["project:missing_fn:exact_definition_missing"]
+    assert [c["id"] for c in audit["contracts"]] == ["project:pool_uninit"]
+    # Partial rebind must remain valid for contract compilation without raising.
+    compiled = compiled_project_contracts(rebound, build_context_id="cur-build")
+    assert len(compiled) == 1
+    assert compiled[0]["symbol"]["name"] == "pool_uninit"
+
+
+def test_large_yaml_fast_dump_preserves_header_and_falls_back_on_body_comments(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import zscope.config.project_semantics as ps
+    from zscope.config.support import load_yaml_unique
+
+    # 1. Duplicate keys are still rejected when _UniqueKeyLoader uses CSafeLoader.
+    dup = tmp_path / 'dup.yaml'
+    dup.write_text('a: 1\na: 2\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='duplicate YAML key'):
+        load_yaml_unique(dup)
+
+    # 2. Leading comments + '#' inside quoted scalars allow fast CSafeDumper path.
+    monkeypatch.setattr(ps, '_LARGE_YAML_FAST_DUMP_MIN_BYTES', 1)
+    path = tmp_path / 'zscope.semantics.yaml'
+    doc = _document(tmp_path)
+    doc['interfaces'][0]['evidence_summary'] = 'guarded by #if defined(TCP_NODELAY)'
+    path.write_text(
+        '# header comment 1\n# header comment 2\n'
+        'schema_version: zscope.project-semantics.v1\n'
+        'interfaces: []\n'
+        'dispatchers: []\n'
+        'function_pointer_bindings: []\n'
+        'discovery_receipt: {}\n',
+        encoding='utf-8',
+    )
+    store = ProjectSemanticsStore(path)
+    store.write(doc)
+    rendered = path.read_text(encoding='utf-8')
+    assert rendered.startswith('# header comment 1\n# header comment 2\n')
+    assert store.read() == doc
+
+    # 3. Inline body comments still trigger ruamel.yaml round-trip preservation.
+    body_commented = tmp_path / 'body_commented.yaml'
+    body_commented.write_text(
+        '# top header\n'
+        'schema_version: zscope.project-semantics.v1\n'
+        'interfaces: [] # keep inline reviewer note\n'
+        'dispatchers: []\n'
+        'function_pointer_bindings: []\n'
+        'discovery_receipt: {}\n',
+        encoding='utf-8',
+    )
+    ProjectSemanticsStore(body_commented).write(doc)
+    rendered_body = body_commented.read_text(encoding='utf-8')
+    assert rendered_body.startswith('# top header\n')
+    assert '# keep inline reviewer note' in rendered_body
+
+
+@pytest.mark.parametrize("style", ["|", ">"])
+def test_large_yaml_preserves_block_scalar_header_comment(tmp_path, style):
+    import yaml
+
+    doc = _document(tmp_path)
+    doc["interfaces"][0]["evidence_summary"] = "PLACEHOLDER"
+    content = yaml.safe_dump(doc, sort_keys=False).replace(
+        "evidence_summary: PLACEHOLDER\n",
+        f"evidence_summary: {style} # keep block header note\n"
+        + ("    guarded by #if " + "x" * 1024 + "\n") * 260,
+    )
+    path = tmp_path / "zscope.semantics.yaml"
+    path.write_text(content, encoding="utf-8")
+    store = ProjectSemanticsStore(path)
+    original = store.read()
+    store.write(original)
+    assert store.read() == original
+    assert "# keep block header note" in path.read_text(encoding="utf-8")
+
+
+def test_streaming_canonical_digest_matches_canonical_digest(tmp_path: Path) -> None:
+    from zscope.config.project_semantics import canonical_digest, streaming_canonical_digest
+
+    payload = {
+        "z": [1, 2, {"b": "中文", "a": tmp_path / "file.c"}],
+        "a": {"nested": [True, False, None, 3.14], "empty": {}},
+        "m": "value with \"quotes\" and \n newlines",
+    }
+    assert streaming_canonical_digest(payload) == canonical_digest(payload)

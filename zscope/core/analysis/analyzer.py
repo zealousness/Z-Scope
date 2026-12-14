@@ -139,7 +139,7 @@ from ...wiki.source_index import SourceIndex
 from ...wiki.source_manifest import build_source_manifest
 from ...wiki.compiler.compiler import WikiCompiler
 from ...wiki.compiler.llm_compiler import LLMWikiCompilerProvider
-from ...wiki.compiler.workset import build_ingest_workset
+from ...wiki.compiler.workset import build_ingest_plan
 from ...wiki.maintenance import WikiWriterLock, compare_manifests
 from ...wiki.store.revision_store import WikiStore, resolve_project_state_root, resolve_state_child
 from ...reporting.report import FinalReport, Issue, ReportGenerator
@@ -238,6 +238,33 @@ class Analyzer:
     """
     Main analyzer class.
     """
+
+    _static_candidate_revision: str
+
+    @classmethod
+    def _for_static_rules(
+        cls,
+        config: ZScopeConfig,
+        code_index: CodeIndex,
+        scope: InstanceScope,
+        *,
+        overlay: Dict[str, Any],
+        revision: str,
+        decision_fact_cache: DecisionFactGraphCache,
+    ) -> "Analyzer":
+        """Construct the read-only collection and annotation adapter for a static worker."""
+        helper = cls.__new__(cls)
+        helper.config = config
+        helper.code_index = wrap_scoped_code_index(code_index, scope)
+        helper.instance_scope = scope
+        helper.effective_rules = preflight_rules(config)
+        helper.rule_policy = helper.effective_rules.policy
+        helper._semantic_overlay = overlay
+        helper._static_candidate_revision = revision
+        helper.decision_fact_cache = decision_fact_cache
+        helper._clang_tooling_evidence_cache = {}
+        helper._runtime_engine_capabilities = {}
+        return helper
 
     def __init__(
         self,
@@ -405,8 +432,7 @@ class Analyzer:
             token_usage_ledger = ensure_scan_token_usage_ledger(config)
             for name, llm_cfg in config.llms.items():
                 self.llm_clients[name] = LLMClient(
-                    api_key=llm_cfg.api_key,
-                    base_url=getattr(llm_cfg, "base_urls", None) or llm_cfg.base_url,
+                    endpoint_slots=llm_cfg.endpoint_slots,
                     models=llm_cfg.models,
                     timeout=minimum_optional_positive_seconds(
                         llm_cfg.timeout,
@@ -776,6 +802,42 @@ class Analyzer:
         return self.semantic_result
 
     def close(self) -> None:
+        runner = getattr(self, "validation_runner", None)
+        if runner is not None:
+            close_runner = getattr(runner, "close", None)
+            if callable(close_runner):
+                close_runner()
+            self.validation_runner = cast(Any, None)
+        index = getattr(self, "code_index", None)
+        if index is not None and callable(getattr(index, "base_index", None)):
+            clear_index = getattr(index, "clear_caches", None)
+            if callable(clear_index):
+                clear_index()
+            self.code_index = cast(Any, None)
+        # Clear ToolsRuntime / ProjectSourceAccess caches and break all six
+        # Analyzer <-> helper bound-method reference cycles so CPython refcounting
+        # reclaims scoped helpers immediately without waiting for Gen-2 GC.
+        tools_runtime = getattr(self, "tools_runtime", None)
+        if tools_runtime is not None:
+            for tool in getattr(tools_runtime, "_tools", {}).values() if isinstance(getattr(tools_runtime, "_tools", None), dict) else ():
+                source_access = getattr(tool, "source_access", None) or getattr(tool, "_source_access", None)
+                clear_views = getattr(source_access, "clear_views", None)
+                if callable(clear_views):
+                    clear_views()
+            self.tools_runtime = cast(Any, None)
+        self.validation_pipeline = cast(Any, None)
+        self.report_assembler = cast(Any, None)
+        self.workflow_step_handlers = {}
+        self.workflow_executor = cast(Any, None)
+        self.workflow_runner = cast(Any, None)
+        self._local_pattern_semantics = None
+        self._semantic_overlay = None
+        if isinstance(getattr(self, "_clang_tooling_evidence_cache", None), dict):
+            self._clang_tooling_evidence_cache.clear()
+        if isinstance(getattr(self, "_reachable_function_cache", None), dict):
+            self._reachable_function_cache.clear()
+        if isinstance(getattr(self, "_semantic_dedup_llm_cache", None), dict):
+            self._semantic_dedup_llm_cache.clear()
         if getattr(self, "_owns_project_knowledge_service", False):
             self.close_project_knowledge_service(getattr(self, "project_knowledge_service", None))
         if not getattr(self, "_owns_llm_clients", False):
@@ -910,6 +972,7 @@ class Analyzer:
             if maintenance_requested and active:
                 compiler_client = llm_clients.get("wiki_compiler") or llm_clients.get("default")
                 wiki_store.brief_client = compiler_client if callable(getattr(compiler_client, "chat_completion", None)) else None
+                wiki_store.brief_max_tokens = getattr(wiki, "compiler_max_tokens", None)
                 previous_manifest = wiki_store.revision_manifest(str(active.get("revision_id")))
                 if previous_manifest is not None:
                     delta = compare_manifests(previous_manifest, manifest)
@@ -952,13 +1015,13 @@ class Analyzer:
                     added_source_ids = delta.added_source_ids if delta else ()
                     changed_source_ids = delta.changed_source_ids if delta else ()
                     removed_source_ids = delta.removed_source_ids if delta else ()
-                workset = build_ingest_workset(
+                plan = build_ingest_plan(
                     manifest,
-                    source_index=source_index,
                     base_revision_id=str(active.get("revision_id")),
                     added_source_ids=added_source_ids,
                     changed_source_ids=changed_source_ids,
                     removed_source_ids=removed_source_ids,
+                    max_constraints=getattr(wiki, "max_constraints", None),
                     max_wall_seconds=getattr(wiki, "max_wall_seconds", None),
                     initial=(
                         False
@@ -966,25 +1029,20 @@ class Analyzer:
                         else (not had_active_revision or not has_constraints)
                     ),
                 )
-                compiler_workers = int(
-                    getattr(getattr(config, "concurrency", None), "wiki_compiler_workers", 4) or 4
-                )
-                compiler = WikiCompiler(max_workers=compiler_workers)
+                provider = None
                 if (
                     not accepted_delta_empty
                     and bool(getattr(wiki, "compiler_enabled", False))
                     and compiler_client is not None
                 ):
-                    compiler = WikiCompiler(
-                        LLMWikiCompilerProvider(
-                            compiler_client,
-                            max_tokens=getattr(wiki, "compiler_max_tokens", None),
-                        ),
-                        max_workers=compiler_workers,
+                    provider = LLMWikiCompilerProvider(
+                        compiler_client,
+                        max_tokens=getattr(wiki, "compiler_max_tokens", None),
                     )
+                compiler = WikiCompiler.from_config(config, provider)
                 lock_path = resolve_state_child(state_dir, "locks", "compiler.lock")
                 with WikiWriterLock(lock_path, timeout_seconds=0.0):
-                    wiki_store.compile_and_apply(root, manifest, workset, compiler)
+                    wiki_store.compile_and_apply(root, manifest, plan, compiler)
             if mode == "build_only":
                 # Keep the build artifact but do not expose it to Validator.
                 source_index.close()
@@ -4744,7 +4802,14 @@ class Analyzer:
                 file_path=str(getattr(project, "entry_file_path", "") or "") or None,
                 signature=str(getattr(project, "entry_signature", "") or "") or None,
             ).identity_key(project_root)
-        revision = str(getattr(getattr(self, "candidate_ledger", None), "revision", "") or "")
+        revision = str(
+            getattr(
+                getattr(self, "candidate_ledger", None),
+                "revision",
+                getattr(self, "_static_candidate_revision", ""),
+            )
+            or ""
+        )
         governed: List[Dict[str, Any]] = []
         for raw_issue in issues:
             issue = raw_issue

@@ -20,10 +20,10 @@ import yaml
 from test_scan_session_instances import _config, _instance_analysis, _read_report, _write_project
 from test_scan_jobs import CONFIG_TEMPLATE, start_job, store_for
 from zscope.orchestration import parallel_analyzer as parallel_module
+from zscope.orchestration.instance_semantics_context import SEMANTICS_POLICY
 from zscope.orchestration.jobs.service import ScanJobService
 from zscope.orchestration.jobs.store import JobStore
 from zscope.orchestration.scan_session import ScanSessionRunner
-from zscope.rules.extensions import preflight_rules
 
 RULE = "clang_cfg_same_object_released_twice"
 JOB_ENV_STORE = "ZSCOPE_JOB_STORE"
@@ -39,7 +39,12 @@ def _native_project(tmp_path: Path) -> Path:
     src = tmp_path / "src"
     src.mkdir(parents=True, exist_ok=True)
     _write_project(tmp_path)  # unit.c with RELEASE(p) + two compile commands
-    (tmp_path / "unit.c").rename(src / "unit.c")
+    source = (tmp_path / "unit.c").rename(src / "unit.c")
+    source.write_text(
+        '#include "size.h"\n' + source.read_text(encoding="utf-8").replace("malloc(4)", "malloc(SIZE)"),
+        encoding="utf-8",
+    )
+    (src / "size.h").write_text("#define SIZE 4\n", encoding="utf-8")
     database = tmp_path / "compile_commands.json"
     rows = json.loads(database.read_text(encoding="utf-8"))
     for row in rows:
@@ -47,14 +52,16 @@ def _native_project(tmp_path: Path) -> Path:
         row["file"] = str(src / "unit.c")
         row["arguments"] = [row["file"] if arg == old else arg for arg in row["arguments"]]
     database.write_text(json.dumps(rows), encoding="utf-8")
-    public = yaml.safe_load(CONFIG_TEMPLATE.replace("{root}", str(tmp_path)))
-    public["project"].update(
-        source_root="src",
-        entry_function="f",
-        entry_file_path="unit.c",
-        compile_commands_path="compile_commands.json",
-    )
-    public["rules"] = {"enabled_ids": [RULE]}
+    public = yaml.safe_load(CONFIG_TEMPLATE)
+    public["project"]["targets"][0]["compile_commands"] = "compile_commands.json"
+    public["indexing"] = {
+        "backend": "clang",
+        "clang": {"frontend": "batch"},
+        "tools": {"clang_indexer": os.environ["Z_SCOPE_TEST_CLANG_INDEXER"]},
+    }
+    _session_config(tmp_path)
+    public["project"]["semantics_file"] = "zscope.semantics.yaml"
+    public["rules"] = {"enabled_ids": [RULE], "disabled_ids": ["same_function_allocation_not_released"]}
     (tmp_path / "zscope.yaml").write_text(
         yaml.safe_dump(public, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
@@ -63,11 +70,7 @@ def _native_project(tmp_path: Path) -> Path:
 
 def _session_config(tmp_path: Path):
     config = _config(tmp_path)
-    config.project.project_root = tmp_path
-    config.project.source_root = tmp_path / "src"
-    config.project.include_paths = [str(tmp_path / "src")]
-    config.project.entry_file_path = "unit.c"
-    preflight_rules(config)
+    config.project.entry_file_path = "src/unit.c"
     return config
 
 
@@ -151,7 +154,7 @@ def test_same_input_new_run_reuses_the_persisted_completion(monkeypatch, tmp_pat
     calls = _count_executions(monkeypatch)
 
     _bind_env(monkeypatch, tmp_path, store, row)
-    ScanSessionRunner(_session_config(project), task_id="job/first").run()
+    ScanSessionRunner(_session_config(project)).run()
     assert sum(len(group) for group in calls) == 2, "the first run must analyze both instances"
     first_report = _read_report(project / "report.json")
     first_analysis = _instance_analysis(first_report)
@@ -162,7 +165,7 @@ def test_same_input_new_run_reuses_the_persisted_completion(monkeypatch, tmp_pat
     assert resumed["input_revision"] == row["input_revision"]
     calls.clear()
     _bind_env(monkeypatch, tmp_path, store, resumed)
-    ScanSessionRunner(_session_config(project), task_id="job/second").run()
+    ScanSessionRunner(_session_config(project)).run()
 
     assert calls == [], "a same-input new run must not re-analyze a persisted completion"
     report = _read_report(project / "report.json")
@@ -185,19 +188,15 @@ def test_real_header_edit_revokes_the_completion(monkeypatch, tmp_path) -> None:
     calls = _count_executions(monkeypatch)
 
     _bind_env(monkeypatch, tmp_path, store, row)
-    ScanSessionRunner(_session_config(project), task_id="job/first").run()
+    ScanSessionRunner(_session_config(project)).run()
     assert sum(len(group) for group in calls) == 2
 
-    # A real source edit changes the manifest the next attempt binds to.
-    (project / "src" / "unit.c").write_text(
-        "#include <stdlib.h>\nvoid f(void) { char *p = malloc(4); if (!p) { return; } free(p); }\n",
-        encoding="utf-8",
-    )
+    (project / "src" / "size.h").write_text("#define SIZE 16\n", encoding="utf-8")
     resumed = _resume(service, store, row)
     assert resumed["input_revision"] != row["input_revision"]
     calls.clear()
     _bind_env(monkeypatch, tmp_path, store, resumed)
-    ScanSessionRunner(_session_config(project), task_id="job/second").run()
+    ScanSessionRunner(_session_config(project)).run()
 
     assert sum(len(group) for group in calls) == 2, "a changed input must re-analyze"
     report = _read_report(project / "report.json")
@@ -228,7 +227,7 @@ def test_handwritten_checkpoint_without_a_receipt_is_not_reused(monkeypatch, tmp
     target.write_text(json.dumps(forged), encoding="utf-8")
 
     _bind_env(monkeypatch, tmp_path, store, row)
-    ScanSessionRunner(_session_config(project), task_id="job/first").run()
+    ScanSessionRunner(_session_config(project)).run()
 
     assert sum(len(group) for group in calls) == 2, "an unbound JSON must not authorize a skip"
     report = _read_report(project / "report.json")
@@ -293,7 +292,7 @@ def test_tampered_checkpoint_bytes_are_not_reused(monkeypatch, tmp_path) -> None
     monkeypatch.setattr(ScanSessionRunner, "_load_bound_completion", observe_legacy)
 
     _bind_env(monkeypatch, tmp_path, store, row)
-    ScanSessionRunner(_session_config(project), task_id="job/first").run()
+    ScanSessionRunner(_session_config(project)).run()
     (producer_validation,) = validations
     planned = producer_validation["planned"]
     assert len(planned) == 2
@@ -309,8 +308,8 @@ def test_tampered_checkpoint_bytes_are_not_reused(monkeypatch, tmp_path) -> None
     assert producer_checkpoint.is_file()
     original_bytes = producer_checkpoint.read_bytes()
     tampered = json.loads(original_bytes)
-    assert tampered["scan_coverage_complete"] is False
-    tampered["scan_coverage_complete"] = True
+    assert tampered["scan_coverage_complete"] is True
+    tampered["scan_coverage_complete"] = False
     producer_checkpoint.write_text(json.dumps(tampered), encoding="utf-8")
     tampered_bytes = producer_checkpoint.read_bytes()
     assert tampered_bytes != original_bytes
@@ -320,7 +319,7 @@ def test_tampered_checkpoint_bytes_are_not_reused(monkeypatch, tmp_path) -> None
     assert resumed["input_revision"] == row["input_revision"]
     calls.clear()
     _bind_env(monkeypatch, tmp_path, store, resumed)
-    ScanSessionRunner(_session_config(project), task_id="job/second").run()
+    ScanSessionRunner(_session_config(project)).run()
 
     assert calls == [], "only independently admitted per-instance results may avoid execution"
     assert len(validations) == 2, "each attempt must run its own current validation exactly once"
@@ -421,7 +420,7 @@ def test_tampered_checkpoint_bytes_are_not_reused(monkeypatch, tmp_path) -> None
     assert job["checkpointed"] is True and job["remaining_count"] == 0
     assert job["counts"]["pending"] == job["counts"]["active"] == job["counts"]["deferred"] == 0
     assert job["counts"]["failed"] == 0
-    assert _instance_analysis(report)["scan_coverage_complete"] is False
+    assert _instance_analysis(report)["scan_coverage_complete"] is True
 
 
 def test_settled_queue_item_alone_never_authorizes_reuse(monkeypatch, tmp_path) -> None:
@@ -444,12 +443,12 @@ def test_settled_queue_item_alone_never_authorizes_reuse(monkeypatch, tmp_path) 
     index = CodeIndex(
         project,
         project / "compile_commands.json",
-        source_root=project / "src",
+        source_root=project,
         indexing_config=_session_config(project).indexing,
         include_paths=[project / "src"],
     )
     try:
-        plan = plan_entry_instances(index, [FunctionEntry("f", file_path="unit.c")])
+        plan = plan_entry_instances(index, [FunctionEntry("f", file_path="src/unit.c")])
     finally:
         index.close()
     queue.enqueue(
@@ -468,7 +467,7 @@ def test_settled_queue_item_alone_never_authorizes_reuse(monkeypatch, tmp_path) 
     assert queue.snapshot()["counts"]["completed"] == 2
 
     _bind_env(monkeypatch, tmp_path, store, row)
-    ScanSessionRunner(_session_config(project), task_id="job/first").run()
+    ScanSessionRunner(_session_config(project)).run()
 
     assert sum(len(group) for group in calls) == 2, "queue history must not authorize a skip"
     report = _read_report(project / "report.json")
@@ -538,7 +537,7 @@ def _synthetic_semantics(plan):
     return {
         item.identity: InstanceSemanticsSnapshot(
             schema="zscope.instance-semantics.v1",
-            authority_policy="builtin_current_manual_advisory_no_inferred.v1",
+            authority_policy=SEMANTICS_POLICY,
             scope=instance_scope_from_entry_instance(item),
             dependencies=dependencies,
             workbook_sha256=digest,

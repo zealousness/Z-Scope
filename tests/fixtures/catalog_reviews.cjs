@@ -1,0 +1,61 @@
+const {chromium} = require(process.env.ZSCOPE_UI_PLAYWRIGHT_MODULE);
+const assert = require('node:assert/strict');
+
+(async () => {
+  const browser = await chromium.launch({executablePath: process.env.ZSCOPE_UI_CHROMIUM});
+  const page = await browser.newPage({viewport: {width: 1280, height: 900}});
+  const errors = [];
+  page.on('pageerror', e => { errors.push(e.message); console.error(e.message); });
+  const button = (root, name) => root.getByRole('button', {name, exact: true});
+  page.setDefaultTimeout(9000);
+  try {
+    await page.goto(process.argv[2], {waitUntil: 'networkidle'});
+    const prompt = page.getByRole('region', {name: '编程助手请求确认'});
+    await prompt.getByText(/只勾选你同意的条目/).waitFor();
+    assert.equal(await prompt.locator('input:checked').count(), 0);
+    assert(await button(prompt, '确认并保存所选 0 项').isDisabled());
+    await prompt.getByRole('checkbox').nth(1).check();
+    await button(prompt, '确认并保存所选 1 项').click();
+    await prompt.getByText('已保存 1 项，无需再次确认。').waitFor();
+    await page.reload({waitUntil: 'networkidle'});
+    await prompt.getByText('已保存 1 项，无需再次确认。').waitFor();
+    assert.equal(await prompt.getByRole('checkbox').count(), 0);
+    const catalog = page.locator('.sem-catalogue');
+    await button(catalog, '推荐配对').click();
+    const filter = catalog.getByLabel('筛选登记状态');
+    const card = catalog.locator('.sem-resource').first();
+    await filter.selectOption('registered');
+    await catalog.getByText('共 1 项', {exact:true}).waitFor();
+    await card.locator('summary').first().click();
+    await button(card, '编辑登记').click();
+    const protocol = card.getByLabel('协议类别');
+    assert.equal(await protocol.inputValue(), 'pool');
+    await protocol.selectOption('custom');
+    await card.getByLabel('成立条件', {exact:true}).fill('登记条件');
+    await card.getByLabel('备注', {exact:true}).fill('人工补充条件');
+    await button(card, '保存到目录').click();
+    await card.getByText('人工补充条件', {exact:true}).waitFor();
+    await card.getByText('其他自研协议 · 1 个构建实例', {exact:true}).waitFor();
+    await page.setViewportSize({width: 390, height: 844});
+    await filter.selectOption('unreviewed');
+    await card.locator('summary').first().getByText('推荐 · 待核实').waitFor();
+    await card.locator('summary').first().click();
+    await button(card, '忽略配对').click();
+    await catalog.getByText('没有符合条件的条目。').waitFor();
+    await filter.selectOption('ignored');
+    await card.locator('summary').first().click();
+    await button(card, '撤销决定').click();
+    await catalog.getByText('没有符合条件的条目。').waitFor();
+    await filter.selectOption('');
+    await catalog.getByText('共 2 项', {exact:true}).waitFor();
+    await card.locator('summary').first().click();
+    await button(card, '确认登记').click();
+    await card.getByText('已登记到接口目录，扫描契约未变。').waitFor();
+    await button(card, '撤销决定').click();
+    await card.getByText('已撤销决定。').waitFor();
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1));
+    assert.deepEqual(errors, []);
+  } finally {
+    await browser.close();
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });

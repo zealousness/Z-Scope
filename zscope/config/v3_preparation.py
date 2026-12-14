@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .preparation import prepare_project
 from .support import _resolve_config_path
-from .v3 import DECLARED_ONLY, WIRED, compose_effective_config, parse_user_config_v3
+from .v3 import DECLARED_ONLY, WIRED, UserConfigV3, compose_effective_config, parse_user_config_v3
 from .project_semantics import load_project_semantics, semantics_readiness
 
 V3_PREPARATION_SCHEMA = "zscope.config-v3-preparation.v1"
@@ -52,11 +52,12 @@ def prepare_saved_config(
     """
 
     path = _resolve_config_path(config_path)
-    return _prepare_v3(path, now=now)
+    return prepare_parsed_config(parse_user_config_v3(str(path), now=now))
 
 
-def _prepare_v3(path: Path, *, now: Optional[datetime]) -> Dict[str, Any]:
-    model = parse_user_config_v3(str(path), now=now)
+def prepare_parsed_config(model: UserConfigV3) -> Dict[str, Any]:
+    """Project a parsed document, without reloading it or expanding variables."""
+    path = model.config_path
     # Compose one single-target execution chain per target so every target
     # gets its own read-only diagnostics; no target is dropped and the first
     # one is never presented as the whole project.
@@ -107,6 +108,9 @@ def _document_messages(outputs: List[Dict[str, Any]]) -> List[Dict[str, str]]:
 
 
 def _version3_block(model: Any, outputs: List[Dict[str, Any]], *, multi: bool) -> Dict[str, Any]:
+    from ..retrieval.indexing_runtime import fast_static_policy
+    from ..orchestration.jobs.prevalidation_plan import prevalidation_plan_limits
+
     states = {note.field: note.state for note in model.wiring}
     window = model.execution.stop_window
 
@@ -195,6 +199,13 @@ def _version3_block(model: Any, outputs: List[Dict[str, Any]], *, multi: bool) -
         "focus": list(model.scan.focus),
         "reproduction": model.scan.reproduction,
         "max_workers": model.execution.max_workers,
+        "prevalidation_plan_limits": (
+            prevalidation_plan_limits() if model.project.language == "c_cpp" else None
+        ),
+        "fast_static": (
+            fast_static_policy(model.concurrency.fast_static_workers)
+            if model.project.language == "c_cpp" else None
+        ),
         "execution": {
             "timezone": model.execution.timezone,
             "stop_at_local": model.execution.stop_at,

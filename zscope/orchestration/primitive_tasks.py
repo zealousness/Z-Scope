@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import logging
 import json
 import os
 from pathlib import Path
@@ -38,17 +39,18 @@ class PrimitiveTasks:
         if not self.directory.resolve().is_relative_to(self.root):
             raise SemanticsConflict("任务状态目录不能指向工程外。")
         self.directory.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db, timeout=15) as con:
-            con.row_factory = sqlite3.Row
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, request_id TEXT UNIQUE, payload TEXT, data TEXT)"
-            )
-            con.execute(
-                "CREATE TABLE IF NOT EXISTS events (cursor INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, data TEXT)"
-            )
-            con.commit()
-            con.execute("BEGIN IMMEDIATE")
-            yield con
+        with closing(sqlite3.connect(self.db, timeout=15)) as con:
+            with con:
+                con.row_factory = sqlite3.Row
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, request_id TEXT UNIQUE, payload TEXT, data TEXT)"
+                )
+                con.execute(
+                    "CREATE TABLE IF NOT EXISTS events (cursor INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT, data TEXT)"
+                )
+                con.commit()
+                con.execute("BEGIN IMMEDIATE")
+                yield con
 
     def _put(self, con, task):
         con.execute(
@@ -91,16 +93,34 @@ class PrimitiveTasks:
             self._event(con, task, task["status"])
         return task
 
-    def list(self):
+    def history(self):
+        limit = 50
         if not self.db.exists():
-            return []
+            return {"tasks": [], "task_total": 0, "tasks_truncated": False}
         with self.connection() as con:
-            return [
+            total = con.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+            tasks = [
                 self._reconcile(con, json.loads(row[0]))
                 for row in con.execute(
-                    "SELECT data FROM tasks ORDER BY rowid DESC LIMIT 50"
+                    "SELECT data FROM tasks ORDER BY rowid DESC LIMIT ?", (limit,)
                 ).fetchall()
             ]
+            return {"tasks": tasks, "task_total": total, "tasks_truncated": total > len(tasks)}
+
+    def list(self):
+        return self.history()["tasks"]
+
+    def latest_completed_inventory(self):
+        """Look up the last published inventory independently of history pagination."""
+        if not self.db.exists():
+            return None
+        with self.connection() as con:
+            # Older SQLite builds lack JSON functions. Stop at the first match.
+            for (data,) in con.execute("SELECT data FROM tasks ORDER BY rowid DESC"):
+                task = json.loads(data)
+                if task.get("mode") == "inventory" and task.get("status") == "completed":
+                    return task
+        return None
 
     def has_active(self) -> bool:
         """Read-only gate: probing a lost owner must not mutate preparation state."""
@@ -108,7 +128,7 @@ class PrimitiveTasks:
             return False
         if not self.db.resolve().is_relative_to(self.root):
             raise SemanticsConflict("任务状态目录不能指向工程外。")
-        with sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True) as con:
+        with closing(sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)) as con:
             rows = con.execute("SELECT data FROM tasks").fetchall()
         for row in rows:
             task = json.loads(row[0])
@@ -253,18 +273,44 @@ class PrimitiveTasks:
     def execute(self, task_id):
         last = ["", 0.0]
 
+        last_event: list[Any] = ["", "", 0.0]
+
         def progress(stage, details):
+            now = time.monotonic()
+            payload = details or {}
+            subphase = str(payload.get("phase") or "")
+            final_counts = stage == "model_contract_proposals" and payload.get("remaining") == 0
+            if (
+                not final_counts
+                and stage == last[0]
+                and subphase == last_event[1]
+                and now - last[1] < 1.0
+            ):
+                return
             with self.connection() as con:
                 task = json.loads(
                     con.execute("SELECT data FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
                 )
                 if task["status"] == "cancelling":
                     raise PreparationCancelled()
-                task.update(stage=stage, status="publishing" if stage == "merging" else "running")
+                task.update(
+                    stage=stage,
+                    status="publishing" if stage == "merging" else "running",
+                    details=payload,
+                )
+                if stage == "model_contract_proposals":
+                    task["proposal_progress"] = payload
                 self._put(con, task)
-                if stage != last[0] or time.monotonic() - last[1] >= 1:
-                    self._event(con, task, stage, details)
-                    last[:] = [stage, time.monotonic()]
+                last[:] = [stage, now]
+                event_interval = 15.0 if stage == "preparing_index" else 1.0
+                if (
+                    final_counts
+                    or stage != last_event[0]
+                    or subphase != last_event[1]
+                    or now - last_event[2] >= event_interval
+                ):
+                    self._event(con, task, stage, payload)
+                    last_event[:] = [stage, subphase, now]
 
         def cancelled(_signum, _frame):
             raise PreparationCancelled()
@@ -292,11 +338,17 @@ class PrimitiveTasks:
                 ):
                     raise SemanticsConflict("排队期间工程配置或语义文档已变化，请重新执行。")
                 result = run_preparation(config, mode=task["mode"], progress=progress)
+                if task["mode"] == "discovery" and isinstance(result, dict):
+                    # Full per-function fact summaries are already persisted in
+                    # the verified discovery-<digest>.json archive referenced by
+                    # receipt.evidence_ref; avoid writing a multi-GB duplicate.
+                    from ..config.semantics_workflow import _compact_discovery_payload
+
+                    result, _ = _compact_discovery_payload(result)
                 result_path = self.directory / (task_id + ".json")
                 temporary = result_path.with_suffix(".tmp")
-                temporary.write_text(
-                    json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8"
-                )
+                with temporary.open("w", encoding="utf-8") as handle:
+                    json.dump(result, handle, ensure_ascii=False, default=str)
                 temporary.replace(result_path)
                 self.finish(
                     task_id, "completed", result_ref=result_path.relative_to(self.root).as_posix()
@@ -308,6 +360,12 @@ class PrimitiveTasks:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        stream=sys.stderr,
+        force=True,
+    )
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--task", required=True)

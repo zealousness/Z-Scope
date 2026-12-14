@@ -1340,7 +1340,10 @@ class ScanSessionRunner:
             )
         analyzer = self._build_instance_analyzer(state)
         state["parallel_analyzer"] = analyzer
-        semantics = analyzer.freeze_instance_semantics(plan)
+        semantics = (
+            getattr(analyzer, "_instance_semantics_context", None)
+            or analyzer.freeze_instance_semantics(plan)
+        )
         plan_fingerprint = compute_plan_fingerprint(
             plan,
             self.config,
@@ -1364,6 +1367,9 @@ class ScanSessionRunner:
         # ``session_scheduler_started`` receipt names this file for the owner.
         with runtime_outputs.writer():
             run_dir.mkdir(parents=True, exist_ok=True)
+        # Overlap independent metadata projections and artifact preparation.
+        # The scheduler still has a single writer for all queue settlements.
+        entry_workers = min(len(items), max(1, analyzer.max_workers))
         with runtime_outputs.sql_writer():
             scheduler = SessionWorkScheduler(
                 store_path=context.store_path,
@@ -1372,14 +1378,90 @@ class ScanSessionRunner:
                 owner_token=context.owner_token,
                 run_dir=context.run_dir,
                 work_queue_path=queue_path,
-                worker_count=1,
-                claim_batch_size=1,
+                worker_count=entry_workers,
+                claim_batch_size=entry_workers,
                 lease_seconds=max(600.0, self._instance_lease_seconds()),
             )
         scheduler._hook._bind_runtime_outputs(runtime_outputs)
         # The analyzer is built with the session token before the window
         # watcher starts; every entry and validation run then observes the same
         # cooperative cancel/deadline instead of a token replaced after the run.
+        restored_batch = None
+        restored_recovery = None
+        restored_producer_run_id = ""
+        submit_items = items
+        if (
+            self.config.project.language != "java"
+            and resolve_scan_depth(self.config) in {"fast", "balanced"}
+            and input_revision
+            and plan_fingerprint
+        ):
+            try:
+                from .jobs.instance_results import CurrentAttempt
+                from .jobs.prevalidation_plan import (
+                    PreValidationPlanAccepted,
+                    verify_prevalidation_plan,
+                )
+                from .jobs.scan_work import current_recovery_identity, validation_work_item
+                from .jobs.store import JobStore
+
+                expected_recovery = current_recovery_identity(
+                    analyzer=analyzer,
+                    job_id=context.job_id,
+                    input_revision=input_revision,
+                    plan_fingerprint=str(plan_fingerprint),
+                )
+                current_attempt = CurrentAttempt(
+                    context.job_id,
+                    context.run_id,
+                    context.owner_token,
+                    input_revision,
+                    run_dir,
+                )
+                receipt = JobStore(context.store_path).trusted_prevalidation_plan(
+                    current=current_attempt,
+                    expected=expected_recovery,
+                )
+                if receipt is not None:
+                    admitted = verify_prevalidation_plan(
+                        receipt,
+                        expected=expected_recovery,
+                        expected_scan_depth=resolve_scan_depth(self.config),
+                        expected_planned_identities=[item["scope_key"] for item in items],
+                    )
+                    if isinstance(admitted, PreValidationPlanAccepted):
+                        restored_batch = analyzer.open_restored_prevalidation_batch(plan, admitted)
+                        restored_recovery = expected_recovery
+                        restored_producer_run_id = receipt.producer_run_id
+                        submit_items = [
+                            validation_work_item(
+                                identities=[
+                                    scope.identity
+                                    for _entry, scope in restored_batch.scoped_entries
+                                    if scope is not None
+                                ]
+                            )
+                        ]
+                    else:
+                        logger.info(
+                            "[prevalidation-plan] fast-resume skipped (%s); running normal instance pipeline",
+                            admitted.reason,
+                        )
+            except Exception as exc:
+                logger.info(
+                    "[prevalidation-plan] fast-resume unavailable (%s); running normal instance pipeline",
+                    exc,
+                )
+                if restored_batch is not None:
+                    try:
+                        analyzer.abandon_instance_batch(restored_batch)
+                    except Exception:
+                        pass
+                    restored_batch = None
+                    restored_recovery = None
+                    restored_producer_run_id = ""
+                    submit_items = items
+
         handlers = InstanceWorkHandlers(
             plan=plan,
             analyzer=analyzer,
@@ -1392,12 +1474,16 @@ class ScanSessionRunner:
             plan_fingerprint=str(plan_fingerprint or ""),
             hook=hook,
             snapshot_fn=scheduler.snapshot,
+            preloaded_batch=restored_batch,
+            preloaded_recovery=restored_recovery,
+            restored_prevalidation_plan=restored_batch is not None,
+            restored_plan_producer_run_id=restored_producer_run_id,
         )
         for kind, handler in handlers.handlers().items():
             scheduler.register_handler(kind, handler)
         watcher = self._start_job_window_monitor(hook, self._cancellation_token)
         try:
-            scheduler.submit(items)
+            scheduler.submit(submit_items)
             summary = scheduler.run()
         finally:
             self._stop_job_window_monitor(watcher)

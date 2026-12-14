@@ -10,7 +10,7 @@ import click
 
 from ..config.config import ConfigLoader
 from ..reporting.json_io import read_report
-from ..review_memory.extractor import audited_record, extract_with_llm, proposal_from_record
+from ..review_memory.extractor import extract_with_llm, proposal_from_record
 from ..review_memory.lifecycle import qualify_and_activate
 from ..review_memory.identity import review_subject_id, utc_now
 from ..review_memory.store import ReviewMemoryStore
@@ -117,13 +117,12 @@ def extract(ctx: click.Context, review_id: Optional[str], retry_failed: bool, re
                     except ValueError:
                         pass
                 proposal["review_subject_id"] = str(record.get("review_subject_id") or review_subject_id(record))
-                proposals.append(store.save_proposal(proposal, preserve_disabled=True))
-                store.update_record(audited_record(record, proposal))
+                saved = store.save_extraction(record, proposal)
+                if saved is not None:
+                    proposals.append(saved)
             except Exception as exc:
-                failed = dict(record, status="proposal_failed", extraction_error=str(exc), extraction_attempted_at=utc_now())
-                store.update_record(failed)
-                store.append_audit("extraction_failed", {"review_id": record.get("review_id"), "error": str(exc)})
-                extraction_errors.append({"review_id": record.get("review_id"), "error": str(exc)})
+                if store.fail_extraction(record, str(exc)):
+                    extraction_errors.append({"review_id": record.get("review_id"), "error": str(exc)})
     finally:
         if client is not None:
             client.close()

@@ -10,19 +10,21 @@ from copy import deepcopy
 from dataclasses import fields, is_dataclass
 import hashlib
 import json
+import time
 import weakref
-from typing import Any, Iterator, cast
+from typing import Any, BinaryIO, Iterator, cast
 
 STORAGE_SCHEMA = "zscope.shared-json.v1"
+_COMPACT = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def node_digest(node: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(node, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
-    ).hexdigest()
+    return hashlib.sha256(_COMPACT.encode(node).encode()).hexdigest()
 
 
 class ObjectEncoder:
+    _identity_limit: int | None = None
+
     def __init__(self) -> None:
         self.objects: dict[str, Any] = {}
         self._active: set[int] = set()
@@ -52,6 +54,8 @@ class ObjectEncoder:
                 else:
                     node = ["list", [self.encode(v) for v in value]]
                 ref = self.intern(node)
+                if self._identity_limit and len(self._identities) >= self._identity_limit:
+                    self._identities.clear()
                 self._identities[identity] = (value, ref)
                 return ref
             finally:
@@ -62,10 +66,7 @@ class ObjectEncoder:
     def _import_refs(self, node: Any, decoder: Any) -> None:
         kind, body = node
         if kind == "ref":
-            if body not in self.objects:
-                original = decoder.objects[body]
-                self.objects[body] = original
-                self._import_refs(original, decoder)
+            self._import_object(body, decoder)
         elif kind == "map":
             for _, child in body:
                 self._import_refs(child, decoder)
@@ -73,9 +74,86 @@ class ObjectEncoder:
             for child in body:
                 self._import_refs(child, decoder)
 
+    def _import_object(self, uid: str, decoder: Any) -> None:
+        if uid not in self.objects:
+            original = decoder.objects[uid]
+            self.objects[uid] = original
+            self._import_refs(original, decoder)
+
     def envelope(self, value: Any) -> dict[str, Any]:
         root = self.encode(value)
         return {"storage_schema": STORAGE_SCHEMA, "root": root, "objects": self.objects}
+
+
+class StreamingObjectEncoder(ObjectEncoder):
+    """Emit the v1 table directly into the seekable atomic-write temporary.
+
+    Retain binary digests for exact deduplication, not all nodes or input
+    identities. The root address occupies a fixed-width slot so the compact
+    header, object order and offsets stay compatible with indexed readers.
+    """
+
+    _identity_limit = 8192
+    _prefix = b'{"storage_schema":"' + STORAGE_SCHEMA.encode() + b'","root":'
+    _placeholder = b'["ref","' + b"0" * 64 + b'"]'
+
+    def __init__(self, stream: BinaryIO) -> None:
+        super().__init__()
+        self._stream = stream
+        self._seen: set[bytes] = set()
+        self._buffer = bytearray()
+        self.serialization_seconds = 0.0
+        self.write_seconds = 0.0
+
+    def _serialize(self, node: Any) -> bytes:
+        started = time.monotonic()
+        data = _COMPACT.encode(node).encode()
+        self.serialization_seconds += time.monotonic() - started
+        return data
+
+    def _flush(self) -> None:
+        started = time.monotonic()
+        self._stream.write(self._buffer)
+        self.write_seconds += time.monotonic() - started
+        self._buffer.clear()
+
+    def _emit(self, digest: bytes, uid: str, data: bytes) -> None:
+        if self._seen:
+            self._buffer.extend(b",")
+        else:
+            self._buffer.extend(self._prefix + self._placeholder + b',"objects":{')
+        self._seen.add(digest)
+        self._buffer.extend(b'"' + uid.encode("ascii") + b'":')
+        self._buffer.extend(data)
+        if len(self._buffer) >= 256 * 1024:
+            self._flush()
+
+    def intern(self, node: Any) -> list[Any]:
+        data = self._serialize(node)
+        digest = hashlib.sha256(data).digest()
+        uid = digest.hex()
+        if digest not in self._seen:
+            self._emit(digest, uid, data)
+        return ["ref", uid]
+
+    def _import_object(self, uid: str, decoder: Any) -> None:
+        digest = bytes.fromhex(uid)
+        if digest not in self._seen:
+            original = decoder.objects[uid]
+            self._emit(digest, uid, self._serialize(original))
+            self._import_refs(original, decoder)
+
+    def write(self, value: Any) -> None:
+        root = self._serialize(self.encode(value))
+        if not self._seen:  # An inline scalar has no table and a variable-width root.
+            self._buffer.extend(self._prefix + root + b',"objects":{')
+        self._buffer.extend(b"}}\n")
+        self._flush()
+        if self._seen:
+            started = time.monotonic()
+            self._stream.seek(len(self._prefix))
+            self._stream.write(root)
+            self.write_seconds += time.monotonic() - started
 
 
 class ObjectDecoder:

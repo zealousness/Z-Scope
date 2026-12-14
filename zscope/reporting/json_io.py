@@ -11,7 +11,29 @@ from decimal import Decimal
 from pathlib import Path
 import tempfile
 import time
-from typing import Any
+from typing import Any, BinaryIO
+
+LARGE_REPORT_BYTES = 16 * 1024 * 1024
+
+
+def require_findings_report(value: Any) -> dict[str, Any]:
+    """Distinguish recognized empty reports from incomplete or unrelated JSON."""
+    if not isinstance(value, dict):
+        raise ValueError("Expected a report object")
+    views = value.get("report_views")
+    if (
+        isinstance(value.get("issues"), list)
+        or isinstance(value.get("findings"), list)
+        or isinstance(value.get("results"), dict)
+        or isinstance(value.get("function_results"), list)
+        or isinstance(views, dict)
+        and any(
+            isinstance(item, dict) and isinstance(item.get("issues"), list)
+            for item in views.values()
+        )
+    ):
+        return value
+    raise ValueError("Unrecognized report format")
 
 
 def require_streaming_json() -> Any:
@@ -61,8 +83,16 @@ def read_json_streaming(path: Path) -> Any:
     return decode_storage(builder.value)
 
 
-def read_report(path: Path, *, strict: bool = False, immutable: bool = False) -> Any:
+def read_report(
+    path: Path, *, strict: bool = False, immutable: bool = False, indexed: bool = False
+) -> Any:
     """Read complete legacy/shared data; optionally share immutable containers."""
+    if indexed and not strict and not immutable and Path(path).stat().st_size >= LARGE_REPORT_BYTES:
+        from .indexed_report import open_indexed_report
+
+        report = open_indexed_report(Path(path))
+        if report is not None:
+            return report
     value = _read_report(path, strict=strict)
     if immutable:
         from .frozen_objects import frozen_view
@@ -95,23 +125,23 @@ def _read_report(path: Path, *, strict: bool = False) -> Any:
         payload = json.loads(path.read_text(encoding="utf-8"),
                              object_pairs_hook=unique_pairs, parse_constant=finite_constant)
         return decode_storage(payload)
-    if path.stat().st_size >= 16 * 1024 * 1024:
-        return read_json_streaming(path)
+    if path.stat().st_size >= LARGE_REPORT_BYTES:
+        parser = require_streaming_json()
+        try:
+            return read_json_streaming(path)
+        except parser.JSONError as exc:
+            # Report callers handle malformed JSON uniformly, regardless of file size.
+            raise ValueError("Invalid streaming report JSON") from exc
     return decode_storage(json.loads(path.read_text(encoding="utf-8")))
 
 
 def write_report_atomic(path: Path, payload: Any, *, shared: bool = True) -> dict[str, float]:
-    from .shared_objects import ObjectEncoder
-
     from ..common.scan_profile import current_profile, measure
 
     started = time.monotonic()
     with measure("report_dedup_and_persist_s"):
-        envelope = ObjectEncoder().envelope(payload) if shared else payload
-    assembled = time.monotonic()
-    with measure("report_dedup_and_persist_s"):
-        timings = write_json_atomic(path, envelope, compact=shared)
-    timings["object_table_seconds"] = assembled - started
+        timings = write_json_atomic(path, payload, shared=shared)
+    timings.setdefault("object_table_seconds", 0.0)
     timings["total_seconds"] = time.monotonic() - started
     # Timing is recorded after fsync without rewriting the report.
     sidecar: dict[str, Any] = dict(timings)
@@ -123,51 +153,65 @@ def write_report_atomic(path: Path, payload: Any, *, shared: bool = True) -> dic
     return timings
 
 
+def _write_shared(stream: BinaryIO, payload: Any) -> dict[str, float]:
+    from .shared_objects import StreamingObjectEncoder
+
+    started = time.monotonic()
+    encoder = StreamingObjectEncoder(stream)
+    encoder.write(payload)
+    return {
+        "serialization_seconds": encoder.serialization_seconds,
+        "write_seconds": encoder.write_seconds,
+        "object_table_seconds": (
+            time.monotonic() - started - encoder.serialization_seconds - encoder.write_seconds
+        ),
+    }
+
+
+def _write_plain(stream: BinaryIO, payload: Any, compact: bool) -> dict[str, float]:
+    encoder = json.JSONEncoder(
+        ensure_ascii=False,
+        indent=None if compact else 2,
+        separators=(",", ":") if compact else None,
+        allow_nan=False,
+    )
+    chunks = []
+    buffered_chars = 0
+    writing = 0.0
+    started = time.monotonic()
+    for chunk in encoder.iterencode(payload):
+        chunks.append(chunk)
+        buffered_chars += len(chunk)
+        if len(chunks) < 1024 and buffered_chars < 64 * 1024:
+            continue
+        data = "".join(chunks).encode()
+        before_write = time.monotonic()
+        stream.write(data)
+        writing += time.monotonic() - before_write
+        chunks.clear()
+        buffered_chars = 0
+    tail = "".join(chunks).encode() + b"\n"
+    before_write = time.monotonic()
+    stream.write(tail)
+    writing += time.monotonic() - before_write
+    return {"serialization_seconds": time.monotonic() - started - writing, "write_seconds": writing}
+
+
 def write_json_atomic(
     path: Path, payload: Any, *, shared: bool = False, compact: bool = False
 ) -> dict[str, float]:
-    if shared:
-        from .shared_objects import ObjectEncoder
-
-        payload = ObjectEncoder().envelope(payload)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".report-", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
     try:
-        serialization = 0.0
-        writing = 0.0
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-            encoder = json.JSONEncoder(
-                ensure_ascii=False,
-                indent=None if shared or compact else 2,
-                separators=(",", ":") if shared or compact else None,
-                allow_nan=False,
+        with os.fdopen(fd, "wb") as stream:
+            timings = (
+                _write_shared(stream, payload) if shared else _write_plain(stream, payload, compact)
             )
-            chunks = []
-            buffered_chars = 0
             started = time.monotonic()
-            for chunk in encoder.iterencode(payload):
-                chunks.append(chunk)
-                buffered_chars += len(chunk)
-                if len(chunks) < 1024 and buffered_chars < 64 * 1024:
-                    continue
-                text = "".join(chunks)
-                serialization += time.monotonic() - started
-                started = time.monotonic()
-                stream.write(text)
-                writing += time.monotonic() - started
-                chunks.clear()
-                buffered_chars = 0
-                started = time.monotonic()
-            text = "".join(chunks)
-            serialization += time.monotonic() - started
-            started = time.monotonic()
-            stream.write(text + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-            writing += time.monotonic() - started
-        started = time.monotonic()
         temporary.replace(path)
         if os.name == "posix":
             directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -175,7 +219,7 @@ def write_json_atomic(
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
-        writing += time.monotonic() - started
-        return {"serialization_seconds": serialization, "write_seconds": writing}
+        timings["write_seconds"] += time.monotonic() - started
+        return timings
     finally:
         temporary.unlink(missing_ok=True)

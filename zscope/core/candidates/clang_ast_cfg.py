@@ -502,6 +502,10 @@ class ClangAstCfgCandidateGenerator(
         self._user_io_release_names = semantics.names_from_nondefault_sources("io_releasers")
         self._user_send_sink_names = semantics.names_from_nondefault_sources("send_sinks")
         self._user_recv_source_names = semantics.names_from_nondefault_sources("recv_sources")
+        self._user_thread_create_names = semantics.names_from_nondefault_sources("thread_creators")
+        self._user_thread_release_names = semantics.names_from_nondefault_sources(
+            "thread_releasers"
+        )
         self._macro_lock_names: Set[str] = {
             c.symbol.name
             for c in semantics.contracts.contracts
@@ -520,7 +524,11 @@ class ClangAstCfgCandidateGenerator(
         # The shared lifecycle state machine owns both memory and typed I/O
         # resources.  Omitting fclose/closedir and configured io_release
         # wrappers made a visible close look like a leak.
-        self._release_names = set(self._deallocator_names) | set(self._io_release_names)
+        self._release_names = (
+            set(self._deallocator_names)
+            | set(self._io_release_names)
+            | set(self._user_thread_release_names)
+        )
 
         _RESOURCE_KIND_RETURN_ACQUIRERS = {
             "allocator",
@@ -581,11 +589,23 @@ class ClangAstCfgCandidateGenerator(
             | self._calloc_names
             | self._reallocator_names
             | self._io_acquire_names
+            | self._user_thread_create_names
         ):
+            scoped = semantics.contracts.find(name)
+            if not scoped and not semantics.contracts.build_context_id:
+                named_all = [
+                    c for c in semantics.contracts.contracts if c.symbol.name == name
+                ]
+                has_nondefault = any(c.source != "builtin_defaults" for c in named_all)
+                scoped = [
+                    c
+                    for c in named_all
+                    if not (has_nondefault and c.source == "builtin_defaults")
+                ]
             contracts = [
                 c
-                for c in semantics.contracts.find(name)
-                if c.role in {"allocator", "calloc", "reallocator", "io_acquire"}
+                for c in scoped
+                if c.role in {"allocator", "calloc", "reallocator", "io_acquire", "thread_create"}
             ]
             if not contracts:
                 continue
@@ -622,36 +642,49 @@ class ClangAstCfgCandidateGenerator(
         self._io_release_call_re = self._call_re(self._io_release_names)
         self._callback_registrar_call_re = self._call_re(self._callback_registrar_names)
 
+    def _current_intrinsics(self) -> frozenset[str]:
+        from .regex import current_compiler_intrinsic_names
+
+        facts = self.program_facts
+        cached_facts = getattr(self, "_cached_intrinsics_facts", None)
+        cached_value = getattr(self, "_cached_intrinsics_value", None)
+        if cached_facts is facts and facts is not None and isinstance(cached_value, frozenset):
+            return cached_value
+        value = current_compiler_intrinsic_names(facts)
+        self._cached_intrinsics_facts = facts
+        self._cached_intrinsics_value = value
+        return value
+
     def _semantic_api_pattern(self, pattern: str) -> str:
-        from .regex import _consumer_api_pattern, current_compiler_intrinsic_names
+        from .regex import _consumer_api_pattern
 
         return _consumer_api_pattern(
             pattern,
             self.semantics,
             self.restrict_to_semantics,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self.program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     def _literal_api_pattern(self, pattern: str) -> str:
-        from .regex import _consumer_api_pattern, current_compiler_intrinsic_names
+        from .regex import _consumer_api_pattern
 
         return _consumer_api_pattern(
             pattern,
             self.semantics,
             self.restrict_to_semantics,
             expand_slots=False,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self.program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     def _semantic_call_allowed(self, name: str, *roles: str) -> bool:
-        from .regex import _semantic_call_allowed, current_compiler_intrinsic_names
+        from .regex import _semantic_call_allowed
 
         return _semantic_call_allowed(
             self.semantics,
             self.restrict_to_semantics,
             name,
             *roles,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self.program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     _FD_OPEN_EXCLUDED_NAMES = {"fopen", "fdopen", "freopen", "popen"}
@@ -903,6 +936,8 @@ class ClangAstCfgCandidateGenerator(
         obj = self.semantics.contracts.resolve_object(api, "deallocator", arguments)
         if not obj:
             obj = self.semantics.contracts.resolve_object(api, "io_release", arguments)
+        if not obj and api in self._user_thread_release_names:
+            obj = self.semantics.contracts.resolve_object(api, "thread_release", arguments)
         return (api, obj) if obj else None
 
     def _match_lock(self, text: str) -> Optional[Tuple[str, str]]:

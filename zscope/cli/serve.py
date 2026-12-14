@@ -1,4 +1,4 @@
-"""Serve the Linux project picker and stateless assistant on one listener."""
+"""Serve the Linux project picker and assistant on one listener."""
 
 from __future__ import annotations
 
@@ -12,11 +12,12 @@ from urllib.parse import urlsplit
 import click
 
 from ..mcp.assistant import AssistantProvider
-from ..mcp.http_server import ZScopeMcpHttpHandler, ZScopeStreamableHttpServer
+from ..mcp.assistant_forms import AssistantFormHandler, FormSessions
+from ..mcp.http_server import ZScopeStreamableHttpServer
 from ..mcp.security import is_loopback_bind_host
 
 
-class AssistantHandler(ZScopeMcpHttpHandler):
+class AssistantHandler(AssistantFormHandler):
     def _web(self) -> None:
         from ..web.server import WEB_DIR, ZScopeHandler
 
@@ -80,10 +81,35 @@ class AssistantHandler(ZScopeMcpHttpHandler):
 
     do_PATCH = do_PUT
     do_HEAD = _web
-    do_DELETE = _web
+
+    def do_DELETE(self) -> None:
+        if not self._is_mcp_endpoint():
+            self._web()
+            return
+        origin = self.headers.get("Origin")
+        if origin and urlsplit(origin).netloc != self.headers.get("Host"):
+            self.send_error(403)
+            return
+        if not self._authorize_request():
+            return
+        session = self.headers.get("Mcp-Session-Id", "")
+        if not session:
+            self.send_error(404)
+            return
+        self.forms.cancel(session)
+        self.send_response(HTTPStatus.NO_CONTENT)
+        self.end_headers()
 
 
 class AssistantServer(ZScopeStreamableHttpServer):
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.forms = FormSessions()
+
+    @property
+    def review_inbox(self) -> Any:
+        return cast(AssistantProvider, self.provider).review_inbox
+
     @staticmethod
     def handler_type() -> type[AssistantHandler]:
         return AssistantHandler

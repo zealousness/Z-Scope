@@ -132,6 +132,11 @@ class WorkComplete:
     detail: Optional[Dict[str, Any]] = None
     discoveries: List[Dict[str, Any]] = field(default_factory=list)
     instance_completion: Optional[InstanceCompletionRequest] = field(default=None, repr=False)
+    # A barrier child depends on prior committed acknowledgements, not the
+    # (potentially concurrent) order in which workers finish preparing data.
+    settlement_discoveries: Optional[Callable[[], List[Dict[str, Any]]]] = field(
+        default=None, repr=False
+    )
 
 
 @dataclass
@@ -459,6 +464,9 @@ class SessionWorkScheduler:
                     if outcome == "stood_down":
                         stop_cause = "stood_down"
                     break
+                if not self._renew_in_flight():
+                    stop_cause = "stood_down"
+                    break
                 free = self.worker_count - len(self._in_flight)
                 if free > 0:
                     claim_outcome = self._claim_and_dispatch(free)
@@ -487,9 +495,11 @@ class SessionWorkScheduler:
                         self._report_progress(snapshot=snapshot)
                         time.sleep(self.idle_poll_seconds)
                     else:
-                        self._drain_results(block=True, timeout=self.idle_poll_seconds)
+                        self._drain_results(
+                            block=True, timeout=min(self.idle_poll_seconds, self._queue.lease_seconds / 6)
+                        )
                 else:
-                    self._drain_results(block=True, timeout=0.05)
+                    self._drain_results(block=True, timeout=min(0.05, self._queue.lease_seconds / 6))
         except JobError as exc:
             fatal = exc
         finally:
@@ -557,7 +567,7 @@ class SessionWorkScheduler:
             self._results.put((claimed, outcome))
 
     def _execute(self, claimed: Dict[str, Any]) -> HandlerOutcome:
-        token = self._token_for(claimed)
+        token = self._active_tokens[int(claimed["item_id"])]
         view = ClaimedWork(
             item_id=int(claimed["item_id"]),
             kind=str(claimed["kind"]),
@@ -568,7 +578,7 @@ class SessionWorkScheduler:
             attempts=int(claimed.get("attempts") or 0),
             deferred_count=int(claimed.get("deferred_count") or 0),
             last_defer_reason=claimed.get("last_defer_reason"),
-            deadline_epoch=claimed.get("claim_expires_at"),
+            deadline_epoch=self._work_deadline_epoch(),
             cancellation=token,
         )
         handler = self._handlers.get(view.kind)
@@ -590,22 +600,57 @@ class SessionWorkScheduler:
             )
         return outcome
 
-    def _token_for(self, claimed: Dict[str, Any]) -> CancellationToken:
-        now_epoch = self._now()
-        deadline_epoch = claimed.get("claim_expires_at")
-        candidates: List[float] = []
-        if isinstance(deadline_epoch, (int, float)):
-            candidates.append(float(deadline_epoch))
+    def _work_deadline_epoch(self) -> Optional[float]:
         stop_at = self._hook.deadline_epoch()
-        if stop_at is not None:
-            candidates.append(float(stop_at) + self.finalize_grace_seconds)
-        remaining = min((value - now_epoch for value in candidates), default=None)
-        if remaining is None or remaining <= 0:
-            token = CancellationToken()
-        else:
-            token = CancellationToken(timeout_seconds=remaining)
-        self._active_tokens[int(claimed["item_id"])] = token
-        return token
+        return None if stop_at is None else float(stop_at) + self.finalize_grace_seconds
+
+    def _token_for(self) -> CancellationToken:
+        deadline = self._work_deadline_epoch()
+        return CancellationToken(
+            deadline=None if deadline is None else time.monotonic() + (deadline - self._now())
+        )
+
+    def _renew_in_flight(self) -> bool:
+        lease = self._queue.lease_seconds
+        now = self._now()
+        due = [
+            claim
+            for item_id, claim in self._in_flight.items()
+            if claim.get("claim_expires_at") is not None
+            and claim["claim_expires_at"] <= now + lease * 2 / 3
+            and not self._active_tokens[item_id].is_cancelled()
+        ]
+        if not due:
+            return True
+        guard = self._binding_guard()
+        if guard is not None:
+            self._stand_down(guard)
+            return False
+        try:
+            with self._store.bound_attempt(
+                job_id=self.job_id, run_id=self.run_id, owner_token=self.owner_token,
+                expected_input_revision=self.input_revision,
+            ) as job:
+                stop_at = job.get("stop_at_epoch")
+                for claim in due:
+                    if job.get("cancel_requested_at") or (
+                        stop_at is not None and time.time() >= float(stop_at)
+                    ):
+                        break
+                    item_id = int(claim["item_id"])
+                    expiry = self._queue.renew_lease(
+                        item_id, claim_token=claim["claim_token"], extend_seconds=lease,
+                        now=None if self._now is time.time else self._now(),
+                    )
+                    claim["claim_expires_at"] = expiry
+                    if expiry is None:
+                        self._active_tokens[item_id].cancel("work_claim_lost")
+        except JobError as exc:
+            if exc.code == "queue_unavailable":
+                raise
+            self._stand_down(exc.code)
+            return False
+        return True
 
     def _claim_and_dispatch(self, free: int) -> str:
         """Claim up to ``free`` items after re-verifying the binding.
@@ -648,7 +693,9 @@ class SessionWorkScheduler:
         if claim["window_closed"]:
             return "window_closed"
         for claimed in claim["claimed"]:
-            self._in_flight[int(claimed["item_id"])] = claimed
+            item_id = int(claimed["item_id"])
+            self._in_flight[item_id] = claimed
+            self._active_tokens[item_id] = self._token_for()
             self._dispatch.put(claimed)
         return "claimed"
 
@@ -718,6 +765,13 @@ class SessionWorkScheduler:
             if outcome.discoveries:
                 self._discoveries_dropped += len(outcome.discoveries)
             return
+        if isinstance(outcome, WorkComplete) and outcome.settlement_discoveries is not None:
+            try:
+                outcome.discoveries.extend(outcome.settlement_discoveries())
+            except Exception as exc:
+                outcome = WorkDefer(
+                    reason=_bounded_reason(f"{DEFER_REASON_HANDLER_ERROR}:{type(exc).__name__}: {exc}")
+                )
         if isinstance(outcome, WorkDefer):
             action = "defer"
             reason = _bounded_reason(outcome.reason)
@@ -946,6 +1000,10 @@ class SessionWorkScheduler:
                 {"in_flight": len(self._in_flight), "blocked": self._round_stop_request},
             )
         else:
+            deadline = self._work_deadline_epoch()
+            if deadline is not None:
+                for token in self._active_tokens.values():
+                    token.tighten_deadline(time.monotonic() + deadline - self._now())
             self._emit(
                 "session_scheduler_window_closed",
                 "stop window reached; no new claims, claimed work finishes bounded",
@@ -992,6 +1050,8 @@ class SessionWorkScheduler:
         if self._stood_down_reason is not None:
             return
         self._stood_down_reason = reason
+        for token in self._active_tokens.values():
+            token.cancel(reason)
         self._emit(
             "session_scheduler_stood_down",
             f"scheduler stands down: {reason}",

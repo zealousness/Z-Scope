@@ -19,13 +19,18 @@ and a real input change re-pends every verdict.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 from contextlib import nullcontext
 import json
 import logging
 import os
 import sqlite3
+import threading
 import time
+import zlib
+from functools import partial
 from pathlib import Path
 from typing import (
     Any,
@@ -44,11 +49,14 @@ if TYPE_CHECKING:
     from ...semantics.instance_semantics import InstanceSemanticsSnapshot
     from .instance_results import RecoveryIdentity, TrustedInstanceResultReceipt
 
-from ...common.cancellation import CancellationError
+from ...common.cancellation import CancellationError, bind_cancellation_token
 from ...common.validator_protocol import VALIDATION_POLICY_VERSION
+from ...retrieval.build_context import input_validation_pass
+from ...retrieval.instance_index import InstanceScope
 from ..candidate_envelope import CANDIDATE_SCHEMA_VERSION
 from ..entry_instances import ENTRY_INSTANCE_SCHEMA
 from ..parallel_analyzer import InstanceWorkBatch, ParallelAnalyzer
+from ..validation_store import ValidationRun
 from .session_scheduler import ClaimedWork, HandlerOutcome, WorkComplete, WorkDefer
 from .store import JobStore, InstanceCompletionRequest, InstanceSettlementAck
 
@@ -60,6 +68,8 @@ WORK_KIND_CHECKPOINT = "instance_checkpoint"
 
 CHECKPOINT_SCHEMA = "zscope.scan-session-instance-checkpoint.v1"
 CHECKPOINT_FILENAME = "instance-checkpoint.json"
+CHECKPOINT_GZIP_FILENAME = "instance-checkpoint.json.gz"
+_CHECKPOINT_COMPRESS_THRESHOLD_BYTES = 64 * 1024 * 1024
 CHECKPOINT_RECEIPT_KIND = "instance_checkpoint_persisted"
 PLAN_FINGERPRINT_SCHEMA = "zscope.instance-plan-fingerprint.v2"
 
@@ -71,6 +81,7 @@ __all__ = [
     "WORK_KIND_CHECKPOINT",
     "CHECKPOINT_SCHEMA",
     "CHECKPOINT_FILENAME",
+    "CHECKPOINT_GZIP_FILENAME",
     "CHECKPOINT_RECEIPT_KIND",
     "PLAN_FINGERPRINT_SCHEMA",
     "instance_work_items",
@@ -363,22 +374,20 @@ def current_recovery_identity(
     job_id: str,
     input_revision: str,
     plan_fingerprint: str,
+    scope: InstanceScope | None = None,
 ) -> "RecoveryIdentity":
     """Bind data reuse to the complete current semantic and policy inputs."""
-    from dataclasses import asdict
     from .instance_results import RecoveryIdentity
     from ..instance_semantics_context import canonical_bytes, SEMANTICS_POLICY
 
-    analyzer.require_current_instance_inputs()
+    if scope is None:
+        analyzer.require_current_instance_inputs()
+    else:
+        analyzer.require_current_instance_scope(scope)
     context = analyzer._instance_semantics_context
     registry = registry_fingerprint()
     if context is None or registry is None or not all((job_id, input_revision, plan_fingerprint)):
         raise ValueError("instance_recovery_dependencies_unverifiable")
-    dependency = {
-        "semantics_dependencies": asdict(context.dependencies),
-        "project_semantics_sha256": context.workbook.workbook_sha256,
-        "scopes": [scope.to_payload() for _identity, scope in sorted(context.scopes.items())],
-    }
     return RecoveryIdentity(
         job_id=job_id,
         input_revision=input_revision,
@@ -387,7 +396,7 @@ def current_recovery_identity(
         registry_digest=hashlib.sha256(canonical_bytes(registry)).hexdigest(),
         semantics_policy=SEMANTICS_POLICY,
         semantics_digest=context.manifest_digest(),
-        dependency_digest=hashlib.sha256(canonical_bytes(dependency)).hexdigest(),
+        dependency_digest=context.recovery_dependency_digest,
     )
 
 
@@ -422,11 +431,23 @@ def instance_work_items(plan: Any) -> List[Dict[str, Any]]:
 def validation_work_item(*, identities: List[str]) -> Dict[str, Any]:
     """The single scan-level validation item, keyed to the analyzed set."""
 
+    ordered = sorted(str(value) for value in identities)
+    identities_digest = hashlib.sha256(
+        json.dumps(ordered, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    payload: Dict[str, Any] = {
+        "identity_count": len(ordered),
+        "identities_sha256": identities_digest,
+    }
+    # Keep inline identities for small scans for readability/backward compatibility,
+    # while guaranteeing large scans (1,000+ entries) stay well under work_queue._MAX_PAYLOAD_CHARS.
+    if len(ordered) <= 64:
+        payload["identities"] = ordered
     return {
         "kind": WORK_KIND_VALIDATION,
         "scope_key": "scan-validation",
         "build": None,
-        "payload": {"identities": sorted(str(value) for value in identities)},
+        "payload": payload,
     }
 
 
@@ -485,6 +506,56 @@ def persist_checkpoint(
         return None
     target = Path(run_dir) / CHECKPOINT_FILENAME
     tmp = target.with_name(target.name + ".tmp")
+
+    class _CheckpointSizeExceeded(Exception):
+        pass
+
+    class _HashingTextWriter:
+        """Stream compact UTF-8 JSON to disk while computing SHA-256 in one pass."""
+
+        def __init__(self, binary_stream: Any, *, max_bytes: Optional[int] = None) -> None:
+            self._stream = binary_stream
+            self._hasher = hashlib.sha256()
+            self._max_bytes = max_bytes
+            self.byte_count = 0
+
+        def write(self, text: str) -> int:
+            raw = text.encode("utf-8")
+            self.byte_count += len(raw)
+            if self._max_bytes is not None and self.byte_count > self._max_bytes:
+                raise _CheckpointSizeExceeded()
+            self._hasher.update(raw)
+            self._stream.write(raw)
+            return len(text)
+
+        def hexdigest(self) -> str:
+            return self._hasher.hexdigest()
+
+    class _HashingBinaryWriter:
+        """Hash compressed bytes written by gzip.GzipFile directly into binary_stream."""
+
+        def __init__(self, binary_stream: Any) -> None:
+            self._stream = binary_stream
+            self._hasher = hashlib.sha256()
+
+        def write(self, data: bytes | bytearray | memoryview) -> int:
+            view = memoryview(data)
+            if view:
+                self._hasher.update(view)
+                self._stream.write(view)
+            return len(view)
+
+        def flush(self) -> None:
+            self._stream.flush()
+
+        def hexdigest(self) -> str:
+            return self._hasher.hexdigest()
+
+    document = {"schema": CHECKPOINT_SCHEMA, **payload}
+
+    # Pre-check attempt binding and currentness before writing any bytes to disk,
+    # then release the jobs.db write lock during multi-GB JSON serialization so
+    # owner heartbeats are never starved (caught live on FFmpeg 6.3 GB checkpoint).
     try:
         with JobStore(store_path).bound_attempt(
             job_id=job_id,
@@ -494,27 +565,88 @@ def persist_checkpoint(
         ) as job:
             if job.get("run_dir") != str(Path(run_dir)) or Path(run_dir).resolve() != Path(run_dir):
                 return None
-            if input_current_guard is not None:
-                input_current_guard()
+        if input_current_guard is not None:
+            input_current_guard()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with tmp.open("wb") as binary_stream:
+                writer = _HashingTextWriter(
+                    binary_stream,
+                    max_bytes=_CHECKPOINT_COMPRESS_THRESHOLD_BYTES,
+                )
+                json.dump(
+                    document,
+                    writer,  # type: ignore[arg-type]
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                digest = writer.hexdigest()
+        except _CheckpointSizeExceeded:
+            # Large-repo checkpoints (multi-GB raw JSON on OpenSSL/FFmpeg) can
+            # exhaust free disk space if left uncompressed; switch cleanly to
+            # streaming gzip compression (~15-20x smaller, <1 MiB RAM overhead).
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            target = Path(run_dir) / CHECKPOINT_GZIP_FILENAME
+            tmp = target.with_name(target.name + ".tmp")
+            with tmp.open("wb") as binary_stream:
+                raw_sink = _HashingBinaryWriter(binary_stream)
+                with gzip.GzipFile(
+                    filename="",
+                    mode="wb",
+                    fileobj=raw_sink,  # type: ignore[arg-type]
+                    compresslevel=1,
+                    mtime=0,
+                ) as gz:
+                    text_stream = io.TextIOWrapper(gz, encoding="utf-8", newline="\n")
+                    try:
+                        json.dump(
+                            document,
+                            text_stream,
+                            separators=(",", ":"),
+                            ensure_ascii=False,
+                        )
+                        text_stream.flush()
+                    finally:
+                        text_stream.detach()
+                binary_stream.flush()
+                digest = raw_sink.hexdigest()
+        # Re-verify currentness outside the jobs.db lock before the millisecond
+        # atomic rename fence.
+        if input_current_guard is not None:
+            input_current_guard()
+        with JobStore(store_path).bound_attempt(
+            job_id=job_id,
+            run_id=run_id,
+            owner_token=owner_token,
+            expected_input_revision=input_revision,
+        ) as job:
+            if job.get("run_dir") != str(Path(run_dir)) or Path(run_dir).resolve() != Path(run_dir):
+                tmp.unlink(missing_ok=True)
+                return None
             fence = (
                 runtime_outputs.writer()
                 if isinstance(runtime_outputs, _JobRuntimeOutputs)
                 else nullcontext()
             )
             with fence:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                tmp.write_text(
-                    json.dumps(
-                        {"schema": CHECKPOINT_SCHEMA, **payload}, indent=2, ensure_ascii=False
-                    ),
-                    encoding="utf-8",
-                )
                 os.replace(tmp, target)
-                digest = hashlib.sha256(target.read_bytes()).hexdigest()
             if input_current_guard is not None:
                 input_current_guard()
     except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
         return None
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     try:
         JobStore(store_path).append_bound_event(
             str(job_id),
@@ -560,15 +692,30 @@ def verify_bound_checkpoint(
     digest = data.get("checkpoint_sha256")
     if not isinstance(raw_path, str) or not isinstance(digest, str):
         return None
+    checkpoint_path = Path(raw_path)
+    hasher = hashlib.sha256()
+    magic = b""
     try:
-        raw = Path(raw_path).read_bytes()
+        with checkpoint_path.open("rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                if len(magic) < 2:
+                    magic += chunk[: 2 - len(magic)]
+                hasher.update(chunk)
     except OSError:
         return None
-    if hashlib.sha256(raw).hexdigest() != digest:
+    if hasher.hexdigest() != digest:
         return None
     try:
-        payload = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+        if magic == b"\x1f\x8b":
+            with gzip.open(checkpoint_path, "rt", encoding="utf-8") as text_fh:
+                payload = json.load(text_fh)
+        else:
+            with checkpoint_path.open("rt", encoding="utf-8") as text_fh:
+                payload = json.load(text_fh)
+    except (OSError, EOFError, zlib.error, ValueError, UnicodeDecodeError):
         return None
     if not isinstance(payload, dict) or payload.get("schema") != CHECKPOINT_SCHEMA:
         return None
@@ -638,6 +785,10 @@ class InstanceWorkHandlers:
         hook: Any = None,
         snapshot_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         now_fn: Callable[[], float] = time.time,
+        preloaded_batch: Optional[InstanceWorkBatch] = None,
+        preloaded_recovery: Optional["RecoveryIdentity"] = None,
+        restored_prevalidation_plan: bool = False,
+        restored_plan_producer_run_id: str = "",
     ) -> None:
         self.plan = plan
         self.analyzer = analyzer
@@ -651,18 +802,36 @@ class InstanceWorkHandlers:
         self.hook = hook
         self._snapshot_fn = snapshot_fn
         self._now = now_fn
-        self._batch: Optional[InstanceWorkBatch] = None
-        self._expected = len(instance_work_items(plan))
-        self._analyzed = 0
+        self._batch: Optional[InstanceWorkBatch] = preloaded_batch
+        self._init_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._fallback_lock = threading.Lock()
+        self._instances_by_id = {
+            item.identity: item for item in (getattr(plan, "instances", None) or ()) if item.identity
+        }
+        self._planned_identities = frozenset(self._instances_by_id)
+        self._expected = len(self._planned_identities)
+        self._prior_receipts: dict[str, TrustedInstanceResultReceipt] | None = None
+        self._analyzed = len(preloaded_batch.settled_instances) if preloaded_batch is not None else 0
         self._validated = False
         self._report_payload: Optional[Dict[str, Any]] = None
         self._combined_report: Optional[Dict[str, Any]] = None
         self._checkpoint_path: Optional[Path] = None
         self._analysis_error: Optional[str] = None
         self._stopped_reason: str = ""
-        self._recovery: Optional["RecoveryIdentity"] = None
+        self._recovery: Optional["RecoveryIdentity"] = preloaded_recovery
         self._pending_instance_completions: Dict[str, InstanceCompletionRequest] = {}
-        self._restored_run_ids: Dict[str, str] = {}
+        self._restored_prevalidation_plan = bool(restored_prevalidation_plan)
+        self._restored_run_ids: Dict[str, str] = (
+            {
+                identity: str(restored_plan_producer_run_id)
+                for identity in sorted(preloaded_batch.restored_instances)
+            }
+            if preloaded_batch is not None
+            and restored_prevalidation_plan
+            and restored_plan_producer_run_id
+            else {}
+        )
         self._closed_recovery_summary: Optional[Dict[str, Any]] = None
 
     # -- public -------------------------------------------------------------
@@ -707,6 +876,7 @@ class InstanceWorkHandlers:
             "analyzed_identities": analyzed,
             "restored_from_run_ids": sorted(set(self._restored_run_ids.values())),
             "restored_instance_runs": dict(sorted(self._restored_run_ids.items())),
+            "prevalidation_plan_restored": self._restored_prevalidation_plan,
             "current_validation_state": (
                 batch.validation_state if batch is not None else "NOT_STARTED"
             ),
@@ -715,9 +885,10 @@ class InstanceWorkHandlers:
     def release(self) -> None:
         """Release an open batch that never reached its checkpoint."""
 
-        batch = self._batch
-        self._closed_recovery_summary = self.recovery_summary
-        self._batch = None
+        with self._state_lock:
+            batch = self._batch
+            self._closed_recovery_summary = self.recovery_summary
+            self._batch = None
         if batch is None:
             return
         try:
@@ -733,57 +904,99 @@ class InstanceWorkHandlers:
             return WorkDefer(reason=f"{_STOP_REASON_PREFIX}{stopped}")
         try:
             batch = self._ensure_batch()
-            self._note_phase("analyzing_instances")
-            self._require_current_recovery()
-            request = self._pending_instance_completions.get(work.scope_key)
+            stopped = self._stop_reason(work)
+            if stopped:
+                return WorkDefer(reason=f"{_STOP_REASON_PREFIX}{stopped}")
+            context = self.analyzer._instance_semantics_context
+            if context is None:
+                raise ValueError("instance_result_bound_context_missing")
+            scope = context.scopes[work.scope_key]
+            if work.build is not None and work.build != scope.build_context_id:
+                raise ValueError("instance_result_claim_build_mismatch")
+            guard = partial(self._require_current_recovery, scope=scope)
+            guard()
+            with batch.admission_lock:
+                request = self._pending_instance_completions.get(work.scope_key)
             if request is None:
-                request = self._prepare_instance_completion(batch, work.scope_key)
-                self._pending_instance_completions[work.scope_key] = request
+                request = self._prepare_instance_completion(batch, scope, guard)
+                with batch.admission_lock:
+                    self._pending_instance_completions[work.scope_key] = request
         except CancellationError as exc:
             # A window/cancel that reached the real analyzer is a stop, not a
             # verdict: the item stays unresolved instead of being completed.
             return WorkDefer(reason=f"{_STOP_REASON_PREFIX}{exc}")
         except Exception as exc:  # a real failure stays a bounded deferral
-            self._analysis_error = f"{type(exc).__name__}: {exc}"
+            cause = exc.__cause__
+            cause_suffix = f" ({type(cause).__name__}: {cause})" if cause is not None else ""
+            self._analysis_error = f"{type(exc).__name__}: {exc}{cause_suffix}"
+            logger.warning(
+                "instance analysis error for %s: %s",
+                work.scope_key,
+                self._analysis_error,
+                exc_info=True,
+            )
             return WorkDefer(reason=f"instance_analysis_error:{self._analysis_error}")
         stopped = self._stop_reason(work)
         if stopped:
             return WorkDefer(reason=f"{_STOP_REASON_PREFIX}{stopped}")
-        discoveries: List[Dict[str, Any]] = []
-        if self._remaining_planned_instances(work.scope_key) == 0:
-            discoveries.append(
-                validation_work_item(
-                    identities=[
-                        scope.identity
-                        for _entry, scope in self._require_batch().scoped_entries
-                        if scope is not None
-                    ]
-                )
-            )
+        detail = {"identity": work.scope_key, "mode": request.mode}
         return WorkComplete(
-            detail={
-                "identity": work.scope_key,
-                "settled_instances_before_ack": self._analyzed,
-                "mode": request.mode,
-            },
-            discoveries=discoveries,
+            detail=detail,
             instance_completion=request,
+            settlement_discoveries=partial(self._validation_child, work.scope_key, detail),
         )
 
-    def _require_current_recovery(self) -> None:
+    def _validation_child(self, identity: str, detail: dict[str, Any]) -> list[dict[str, Any]]:
+        # Called by the single settlement writer just before the queue
+        # transaction. A rejected/expired claim never advances this barrier.
+        detail["settled_instances_before_ack"] = self._analyzed
+        if self._remaining_planned_instances(identity):
+            return []
+        return [validation_work_item(identities=list(self._planned_identities))]
+
+    def _require_current_recovery(self, scope: InstanceScope | None = None) -> None:
         actual = current_recovery_identity(
             analyzer=self.analyzer,
             job_id=self.job_id,
             input_revision=self.input_revision,
             plan_fingerprint=self.plan_fingerprint,
+            scope=scope,
         )
-        if self._recovery is None:
-            self._recovery = actual
-        elif actual != self._recovery:
-            raise ValueError("instance_recovery_identity_no_longer_current")
+        with self._state_lock:
+            if self._recovery is None:
+                self._recovery = actual
+            elif actual != self._recovery:
+                raise ValueError("instance_recovery_identity_no_longer_current")
+
+    def _prior_receipt(
+        self, current, context, identity: str
+    ) -> TrustedInstanceResultReceipt | None:
+        """Look up the frozen plan once, before this attempt starts adding receipts.
+
+        These are hints only. The artifact and exact key are still verified at
+        use, and the Store rechecks the latest trusted receipt at settlement.
+        """
+        from .instance_results import ExpectedInstance, InstanceKey
+
+        with self._init_lock:
+            if self._prior_receipts is None:
+                assert self.store_path is not None and self._recovery is not None
+                expected = tuple(
+                    ExpectedInstance(
+                        InstanceKey(item.identity, item.build_context_id, item.usr, item.source),
+                        context.snapshots[item.identity].digest,
+                    )
+                    for item in self._instances_by_id.values()
+                    if item.identity in context.snapshots
+                )
+                receipts = JobStore(self.store_path).trusted_instance_results(
+                    current=current, expected=self._recovery, instances=expected
+                )
+                self._prior_receipts = {receipt.instance.identity: receipt for receipt in receipts}
+            return self._prior_receipts.get(identity)
 
     def _prepare_instance_completion(
-        self, batch: InstanceWorkBatch, identity: str
+        self, batch: InstanceWorkBatch, scope: InstanceScope, guard: Callable[[], None]
     ) -> InstanceCompletionRequest:
         from .instance_results import (
             CurrentAttempt,
@@ -796,57 +1009,60 @@ class InstanceWorkHandlers:
             verify_instance_result,
         )
 
-        self._require_current_recovery()
         assert self._recovery is not None
-        instance = next(item for item in batch.instances if item.identity == identity)
+        identity = scope.identity
+        instance = self._instances_by_id[identity]
         key = InstanceKey(
             instance.identity, instance.build_context_id, instance.usr, instance.source
         )
         context = self.analyzer._instance_semantics_context
         if context is None or self.store_path is None:
             raise ValueError("instance_result_bound_context_missing")
-        semantics = context.require(context.scopes[identity])
+        semantics = context.snapshot(scope)
         current = CurrentAttempt(
             self.job_id, self.run_id, self.owner_token, self.input_revision, self.run_dir
         )
         expected_instance = ExpectedInstance(key, semantics.digest)
-        trusted = JobStore(self.store_path).trusted_instance_results(
-            current=current,
-            expected=self._recovery,
-            instances=(expected_instance,),
-        )
-        for receipt in trusted:
+        receipt = self._prior_receipt(current, context, identity)
+        if receipt is not None:
             admitted = verify_instance_result(
                 receipt, expected=self._recovery, instance=expected_instance
             )
-            if not isinstance(admitted, RecoveryAccepted):
-                continue
-            try:
-                self.analyzer.restore_instance_result(batch, admitted=admitted)
-            except (ValueError, TypeError, KeyError):
-                # The complete target instance remains untouched on a late
-                # projection conflict; execute that instance in this run.
-                continue
-            self._require_current_recovery()
-            return InstanceCompletionRequest(
-                current=current,
-                expected=self._recovery,
-                instance=key,
-                semantics_digest=semantics.digest,
-                mode="restored",
-                prepared=None,
-                restored_receipt=receipt,
-                input_current_guard=self._require_current_recovery,
-                accept_settlement=self.accept_instance_settlement,
-            )
-        self.analyzer.run_instance_batch(batch, [identity])
-        self.analyzer.require_instance_collection_closed(batch, identity=identity)
-        exported = self.analyzer.export_instance_result(
-            batch,
-            identity=identity,
-            recovery=self._recovery,
-            producer_run_id=self.run_id,
+            if isinstance(admitted, RecoveryAccepted):
+                try:
+                    self.analyzer.restore_instance_result(batch, admitted=admitted)
+                except (ValueError, TypeError, KeyError) as exc:
+                    logger.debug("instance recovery projection rejected for %s: %s", identity, exc)
+                else:
+                    return InstanceCompletionRequest(
+                        current=current,
+                        expected=self._recovery,
+                        instance=key,
+                        semantics_digest=semantics.digest,
+                        mode="restored",
+                        prepared=None,
+                        restored_receipt=receipt,
+                        input_current_guard=guard,
+                        accept_settlement=self.accept_instance_settlement,
+                    )
+        # Completed builds only attach metadata to existing project results.
+        # Serialize the legacy fallback that can mutate the ledger.
+        static = getattr(self.analyzer, "_fast_static_scan_state", {})
+        projected = static.get("activated") and scope.build_context_id in static.get(
+            "completed_build_contexts", ()
         )
+        with nullcontext() if projected else self._fallback_lock:
+            self.analyzer.run_instance_batch(batch, [identity])
+        # Only the collection/export projection shares a read-only pass.
+        # The artifact writer and each durable queue/receipt boundary recheck.
+        with input_validation_pass():
+            self.analyzer.require_instance_collection_closed(batch, identity=identity)
+            exported = self.analyzer.export_instance_result(
+                batch,
+                identity=identity,
+                recovery=self._recovery,
+                producer_run_id=self.run_id,
+            )
         prepared: Optional[PreparedInstanceResult] = None
         if not isinstance(exported, RecoveryMiss):
             from ...retrieval.code_index import _JobRuntimeOutputs
@@ -863,12 +1079,11 @@ class InstanceWorkHandlers:
                 ) as job:
                     if job.get("run_dir") != str(self.run_dir):
                         raise ValueError("instance_result_physical_run_directory_mismatch")
-                    self._require_current_recovery()
+                    guard()
                     encoded = prepare_instance_result(exported, producer_run_dir=self.run_dir)
-                    self._require_current_recovery()
+                    guard()
             if isinstance(encoded, PreparedInstanceResult):
                 prepared = encoded
-        self._require_current_recovery()
         return InstanceCompletionRequest(
             current=current,
             expected=self._recovery,
@@ -877,7 +1092,7 @@ class InstanceWorkHandlers:
             mode="executed",
             prepared=prepared,
             restored_receipt=None,
-            input_current_guard=self._require_current_recovery,
+            input_current_guard=guard,
             accept_settlement=self.accept_instance_settlement,
         )
 
@@ -909,6 +1124,8 @@ class InstanceWorkHandlers:
             if batch.settled_instances != batch.restored_instances | batch.executed_instances:
                 raise ValueError("instance_settlement_partition_invalid")
             self._analyzed = len(batch.settled_instances)
+            # The durable receipt owns the encoded result after the acknowledgement.
+            del self._pending_instance_completions[ack.identity]
 
     def _stop_reason(self, work: ClaimedWork) -> str:
         """A real stop signalled on the claimed item or the shared analyzer."""
@@ -929,10 +1146,10 @@ class InstanceWorkHandlers:
         """
         batch = self._require_batch()
         with batch.admission_lock:
-            planned = {instance.identity for instance in batch.instances}
+            planned = self._planned_identities
             if current_identity not in planned or not batch.settled_instances <= planned:
                 raise ValueError("instance_completion_not_in_frozen_plan")
-            return len(planned - batch.settled_instances - {current_identity})
+            return len(planned) - len(batch.settled_instances) - (current_identity not in batch.settled_instances)
 
     def handle_validation(self, work: ClaimedWork) -> HandlerOutcome:
         stopped = self._stop_reason(work)
@@ -948,7 +1165,14 @@ class InstanceWorkHandlers:
             ):
                 raise ValueError("instance_validation_analysis_set_incomplete")
             self.analyzer.require_current_instance_inputs()
-            self.analyzer.validate_instance_batch(batch)
+            if not self._restored_prevalidation_plan:
+                self._publish_prevalidation_plan(batch)
+            self.analyzer.validation_run = self._validation_run()
+            try:
+                with bind_cancellation_token(work.cancellation):
+                    self.analyzer.validate_instance_batch(batch)
+            finally:
+                self.analyzer.validation_run = None
         except CancellationError as exc:
             return WorkDefer(reason=f"{_STOP_REASON_PREFIX}{exc}")
         except Exception as exc:
@@ -956,6 +1180,145 @@ class InstanceWorkHandlers:
             return WorkDefer(reason=f"instance_validation_error:{self._analysis_error}")
         self._validated = True
         return WorkComplete(detail={"validated": True}, discoveries=[checkpoint_work_item()])
+
+    def _record_prevalidation_skip(self, miss: Any) -> None:
+        """Keep degraded recovery observable without failing the current scan."""
+        from .prevalidation_plan import PREVALIDATION_SKIPPED_EVENT_KIND, PreValidationPlanMiss
+        from .store import JobStore
+
+        assert self.store_path is not None
+        data: dict[str, Any] = {"status": "skipped", "fallback": "standard_recovery"}
+        if isinstance(miss, PreValidationPlanMiss) and miss.limit_bytes is not None:
+            data.update(reason=miss.reason, observed_bytes=miss.observed_bytes, limit_bytes=miss.limit_bytes)
+            kind = "压缩后" if "compressed" in miss.reason else "原始"
+            # Streaming stops at the first over-budget chunk, before the final size is known.
+            cause = f"{kind}数据已达 {miss.observed_bytes:,} 字节，超过 {miss.limit_bytes:,} 字节上限"
+        elif isinstance(miss, PreValidationPlanMiss) and miss.reason.startswith("unsupported_scan_depth:"):
+            data["reason"] = "unsupported_scan_depth"
+            cause = "当前扫描模式不支持验证前快速恢复"
+        else:
+            data["reason"] = "plan_unavailable"
+            cause = "导出或保存失败，请查看作业日志"
+            logger.warning("[prevalidation-plan] %s", getattr(miss, "reason", "plan_unavailable"))
+        message = f"未保存验证前快速恢复计划。{cause}。本轮扫描继续，续跑时将按常规流程核对已有进度，可能需要重算。"
+        logger.warning("[prevalidation-plan] %s", message)
+        JobStore(self.store_path).append_bound_event(
+            self.job_id, run_id=self.run_id, owner_token=self.owner_token,
+            kind=PREVALIDATION_SKIPPED_EVENT_KIND, message=message, data=data,
+            expected_input_revision=self.input_revision,
+            input_current_guard=self._require_current_recovery,
+        )
+
+    def _publish_prevalidation_plan(self, batch: InstanceWorkBatch) -> None:
+        """Persist a bound neutral pre-validation plan before validation mutates the ledger."""
+        if self.store_path is None or not all(
+            (self.job_id, self.run_id, self.owner_token, self.input_revision, self.plan_fingerprint)
+        ):
+            return
+        from .prevalidation_plan import (
+            PREVALIDATION_PLAN_EVENT_KIND,
+            PreValidationPlanPayload,
+            PreparedPreValidationPlan,
+            prepare_prevalidation_plan,
+            recovery_identity_to_dict,
+        )
+        from .store import JobStore
+        from ...retrieval.code_index import _JobRuntimeOutputs
+
+        started = time.monotonic()
+        exported: Any = None
+        encoded: Any = None
+        try:
+            self._require_current_recovery()
+            assert self._recovery is not None
+            exported = self.analyzer.export_prevalidation_plan(
+                batch,
+                recovery=self._recovery,
+                producer_run_id=self.run_id,
+                detach_records=False,
+            )
+            if not isinstance(exported, PreValidationPlanPayload):
+                self._record_prevalidation_skip(exported)
+                return
+            context = self.analyzer._instance_semantics_context
+            runtime_outputs = (
+                getattr(context.code_index, "_job_runtime_outputs", None)
+                if context is not None
+                else None
+            )
+            if isinstance(runtime_outputs, _JobRuntimeOutputs) and runtime_outputs._active:
+                encoded = runtime_outputs.prepare_prevalidation_plan(exported)
+            else:
+                encoded = prepare_prevalidation_plan(exported, producer_run_dir=self.run_dir)
+            if not isinstance(encoded, PreparedPreValidationPlan):
+                self._record_prevalidation_skip(encoded)
+                return
+            JobStore(self.store_path).append_bound_event(
+                self.job_id,
+                run_id=self.run_id,
+                owner_token=self.owner_token,
+                kind=PREVALIDATION_PLAN_EVENT_KIND,
+                message=(
+                    f"persisted neutral pre-validation plan "
+                    f"({encoded.entry_result_count} instances, {encoded.record_count} records)"
+                ),
+                data={
+                    "job_id": self.job_id,
+                    "producer_run_id": self.run_id,
+                    "input_revision": self.input_revision,
+                    "plan_fingerprint": self.plan_fingerprint,
+                    "artifact_path": str(encoded.artifact_path),
+                    "content_sha256": encoded.content_sha256,
+                    "compressed_sha256": encoded.compressed_sha256,
+                    "raw_byte_count": encoded.raw_byte_count,
+                    "compressed_byte_count": encoded.compressed_byte_count,
+                    "recovery_identity_digest": encoded.recovery_identity_digest,
+                    "recovery_identity": recovery_identity_to_dict(self._recovery),
+                    "record_count": encoded.record_count,
+                    "entry_result_count": encoded.entry_result_count,
+                },
+                expected_input_revision=self.input_revision,
+                input_current_guard=self._require_current_recovery,
+            )
+            logger.info(
+                "[prevalidation-plan] persisted instances=%d records=%d compressed_kb=%.1f elapsed=%.2fs",
+                encoded.entry_result_count,
+                encoded.record_count,
+                encoded.compressed_byte_count / 1024.0,
+                time.monotonic() - started,
+            )
+        except Exception:
+            logger.warning(
+                "Could not persist neutral pre-validation plan; continuing without fast-resume snapshot",
+                exc_info=True,
+            )
+        finally:
+            exported = None
+            encoded = None
+            import gc
+            from ..validation_memory import maybe_trim_allocator
+
+            gc.collect()
+            maybe_trim_allocator()
+
+    def _validation_run(self) -> ValidationRun | None:
+        if self.store_path is None or not all((
+            self.job_id, self.run_id, self.owner_token, self.input_revision,
+        )):
+            return None
+        store = JobStore(self.store_path)
+        report = getattr(self.hook, "note_validation_progress", None)
+        return ValidationRun(
+            store.db_path.parent,
+            job_id=self.job_id,
+            run_id=self.run_id,
+            input_revision=self.input_revision,
+            fence=lambda: store.bound_attempt(
+                job_id=self.job_id, run_id=self.run_id, owner_token=self.owner_token,
+                expected_input_revision=self.input_revision,
+            ),
+            report_progress=report if callable(report) else lambda _progress: None,
+        )
 
     def handle_checkpoint(self, work: ClaimedWork) -> HandlerOutcome:
         stopped = self._stop_reason(work)
@@ -965,6 +1328,7 @@ class InstanceWorkHandlers:
         if batch.validation_state != "DONE":
             return WorkDefer(reason="checkpoint_current_validation_not_done")
         self.analyzer.require_current_instance_inputs()
+        self.analyzer.release_validation_scratch()
         report = self.analyzer.finish_instance_batch(batch)
         payload = report.to_payload()
         payload["instance_recovery"] = self.recovery_summary
@@ -1032,9 +1396,24 @@ class InstanceWorkHandlers:
     # -- internals ----------------------------------------------------------
 
     def _ensure_batch(self) -> InstanceWorkBatch:
-        if self._batch is None:
-            self._batch = self.analyzer.open_instance_batch(self.plan)
-        return self._batch
+        with self._init_lock:
+            with self._state_lock:
+                if self._closed_recovery_summary is not None:
+                    raise CancellationError("instance_batch_closed")
+                batch = self._batch
+            if batch is None:
+                batch = self.analyzer.open_instance_batch(self.plan)
+                # A stop can abandon the workers while the initial project
+                # data is still loading. Never reopen a released lifetime.
+                with self._state_lock:
+                    closed = self._closed_recovery_summary is not None
+                    if not closed:
+                        self._batch = batch
+                if closed:
+                    self.analyzer.abandon_instance_batch(batch)
+                    raise CancellationError("instance_batch_closed")
+                self._note_phase("analyzing_instances")
+            return batch
 
     def _require_batch(self) -> InstanceWorkBatch:
         return self._ensure_batch()

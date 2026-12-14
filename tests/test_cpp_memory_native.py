@@ -75,6 +75,9 @@ int send_safe(int fd, char *s) { return send(fd, s, 1, MSG_NOSIGNAL | MSG_DONTWA
 int send_ignored(int fd, char *s) { signal(SIGPIPE, SIG_IGN); return send(fd, s, 1, 0); }
 int send_default(int fd, char *s) { signal(SIGPIPE, SIG_DFL); return send(fd, s, 1, 0); }
 int send_other(int fd, char *s) { signal(SIGTERM, SIG_IGN); return send(fd, s, 1, 0); }
+int sendto_dgram(int fd, char *s, const struct sockaddr *dst, socklen_t len) { return sendto(fd, s, 1, 0, dst, len); }
+int sendto_connected(int fd, char *s) { return sendto(fd, s, 1, 0, NULL, 0); }
+int sendto_stream(char *s, const struct sockaddr *dst, socklen_t len) { int fd = socket(AF_INET, SOCK_STREAM, 0); return sendto(fd, s, 1, 0, dst, len); }
 #define RESIZE(ptr, n) realloc(ptr, n)
 void *resize_bad(void *p, unsigned n) { p = RESIZE(p, n); return p; }
 void *resize_good(void *p, unsigned n) { void *next = realloc(p, n); return next ? next : p; }
@@ -229,14 +232,23 @@ void *nonnegative(int n) { if(n<0) return 0; return malloc(n); }
             impl = index.get_function_impl(fn, file_path=str(path), include_context=False)
             issues = analyzer._detect_local_rule_candidates({"entry_func": fn, "impl_result": impl})
             assert not any(i["rule"] == "error_probe_can_return_success" for i in issues)
-        for fn in ["send_zero", "send_safe", "send_ignored", "send_default", "send_other"]:
+        for fn in [
+            "send_zero",
+            "send_safe",
+            "send_ignored",
+            "send_default",
+            "send_other",
+            "sendto_dgram",
+            "sendto_connected",
+            "sendto_stream",
+        ]:
             code = index.get_function_impl(fn, file_path=str(path), include_context=False)["code"]
             issues = RegexCandidateGenerator(
                 semantics, program_facts_provider=index.get_function_program_facts
             ).generate_issues(fn, code, str(path))
             assert any(i["rule"] == "write_without_sigpipe_handling" for i in issues) == (
-                fn in {"send_zero", "send_default", "send_other"}
-            )
+                fn in {"send_zero", "send_default", "send_other", "sendto_connected", "sendto_stream"}
+            ), fn
         from dataclasses import replace
 
         for role, name, example in (

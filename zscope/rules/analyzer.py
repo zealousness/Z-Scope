@@ -66,8 +66,7 @@ class RuleDrivenAnalyzer:
         token_usage_ledger = ensure_scan_token_usage_ledger(config)
         for name, llm_cfg in config.llms.items():
             self.llm_clients[name] = LLMClient(
-                api_key=llm_cfg.api_key,
-                base_url=getattr(llm_cfg, "base_urls", None) or llm_cfg.base_url,
+                endpoint_slots=llm_cfg.endpoint_slots,
                 models=llm_cfg.models,
                 timeout=llm_cfg.timeout,
                 max_retries=llm_cfg.max_retries,

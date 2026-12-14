@@ -85,6 +85,22 @@ class UnifiedBackend(CodeBackend):
     def db(self) -> Optional[KnowledgeDB]:
         return self._clang._db
 
+    @classmethod
+    def attach_readonly(
+        cls, db: KnowledgeDB, *, source_root: Path, project_root: Path, svf_available: bool
+    ) -> "UnifiedBackend":
+        """Attach published native facts and check SVF receipts without starting indexing."""
+        backend = cls(max_threads=1)
+        backend._clang = ClangBackend.attach_readonly(db, source_path=source_root)
+        backend._source_path = source_root
+        backend._project_root = project_root
+        backend._svf_available = svf_available
+        backend._svf_ran = svf_available
+        if svf_available:
+            backend._svf = SvfAnalyzer(db)
+        backend._status = "ready"
+        return backend
+
     def initialize(self, source_path: str, **kwargs) -> bool:
         self._status = "building"
         self._svf_available = False

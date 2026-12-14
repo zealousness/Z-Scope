@@ -11,7 +11,10 @@ from ....semantics.contracts import code_tokens
 from .compiled_structure import allocator_forwarder
 from .source_events import (
     _TOKEN,
+    _if_condition_and_tail,
+    _is_terminal_statement,
     has_terminating_guard,
+    null_condition_value,
     strip_comments_preserve_literals,
     null_rejection_condition,
     ordered_lines,
@@ -1858,6 +1861,408 @@ class ClangMemoryBoundsIntegerRules:
             ),
         )
 
+    @staticmethod
+    def _branch_condition_and_tail(text: str) -> Optional[Tuple[str, str]]:
+        """Extract the condition and tail of an `if` or `while` header."""
+        match = re.search(r"\b(?:if|while)\s*\(", str(text or ""))
+        if not match:
+            return None
+        raw = str(text)
+        opening = raw.find("(", match.start())
+        depth = 0
+        for index in range(opening, len(raw)):
+            char = raw[index]
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    return raw[opening + 1 : index], raw[index + 1 :].strip()
+        return None
+
+    @staticmethod
+    def _split_top_level_operator(expr: str, operator: str) -> List[Tuple[int, int]]:
+        """Split `expr` on `operator` (`&&` or `||`) at nesting depth 0."""
+        spans: List[Tuple[int, int]] = []
+        depth_paren = 0
+        depth_bracket = 0
+        depth_brace = 0
+        start = 0
+        index = 0
+        length = len(expr)
+        op_len = len(operator)
+        while index < length:
+            ch = expr[index]
+            if ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren = max(0, depth_paren - 1)
+            elif ch == "[":
+                depth_bracket += 1
+            elif ch == "]":
+                depth_bracket = max(0, depth_bracket - 1)
+            elif ch == "{":
+                depth_brace += 1
+            elif ch == "}":
+                depth_brace = max(0, depth_brace - 1)
+            elif (
+                depth_paren == 0
+                and depth_bracket == 0
+                and depth_brace == 0
+                and expr[index : index + op_len] == operator
+            ):
+                spans.append((start, index))
+                index += op_len
+                start = index
+                continue
+            index += 1
+        spans.append((start, length))
+        return spans
+
+    @staticmethod
+    def _find_top_level_ternary(expr: str) -> Optional[Tuple[int, int]]:
+        """Find the outermost top-level `? ... : ...` positions in `expr`."""
+        depth_paren = 0
+        depth_bracket = 0
+        depth_brace = 0
+        q_pos = -1
+        ternary_depth = 0
+        index = 0
+        length = len(expr)
+        while index < length:
+            ch = expr[index]
+            if ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren = max(0, depth_paren - 1)
+            elif ch == "[":
+                depth_bracket += 1
+            elif ch == "]":
+                depth_bracket = max(0, depth_bracket - 1)
+            elif ch == "{":
+                depth_brace += 1
+            elif ch == "}":
+                depth_brace = max(0, depth_brace - 1)
+            elif depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+                if ch == "?":
+                    if q_pos < 0:
+                        q_pos = index
+                    ternary_depth += 1
+                elif ch == ":":
+                    if index + 1 < length and expr[index + 1] == ":":
+                        index += 2
+                        continue
+                    if ternary_depth > 0:
+                        ternary_depth -= 1
+                        if ternary_depth == 0 and q_pos >= 0:
+                            return q_pos, index
+            index += 1
+        return None
+
+    @staticmethod
+    def _strip_stmt_prefix_for_offset(expr: str, offset: int) -> Tuple[str, int]:
+        """Narrow a statement line to the expression or condition containing `offset`."""
+        branch = ClangMemoryBoundsIntegerRules._branch_condition_and_tail(expr)
+        if branch is not None:
+            header = re.search(r"\b(?:if|while)\s*\(", expr)
+            if header is not None:
+                opening = expr.find("(", header.start())
+                cond, _ = branch
+                closing = opening + 1 + len(cond)
+                if opening < offset < closing:
+                    return cond, offset - (opening + 1)
+        # Strip leading `return` or simple assignment LHS before `offset` at depth 0.
+        ret = re.match(r"^\s*return\b\s*", expr)
+        if ret and offset >= ret.end():
+            return expr[ret.end() :], offset - ret.end()
+        depth_paren = 0
+        depth_bracket = 0
+        depth_brace = 0
+        assign_end = -1
+        for index, ch in enumerate(expr):
+            if index >= offset:
+                break
+            if ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren = max(0, depth_paren - 1)
+            elif ch == "[":
+                depth_bracket += 1
+            elif ch == "]":
+                depth_bracket = max(0, depth_bracket - 1)
+            elif ch == "{":
+                depth_brace += 1
+            elif ch == "}":
+                depth_brace = max(0, depth_brace - 1)
+            elif (
+                ch == "="
+                and depth_paren == 0
+                and depth_bracket == 0
+                and depth_brace == 0
+                and (index == 0 or expr[index - 1] not in "=!<>")
+                and (index + 1 >= len(expr) or expr[index + 1] != "=")
+            ):
+                assign_end = index + 1
+        if assign_end > 0:
+            return expr[assign_end:], offset - assign_end
+        return expr, offset
+
+    @classmethod
+    def _expr_guards_null_at_offset(cls, expr: str, offset: int, var: str) -> bool:
+        """Return true if inline ternary or short-circuit operators guard `var` at `offset`."""
+        if offset < 0 or offset >= len(expr):
+            return False
+        narrowed, rel = cls._strip_stmt_prefix_for_offset(expr, offset)
+        if narrowed != expr:
+            return cls._expr_guards_null_at_offset(narrowed, rel, var)
+
+        stripped_left = len(expr) - len(expr.lstrip())
+        stripped = expr.strip()
+        if stripped != expr:
+            new_off = offset - stripped_left
+            if 0 <= new_off < len(stripped):
+                return cls._expr_guards_null_at_offset(stripped, new_off, var)
+            return False
+
+        # Top-level ternary `cond ? true_expr : false_expr`.
+        ternary = cls._find_top_level_ternary(expr)
+        if ternary is not None:
+            q_pos, colon_pos = ternary
+            cond = expr[:q_pos].strip()
+            if q_pos < offset < colon_pos:
+                if null_condition_value(cond, var) == "does_not_apply":
+                    return True
+                return cls._expr_guards_null_at_offset(
+                    expr[q_pos + 1 : colon_pos], offset - (q_pos + 1), var
+                )
+            if offset > colon_pos:
+                if null_condition_value(cond, var) == "applies":
+                    return True
+                return cls._expr_guards_null_at_offset(
+                    expr[colon_pos + 1 :], offset - (colon_pos + 1), var
+                )
+            return cls._expr_guards_null_at_offset(expr[:q_pos], offset, var)
+
+        # C precedence: `||` has lower precedence than `&&`, so split `||` first.
+        or_spans = cls._split_top_level_operator(expr, "||")
+        if len(or_spans) > 1:
+            for idx, (start, end) in enumerate(or_spans):
+                if start <= offset < end:
+                    if any(
+                        null_condition_value(expr[prev_s:prev_e], var) == "applies"
+                        for prev_s, prev_e in or_spans[:idx]
+                    ):
+                        return True
+                    return cls._expr_guards_null_at_offset(expr[start:end], offset - start, var)
+            return False
+
+        and_spans = cls._split_top_level_operator(expr, "&&")
+        if len(and_spans) > 1:
+            for idx, (start, end) in enumerate(and_spans):
+                if start <= offset < end:
+                    if any(
+                        null_condition_value(expr[prev_s:prev_e], var) == "does_not_apply"
+                        for prev_s, prev_e in and_spans[:idx]
+                    ):
+                        return True
+                    return cls._expr_guards_null_at_offset(expr[start:end], offset - start, var)
+            return False
+
+        # Top-level comma (argument list or comma expression): narrow to segment containing `offset`.
+        comma_spans = cls._split_top_level_operator(expr, ",")
+        if len(comma_spans) > 1:
+            for start, end in comma_spans:
+                if start <= offset < end:
+                    return cls._expr_guards_null_at_offset(expr[start:end], offset - start, var)
+            return False
+
+        # Recurse into the outermost parenthesized group enclosing `offset`.
+        stack: List[int] = []
+        enclosing: Optional[Tuple[int, int]] = None
+        for index, ch in enumerate(expr):
+            if ch == "(":
+                stack.append(index)
+            elif ch == ")" and stack:
+                open_pos = stack.pop()
+                if open_pos < offset < index and (
+                    enclosing is None or open_pos < enclosing[0]
+                ):
+                    enclosing = (open_pos, index)
+        if enclosing is not None:
+            open_pos, close_pos = enclosing
+            return cls._expr_guards_null_at_offset(
+                expr[open_pos + 1 : close_pos], offset - (open_pos + 1), var
+            )
+        return False
+
+    @classmethod
+    def _has_unguarded_strchr_use(cls, text: str, var: str) -> bool:
+        pattern = re.compile(rf"\b{re.escape(var)}\s*(?:-|\[|->|\.)")
+        matches = list(pattern.finditer(text))
+        if not matches:
+            return False
+        return any(
+            not cls._expr_guards_null_at_offset(text, match.start(), var)
+            for match in matches
+        )
+
+    @classmethod
+    def _strchr_enclosed_by_positive_guard(
+        cls,
+        lines: Sequence[ClangCfgLine],
+        assign_line: ClangCfgLine,
+        sink_line: ClangCfgLine,
+        var: str,
+    ) -> bool:
+        """Return true if `sink_line` lies inside the true branch of a non-NULL guard for `var`."""
+        escaped = re.escape(var)
+        reassign_re = re.compile(rf"(?<!->)(?<!\.)\b{escaped}\s*=\s*(?!=)")
+        for pos in range(assign_line.index, sink_line.index):
+            header_line = lines[pos]
+            parsed = cls._branch_condition_and_tail(header_line.text)
+            if parsed is None:
+                continue
+            condition, tail = parsed
+            assigned_call = "strchr" if pos == assign_line.index else ""
+            if null_condition_value(condition, var, assigned_call=assigned_call) != "does_not_apply":
+                continue
+            # Single-statement braceless guard: only the immediately following line is enclosed.
+            if "{" not in tail:
+                next_pos = pos + 1
+                while next_pos < sink_line.index and not lines[next_pos].text.strip():
+                    next_pos += 1
+                if next_pos < sink_line.index and lines[next_pos].text.strip().startswith("{"):
+                    depth = 0
+                    scan_start = next_pos
+                else:
+                    if sink_line.index == next_pos:
+                        return True
+                    continue
+            else:
+                depth = 0
+                for ch in tail:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth <= 0:
+                            break
+                if depth <= 0:
+                    continue
+                scan_start = pos + 1
+
+            enclosed = True
+            for scan_pos in range(scan_start, sink_line.index):
+                text = lines[scan_pos].text
+                if scan_pos > assign_line.index and reassign_re.search(text):
+                    enclosed = False
+                    break
+                for ch in text:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth <= 0:
+                            enclosed = False
+                            break
+                if not enclosed:
+                    break
+            if enclosed and depth > 0:
+                return True
+        return False
+
+    @classmethod
+    def _strchr_has_terminating_guard(
+        cls,
+        lines: Sequence[ClangCfgLine],
+        assign_line: ClangCfgLine,
+        sink_line: ClangCfgLine,
+        var: str,
+    ) -> bool:
+        """Recognize single-line and multi-line braced terminating NULL guards for `var`."""
+        between = lines[assign_line.index + 1 : sink_line.index]
+        if has_terminating_guard(
+            between,
+            len(between),
+            lambda condition: null_rejection_condition(condition, var),
+            lookback=len(between) or 1,
+        ):
+            return True
+        nested_ctrl_re = re.compile(r"^\s*(?:if|else|for|while|switch)\b")
+        for pos in range(assign_line.index, sink_line.index):
+            parsed = _if_condition_and_tail(lines[pos].text)
+            if parsed is None:
+                continue
+            condition, tail = parsed
+            assigned_call = "strchr" if pos == assign_line.index else ""
+            if null_condition_value(condition, var, assigned_call=assigned_call) != "applies":
+                continue
+            if _is_terminal_statement(tail):
+                return True
+            if "{" not in tail:
+                next_pos = pos + 1
+                while next_pos < sink_line.index and not lines[next_pos].text.strip():
+                    next_pos += 1
+                if next_pos >= sink_line.index:
+                    continue
+                first_text = lines[next_pos].text.strip()
+                if _is_terminal_statement(first_text):
+                    return True
+                if not first_text.startswith("{"):
+                    continue
+                depth = 0
+                scan_start = next_pos
+            else:
+                depth = 0
+                terminated_inline = False
+                for ch in tail:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                inner = tail.lstrip("{").rstrip("}").strip()
+                if depth == 0 and inner and any(
+                    _is_terminal_statement(part.strip())
+                    for part in inner.split(";")
+                    if part.strip()
+                ) and not nested_ctrl_re.match(inner):
+                    terminated_inline = True
+                if terminated_inline:
+                    return True
+                if depth <= 0:
+                    continue
+                scan_start = pos + 1
+
+            skip_single_stmt = False
+            for scan_pos in range(scan_start, sink_line.index):
+                raw = lines[scan_pos].text
+                stripped = raw.strip()
+                if not stripped:
+                    continue
+                if depth == 1:
+                    if skip_single_stmt:
+                        skip_single_stmt = False
+                        if "{" not in stripped and ";" not in stripped and nested_ctrl_re.match(stripped):
+                            skip_single_stmt = True
+                    else:
+                        if nested_ctrl_re.match(stripped) and "{" not in stripped:
+                            # Braceless nested control statement: its controlled statement
+                            # is conditional, so do not treat it as unconditional exit.
+                            if not stripped.endswith(";"):
+                                skip_single_stmt = True
+                        elif _is_terminal_statement(stripped):
+                            return True
+                for ch in raw:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                        if depth <= 0:
+                            break
+                if depth <= 0:
+                    break
+        return False
+
     def _maybe_emit_unchecked_strchr_result(
         self,
         issues: List[Dict[str, Any]],
@@ -1874,24 +2279,24 @@ class ClangMemoryBoundsIntegerRules:
         if not risky_use:
             return
         var = risky_use.group("var")
+        if not self._has_unguarded_strchr_use(line.text, var):
+            return
         assign_line = None
+        strchr_assign_pattern = (
+            rf"\b{re.escape(var)}\s*=\s*" + self._literal_api_pattern(r"strchr\s*\(")
+        )
         for item in reversed(lines[max(0, line.index - 10) : line.index]):
-            if re.search(
-                self._literal_api_pattern(rf"\b{re.escape(var)}\s*=\s*strchr\s*\("), item.text
-            ):
+            if re.search(strchr_assign_pattern, item.text):
                 assign_line = item
                 break
         if assign_line is None:
             return
         between = lines[assign_line.index + 1 : line.index]
-        if any(re.search(rf"\b{re.escape(var)}\s*(?:-|\[|->|\.)", item.text) for item in between):
+        if any(self._has_unguarded_strchr_use(item.text, var) for item in between):
             return
-        if has_terminating_guard(
-            between,
-            len(between),
-            lambda condition: null_rejection_condition(condition, var),
-            lookback=len(between) or 1,
-        ):
+        if self._strchr_enclosed_by_positive_guard(lines, assign_line, line, var):
+            return
+        if self._strchr_has_terminating_guard(lines, assign_line, line, var):
             return
         self._emit(
             issues,
@@ -2374,6 +2779,44 @@ class ClangMemoryBoundsIntegerRules:
         )
         if memset and memset.group("var") in aggregate_field_writes:
             aggregate_field_writes[memset.group("var")].add("*zero_initialized*")
+        if not local_aggregates:
+            return
+        non_initializer_apis = (
+            self._send_sink_names
+            | self._copy_sink_names
+            | self._format_sink_names
+            | {
+                "memset",
+                "bzero",
+                "explicit_bzero",
+                "sizeof",
+                "alignof",
+                "_Alignof",
+                "offsetof",
+                "pthread_create",
+                "thrd_create",
+            }
+        )
+        for api, args in self._calls(line.text):
+            if api in non_initializer_apis or re.search(
+                r"(?:log|print|trace|debug|dump|cmp|compare|verify|validate)", api, re.I
+            ):
+                continue
+            split = self._split_args(args)
+            for var in local_aggregates:
+                escaped = re.escape(var)
+                for arg in split:
+                    if re.search(r"\(\s*const\b", arg):
+                        continue
+                    # Writable `&var` out-parameter: callee may initialize the remaining fields.
+                    if re.search(rf"&\s*{escaped}\b(?!\s*(?:\.|->|\[))", arg):
+                        aggregate_field_writes[var].add("*externally_initialized*")
+                        continue
+                    # Writable `&var.<field>` out-parameter (e.g. `recvfrom(..., &hdr.addr, ...)`).
+                    field_out = re.search(rf"&\s*{escaped}\s*\.\s*(?P<field>[A-Za-z_]\w*)\b", arg)
+                    if field_out:
+                        aggregate_field_writes[var].add(field_out.group("field"))
+                        aggregate_field_writes[var].add("*field_out_param*")
 
     def _maybe_emit_stack_array_overflow(
         self,
@@ -3460,9 +3903,19 @@ class ClangMemoryBoundsIntegerRules:
                 ):
                     continue
                 writes = aggregate_field_writes.get(var, set())
-                if "*zero_initialized*" in writes:
+                if "*zero_initialized*" in writes or "*externally_initialized*" in writes:
                     continue
-                if len(writes) == 0:
+                # A local memory copy (not a wire/IPC send) of a struct populated through
+                # writable field out-parameters (such as recvfrom/ioctl) is not a partial
+                # wire-serialization leak.
+                if (
+                    api in self._copy_sink_names
+                    and api not in self._send_sink_names
+                    and "*field_out_param*" in writes
+                ):
+                    continue
+                written_fields = {name for name in writes if not name.startswith("*")}
+                if len(written_fields) == 0:
                     continue
                 self._emit(
                     issues,
@@ -3482,7 +3935,7 @@ class ClangMemoryBoundsIntegerRules:
                     impact_level="high",
                     positive=[
                         f"line {decl_line.number}: local aggregate `{var}` is declared without initializer",
-                        f"fields assigned before send: {', '.join(sorted(writes))}",
+                        f"fields assigned before send: {', '.join(sorted(written_fields))}",
                         f"line {line.number}: `{api}` consumes `&{var}` with `sizeof({var})`",
                     ],
                     negative=[
@@ -3848,14 +4301,85 @@ class ClangMemoryBoundsIntegerRules:
             )
         )
 
+    @staticmethod
+    def _extract_top_level_pointer_subtraction_rhs(expr: str) -> Optional[str]:
+        """Return the subtracted RHS of a genuine top-level binary `-` pointer expression.
+
+        Ignores `->` member arrows, `--` decrements, unary `-`, and any `-` nested
+        inside function-call arguments `fn(...)`, array subscripts `[...]`, or
+        non-top-level parenthesized subexpressions such as `ptr + (a - b)`.
+        """
+        cleaned = str(expr or "").strip()
+        # Strip leading C-style casts such as `(const char *)` and redundant outer grouping `(...)`.
+        while cleaned:
+            cast = re.match(
+                r"^\(\s*(?:(?:const|volatile|struct|union|enum|unsigned|signed)\s+)*"
+                r"[A-Za-z_][\w\s:]*\*+\s*\)\s*",
+                cleaned,
+            )
+            if cast:
+                cleaned = cleaned[cast.end() :].strip()
+                continue
+            if cleaned.startswith("(") and cleaned.endswith(")"):
+                depth = 0
+                wraps_all = True
+                for idx, ch in enumerate(cleaned):
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0 and idx < len(cleaned) - 1:
+                            wraps_all = False
+                            break
+                if wraps_all and depth == 0:
+                    cleaned = cleaned[1:-1].strip()
+                    continue
+            break
+
+        depth_paren = 0
+        depth_bracket = 0
+        depth_brace = 0
+        index = 0
+        length = len(cleaned)
+        subtracted_terms: List[str] = []
+        while index < length:
+            ch = cleaned[index]
+            if ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren = max(0, depth_paren - 1)
+            elif ch == "[":
+                depth_bracket += 1
+            elif ch == "]":
+                depth_bracket = max(0, depth_bracket - 1)
+            elif ch == "{":
+                depth_brace += 1
+            elif ch == "}":
+                depth_brace = max(0, depth_brace - 1)
+            elif ch == "-" and depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+                next_ch = cleaned[index + 1] if index + 1 < length else ""
+                # Skip member access `->`, decrement `--`, and compound `-=`.
+                if next_ch in {">", "-", "="}:
+                    index += 2
+                    continue
+                lhs = cleaned[:index].rstrip()
+                # Require a genuine operand before `-` (not unary `-`).
+                if lhs and lhs[-1] not in "+-*/%&|^!~=<>,?:([{" and not lhs.endswith("->"):
+                    rhs = cleaned[index + 1 :].strip()
+                    if rhs:
+                        subtracted_terms.append(rhs)
+            index += 1
+        return " ".join(subtracted_terms) if subtracted_terms else None
+
     def _find_pointer_backtrack_assignment(
         self,
         lines: Sequence[ClangCfgLine],
         line: ClangCfgLine,
         var: str,
     ) -> Optional[ClangCfgLine]:
+        escaped = re.escape(var)
         for item in reversed(lines[max(0, line.index - 20) : line.index]):
-            decrement = re.search(rf"\b{re.escape(var)}\s*-=\s*(?P<offset>[^;]+);", item.text)
+            decrement = re.search(rf"(?<!->)(?<!\.)\b{escaped}\s*-=\s*(?P<offset>[^;]+);", item.text)
             if decrement:
                 offset = decrement.group("offset")
                 if re.search(
@@ -3870,17 +4394,20 @@ class ClangMemoryBoundsIntegerRules:
                     ):
                         return item
             match = re.search(
-                rf"\b(?:[A-Za-z_][\w\s\*]*\s+)?{re.escape(var)}\s*=\s*(?P<expr>[^;]*-[^;]+);",
+                rf"(?<!->)(?<!\.)\b(?:[A-Za-z_][\w\s\*]*\s+)?{escaped}\s*=\s*(?P<expr>[^;]+);",
                 item.text,
             )
             if not match:
                 continue
             expr = match.group("expr")
-            if re.search(r"\bsizeof\s*\(", expr):
+            rhs = self._extract_top_level_pointer_subtraction_rhs(expr)
+            if not rhs:
+                continue
+            if re.search(r"\bsizeof\s*\(", rhs):
                 continue
             offset_names = [
                 token
-                for token in self._expr_identifiers(expr.split("-", 1)[-1])
+                for token in self._expr_identifiers(rhs)
                 if re.search(
                     r"(?:len|length|offset|backtrack|prefix|count|size|window)", token, re.I
                 )

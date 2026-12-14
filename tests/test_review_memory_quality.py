@@ -1,4 +1,5 @@
 import json
+import threading
 import time
 from types import SimpleNamespace
 
@@ -6,6 +7,7 @@ import pytest
 
 from zscope.config.user_config_store import UserConfigStore
 from zscope.review_memory.quality import evaluate_rebuttal_quality, refine_rebuttal_with_llm
+from zscope.review_memory.store import ReviewMemoryStore
 from zscope.review_memory.worker import ReviewMemoryWorker
 from zscope.web.services import ReportFeedbackService
 
@@ -34,6 +36,127 @@ def feedback(rebuttal):
         "evidence_refs": ["fact_1"],
         "code_snippet": "void copy_checked(int len) { if (len < 16) copy(); }",
     }
+
+
+def test_updating_an_older_review_keeps_same_second_event_order(tmp_path):
+    store = ReviewMemoryStore(tmp_path)
+    first = store.save_record(
+        {
+            "schema_version": "zscope.review-record.v1",
+            "review_id": "review_first",
+            "project_id": "proj",
+            "finding": {"id": "issue-1", "build_context_id": "build-a"},
+            "user_rebuttal": "First review",
+            "status": "pending_extraction",
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+    )
+    second = store.save_record(
+        dict(first, review_id="review_second", user_rebuttal="Second review")
+    )
+    updated = dict(first, status="superseded")
+    store.update_record(updated)
+
+    assert store.list_records() == [second, updated]
+    assert store.list_records(status="superseded") == [updated]
+
+
+def test_rejecting_again_after_validation_creates_one_fresh_event(tmp_path, monkeypatch):
+    service = service_for(tmp_path)
+    store = service.review_memory_store
+    report = tmp_path / "report.json"
+    service.report_filename = str(report)
+    finding = feedback("copy_checked() 在拷贝前验证 len 小于缓冲区上限。")
+    report.write_text(json.dumps({"issues": [dict(finding, validation_status="pending")]}))
+    now = "2026-12-01T00:00:00Z"
+    monkeypatch.setattr("zscope.web.services.utc_now", lambda: now)
+
+    def reject():
+        memory = service.save_validation_feedback([finding])["review_memory"]
+        assert memory["recorded"] and memory["errors"] == []
+        assert memory["extraction_status"] == "queued"
+        return memory["review_id"], memory["job_id"]
+
+    first = reject()
+    now = "2026-12-01T00:00:01Z"
+    assert reject() == first
+    assert len(store.list_extraction_jobs()) == 1
+    assert store.get_record(first[0])["created_at"] == "2026-12-01T00:00:00Z"
+    service.save_validation_feedback([dict(finding, validation_status="validated")])
+    second = reject()
+    assert first[0] != second[0] and first[1] != second[1]
+    assert reject() == second
+    assert len(store.list_extraction_jobs()) == 2
+    newer, older = store.list_records()
+    assert older["review_id"] == first[0] and older["status"] == "superseded"
+    assert newer["review_id"] == second[0] and newer["status"] == "pending_extraction"
+    assert newer["review_subject_id"] == older["review_subject_id"]
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_late_extraction_cannot_restore_a_reversed_review(tmp_path, timeout):
+    from zscope.cli.review_memory import _filter_extraction_records
+
+    service = service_for(tmp_path)
+    store = service.review_memory_store
+    finding = feedback("copy_checked() 在拷贝前验证 len 小于缓冲区上限。")
+    service.persist_validation_feedback([finding])
+    started, release = threading.Event(), threading.Event()
+
+    class DelayedModel(AuditModel):
+        def chat_completion(self, *args, **kwargs):
+            started.set()
+            assert release.wait(10)
+            if timeout:
+                raise TimeoutError("late response")
+            return super().chat_completion(*args, **kwargs)
+
+    worker = ReviewMemoryWorker(
+        ReviewMemoryStore(tmp_path), llm_client_factory=lambda: DelayedModel("actionable")
+    )
+    worker.start()
+    try:
+        assert started.wait(5)
+        service.persist_validation_feedback([dict(finding, validation_status="validated")])
+        revoked = store.list_records()[0]
+        assert revoked["status"] == "superseded"
+    finally:
+        release.set()
+        worker.stop(timeout=5)
+    assert store.list_extraction_jobs()[0]["status"] == "completed"
+    assert store.list_records() == [revoked]
+    assert json.loads((store.records_dir / f"{revoked['review_id']}.json").read_text()) == revoked
+    assert store.list_proposals() == []
+    assert _filter_extraction_records(store.list_records(), retry_failed=True, retry_all=False) == []
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_cli_discards_extraction_after_reversal(tmp_path, timeout, monkeypatch):
+    from click.testing import CliRunner
+    from zscope.cli import review_memory as cli
+
+    service = service_for(tmp_path)
+    store = service.review_memory_store
+    finding = feedback("copy_checked() 在拷贝前验证 len 小于缓冲区上限。")
+    service.persist_validation_feedback([finding])
+
+    class ReversingModel(AuditModel):
+        def chat_completion(self, *args, **kwargs):
+            service.persist_validation_feedback([dict(finding, validation_status="validated")])
+            if timeout:
+                raise TimeoutError("late response")
+            return super().chat_completion(*args, **kwargs)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "_llm_client", lambda _config: ReversingModel("actionable"))
+    context = {"store": store, "config": SimpleNamespace(project=service.project_config)}
+    result = CliRunner().invoke(cli.extract, [], obj=context)
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output) == {"extracted": 0, "proposals": [], "errors": []}
+    assert store.list_records()[0]["status"] == "superseded"
+    assert store.list_proposals() == []
 
 
 @pytest.mark.parametrize("rebuttal", ["", "误报", "safe", "111", "这些地方按我的理解都是正确的"])

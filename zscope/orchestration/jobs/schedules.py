@@ -625,7 +625,10 @@ class ScanScheduleService:
         )
         if response.status_code >= 400:
             code = response.payload.get("code", "schedule_launch_failed")
-            if code == "project_scan_active":
+            if code == "project_scan_active" or (
+                code == "project_semantics_not_ready"
+                and response.payload.get("details", {}).get("reason") == "project_activity_busy"
+            ):
                 value.update(status="waiting")
                 return
             raise JobError(

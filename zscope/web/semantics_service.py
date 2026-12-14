@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib.parse import parse_qs
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs
 import yaml
 from ruamel.yaml.error import YAMLError
 
+from ..config.catalog_reviews import CatalogReviews
 from ..config.project_semantics import (
     ProjectSemanticsStore,
     ProjectSemanticsError,
@@ -26,10 +28,12 @@ from ..config.project_semantics import (
 from ..config.semantics_workflow import (
     COLLECTIONS,
     SemanticsConflict,
+    catalog_entries,
     complete_review,
     discovery_current,
     evidence_payload,
     project_activity,
+    _inputs_match,
     project_inputs,
     revision,
     save_document,
@@ -37,6 +41,11 @@ from ..config.semantics_workflow import (
 )
 from ..config.support import load_yaml_unique, _UniqueKeyLoader
 from ..orchestration.primitive_tasks import PrimitiveTasks
+
+
+_SNAPSHOT_CACHE_MAX_ENTRIES = 2
+_SNAPSHOT_CACHE: dict[tuple[Path, str], tuple[dict[str, Any], str]] = {}
+_SNAPSHOT_CACHE_LOCK = threading.Lock()
 
 
 class SemanticsService:
@@ -68,13 +77,21 @@ class SemanticsService:
         path, document, _, _ = self.snapshot()
         return path, document
 
-    def snapshot(self):
+    def snapshot(self, *, copy: bool = True):
         """Bind displayed content and version even when an external editor writes."""
         path = self.location()
         if path is None:
             raise ValueError("Java 项目不适用项目原语。")
         raw = path.read_bytes()
         version = hashlib.sha256(raw).hexdigest()
+        cache_key = (path, version)
+        with _SNAPSHOT_CACHE_LOCK:
+            cached = _SNAPSHOT_CACHE.get(cache_key)
+        if cached is not None:
+            if revision(path) != version:
+                raise SemanticsConflict("读取期间语义文档发生变化，请重新载入；本地草稿不会被覆盖。")
+            cached_doc, cached_content = cached
+            return path, (deepcopy(cached_doc) if copy else cached_doc), version, cached_content
         content = raw.decode("utf-8")
         try:
             document = validate_project_semantics(
@@ -84,6 +101,10 @@ class SemanticsService:
             raise ProjectSemanticsError(f"语义 YAML 无法解析：{exc}") from exc
         if revision(path) != version:
             raise SemanticsConflict("读取期间语义文档发生变化，请重新载入；本地草稿不会被覆盖。")
+        with _SNAPSHOT_CACHE_LOCK:
+            if len(_SNAPSHOT_CACHE) >= _SNAPSHOT_CACHE_MAX_ENTRIES and cache_key not in _SNAPSHOT_CACHE:
+                _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
+            _SNAPSHOT_CACHE[cache_key] = (deepcopy(document) if copy else document, content)
         return path, document, version, content
 
     def status(self):
@@ -98,9 +119,9 @@ class SemanticsService:
                 "version": "missing",
                 "path": str(path.relative_to(self.root)),
                 "reasons": ["请创建项目语义文档。"],
-                "tasks": self.tasks.list(),
+                **self.tasks.history(),
             }
-        path, document, version, _ = self.snapshot()
+        path, document, version, _ = self.snapshot(copy=False)
         status = workflow_status(document, self.root, self.config_path)
         from ..config.config import ConfigLoader
 
@@ -115,7 +136,8 @@ class SemanticsService:
         except (ValueError, OSError) as exc:
             configuration_ready = False
             status["reasons"] = ["工程与模型配置：" + str(exc), *status["reasons"]]
-        tasks = self.tasks.list()
+        history = self.tasks.history()
+        tasks = history["tasks"]
         active = next(
             (
                 task
@@ -132,7 +154,7 @@ class SemanticsService:
             "path": str(path.relative_to(self.root)),
             "evidence_version": document["discovery_receipt"].get("evidence_ref", ""),
             "receipt": document["discovery_receipt"],
-            "tasks": tasks,
+            **history,
             "active_task": active,
             "counts": {
                 state: sum(
@@ -155,38 +177,60 @@ class SemanticsService:
         current, reason = discovery_current(document, self.root, self.config_path)
         if not current:
             raise SemanticsConflict(reason)
-        return evidence_payload(self.root, document["discovery_receipt"]["evidence_ref"])
+        return evidence_payload(
+            self.root,
+            document["discovery_receipt"]["evidence_ref"],
+            copy=False,
+            include_fact_summaries=False,
+        )
 
     def _inventory(self):
-        from ..config.semantics_workflow import _discovery_context_current
-
-        task = next(
-            (
-                task
-                for task in self.tasks.list()
-                if task["mode"] == "inventory" and task["status"] == "completed"
-            ),
-            None,
+        from ..config.semantics_workflow import (
+            _discovery_context_current,
+            evidence_payload_with_digest,
         )
+        from ..retrieval.build_context import input_validation_pass
+
+        task = self.tasks.latest_completed_inventory()
         if task is None:
-            return {"symbols": [], "current": False, "reason": "请先准备 native 接口目录。"}
-        payload = evidence_payload(self.root, task["result_ref"])
+            return {
+                "symbols": [],
+                "current": False,
+                "reason": "请先准备 native 接口目录。",
+                "coverage_gaps": [],
+                "skipped_symbol_count": 0,
+                "coverage_gaps_truncated": False,
+            }
+        payload, snapshot_digest = evidence_payload_with_digest(self.root, task["result_ref"], copy=False)
         snapshot = payload["snapshot"]
         tool = snapshot.get("native_tool") or {}
-        current = (
-            snapshot.get("inputs") == project_inputs(self.root, self.config_path)
-            and bool(snapshot.get("contexts"))
-            and all(
-                _discovery_context_current(context, snapshot.get("lookup_inputs") or {})
+        path_state_cache: dict[Path, Any] = {}
+        lookup_path_caches: dict[str, dict[Any, Any]] = {}
+        with input_validation_pass():
+            contexts_ok = bool(snapshot.get("contexts")) and all(
+                _discovery_context_current(
+                    context,
+                    snapshot.get("lookup_inputs") or {},
+                    path_state_cache=path_state_cache,
+                    path_caches=lookup_path_caches,
+                )
                 for context in snapshot["contexts"]
             )
+        current = (
+            _inputs_match(snapshot.get("inputs"), project_inputs(self.root, self.config_path))
+            and contexts_ok
             and (not tool.get("path") or revision(Path(tool["path"])) == tool["sha256"])
         )
+        raw_gaps = [str(item) for item in (payload.get("coverage_gaps") or []) if str(item)]
+        skipped_count = int(payload.get("skipped_symbol_count") or len(raw_gaps))
         return {
             "current": current,
-            "version": canonical_digest(snapshot),
+            "version": snapshot_digest or canonical_digest(snapshot),
             "symbols": payload["symbols"] if current else [],
             "reason": "" if current else "接口目录已失效，请重新准备。",
+            "coverage_gaps": raw_gaps[:50] if current else [],
+            "skipped_symbol_count": skipped_count if current else 0,
+            "coverage_gaps_truncated": (len(raw_gaps) > 50) if current else False,
         }
 
     def get(self, endpoint: str, query: str = ""):
@@ -201,23 +245,40 @@ class SemanticsService:
             if endpoint == "/api/semantics/symbols":
                 inventory = self._inventory()
                 search = params.get("q", "").casefold()
-                rows = [
-                    row
-                    for row in inventory["symbols"]
-                    if search
-                    in " ".join(
-                        str(row.get(key, ""))
-                        for key in ("name", "file", "signature", "build_context_id")
-                    ).casefold()
-                ]
+                all_symbols = inventory["symbols"]
+                if not search:
+                    rows = all_symbols
+                else:
+                    matched_rows = []
+                    for row in all_symbols:
+                        name_cf = str(row.get("name", "")).casefold()
+                        file_cf = str(row.get("file", "")).casefold()
+                        if name_cf == search:
+                            rank = 0
+                        elif name_cf.startswith(search):
+                            rank = 1
+                        elif search in name_cf:
+                            rank = 2
+                        elif (
+                            search in file_cf
+                            or search in str(row.get("signature", "")).casefold()
+                            or search in str(row.get("build_context_id", "")).casefold()
+                        ):
+                            rank = 3
+                        else:
+                            continue
+                        is_header = 1 if file_cf.endswith((".h", ".hpp", ".hh", ".hxx", ".inc")) else 0
+                        matched_rows.append((rank, is_header, name_cf, file_cf, row))
+                    matched_rows.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+                    rows = [item[4] for item in matched_rows]
                 page = max(1, int(params.get("page", "1")))
                 return 200, {
                     **inventory,
                     "total": len(rows),
                     "page": page,
-                    "symbols": rows[(page - 1) * 30 : page * 30],
+                    "symbols": [dict(row) for row in rows[(page - 1) * 30 : page * 30]],
                 }
-            path, document, version, content = self.snapshot()
+            path, document, version, content = self.snapshot(copy=False)
             if endpoint == "/api/semantics/document":
                 return 200, {
                     "content": content,
@@ -226,33 +287,101 @@ class SemanticsService:
                 }
             if endpoint == "/api/semantics/entries":
                 state, search = params.get("state", "todo"), params.get("q", "").casefold()
-                rows = []
+                if state in {"catalog", "interfaces", "resources", "recommended", "optional"}:
+                    receipt = self._current_evidence(document)["receipt"]
+                    reviews = CatalogReviews(self.config_path, receipt, document=document)
+                    entries = catalog_entries(
+                        receipt, state, kind=params.get("kind", ""), category=params.get("category", ""),
+                        query=search, reviews=reviews,
+                    )
+                    if params.get("decision"):
+                        if state not in {"recommended", "interfaces"}:
+                            raise ValueError("请在推荐配对或接口目录中筛选登记状态。")
+                        entries = reviews.filter_groups(entries, params["decision"])
+                    page = max(1, int(params.get("page", "1")))
+                    cards = entries[(page - 1) * 30 : page * 30]
+                    return 200, {
+                        "version": version,
+                        "evidence_version": document["discovery_receipt"]["evidence_ref"],
+                        "rows": deepcopy(cards),
+                        **deepcopy(reviews.page(cards)),
+                        "total": len(entries),
+                        "page": page,
+                    }
+                unresolved_primitives = {
+                    gap.split("configured_primitive_not_resolved:", 1)[1]
+                    for gap in (document.get("discovery_receipt", {}).get("blocking_coverage_gaps") or [])
+                    if isinstance(gap, str) and gap.startswith("configured_primitive_not_resolved:")
+                }
+                matched_items: list[tuple[str, dict[str, Any]]] = []
                 for collection in COLLECTIONS:
                     for row in document[collection]:
+                        is_unresolved_primitive = (
+                            collection == "interfaces"
+                            and row.get("primitive") is True
+                            and row.get("status") != "rejected"
+                            and str(row.get("id") or "") in unresolved_primitives
+                        )
                         if state != "all" and (
-                            row["status"] not in {"pending", "stale"}
+                            (row["status"] not in {"pending", "stale"} and not is_unresolved_primitive)
                             if state == "todo"
                             else row["status"] != state
                         ):
                             continue
-                        if search and search not in json.dumps(row, ensure_ascii=False).casefold():
-                            continue
-                        rows.append(
-                            {
-                                "collection": collection,
-                                "id": row["id"],
-                                "selector": row.get("selector", {}),
-                                "status": row["status"],
-                                "primitive": row.get("primitive", False),
-                                "variants": row.get("variants", []),
-                                "row_version": canonical_digest(row),
-                                "evidence_digest": row.get("evidence_digest", ""),
-                            }
-                        )
+                        if search:
+                            selector = row.get("selector") or {}
+                            quick_hit = (
+                                search in str(row.get("id") or "").casefold()
+                                or search in str(selector.get("name") or "").casefold()
+                                or search in str(selector.get("file") or "").casefold()
+                                or search in str(row.get("basis") or "").casefold()
+                            )
+                            if not quick_hit and search not in json.dumps(row, ensure_ascii=False).casefold():
+                                continue
+                        matched_items.append((collection, row))
                 page = max(1, int(params.get("page", "1")))
+                page_rows = []
+                for collection, row in matched_items[(page - 1) * 30 : page * 30]:
+                    effects = row.get("effects") or []
+                    cases = row.get("cases") or []
+                    page_rows.append(
+                        {
+                            "collection": collection,
+                            "id": row["id"],
+                            "selector": row.get("selector", {}),
+                            "status": row["status"],
+                            "primitive": row.get("primitive", False),
+                            "basis": row.get("basis", ""),
+                            "roles": sorted(
+                                {
+                                    str(eff.get("role") or "")
+                                    for eff in effects
+                                    if isinstance(eff, dict) and eff.get("role")
+                                }
+                            ),
+                            "has_applies_case": any(
+                                isinstance(c, dict) and c.get("effect") == "applies"
+                                for c in cases
+                            ),
+                            "pairs_count": len(row.get("pairs") or []),
+                            "variants": row.get("variants", []),
+                            "row_version": canonical_digest(row),
+                            "evidence_digest": row.get("evidence_digest", ""),
+                            "stale_reason": (
+                                row.get("stale_reason")
+                                or (
+                                    "configured_primitive_not_resolved"
+                                    if collection == "interfaces"
+                                    and row.get("primitive") is True
+                                    and str(row.get("id") or "") in unresolved_primitives
+                                    else ""
+                                )
+                            ),
+                        }
+                    )
                 return 200, {
-                    "rows": rows[(page - 1) * 30 : page * 30],
-                    "total": len(rows),
+                    "rows": page_rows,
+                    "total": len(matched_items),
                     "page": page,
                     "version": version,
                     "evidence_version": document["discovery_receipt"].get("evidence_ref", ""),
@@ -269,15 +398,21 @@ class SemanticsService:
                 source, diagnostics = "", []
                 if reference:
                     try:
-                        payload = evidence_payload(self.root, reference)
-                        evidence = next(
+                        payload = evidence_payload(
+                            self.root, reference, copy=False, include_fact_summaries=False
+                        )
+                        matched = next(
                             (
                                 item
                                 for item in payload.get(collection, [])
                                 if item["id"] == row["id"]
                             ),
-                            {},
+                            None,
                         )
+                        evidence = deepcopy(matched) if matched is not None else {}
+                        for dispute in payload["receipt"].get("review_conflicts", []):
+                            if dispute["id"] == row["id"]:
+                                evidence["contrary_evidence"] = deepcopy(dispute["other"])
                     except (ValueError, OSError) as exc:
                         diagnostics.append(str(exc))
                 relative = row.get("selector", {}).get("file") or row.get("file")
@@ -328,12 +463,22 @@ class SemanticsService:
             raise SemanticsConflict("发现证据版本已变化，请重新审视当前证据。")
 
     def _review(self, path, document, payload):
-        evidence = self._current_evidence(document)
+        from ..config.semantics_workflow import REVIEW_POLICY, decisions_digest
+
+        evidence: dict[str, Any] | None = None
+        receipt = document["discovery_receipt"]
+        bound = receipt.get("review_policy") == REVIEW_POLICY and (
+            receipt.get("discovery_decisions_digest") == decisions_digest(document)
+        )
         items = payload.get("items")
         if not isinstance(items, list) or not 1 <= len(items) <= 100:
             raise ValueError("请显式选择 1–100 个条目。")
         seen = set()
+        conditions = []
+        review_items = []
         for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("每项审阅决定必须为对象。")
             collection, identifier = item.get("collection"), item.get("id")
             if (collection, identifier) in seen:
                 raise ValueError("批次包含重复条目。")
@@ -341,39 +486,98 @@ class SemanticsService:
             row = self.row(document, collection, identifier)
             if item.get("row_version") != canonical_digest(row):
                 raise SemanticsConflict(f"条目 {identifier} 已变化。")
-            machine = next(
-                (entry for entry in evidence.get(collection, []) if entry["id"] == identifier), None
-            )
-            if machine is None or machine.get("evidence_digest") != row.get("evidence_digest"):
-                raise SemanticsConflict(f"条目 {identifier} 没有本轮可核验的发现证据。")
-            for field in (
-                "selector",
-                "variants",
-                "build_context_id",
-                "usr",
-                "handler_usr",
-                "callsite_id",
-                "slot_usr",
-                "target_usrs",
-                "attribution",
-            ):
-                if machine.get(field) != row.get(field):
-                    raise SemanticsConflict(f"条目 {identifier} 的 {field} 与本轮发现证据不一致。")
             decision = item.get("decision")
             if decision not in {"confirmed", "rejected", "pending"}:
                 raise ValueError("未知审阅操作。")
             if decision == "rejected" and not str(item.get("reason", "")).strip():
                 raise ValueError("拒绝条目需要填写原因。")
+            if payload.get("preview"):
+                review_items.append({
+                    "id": identifier, "collection": collection,
+                    "selector": row.get("selector") or {},
+                    "builds": sorted({v["build_context_id"] for v in row.get("variants", [])}
+                                     or {row.get("build_context_id", "")}),
+                    "effects": row.get("effects", []),
+                    "pairs": row.get("pairs", []),
+                    "previous": row.get("status"),
+                    "decision": decision,
+                    "reason": item.get("reason", ""),
+                    "unchanged": (
+                        row.get("status") == decision
+                        and ("reason" not in item or item["reason"] == row.get("review_note", ""))
+                        and ("cases" not in item or item["cases"] == row.get("cases"))
+                    ),
+                })
+            # Rejecting a stale row or an unresolved primitive root grants zero
+            # scan authority and is the only way via WebUI/MCP to retire
+            # superseded proposals or old-build primitives after a toolchain
+            # upgrade (including across multiple batches after roots_digest
+            # shifts). Confirming (or any non-reject decision) still requires
+            # exact current-round machine evidence.
+            unresolved_primitive = (
+                collection == "interfaces"
+                and row.get("primitive") is True
+                and f"configured_primitive_not_resolved:{identifier}"
+                in (receipt.get("blocking_coverage_gaps") or [])
+            )
+            dismissing_unbacked = decision == "rejected" and (
+                row.get("status") == "stale" or unresolved_primitive
+            )
+            if not dismissing_unbacked:
+                if evidence is None:
+                    evidence = self._current_evidence(document)
+                machine = next(
+                    (entry for entry in evidence.get(collection, []) if entry["id"] == identifier),
+                    None,
+                )
+                if machine is None or machine.get("evidence_digest") != row.get("evidence_digest"):
+                    raise SemanticsConflict(f"条目 {identifier} 没有本轮可核验的发现证据。")
+                for field in (
+                    "selector",
+                    "variants",
+                    "build_context_id",
+                    "usr",
+                    "handler_usr",
+                    "callsite_id",
+                    "slot_usr",
+                    "target_usrs",
+                    "attribution",
+                ):
+                    if machine.get(field) != row.get(field):
+                        raise SemanticsConflict(f"条目 {identifier} 的 {field} 与本轮发现证据不一致。")
+            if collection == "interfaces" and decision == "confirmed":
+                before = row.get("cases", [])
+                promoted = False
+                if "cases" in item and item.get("cases") is not None:
+                    row["cases"] = deepcopy(item["cases"])
+                elif row.get("cases") == [{"when": {"op": "true"}, "effect": "unknown"}]:
+                    # Discovery emits `effect: "unknown"` placeholders for
+                    # owned-object-factory candidates pending human review;
+                    # explicit human confirmation promotes them to `applies`.
+                    row["cases"] = [{"when": {"op": "true"}, "effect": "applies"}]
+                    promoted = True
+                conditions.append({
+                    "id": identifier,
+                    "before": before,
+                    "after": row.get("cases", []),
+                    "auto_promoted": promoted,
+                })
             row["status"] = decision
-            row["review_note"] = str(item.get("reason", ""))[:8000]
+            if decision in {"confirmed", "rejected"}:
+                row.pop("stale_reason", None)
+            row["review_note"] = str(item.get("reason", ""))
             row["reviewed_at_epoch"] = int(time.time())
         validate_project_semantics(document)
+        if bound:
+            receipt["discovery_decisions_digest"] = decisions_digest(document)
         # Preflight validates the entire transaction, including unselected rows.
         if payload.get("preview"):
             return {
                 "valid": True,
                 "count": len(items),
-                "scope": [f"{key}:{value}" for key, value in seen],
+                "scope": [f"{item['collection']}:{item['id']}" for item in items],
+                "review_conditions": conditions,
+                "review_items": review_items,
             }
         save_document(
             path,
@@ -382,7 +586,7 @@ class SemanticsService:
             expected_revision=payload["version"],
             allow_proposals=False,
         )
-        return self.status()
+        return {**self.status(), "review_conditions": conditions}
 
     def _save_text(self, path, document, payload):
         from ruamel.yaml import YAML
@@ -415,7 +619,16 @@ class SemanticsService:
                 elif row != previous:
                     if row["status"] not in {previous["status"], "pending"}:
                         raise ValueError("请使用确认／拒绝操作提交审阅决定。")
-                    for field in ("variants", "evidence_ref", "evidence_digest", "llm_review"):
+                    for field in (
+                        "variants",
+                        "evidence_ref",
+                        "evidence_digest",
+                        "llm_review",
+                        "catalog_promoted",
+                        "catalog_pair_keys",
+                        "catalog_pair_peers",
+                        "catalog_spec_digests",
+                    ):
                         if row.get(field) != previous.get(field):
                             raise ValueError(f"{row['id']}.{field} 是只读发现证据。")
                     if not row.get("primitive") and row.get("selector") != previous.get("selector"):
@@ -517,21 +730,84 @@ class SemanticsService:
             save_document(path, document, root=self.root, expected_revision=version)
         return {"interface_id": identifier, "status": "pending", "source": marker}
 
-    def _primitive(self, document, payload):
+    def _declare_primitives(self, document, payload, *, batch: bool) -> list[str]:
+        items = payload.get("items") if batch else [payload]
+        if not isinstance(items, list) or not 1 <= len(items) <= 100:
+            raise ValueError("每批请声明 1–100 个原语。")
+        field_types = {
+            "symbol_id": str,
+            "role": str,
+            "carrier": str,
+            "argument": int,
+            "members": str,
+            "dereference": int,
+            "condition": str,
+            "resource_family": str,
+            "pairs": str,
+            "lock_mode": str,
+            "replace": bool,
+        }
+        wanted: set[str] = set()
+        for number, item in enumerate(items, 1):
+            if not isinstance(item, dict) or not isinstance(item.get("symbol_id"), str):
+                raise ValueError(f"第 {number} 项缺少接口目录标识。")
+            if batch:
+                for key, value in item.items():
+                    if type(value) is not field_types.get(key):
+                        raise ValueError(f"第 {number} 项的字段 {key} 无效。")
+            wanted.add(item["symbol_id"])
         inventory = self._inventory()
         if not inventory["current"] or payload.get("inventory_version") != inventory["version"]:
             raise SemanticsConflict("接口目录版本已变化，请重新选择函数。")
-        symbol = next(
-            (row for row in inventory["symbols"] if row["id"] == payload.get("symbol_id")), None
-        )
-        if symbol is None:
-            raise ValueError("请选择目录中精确的函数实例。")
+        symbols = {row["id"]: row for row in inventory["symbols"] if row["id"] in wanted}
+        interfaces = document["interfaces"]
+        positions = {item["id"]: i for i, item in enumerate(interfaces)}
+        declared: list[str] = []
+        for number, item in enumerate(items, 1):
+            try:
+                symbol = symbols.get(item["symbol_id"])
+                if symbol is None:
+                    raise ValueError("请选择目录中精确的函数实例。")
+                row = self._primitive_row(symbol, item)
+                identifier = row["id"]
+                if identifier in declared:
+                    raise ValueError("同一批次不能重复声明同一个接口。")
+                index = positions.get(identifier)
+                if index is None:
+                    interfaces.append(row)
+                else:
+                    existing = interfaces[index]
+                    if not (
+                        item.get("replace") is True
+                        and existing.get("primitive") is True
+                        and existing.get("status") == "pending"
+                        and not existing.get("variants")
+                    ):
+                        raise ValueError(
+                            "该接口已有声明；若是待绑定的 pending 原语，可传 replace=true 更新，或使用高级 YAML 编辑。"
+                        )
+                    interfaces[index] = row
+                declared.append(identifier)
+            except ValueError as exc:
+                if batch:
+                    raise ValueError(f"第 {number} 项：{exc}") from exc
+                raise
+        document["discovery_receipt"]["declaration"] = "custom"
+        return declared
+
+    @staticmethod
+    def _primitive_row(symbol, payload):
+        from ..config.project_semantics import EXECUTABLE_ROLES
+
         role = payload.get("role")
-        if role not in {"allocator", "deallocator", "reallocator", "lock", "unlock", "copy"}:
+        if not isinstance(role, str) or role not in EXECUTABLE_ROLES:
             raise ValueError("请选择受支持的原语模板。")
+        return_roles = {"allocator", "calloc", "reallocator", "io_acquire"}
+        default_carrier = "return" if role in return_roles else "argument"
+        carrier_root = payload.get("carrier") or default_carrier
         carrier = {
-            "root": payload.get("carrier", "return"),
-            "phase": "post" if payload.get("carrier", "return") == "return" else "pre",
+            "root": carrier_root,
+            "phase": "post" if carrier_root == "return" else "pre",
             "dereference": int(payload.get("dereference", 0)),
             "members": [x.strip() for x in str(payload.get("members", "")).split(".") if x.strip()],
         }
@@ -556,10 +832,83 @@ class SemanticsService:
                 "operator": "==",
                 "right": {"kind": "literal", "value": 0},
             },
+            "return_nonnegative": {
+                "op": "compare",
+                "left": {"kind": "return"},
+                "operator": ">=",
+                "right": {"kind": "literal", "value": 0},
+            },
+            "return_nonzero": {
+                "op": "compare",
+                "left": {"kind": "return"},
+                "operator": "!=",
+                "right": {"kind": "literal", "value": 0},
+            },
         }
         if condition not in conditions:
             raise ValueError("未知生效条件，复杂条件请使用高级 YAML。")
-        row = {
+        domain_by_role = {
+            "allocator": "resource",
+            "calloc": "resource",
+            "reallocator": "resource",
+            "deallocator": "resource",
+            "ownership_transfer": "resource",
+            "reference_retention": "resource",
+            "io_acquire": "handle",
+            "io_release": "handle",
+            "lock": "lock",
+            "unlock": "lock",
+            "lock_init": "lock",
+            "lock_destroy": "lock",
+            "lock_state": "lock",
+            "lock_wait": "lock",
+            "condition_init": "lock",
+            "condition_destroy": "lock",
+            "condition_signal": "lock",
+            "thread_create": "process",
+            "thread_release": "process",
+            "command_sink": "process",
+            "callback_register": "callback",
+            "copy": "copy",
+            "send_sink": "taint",
+            "recv_source": "taint",
+            "format_sink": "taint",
+            "standard_operation": "protocol",
+        }
+        effect_protocol: dict[str, Any] = {}
+        raw_lock_mode = payload.get("lock_mode")
+        if raw_lock_mode:
+            if role != "lock" or raw_lock_mode not in {"exclusive", "shared"}:
+                raise ValueError("lock_mode 仅适用于 lock 角色，取值须为 exclusive 或 shared。")
+            effect_protocol["lock_mode"] = raw_lock_mode
+        elif role == "lock":
+            effect_protocol["lock_mode"] = "exclusive"
+        if role == "io_acquire" and condition in {"return_nonnegative", "return_nonzero"}:
+            effect_protocol["handle_validity"] = {
+                "kind": "nonnegative" if condition == "return_nonnegative" else "nonzero",
+                "invalid_value": -1 if condition == "return_nonnegative" else 0,
+                "close_on_error": "unknown",
+            }
+        default_family = {
+            "handle": "handle",
+            "lock": "mutex",
+            "process": "thread" if role.startswith("thread_") else "process",
+            "callback": "callback",
+            "copy": "buffer",
+            "taint": "io",
+            "protocol": "standard",
+        }.get(domain_by_role[role], "malloc")
+        effect: dict[str, Any] = {
+            "domain": domain_by_role[role],
+            "role": role,
+            "operation": role,
+            "carrier": carrier,
+            "strength": "must_under_guard",
+            "resource_family": str(payload.get("resource_family") or default_family),
+        }
+        if effect_protocol:
+            effect["protocol"] = effect_protocol
+        return {
             "id": "project:primitive:"
             + canonical_digest(
                 [symbol["file"], symbol["usr"], symbol["signature"], symbol["build_context_id"]]
@@ -574,20 +923,7 @@ class SemanticsService:
                     for key in ("name", "file", "signature", "usr", "build_context_id")
                 },
             },
-            "effects": [
-                {
-                    "domain": (
-                        "lock"
-                        if role in {"lock", "unlock"}
-                        else "copy" if role == "copy" else "resource"
-                    ),
-                    "role": role,
-                    "operation": role,
-                    "carrier": carrier,
-                    "strength": "must_under_guard",
-                    "resource_family": str(payload.get("resource_family", "malloc")),
-                }
-            ],
+            "effects": [effect],
             "cases": [{"when": conditions[condition], "effect": "applies"}],
             "otherwise": "unknown",
             "pairs": [
@@ -597,12 +933,8 @@ class SemanticsService:
             "derived_from": [],
             "evidence_summary": "人工声明，等待 native 绑定与发现后的审阅。",
         }
-        if any(item["id"] == row["id"] for item in document["interfaces"]):
-            raise ValueError("该接口已有声明，请使用高级 YAML 编辑现有条目。")
-        document["interfaces"].append(row)
-        document["discovery_receipt"]["declaration"] = "custom"
 
-    def post(self, endpoint: str, payload: dict[str, Any]):
+    def post(self, endpoint: str, payload: dict[str, Any], *, review_source: str = "web"):
         try:
             if endpoint == "/api/semantics/tasks":
                 return 202, {
@@ -639,6 +971,40 @@ class SemanticsService:
                     return 200, self.status()
                 path, document = self.read()
                 self._guard(path, document, payload)
+                if endpoint == "/api/semantics/recommendations":
+                    receipt = self._current_evidence(document)["receipt"]
+                    return 200, CatalogReviews(
+                        self.config_path, receipt, document=document
+                    ).review(payload, source=review_source)
+                if endpoint == "/api/semantics/recommendations/promote":
+                    receipt = self._current_evidence(document)["receipt"]
+                    target_id = ""
+                    try:
+                        from ..config.config import ConfigLoader
+
+                        target_id = str(
+                            getattr(
+                                ConfigLoader.load(str(self.config_path), read_only=True).project,
+                                "target_id",
+                                "",
+                            )
+                            or ""
+                        )
+                    except Exception:
+                        target_id = ""
+                    result = CatalogReviews(
+                        self.config_path, receipt, document=document
+                    ).promote(
+                        payload,
+                        document,
+                        path=path,
+                        expected_revision=payload["version"],
+                        target_id=target_id,
+                        source=review_source,
+                    )
+                    if result.get("saved"):
+                        return 200, {**result, "version": revision(path), "status": self.status()}
+                    return 200, result
                 if endpoint == "/api/semantics/review":
                     return 200, self._review(path, document, payload)
                 if endpoint == "/api/semantics/draft":
@@ -685,11 +1051,14 @@ class SemanticsService:
                     save_document(
                         path, document, root=self.root, expected_revision=payload["version"]
                     )
-                elif endpoint == "/api/semantics/primitive":
-                    self._primitive(document, payload)
+                elif endpoint in {"/api/semantics/primitive", "/api/semantics/primitives"}:
+                    batch = endpoint == "/api/semantics/primitives"
+                    declared = self._declare_primitives(document, payload, batch=batch)
                     save_document(
                         path, document, root=self.root, expected_revision=payload["version"]
                     )
+                    if batch:
+                        return 200, {**self.status(), "declared": len(declared), "interface_ids": declared}
                 elif endpoint == "/api/semantics/migrate":
                     from ..config.semantics_migration import migrate_workbook_document
 

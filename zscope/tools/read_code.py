@@ -277,8 +277,8 @@ class ReadCodeTool(ContractTool):
                 elif (
                     context
                     and context.get("build_context_id") == requested
-                    and context_input_status(context) == "current"
                     and absolute not in context.get("dependencies", {})
+                    and context_input_status(context) == "current"
                 ):
                     base = getattr(self.code_index, "coverage_index", lambda: self.code_index)()
                     enumerate_contexts = getattr(base, "get_build_contexts", None)

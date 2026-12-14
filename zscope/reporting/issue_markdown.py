@@ -9,6 +9,8 @@ from typing import Any, Callable
 
 import yaml
 
+from ..common.issue_identity import issue_build_context_id
+
 SCHEMA = "zscope.issue-markdown.v1"
 REVIEW_START = "<!-- zscope-review:start -->"
 REVIEW_END = "<!-- zscope-review:end -->"
@@ -56,6 +58,11 @@ def digest(value: Any) -> str:
     ).hexdigest()
 
 
+def scoped_issue_id(legacy_id: str, build: str) -> str:
+    """Upgrade a pre-build review ID only within the supplied build."""
+    return digest([legacy_id, build]) if build else legacy_id
+
+
 def issue_identity(issue: dict[str, Any]) -> str:
     # Scope even a legacy key to its exact occurrence; never use an array index or display text.
     stable = next(
@@ -74,7 +81,7 @@ def issue_identity(issue: dict[str, Any]) -> str:
         ),
         "",
     )
-    return digest(
+    legacy_id = digest(
         [
             stable,
             *[
@@ -83,6 +90,7 @@ def issue_identity(issue: dict[str, Any]) -> str:
             ],
         ]
     )
+    return scoped_issue_id(legacy_id, issue_build_context_id(issue))
 
 
 def review_state(issue: dict[str, Any]) -> dict[str, str]:
@@ -375,6 +383,22 @@ def _same_source_file(left: str, right: str) -> bool:
     return bool(short) and not short.startswith("/") and long.endswith("/" + short)
 
 
+_SEVERITY_LABELS = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危", "info": "提示"}
+
+
+def _severity_text(value: Any) -> str:
+    """Readable severity; unknown values are shown verbatim."""
+    return _SEVERITY_LABELS.get(str(value or "").strip().lower()) or _text(value)
+
+
+def _inline_code(value: Any) -> str:
+    """Identifiers and paths render as code so raw keys read as identifiers."""
+    text = str(value or "").strip()
+    if not text or "`" in text or "\n" in text or REVIEW_START in text or REVIEW_END in text:
+        return _text(value)
+    return f"`{text}`"
+
+
 _ANALYSIS_ECHO = re.compile(r"^\s*(来源|汇点|正向证据|反向证据|验证说明|Source|Sink)\s*[:：]\s*(.+?)\s*$")
 
 
@@ -436,13 +460,14 @@ def build_document(
     issue: dict[str, Any],
     report_id: str,
     *,
+    bound_issue_id: str | None = None,
     snippet_reader: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> str:
     state = review_state(issue)
     meta = {
         "schema_version": SCHEMA,
         "report_id": report_id,
-        "issue_id": issue_identity(issue),
+        "issue_id": bound_issue_id or issue_identity(issue),
         "base_revision": review_revision(issue),
         "base_context": context_revision(issue),
         "base_status": state["validation_status"],
@@ -454,10 +479,10 @@ def build_document(
         "# " + _text(issue.get("function"), "Issue").replace("\n", " ") + "\n",
         "## 问题概述\n",
         _text(issue.get("description")),
-        f"\n- **位置**：{_text(issue.get('location'))}\n"
-        f"- **类别 / 规则**：{_text(issue.get('defect_class') or issue.get('subcategory'))} / "
-        f"{_text(issue.get('rule_id') or issue.get('rule'))}\n"
-        f"- **风险 / 分数**：{_text(issue.get('impact_level'))} / "
+        f"\n- **位置**：{_inline_code(issue.get('location'))}\n"
+        f"- **类别 / 规则**：{_inline_code(issue.get('defect_class') or issue.get('subcategory'))} / "
+        f"{_inline_code(issue.get('rule_id') or issue.get('rule'))}\n"
+        f"- **风险 / 分数**：{_severity_text(issue.get('impact_level'))} / "
         f"{_text(issue.get('final_score', issue.get('confidence')))}\n",
         "## 代码证据与路径\n",
         "**Source**" + endpoint_label(issue, "source") + "\n\n" + _text(issue.get("source")),

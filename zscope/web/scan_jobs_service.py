@@ -62,6 +62,34 @@ class ScanJobsHttpService:
             current_report_path=self.feedback.report_filename,
         )
 
+    def findings(
+        self, job_id: str, *, view: str, full_report: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        if not job_id or len(job_id) > 128:
+            return self._error("invalid_request", "作业身份无效", 400)
+        try:
+            status, envelope = project_job_result(
+                self._service(), job_id, config_path=self.config_path,
+                current_report_path=self.feedback.report_filename, view=view, full_report=full_report,
+            )
+        except (ImportError, OSError, ValueError, RuntimeError):
+            return self._error("unavailable", "持久作业服务不可用", 503)
+        if status != 200:
+            return status, envelope
+        projected = envelope.get("findings")
+        if projected is None:
+            return self._error("findings_unavailable", "本轮作业尚无可读取的验证结果", 404)
+        if view == "suppressed":
+            self.feedback.add_origin_rebuttals(projected["findings"])
+        return 200, {
+            **projected,
+            "partial": envelope["partial"],
+            "report_status": envelope.get("report_status"),
+            "validation_progress": envelope.get("validation_progress"),
+            "review_scope": envelope["review_scope"],
+            "run_id": envelope["binding"]["run_id"],
+        }
+
     def get(self, path: str, query: str) -> tuple[int, dict[str, Any]]:
         if path in {"/api/jobs", "/api/schedules"}:
             params = self._query(query, set())

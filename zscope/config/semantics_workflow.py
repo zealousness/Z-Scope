@@ -1,13 +1,16 @@
 """Shared project-semantics onboarding, currentness and atomic human edits.
 
-The YAML remains the sole human authority. Task databases never authorize a
-contract; even an empty discovery needs a current receipt and explicit review.
+The YAML remains the sole human authority. Nonblocking recommendations and
+task databases cannot authorize contracts or count as review decisions.
 """
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+import ctypes
+import gc
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +18,7 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, BinaryIO, Iterator, Mapping
 
 from .project_semantics import (
     ProjectSemanticsError,
@@ -23,11 +26,13 @@ from .project_semantics import (
     canonical_digest,
     file_sha256,
     semantics_readiness,
+    streaming_canonical_digest,
     validate_project_semantics,
     _yaml_round_trip_dump,
 )
 
 WORKFLOW_SCHEMA = "zscope.semantics-workflow.v1"
+REVIEW_POLICY = "verified_or_disputed.v1"
 COLLECTIONS = ("interfaces", "dispatchers", "function_pointer_bindings")
 _locks: dict[str, threading.RLock] = {}
 _local = threading.local()
@@ -35,6 +40,10 @@ _local = threading.local()
 
 class SemanticsConflict(ProjectSemanticsError):
     pass
+
+
+class ProjectActivityBusy(SemanticsConflict):
+    """Another project activity still holds the lock after the wait period."""
 
 
 def revision(path: Path) -> str:
@@ -51,7 +60,7 @@ def project_activity(root: Path, *, wait_seconds: float = 0) -> Iterator[None]:
         return
     lock = _locks.setdefault(key, threading.RLock())
     if not lock.acquire(timeout=max(0, wait_seconds)):
-        raise SemanticsConflict("工程正在执行扫描或原语任务，请完成或停止该任务后再发布修改。")
+        raise ProjectActivityBusy("工程正在执行扫描或原语任务，请完成或停止该任务后再发布修改。")
     try:
         directory = Path(root) / ".zscope_snapshots" / "semantics"
         if not directory.resolve().is_relative_to(Path(root).resolve()):
@@ -69,7 +78,7 @@ def project_activity(root: Path, *, wait_seconds: float = 0) -> Iterator[None]:
                     break
                 except BlockingIOError as exc:
                     if time.monotonic() >= deadline:
-                        raise SemanticsConflict("工程正在执行扫描或原语任务，请稍后重试。") from exc
+                        raise ProjectActivityBusy("工程正在执行扫描或原语任务，请稍后重试。") from exc
                     time.sleep(0.01)
             _local.held = held | {key}
             try:
@@ -83,29 +92,63 @@ def project_activity(root: Path, *, wait_seconds: float = 0) -> Iterator[None]:
 
 def roots_digest(document: Mapping[str, Any]) -> str:
     """Reviewing a rebound root must not require discovery forever."""
+    current_ref = str((document.get("discovery_receipt") or {}).get("evidence_ref") or "").strip()
     rows = []
     for row in document.get("interfaces", []):
+        if (
+            row.get("catalog_promoted") is True
+            and current_ref
+            and str(row.get("evidence_ref") or "").split("#", 1)[0] == current_ref
+        ):
+            continue
         if row.get("primitive") and row.get("status") != "rejected":
-            rows.append(
-                {
-                    key: deepcopy(row.get(key))
-                    for key in (
-                        "id",
-                        "selector",
-                        "basis",
-                        "effects",
-                        "cases",
-                        "otherwise",
-                        "pairs",
-                        "derived_from",
-                    )
-                }
-            )
+            item = {
+                key: deepcopy(row.get(key))
+                for key in (
+                    "id",
+                    "selector",
+                    "basis",
+                    "effects",
+                    "cases",
+                    "otherwise",
+                    "pairs",
+                    "derived_from",
+                )
+            }
+            for list_key in ("pairs", "derived_from"):
+                raw_list = item.get(list_key)
+                if isinstance(raw_list, list):
+                    item[list_key] = sorted(str(value) for value in raw_list)
+            rows.append(item)
     return canonical_digest(sorted(rows, key=lambda row: row["id"]))
 
 
 def decisions_digest(document: Mapping[str, Any]) -> str:
     return canonical_digest({key: document.get(key, []) for key in COLLECTIONS})
+
+
+def _strip_svf_indexing_config(config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Ignore SVF-only linking settings that never affect Clang primitive discovery."""
+    if not isinstance(config, Mapping):
+        return {}
+    copied = dict(config)
+    indexing = copied.get("indexing")
+    if isinstance(indexing, Mapping):
+        stripped = {key: value for key, value in indexing.items() if key != "svf"}
+        copied["indexing"] = stripped or None
+    return copied
+
+
+def _inputs_match(snapshot_inputs: Any, current_inputs: Mapping[str, Any]) -> bool:
+    if snapshot_inputs == current_inputs:
+        return True
+    if not isinstance(snapshot_inputs, Mapping):
+        return False
+    left = dict(snapshot_inputs)
+    right = dict(current_inputs)
+    left["configuration"] = _strip_svf_indexing_config(left.get("configuration"))
+    right["configuration"] = _strip_svf_indexing_config(right.get("configuration"))
+    return left == right
 
 
 def project_inputs(root: Path, config_path: Path | None = None) -> dict[str, Any]:
@@ -128,16 +171,18 @@ def project_inputs(root: Path, config_path: Path | None = None) -> dict[str, Any
                 or name == "compile_commands.json"
             ):
                 files[path.relative_to(root).as_posix()] = revision(path)
-    config = {}
+    config: dict[str, Any] = {}
     if config_path is not None:
         from .support import load_yaml_unique
 
         raw = load_yaml_unique(config_path)
-        config = {
-            "project": raw.get("project"),
-            "indexing": raw.get("indexing"),
-            "rules": raw.get("rules"),
-        }
+        config = _strip_svf_indexing_config(
+            {
+                "project": raw.get("project"),
+                "indexing": raw.get("indexing"),
+                "rules": raw.get("rules"),
+            }
+        )
         for target in (raw.get("project") or {}).get("targets", []):
             if target.get("compile_commands"):
                 database = (root / target["compile_commands"]).resolve()
@@ -155,24 +200,29 @@ def discovery_snapshot(config: Any, index: Any, document: Mapping[str, Any]) -> 
     configured_path = getattr(config, "config_path", None)
     path = Path(configured_path) if configured_path else None
     contexts = list(index.get_build_contexts() or [])
-    from ..retrieval.build_context import context_input_status
+    from ..retrieval.build_context import context_input_status, input_validation_pass
     from ..orchestration.instance_semantics_context import _native_inputs_current
 
-    if not contexts or any(
-        context_input_status(context) != "current" or not _native_inputs_current(context)
-        for context in contexts
-    ):
-        raise ProjectSemanticsError("native 编译实例尚未完整或已失效，请重新准备接口目录。")
+    with input_validation_pass():
+        if not contexts or any(
+            context_input_status(context) != "current" or not _native_inputs_current(context)
+            for context in contexts
+        ):
+            raise ProjectSemanticsError("native 编译实例尚未完整或已失效，请重新准备接口目录。")
     tool = getattr(config.indexing, "clang_indexer_path", "")
     from ..common.portable import default_tool
 
     executable = shutil.which(str(tool or default_tool("zscope-clang-indexer")))
+    path_state_cache: dict[Path, Any] = {}
+    lookup_path_caches: dict[str, dict[Any, Any]] = {}
     return {
         "schema": WORKFLOW_SCHEMA,
         "inputs": project_inputs(root, path),
         "contexts": contexts,
         "lookup_inputs": {
-            str(context.get("build_context_id")): _lookup_inputs_digest(context)
+            str(context.get("build_context_id")): _lookup_inputs_digest(
+                context, path_state_cache=path_state_cache, path_caches=lookup_path_caches
+            )
             for context in contexts
         },
         "roots_digest": roots_digest(document),
@@ -183,7 +233,12 @@ def discovery_snapshot(config: Any, index: Any, document: Mapping[str, Any]) -> 
     }
 
 
-def _lookup_inputs_digest(context: Mapping[str, Any]) -> str | None:
+def _lookup_inputs_digest(
+    context: Mapping[str, Any],
+    *,
+    path_state_cache: dict[Path, Any] | None = None,
+    path_caches: dict[str, dict[Any, Any]] | None = None,
+) -> str | None:
     """Bind all possible native lookup names, including absent candidates.
 
     A report or queue added after discovery is not a compiler input. Only a
@@ -194,15 +249,27 @@ def _lookup_inputs_digest(context: Mapping[str, Any]) -> str | None:
     from ..retrieval.indexing_identity import _lookup_path_state, _runtime_lookup_candidates
 
     try:
-        candidates = _runtime_lookup_candidates(context)
-        return canonical_digest(
-            {str(path): _lookup_path_state(path) for path in sorted(candidates)}
-        )
+        candidates = _runtime_lookup_candidates(context, path_caches=path_caches)
+        if path_state_cache is None:
+            states = {str(path): _lookup_path_state(path) for path in sorted(candidates)}
+        else:
+            states = {}
+            for path in sorted(candidates):
+                if path not in path_state_cache:
+                    path_state_cache[path] = _lookup_path_state(path)
+                states[str(path)] = path_state_cache[path]
+        return canonical_digest(states)
     except (OSError, ValueError, KeyError, TypeError):
         return None
 
 
-def _discovery_context_current(context: Mapping[str, Any], lookups: Mapping[str, Any]) -> bool:
+def _discovery_context_current(
+    context: Mapping[str, Any],
+    lookups: Mapping[str, Any],
+    *,
+    path_state_cache: dict[Path, Any] | None = None,
+    path_caches: dict[str, dict[Any, Any]] | None = None,
+) -> bool:
     from ..retrieval.build_context import context_input_status
     from ..retrieval.indexing_identity import include_probes_current
     from ..orchestration.instance_semantics_context import _native_inputs_current
@@ -216,12 +283,161 @@ def _discovery_context_current(context: Mapping[str, Any], lookups: Mapping[str,
     return bool(
         status == "stale_include_search"
         and expected
-        and expected == _lookup_inputs_digest(context)
+        and expected == _lookup_inputs_digest(
+            context, path_state_cache=path_state_cache, path_caches=path_caches
+        )
         and include_probes_current(context.get("include_probes"), context.get("include_lookups"))
     )
 
 
-def evidence_payload(root: Path, reference: str) -> dict[str, Any]:
+_EVIDENCE_CACHE_MIN_BYTES = 4 * 1024 * 1024
+_EVIDENCE_CACHE_MAX_ENTRIES = 2
+_EvidenceKey = tuple[Path, bytes]
+_EvidenceEntry = tuple[dict[str, Any], str | None, bool]
+
+
+class _EvidenceCache:
+    """Bound the idle lifetime of verified evidence even without another request."""
+
+    def __init__(self, idle_seconds: float = 120.0) -> None:
+        self._idle_seconds = idle_seconds
+        self._entries: dict[_EvidenceKey, tuple[float, _EvidenceEntry]] = {}
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+
+    def get(self, key: _EvidenceKey, *, include_fact_summaries: bool) -> _EvidenceEntry | None:
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is None:
+                return None
+            deadline, entry = cached
+            now = time.monotonic()
+            if deadline <= now or (include_fact_summaries and entry[2]):
+                return None
+            self._entries[key] = (now + self._idle_seconds, entry)
+            return entry
+
+    def put(self, key: _EvidenceKey, entry: _EvidenceEntry) -> None:
+        with self._lock:
+            discard = key
+            if key not in self._entries and len(self._entries) >= _EVIDENCE_CACHE_MAX_ENTRIES:
+                discard = min(self._entries, key=lambda item: self._entries[item][0])
+            removed = self._entries.pop(discard, None)
+            self._entries[key] = (time.monotonic() + self._idle_seconds, entry)
+            if self._timer is None:
+                self._schedule(self._idle_seconds)
+        del removed
+
+    def _schedule(self, delay: float) -> None:
+        # One daemon timer per cache. A hit only moves its entry's deadline.
+        self._timer = threading.Timer(delay, self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            expired = [key for key, (deadline, _) in self._entries.items() if deadline <= now]
+            removed = [self._entries.pop(key) for key in expired]
+            self._timer = None
+            if self._entries:
+                self._schedule(min(deadline for deadline, _ in self._entries.values()) - now)
+        # Destruction of large JSON trees must not hold the lookup lock.
+        if removed:
+            removed.clear()
+            _trim_linux_heap(collect=False)
+
+
+_EVIDENCE_CACHE = _EvidenceCache()
+
+
+def _compact_discovery_payload(payload: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    """Drop gigabyte-scale per-function fact manifests after digest verification."""
+    receipt = payload.get("receipt")
+    if not isinstance(receipt, dict) or "function_fact_summaries" not in receipt:
+        return payload, False
+    compact_receipt = {
+        k: v for k, v in receipt.items() if k not in {"function_fact_summaries", "behaviour_summaries"}
+    }
+    return {**payload, "receipt": compact_receipt}, True
+
+
+def _file_sha256_bytes(handle: BinaryIO) -> bytes:
+    hasher = hashlib.sha256()
+    while chunk := handle.read(1024 * 1024):
+        hasher.update(chunk)
+    return hasher.digest()
+
+
+def _trim_linux_heap(*, collect: bool = True) -> None:
+    if collect:
+        gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except OSError:
+            pass
+
+
+def _load_evidence_cached(
+    path: Path,
+    *,
+    copy: bool = True,
+    include_fact_summaries: bool = True,
+    cache: bool = True,
+) -> tuple[dict[str, Any], str | None]:
+    if not path.is_file():
+        raise ProjectSemanticsError("发现证据文件不存在，请重新发现。")
+    is_discovery = path.name.startswith("discovery-")
+    key: tuple[Path, bytes] | None = None
+    with path.open("rb") as handle:
+        if cache and os.fstat(handle.fileno()).st_size >= _EVIDENCE_CACHE_MIN_BYTES:
+            key = (path, _file_sha256_bytes(handle))
+            cached = _EVIDENCE_CACHE.get(key, include_fact_summaries=include_fact_summaries)
+            if cached is not None:
+                return (deepcopy(cached[0]) if copy else cached[0]), cached[1]
+            handle.seek(0)
+        raw = handle.read()
+    if key is not None:
+        # An open descriptor survives atomic replacement. Rehash the parsed
+        # bytes on misses so an in-place edit cannot associate them with an old key.
+        key = (path, hashlib.sha256(raw).digest())
+    content = raw.decode("utf-8")
+    del raw
+    payload = json.loads(content)
+    del content
+    if is_discovery and path.stem != "discovery-" + streaming_canonical_digest(payload):
+        raise ProjectSemanticsError("发现证据摘要不匹配，请重新发现。")
+    if not isinstance(payload, dict):
+        raise ProjectSemanticsError("发现证据必须是对象。")
+    snapshot = (
+        payload.get("receipt", {}).get("workflow")
+        if is_discovery
+        else payload.get("snapshot")
+    )
+    snap_digest = streaming_canonical_digest(snapshot) if isinstance(snapshot, dict) else None
+    compact, omitted = _compact_discovery_payload(payload) if is_discovery else (payload, False)
+    if key is not None:
+        # Discovery archives can contain gigabytes of per-function facts.
+        # Retain only the compact, verified projection for lightweight callers.
+        cached_payload = deepcopy(compact) if copy else compact
+        _EVIDENCE_CACHE.put(key, (cached_payload, snap_digest, omitted))
+    if is_discovery and not include_fact_summaries:
+        if omitted:
+            del payload
+            _trim_linux_heap()
+        return (deepcopy(compact) if copy else compact), snap_digest
+    return payload, snap_digest
+
+
+def evidence_payload_with_digest(
+    root: Path,
+    reference: str,
+    *,
+    copy: bool = True,
+    include_fact_summaries: bool = True,
+    cache: bool = True,
+) -> tuple[dict[str, Any], str | None]:
     name = reference.split("#", 1)[0]
     path = (root / name).resolve()
     directory = (root / ".zscope_snapshots" / "semantics").resolve()
@@ -232,44 +448,91 @@ def evidence_payload(root: Path, reference: str) -> dict[str, Any]:
         or path.suffix != ".json"
     ):
         raise ProjectSemanticsError("证据引用不属于当前工程。")
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if path.name.startswith("discovery-") and path.stem != "discovery-" + canonical_digest(payload):
-        raise ProjectSemanticsError("发现证据摘要不匹配，请重新发现。")
-    if not isinstance(payload, dict):
-        raise ProjectSemanticsError("发现证据必须是对象。")
-    return dict(payload)
+    payload, snap_digest = _load_evidence_cached(
+        path, copy=copy, include_fact_summaries=include_fact_summaries, cache=cache
+    )
+    return payload, snap_digest
+
+
+def evidence_payload(
+    root: Path,
+    reference: str,
+    *,
+    copy: bool = True,
+    include_fact_summaries: bool = True,
+    cache: bool = True,
+) -> dict[str, Any]:
+    payload, _ = evidence_payload_with_digest(
+        root,
+        reference,
+        copy=copy,
+        include_fact_summaries=include_fact_summaries,
+        cache=cache,
+    )
+    return payload
 
 
 def discovery_current(
     document: Mapping[str, Any], root: Path, config_path: Path | None = None, *, scan: bool = False
 ) -> tuple[bool, str]:
     receipt = document.get("discovery_receipt") or {}
+    evidence_ref = str(receipt.get("evidence_ref") or "").strip()
+    if not evidence_ref:
+        return False, "尚未执行项目原语发现。"
     try:
-        evidence = evidence_payload(root, str(receipt.get("evidence_ref") or ""))
-        snapshot = evidence.get("receipt", {}).get("workflow")
-        # Legacy receipts can be adopted only when they actually contain the
-        # same verifiable inputs, never on timestamp or confirmed count alone.
-        if not isinstance(snapshot, dict) or snapshot.get("schema") != WORKFLOW_SCHEMA:
-            return False, "缺少可核验的发现输入收据，请重新发现。"
-        if receipt.get("workflow_digest") != canonical_digest(snapshot):
-            return False, "发现收据与机器证据版本不一致，请重新发现。"
-        if (receipt.get("blocking_coverage_gaps") or []) != (
-            evidence.get("receipt", {}).get("blocking_coverage_gaps") or []
-        ):
-            return False, "阻塞性缺口与发现证据不一致，请重新发现。"
-        if not scan and snapshot.get("inputs") != project_inputs(root, config_path):
-            return False, "源码、构建配置或契约版本已变化，请重新发现。"
-        if snapshot.get("roots_digest") != roots_digest(document):
-            return False, "项目原语规格已变化，请重新发现。"
-        if scan:
-            # Each selected native instance validates its own current compiler inputs.
-            return True, ""
+        # One-shot scan pre-checks do not need to pin multi-GB workflow.contexts
+        # inside _EVIDENCE_CACHE for the entire lifetime of the scanner process.
+        evidence, workflow_digest = evidence_payload_with_digest(
+            root, evidence_ref, copy=False, include_fact_summaries=False, cache=not scan
+        )
+        try:
+            snapshot = evidence.get("receipt", {}).get("workflow")
+            # Legacy receipts can be adopted only when they actually contain the
+            # same verifiable inputs, never on timestamp or confirmed count alone.
+            if not isinstance(snapshot, dict) or snapshot.get("schema") != WORKFLOW_SCHEMA:
+                return False, "缺少可核验的发现输入收据，请重新发现。"
+            actual_digest = workflow_digest or canonical_digest(snapshot)
+            if receipt.get("workflow_digest") != actual_digest:
+                return False, "发现收据与机器证据版本不一致，请重新发现。"
+            if snapshot.get("review_policy") != receipt.get("review_policy"):
+                return False, "审阅方式与发现证据不一致，请重新发现。"
+            if snapshot.get("review_policy") == REVIEW_POLICY and (
+                receipt.get("resource_summary") != evidence["receipt"].get("resource_summary")
+            ):
+                return False, "资源统计与发现证据不一致，请重新发现。"
+            if (receipt.get("blocking_coverage_gaps") or []) != (
+                evidence.get("receipt", {}).get("blocking_coverage_gaps") or []
+            ):
+                return False, "阻塞性缺口与发现证据不一致，请重新发现。"
+            if not scan and not _inputs_match(
+                snapshot.get("inputs"), project_inputs(root, config_path)
+            ):
+                return False, "源码、构建配置或契约版本已变化，请重新发现。"
+            if snapshot.get("roots_digest") != roots_digest(document):
+                return False, "项目原语规格已变化，请重新发现。"
+            if scan:
+                # Each selected native instance validates its own current compiler inputs.
+                return True, ""
+        finally:
+            if scan:
+                del evidence
+                _trim_linux_heap()
         contexts = snapshot.get("contexts", [])
-        if not contexts or any(
-            not _discovery_context_current(context, snapshot.get("lookup_inputs") or {})
-            for context in contexts
-        ):
-            return False, "native 依赖或编译实例已失效，请重新发现。"
+        from ..retrieval.build_context import input_validation_pass
+
+        path_state_cache: dict[Path, Any] = {}
+        lookup_path_caches: dict[str, dict[Any, Any]] = {}
+        with input_validation_pass():
+            if not contexts or any(
+                not _discovery_context_current(
+                    context,
+                    snapshot.get("lookup_inputs") or {},
+                    path_state_cache=path_state_cache,
+                    path_caches=lookup_path_caches,
+                )
+                for context in contexts
+            ):
+                return False, "native 依赖或编译实例已失效，请重新发现。"
         tool = snapshot.get("native_tool") or {}
         if tool.get("path") and revision(Path(tool["path"])) != tool.get("sha256"):
             return False, "native 工具已变化，请重新发现。"
@@ -304,16 +567,26 @@ def workflow_status(
     except ValueError as exc:
         row_ready, reasons = False, [str(exc)]
     review = receipt.get("human_review") or {}
-    reviewed = review.get("decisions_digest") == decisions_digest(document) and review.get(
+    decisions = decisions_digest(document)
+    reviewed = review.get("decisions_digest") == decisions and review.get(
         "evidence_ref"
     ) == receipt.get("evidence_ref")
+    automatic = (
+        receipt.get("review_policy") == REVIEW_POLICY
+        and receipt.get("discovery_decisions_digest") == decisions
+        and row_ready and current
+    )
+    remaining = sum(
+        row.get("status") in {"stale", "pending"}
+        for key in COLLECTIONS for row in document.get(key, [])
+    )
     stage = (
         "undeclared"
         if not declared
         else (
             "needs_discovery"
             if not current
-            else "ready" if row_ready and reviewed else "needs_review"
+            else "ready" if row_ready and (reviewed or automatic) else "needs_review"
         )
     )
     if declared and not current and receipt.get("evidence_ref"):
@@ -331,12 +604,79 @@ def workflow_status(
         "stage": stage,
         "ready": stage == "ready",
         "discovery_current": current,
-        "review_complete": reviewed and current,
+        "review_complete": (reviewed or automatic) and current,
+        "automatic_ready": automatic and not active,
+        "resource_summary": {**(receipt.get("resource_summary") or {}), "disputed": remaining},
         "reasons": ([reason] if reason else []) + reasons,
         "coverage_gap_count": receipt.get("coverage_gap_count"),
-        "can_complete": declared and current and row_ready and not active,
+        "can_complete": declared and current and row_ready and not active and not automatic,
         "declaration": receipt.get("declaration") or ("custom" if declared else None),
     }
+
+
+def catalog_entries(
+    receipt: Mapping[str, Any], state: str, *, category: str = "", kind: str = "",
+    query: str = "", reviews: Any = None,
+) -> list[dict[str, Any]]:
+    """One current, read-only projection for CLI, Web and MCP."""
+    from .api_directory import filter_cards
+
+    directory = receipt.get("api_directory") or {}
+    docs = directory.get("groups", [])
+    if reviews is not None:
+        docs = reviews.annotate_groups(docs)
+    if state in {"catalog", "interfaces"}:
+        cards = [*receipt.get("resource_groups", []), *receipt.get("recommended_groups", [])]
+        for g in docs:
+            if state == "interfaces" or category or kind or query or g.get("featured"):
+                if g.get("status") != "suggestion" or state == "interfaces":
+                    cards.append(g)
+        cards.sort(key=lambda g: (
+            -g.get("caller_count", 0), -g.get("paired_callers", g.get("common_callers", 0)),
+            -g.get("file_count", 0), -g.get("module_count", 0),
+            g.get("status") == "recommended", g.get("id", ""),
+        ))
+    elif state == "optional":
+        cards = [*receipt.get("optional_clues", []),
+                 *(g for g in docs if g.get("status") == "suggestion")]
+    else:
+        section = {"resources": "resource_groups", "recommended": "recommended_groups"}[state]
+        cards = list(receipt.get(section, []))
+    return filter_cards(cards, category=category, kind=kind, query=query, details=directory.get("details"))
+
+
+def resource_summary_text(status: Mapping[str, Any]) -> str:
+    data = status.get("resource_summary") or {}
+    if "functions" not in data:
+        return ""
+    directory = data.get("directory") or {}
+    extra = (
+        f" · 目录关系 {directory['relations']} · 独立宏 {directory['independent_macros']}"
+        f" · 宏别名 {directory['macro_aliases']} · 复合宏 {directory['compound_macros']}"
+        f" · 折叠 {directory['folded']}" if directory else ""
+    )
+    return " · ".join(
+        f"{label} {data.get(key, 0)}"
+        for key, label in (
+            ("functions", "函数实例"),
+            ("families", "资源类别"),
+            ("adopted", "自动采用"),
+            ("wrappers", "推导包装"),
+            ("recommended", "推荐配对"),
+            ("caller_coverage", "独立调用者"),
+            ("paired_caller_coverage", "成对调用者"),
+            ("file_coverage", "覆盖文件"),
+            ("disputed", "待审"),
+            ("optional", "可选线索"),
+            ("candidate_functions", "模型候选"),
+            ("candidate_groups", "候选资源组"),
+            ("model_groups", "模型分析组"),
+            ("llm_processed", "模型处理"),
+            ("requests", "模型请求"),
+            ("cache_hits", "缓存命中"),
+            ("total_tokens", "Token"),
+        )
+    ) + extra
 
 
 def require_workflow(config: Any) -> None:

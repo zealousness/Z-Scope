@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from ...common.issue_identity import issue_build_context_id
+from ...common.validator_protocol import inconclusive_provider_result
 
 import hashlib
 import json
+from pathlib import Path
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from copy import deepcopy
 from dataclasses import dataclass
@@ -14,8 +17,14 @@ from ...common.scan_profile import bind_profile, current_profile
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence, cast
 
 from ...rules.validation_obligations import binding_for_issue
+from ..candidates.cpp_domains.source_events import (
+    _if_condition_and_tail,
+    _is_terminal_statement,
+    strip_comments_preserve_literals,
+)
 from .evidence import normalize_missing_fact_kinds
 from .execution_context import current_execution_context, rebound_execution_context
+from .indexed_evidence import indexed_facts, is_indexed_fact
 from .proofs import deterministic_decision_proof
 
 IssueFactProvider = Callable[[Mapping[str, Any]], Optional[Dict[str, Any]]]
@@ -72,6 +81,26 @@ class EvidenceResolution:
     evidence_delta_hash: str
     proof_added: bool = False
 
+    def audit_record(self) -> Dict[str, Any]:
+        """Report the search scope separately from citable facts and proofs."""
+        record: Dict[str, Any] = {
+            "fact_kind": self.fact_kind,
+            "status": self.status,
+            "evidence_delta_hash": self.evidence_delta_hash,
+        }
+        if self.status == "not_found":
+            record.update(
+                provider_outcome="not_found",
+                exhaustive=False,
+                summary=(
+                    f"局部查询未找到可见的 {self.fact_kind} 证据。"
+                    "仍不能排除上游调用方约束、被调函数的前置检查或框架协商契约。"
+                ),
+            )
+        elif self.status == "proven_absent":
+            record.update(provider_outcome="proven_absent", exhaustive=True)
+        return record
+
 
 @dataclass(frozen=True)
 class EvidenceResolutionBatch:
@@ -107,21 +136,37 @@ class EvidenceCompletionQueue:
         enable_v11_providers: bool = True,
         enable_v12_providers: bool = False,
         fact_timeout_seconds: float = 5.0,
+        code_index: Any = None,
     ) -> None:
         self.enabled = bool(enabled)
+        self.code_index = code_index
         from ...retrieval.indexing_runtime import local_workers
         requested = int(max_workers or 2)
         self.max_workers = local_workers(requested, max(1, requested))
         self.fact_timeout_seconds = max(0.001, float(fact_timeout_seconds))
-        self._fact_provider_executor = ThreadPoolExecutor(
-            max_workers=self.max_workers,
-            thread_name_prefix="zscope-fact-provider",
-        )
+        self._executor_lock = threading.Lock()
+        self._fact_provider_executor: Optional[ThreadPoolExecutor] = None
         # v1.1 providers are independently switchable while their transition
         # audit is running.  Existing v3 providers remain available so a
         # disabled rollout cannot change prior evidence semantics.
         self.enable_v11_providers = bool(enable_v11_providers)
         self.enable_v12_providers = bool(enable_v12_providers)
+
+    def _get_fact_provider_executor(self) -> ThreadPoolExecutor:
+        with self._executor_lock:
+            if self._fact_provider_executor is None:
+                self._fact_provider_executor = ThreadPoolExecutor(
+                    max_workers=self.max_workers,
+                    thread_name_prefix="zscope-fact-provider",
+                )
+            return self._fact_provider_executor
+
+    def close(self, *, wait: bool = False) -> None:
+        with self._executor_lock:
+            executor = self._fact_provider_executor
+            self._fact_provider_executor = None
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=not wait)
 
     @classmethod
     def bind_indexed_facts(cls, issue: Dict[str, Any], rows: Sequence[Dict[str, Any]]) -> None:
@@ -272,9 +317,8 @@ class EvidenceCompletionQueue:
             int(issue.get("evidence_completion_attempt_count") or 0) + 1
         )
 
-        if not self._requested_fact_payloads(
-            fact_kind, issue, validation_evidence
-        ) and not self._has_requested_fact_provider(fact_kind):
+        facts = self._requested_fact_payloads(fact_kind, issue, validation_evidence)
+        if not facts and not self._has_requested_fact_provider(fact_kind):
             issue["evidence_completion_status"] = "unsupported"
             issue["evidence_completion_terminal_status"] = "unsupported"
             issue["evidence_completion_missing_fact"] = fact_kind
@@ -298,7 +342,6 @@ class EvidenceCompletionQueue:
             proofs = [
                 proof for proof in proofs if str(proof.get("outcome") or "").lower() != "reject"
             ]
-        facts = self._requested_fact_payloads(fact_kind, issue, validation_evidence)
         facts, rejected_fact_uids = self._filter_requested_fact_uids(
             facts,
             validation_evidence,
@@ -307,6 +350,8 @@ class EvidenceCompletionQueue:
             issue["validator_missing_fact_request_rejected"] = "unknown_fact_uid"
             issue["rejected_fact_uids"] = rejected_fact_uids
             return self._resolution(issue, request, "unsupported", fact_kind, {})
+        # New rows from the pinned index are the provider delta, outside the frozen input catalog.
+        facts.extend(r for r in generated if is_indexed_fact(r))
         facts = self._normalize_resolved_facts(
             fact_kind,
             facts,
@@ -359,50 +404,20 @@ class EvidenceCompletionQueue:
                 existing_facts = []
                 issue["evidence_completion_facts"] = existing_facts
             existing_facts.extend(facts)
-            issue["evidence_completion_status"] = "resolved"
-            issue["evidence_completion_terminal_status"] = "resolved"
-            issue["evidence_completion_missing_fact"] = fact_kind
-            return self._resolution(issue, request, "resolved", fact_kind, delta)
-
-        absence_fact = self._normalize_resolved_facts(
-            fact_kind,
-            [
-                {
-                    "fact_kind": "provider_absence",
-                    "requested_fact_kind": fact_kind,
-                    "provider_outcome": "proven_absent",
-                    "exhaustive": True,
-                    "satisfies_fact_kinds": [],
-                    # A completed exhaustive provider query closes the fact
-                    # request even though it does not establish the positive
-                    # semantic role. Keep this separate from
-                    # ``satisfies_fact_kinds`` so claim replay cannot mistake
-                    # absence of ownership/cleanup/lock evidence for presence.
-                    "resolves_fact_kinds": [fact_kind],
-                    "summary": (
-                        f"The deterministic provider completed an exhaustive {fact_kind} "
-                        "query and found no current fact that closes the obligation."
-                    ),
-                }
-            ],
-            issue,
-            validation_evidence,
-        )
-        absence_delta = {
-            "fact_kind": fact_kind,
-            "facts": absence_fact,
-            "proofs": [],
-            "evidence_refs": [
-                str(value.get("fact_uid") or "")
-                for value in absence_fact
-                if str(value.get("fact_uid") or "")
-            ],
-            "provider_outcome": "proven_absent",
-        }
-        issue["evidence_completion_status"] = "proven_absent"
-        issue["evidence_completion_terminal_status"] = "proven_absent"
+            status = (
+                "proven_absent"
+                if all(fact.get("provider_outcome") == "proven_absent" for fact in facts)
+                else "resolved"
+            )
+        else:
+            # Finishing a bounded query gives us no evidence about other paths.
+            # An empty delta prevents a diagnostic from triggering a V2 recheck.
+            status = "not_found"
+            delta = {}
+        issue["evidence_completion_status"] = status
+        issue["evidence_completion_terminal_status"] = status
         issue["evidence_completion_missing_fact"] = fact_kind
-        return self._resolution(issue, request, "proven_absent", fact_kind, absence_delta)
+        return self._resolution(issue, request, status, fact_kind, delta)
 
     def allowed_missing_fact_kinds(self, issue: Mapping[str, Any]) -> tuple[str, ...]:
         """Return the candidate-scoped fact vocabulary backed by providers.
@@ -521,36 +536,39 @@ class EvidenceCompletionQueue:
                 "proofs": self._deduplicate_records(proofs, "proof_kind"),
                 "evidence_refs": sorted(evidence_refs),
                 "resolution_statuses": [
-                    {"fact_kind": value.fact_kind, "status": value.status} for value in resolutions
+                    {"fact_kind": value.fact_kind, "status": value.status}
+                    for value in resolutions
+                    if value.evidence_delta
                 ],
             }
         stable = json.dumps(delta, ensure_ascii=False, sort_keys=True, default=str)
         delta_hash = hashlib.sha256(stable.encode("utf-8")).hexdigest() if delta else ""
         issue["validator_fact_resolutions"] = [
-            {
-                "fact_kind": value.fact_kind,
-                "status": value.status,
-                "evidence_delta_hash": value.evidence_delta_hash,
-                "proof_added": value.proof_added,
-            }
+            {**value.audit_record(), "proof_added": value.proof_added}
             for value in resolutions
         ]
         if proof_added:
             aggregate_status = "resolved"
         elif resolutions and all(value.status == "proven_absent" for value in resolutions):
             aggregate_status = "proven_absent"
-        elif delta:
-            aggregate_status = "resolved"
         elif any(value.status == "failed" for value in resolutions):
             aggregate_status = "failed"
         elif any(value.status == "unsupported" for value in resolutions):
             aggregate_status = "unsupported"
+        elif any(value.status == "not_found" for value in resolutions):
+            aggregate_status = "not_found"
+        elif delta:
+            aggregate_status = "resolved"
         else:
             aggregate_status = "not_applicable"
         issue["evidence_completion_status"] = aggregate_status
         issue["evidence_completion_terminal_status"] = aggregate_status
-        if delta.get("facts"):
-            self._apply_fact_delta_to_decision_context(issue, delta["facts"])
+        issue["evidence_delta_hash"] = delta_hash
+        unanswered = {r.fact_kind for r in resolutions if r.status == "not_found"}
+        if delta.get("facts") or unanswered:
+            self._apply_fact_delta_to_decision_context(
+                issue, delta.get("facts", ()), unanswered=unanswered
+            )
         return EvidenceResolutionBatch(
             resolutions=tuple(resolutions),
             evidence_delta=delta,
@@ -562,15 +580,15 @@ class EvidenceCompletionQueue:
     def _apply_fact_delta_to_decision_context(
         issue: Dict[str, Any],
         facts: Iterable[Mapping[str, Any]],
-        *, promote_on_resolution: bool = False,
+        *,
+        promote_on_resolution: bool = False,
+        unanswered: Iterable[str] = (),
     ) -> None:
         fact_slice = issue.get("decision_fact_slice")
         fact_slice = dict(fact_slice) if isinstance(fact_slice, Mapping) else {}
-        missing = set(
-            normalize_missing_fact_kinds(
-                issue.get("missing_fact_kinds") or fact_slice.get("missing_fact_kinds") or []
-            )
-        )
+        missing = set(normalize_missing_fact_kinds(issue.get("missing_fact_kinds") or []))
+        missing.update(normalize_missing_fact_kinds(fact_slice.get("missing_fact_kinds") or []))
+        missing.update(unanswered)
         fact_uids = {str(value) for value in fact_slice.get("fact_uids") or [] if str(value)}
         code_hashes = {
             str(value) for value in fact_slice.get("dependency_code_hashes") or [] if str(value)
@@ -582,8 +600,11 @@ class EvidenceCompletionQueue:
             str(value.get("fact_uid") or value.get("uid") or value.get("id") or "")
             for value in fact_payloads
         }
+        build = issue_build_context_id(issue)
         resolved: set[str] = set()
         for fact in facts:
+            if inconclusive_provider_result(fact, build):
+                continue
             uid = str(fact.get("fact_uid") or "")
             if uid:
                 fact_uids.add(uid)
@@ -593,6 +614,11 @@ class EvidenceCompletionQueue:
             dependency = str(fact.get("dependency_code_hash") or "")
             if dependency:
                 code_hashes.add(dependency)
+            if fact.get("provider_outcome") == "proven_absent":
+                requested = str(fact["requested_fact_kind"])
+                if requested in _as_list(fact.get("resolves_fact_kinds")):
+                    resolved.add(requested)
+                continue
             kind = str(fact.get("fact_kind") or fact.get("kind") or "")
             if kind:
                 resolved.add(kind)
@@ -604,6 +630,8 @@ class EvidenceCompletionQueue:
                 resolved.update(str(value) for value in raw_resolves if str(value))
         remaining = sorted(missing - resolved)
         coverage = "complete" if not remaining and fact_uids else "partial"
+        if remaining and fact_slice.get("coverage") == "failed":
+            coverage = "failed"
         if promote_on_resolution and not (missing & resolved) and not remaining:
             coverage = str(fact_slice.get("coverage") or "partial")
         fact_slice.update(
@@ -618,6 +646,9 @@ class EvidenceCompletionQueue:
         issue["decision_fact_slice"] = fact_slice
         issue["missing_fact_kinds"] = remaining
         issue["decision_fact_coverage"] = fact_slice["coverage"]
+        if remaining and issue.get("candidate_promotion_eligible"):
+            issue["candidate_promotion_eligible"] = False
+            issue["candidate_promotion_reason"] = "missing_required_decision_facts"
         if fact_slice["coverage"] == "complete" and code_hashes and (not promote_on_resolution or missing & resolved):
             issue["candidate_promotion_eligible"] = True
             issue["candidate_promotion_reason"] = "required_local_facts_complete"
@@ -846,15 +877,24 @@ class EvidenceCompletionQueue:
         profile = current_profile()
         def provider_task() -> list[Dict[str, Any]]:
             with bind_profile(profile), rebound_execution_context(context):
-                return list(
+                records = list(
                     self._requested_completion_proofs(
                         fact_kind,
                         frozen_issue,
                         frozen_evidence,
                     )
                 )
+                if self.code_index is not None and frozen_issue.get("validation_mode") in {"balanced", "deep"}:
+                    if fact_kind == "type_layout":
+                        records.extend(indexed_facts(frozen_issue, self.code_index, fact_kind))
+                    elif fact_kind in {"lockset", "happens_before"}:
+                        for row in indexed_facts(frozen_issue, self.code_index, "lockset"):
+                            if row.get("closes_race_obligation"):
+                                records.append({**row, "fact_kind": "indexed_access_locksets",
+                                                "satisfies_fact_kinds": ["lockset", "happens_before"]})
+                return records
 
-        future = self._fact_provider_executor.submit(provider_task)
+        future = self._get_fact_provider_executor().submit(provider_task)
         try:
             return "resolved", future.result(timeout=self.fact_timeout_seconds), ""
         except FuturesTimeoutError:
@@ -899,6 +939,7 @@ class EvidenceCompletionQueue:
             _as_mapping(issue.get("evidence_pack")).get("fact_completion_by_kind"),
             _as_mapping(validation_evidence).get("fact_completion_by_kind"),
         ]
+        build = issue_build_context_id(issue)
         result: list[Dict[str, Any]] = []
         for source in sources:
             if not isinstance(source, Mapping):
@@ -906,8 +947,20 @@ class EvidenceCompletionQueue:
             raw = source.get(fact_kind)
             values = raw if isinstance(raw, list) else [raw]
             for item in values:
-                if isinstance(item, Mapping):
-                    result.append(dict(item))
+                if not isinstance(item, Mapping) or inconclusive_provider_result(item, build):
+                    continue
+                if (
+                    item.get("provider_outcome") == "proven_absent"
+                    and item.get("requested_fact_kind") != fact_kind
+                ):
+                    continue
+                result.append(dict(item))
+        if fact_kind == "guard_dominance" and not result:
+            callee_fact = EvidenceCompletionQueue._callee_guard_dominance_fact(
+                issue, validation_evidence
+            )
+            if callee_fact is not None:
+                result.append(callee_fact)
         return result[:32]
 
     @staticmethod
@@ -954,7 +1007,10 @@ class EvidenceCompletionQueue:
         """Dispatch one fact kind to its narrow deterministic providers."""
 
         with_evidence: Dict[str, list[EvidenceFactProvider]] = {
-            "guard_dominance": [self._guard_dominance_proof],
+            "guard_dominance": [
+                self._guard_dominance_proof,
+                self._callee_guard_dominance_proof,
+            ],
             "caller_contract": [],
             "source_controllability": [],
             "ownership_transfer": [],
@@ -1265,6 +1321,12 @@ class EvidenceCompletionQueue:
         )
         if guard_proof is not None:
             yield guard_proof
+        callee_guard_proof = EvidenceCompletionQueue._callee_guard_dominance_proof(
+            issue,
+            validation_evidence,
+        )
+        if callee_guard_proof is not None:
+            yield callee_guard_proof
         ast_guard_proof = EvidenceCompletionQueue._ast_guard_dominance_proof(issue)
         if ast_guard_proof is not None:
             yield ast_guard_proof
@@ -3977,6 +4039,1094 @@ class EvidenceCompletionQueue:
                 }
         return None
 
+    _CALLEE_GUARD_NONNEG_RULES = frozenset(
+        {
+            "clang_cfg_negative_length_cast_to_size_t",
+            "signed_negative_to_size_t",
+        }
+    )
+    _CALLEE_GUARD_UPPER_BOUND_RULES = frozenset(
+        {
+            "clang_cfg_external_length_field_reaches_copy",
+            "clang_cfg_external_size_allocation_without_limit",
+        }
+    )
+    _CALLEE_GUARD_SKIP_NAMES = frozenset(
+        {
+            "if",
+            "while",
+            "for",
+            "switch",
+            "return",
+            "sizeof",
+            "alignof",
+            "_Alignof",
+            "typeof",
+            "memcpy",
+            "memmove",
+            "memset",
+            "strncpy",
+            "strcpy",
+            "printf",
+            "fprintf",
+            "snprintf",
+            "sprintf",
+            "syslog",
+            "free",
+        }
+    )
+
+    @staticmethod
+    def _split_top_level_commas(text: str) -> list[str]:
+        parts: list[str] = []
+        depth_paren = 0
+        depth_bracket = 0
+        depth_brace = 0
+        start = 0
+        for index, ch in enumerate(text):
+            if ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren = max(0, depth_paren - 1)
+            elif ch == "[":
+                depth_bracket += 1
+            elif ch == "]":
+                depth_bracket = max(0, depth_bracket - 1)
+            elif ch == "{":
+                depth_brace += 1
+            elif ch == "}":
+                depth_brace = max(0, depth_brace - 1)
+            elif ch == "," and depth_paren == 0 and depth_bracket == 0 and depth_brace == 0:
+                parts.append(text[start:index].strip())
+                start = index + 1
+        tail = text[start:].strip()
+        if tail or parts:
+            parts.append(tail)
+        return parts
+
+    @staticmethod
+    def _split_top_level_or(expr: str) -> list[str]:
+        parts: list[str] = []
+        depth_paren = 0
+        depth_bracket = 0
+        start = 0
+        index = 0
+        length = len(expr)
+        while index < length:
+            ch = expr[index]
+            if ch == "(":
+                depth_paren += 1
+            elif ch == ")":
+                depth_paren = max(0, depth_paren - 1)
+            elif ch == "[":
+                depth_bracket += 1
+            elif ch == "]":
+                depth_bracket = max(0, depth_bracket - 1)
+            elif (
+                depth_paren == 0
+                and depth_bracket == 0
+                and expr[index : index + 2] == "||"
+            ):
+                parts.append(expr[start:index].strip())
+                index += 2
+                start = index
+                continue
+            index += 1
+        parts.append(expr[start:].strip())
+        return [part for part in parts if part]
+
+    @staticmethod
+    def _extract_balanced_parens(text: str, open_pos: int) -> Optional[tuple[str, int]]:
+        if open_pos < 0 or open_pos >= len(text) or text[open_pos] != "(":
+            return None
+        depth = 0
+        for index in range(open_pos, len(text)):
+            ch = text[index]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[open_pos + 1 : index], index
+        return None
+
+    @staticmethod
+    def _parse_numbered_lines(code: str) -> list[tuple[int, str]]:
+        cleaned = strip_comments_preserve_literals(code)
+        result: list[tuple[int, str]] = []
+        for idx, raw in enumerate(cleaned.splitlines(), start=1):
+            numbered = re.match(r"^\s*(\d+)\s*\|\s?(.*)$", raw)
+            if numbered:
+                result.append((int(numbered.group(1)), numbered.group(2)))
+            else:
+                result.append((idx, raw))
+        return result
+
+    @classmethod
+    def _reconstruct_member_expr(cls, node: Any) -> str:
+        if not isinstance(node, Mapping):
+            return ""
+        kind = str(node.get("kind") or "")
+        name = str(node.get("name") or "").strip()
+        if kind == "DeclRefExpr":
+            return name
+        if kind == "MemberExpr" and name:
+            base_node = node.get("base")
+            base = cls._reconstruct_member_expr(base_node)
+            if base:
+                op = "->" if isinstance(base_node, Mapping) and base_node.get("is_pointer") else "."
+                return f"{base}{op}{name}"
+        return ""
+
+    @classmethod
+    def _extract_guarded_length_expr(
+        cls,
+        issue: Mapping[str, Any],
+        sink_text: str,
+    ) -> str:
+        _ast_cfg, _path, events = cls._ast_pack(issue)
+        for event in events:
+            reconstructed = cls._reconstruct_member_expr(event.get("from"))
+            if reconstructed:
+                return reconstructed
+            if str(event.get("kind") or "").lower() in {"length_field_load", "copy_length_use"}:
+                variable = re.sub(r"\s+", "", str(event.get("variable") or ""))
+                if variable and re.fullmatch(r"[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*", variable):
+                    return variable
+
+        source = str(issue.get("source") or "").strip()
+        if source.startswith("c:"):
+            field_match = re.search(r"@FI@([A-Za-z_]\w*)$", source)
+            if field_match:
+                field = field_match.group(1)
+                found = re.search(
+                    rf"\b([A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*\s*(?:->|\.)\s*{re.escape(field)})\b",
+                    sink_text,
+                )
+                if found:
+                    return re.sub(r"\s+", "", found.group(1))
+            var_match = re.search(r"@([A-Za-z_]\w*)$", source)
+            if var_match and re.search(rf"\b{re.escape(var_match.group(1))}\b", sink_text):
+                return var_match.group(1)
+        elif source:
+            compact = re.sub(r"\s+", "", source)
+            if re.fullmatch(r"[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*", compact):
+                return compact
+
+        call_match = re.search(
+            r"\b(?P<api>memcpy|memmove|memset|malloc|realloc)\s*\(",
+            sink_text,
+        )
+        if call_match:
+            extracted = cls._extract_balanced_parens(sink_text, call_match.end() - 1)
+            if extracted is not None:
+                args = cls._split_top_level_commas(extracted[0])
+                api = call_match.group("api")
+                idx = 2 if api in {"memcpy", "memmove", "memset"} else (1 if api == "realloc" else 0)
+                if len(args) > idx:
+                    cand = re.sub(r"\s+", "", args[idx])
+                    if re.fullmatch(r"[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*", cand):
+                        return cand
+        return ""
+
+    @staticmethod
+    def _normalize_c_expr(expr: str) -> str:
+        compact = re.sub(r"\s+", "", str(expr or "").strip())
+        # Unwrap harmless signed widening casts around the expression, e.g. `(int64_t)avpkt->size`.
+        while compact:
+            cast = re.match(
+                r"^\((?:int|long|int32_t|int64_t|ssize_t|ptrdiff_t|longlong)\)",
+                compact,
+            )
+            if cast:
+                compact = compact[cast.end() :]
+                continue
+            if compact.startswith("(") and compact.endswith(")"):
+                depth = 0
+                wraps = True
+                for pos, ch in enumerate(compact):
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0 and pos < len(compact) - 1:
+                            wraps = False
+                            break
+                if wraps and depth == 0:
+                    compact = compact[1:-1]
+                    continue
+            break
+        return compact
+
+    @classmethod
+    def _branch_terminates_unconditionally(
+        cls,
+        lines: Sequence[tuple[int, str]],
+        header_idx: int,
+        tail: str,
+        limit_idx: int,
+    ) -> tuple[bool, int]:
+        """Return (terminates, end_idx) for an `if (...)` header before `limit_idx`."""
+        nested_ctrl_re = re.compile(r"^\s*(?:if|else|for|while|switch)\b")
+        if _is_terminal_statement(tail):
+            return True, header_idx
+        if "{" not in tail:
+            next_idx = header_idx + 1
+            while next_idx < limit_idx and not lines[next_idx][1].strip():
+                next_idx += 1
+            if next_idx >= limit_idx:
+                return False, header_idx
+            first_stmt = lines[next_idx][1].strip()
+            if _is_terminal_statement(first_stmt):
+                return True, next_idx
+            if not first_stmt.startswith("{"):
+                return False, next_idx
+            depth = 0
+            scan_start = next_idx
+        else:
+            depth = 0
+            for ch in tail:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+            inner = tail.lstrip("{").rstrip("}").strip()
+            if depth == 0 and inner and not nested_ctrl_re.match(inner):
+                if any(
+                    _is_terminal_statement(part.strip())
+                    for part in inner.split(";")
+                    if part.strip()
+                ):
+                    return True, header_idx
+            if depth <= 0:
+                return False, header_idx
+            scan_start = header_idx + 1
+
+        skip_single_stmt = False
+        terminated = False
+        for pos in range(scan_start, limit_idx):
+            raw = lines[pos][1]
+            stripped = raw.strip()
+            if stripped and depth == 1:
+                if skip_single_stmt:
+                    skip_single_stmt = False
+                    if "{" not in stripped and ";" not in stripped and nested_ctrl_re.match(stripped):
+                        skip_single_stmt = True
+                elif nested_ctrl_re.match(stripped) and "{" not in stripped:
+                    if not stripped.endswith(";"):
+                        skip_single_stmt = True
+                elif _is_terminal_statement(stripped):
+                    terminated = True
+            for ch in raw:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth <= 0:
+                        return terminated, pos
+        return False, header_idx
+
+    @classmethod
+    def _find_dominating_checked_callee_calls(
+        cls,
+        lines: Sequence[tuple[int, str]],
+        sink_idx: int,
+        target_expr: str,
+    ) -> list[Dict[str, Any]]:
+        """Find single-hop callee calls dominating `sink_idx` whose error return is checked."""
+        # Compute brace depth at the start of each line.
+        depths: list[int] = []
+        cur_depth = 0
+        for _no, text in lines:
+            depths.append(cur_depth)
+            for ch in text:
+                if ch == "{":
+                    cur_depth += 1
+                elif ch == "}":
+                    cur_depth = max(0, cur_depth - 1)
+
+        def dominates_sink(start_idx: int) -> bool:
+            if start_idx < 0 or start_idx >= sink_idx:
+                return False
+            d0 = depths[start_idx]
+            min_valid_depth = 1 if depths[sink_idx] > 0 else 0
+            if d0 < min_valid_depth:
+                return False
+            # Reject single-line braceless conditional body right before start_idx.
+            prev = start_idx - 1
+            while prev >= 0 and not lines[prev][1].strip():
+                prev -= 1
+            if prev >= 0:
+                prev_text = lines[prev][1].strip()
+                if (
+                    re.match(r"^(?:if|else\s+if|for|while)\s*\(", prev_text)
+                    or re.fullmatch(r"else\b", prev_text)
+                ) and "{" not in prev_text and not prev_text.endswith(";"):
+                    return False
+            # Verify brace depth never dips below d0 between start_idx and sink_idx.
+            running = d0
+            for pos in range(start_idx, sink_idx):
+                for ch in lines[pos][1]:
+                    if ch == "{":
+                        running += 1
+                    elif ch == "}":
+                        running -= 1
+                        if running < d0:
+                            return False
+            return running >= d0
+
+        def expr_modified_between(after_idx: int, before_idx: int) -> bool:
+            escaped_expr = re.escape(target_expr)
+            base_var = re.split(r"->|\.", target_expr, maxsplit=1)[0]
+            escaped_base = re.escape(base_var)
+            mod_expr = re.compile(
+                rf"(?<!->)(?<!\.)\b{escaped_expr}\s*(?:=(?!=)|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{escaped_expr}\b"
+            )
+            mod_base = (
+                re.compile(rf"(?<!->)(?<!\.)\b{escaped_base}\s*=\s*(?!=)")
+                if base_var and base_var != target_expr
+                else None
+            )
+            for pos in range(after_idx, before_idx):
+                compact = re.sub(r"\s*->\s*", "->", re.sub(r"\s*\.\s*", ".", lines[pos][1]))
+                if mod_expr.search(compact):
+                    return True
+                if mod_base is not None and mod_base.search(compact):
+                    return True
+            return False
+
+        normalized_target = cls._normalize_c_expr(target_expr)
+        candidates: list[Dict[str, Any]] = []
+        for idx in range(sink_idx):
+            if not dominates_sink(idx):
+                continue
+            # Join a multi-line call statement (up to 5 lines) until `;` or `)` balance.
+            joined = lines[idx][1]
+            call_end_idx = idx
+            while (
+                call_end_idx + 1 < sink_idx
+                and joined.count("(") > joined.count(")")
+                and call_end_idx - idx < 4
+            ):
+                call_end_idx += 1
+                joined += " " + lines[call_end_idx][1].strip()
+
+            stripped = joined.strip()
+            if not stripped:
+                continue
+
+            callee_name = ""
+            args_str = ""
+            check_kind = ""
+            guard_line_no = 0
+            after_guard_idx = call_end_idx + 1
+
+            # Idiom B: inline `if ((ret = callee(...)) < 0)` or `if (callee(...) < 0)`.
+            inline_parsed = _if_condition_and_tail(stripped)
+            if inline_parsed is not None:
+                cond, tail = inline_parsed
+                inline_match = re.search(
+                    r"(?:\(\s*(?:[A-Za-z_]\w*\s*=\s*)?)?(?P<callee>[A-Za-z_]\w*)\s*\(",
+                    cond,
+                )
+                if inline_match:
+                    cand_callee = inline_match.group("callee")
+                    extracted = cls._extract_balanced_parens(cond, inline_match.end() - 1)
+                    if extracted is not None and cand_callee not in cls._CALLEE_GUARD_SKIP_NAMES:
+                        call_args, close_pos = extracted
+                        rest = cond[close_pos + 1 :].strip().lstrip(")").strip()
+                        if re.match(r"^(?:<\s*0|<=\s*-1)\b", rest):
+                            check_kind = "negative"
+                        elif re.match(r"^!=\s*0\b", rest):
+                            check_kind = "nonzero"
+                        if check_kind:
+                            terminates, end_idx = cls._branch_terminates_unconditionally(
+                                lines, call_end_idx, tail, sink_idx
+                            )
+                            if terminates:
+                                callee_name = cand_callee
+                                args_str = call_args
+                                guard_line_no = lines[idx][0]
+                                after_guard_idx = end_idx + 1
+
+            # Idiom A: `ret = callee(...);` followed by dominating `if (ret < 0) return/goto ...;`.
+            if not callee_name and not stripped.startswith(("if", "while", "for", "switch")):
+                assign_match = re.match(
+                    r"^(?:(?:const|volatile|signed|unsigned|long|short)\s+)*"
+                    r"(?:[A-Za-z_]\w*\s+)?(?P<ret>[A-Za-z_]\w*)\s*=\s*"
+                    r"(?P<callee>[A-Za-z_]\w*)\s*\(",
+                    stripped,
+                )
+                if assign_match:
+                    ret_var = assign_match.group("ret")
+                    cand_callee = assign_match.group("callee")
+                    extracted = cls._extract_balanced_parens(stripped, assign_match.end() - 1)
+                    if extracted is not None and cand_callee not in cls._CALLEE_GUARD_SKIP_NAMES:
+                        call_args = extracted[0]
+                        # Look for the error check immediately following the call (within 3 non-empty lines).
+                        non_empty_seen = 0
+                        for check_idx in range(call_end_idx + 1, sink_idx):
+                            check_text = lines[check_idx][1].strip()
+                            if not check_text:
+                                continue
+                            non_empty_seen += 1
+                            if non_empty_seen > 3:
+                                break
+                            if not dominates_sink(check_idx):
+                                break
+                            parsed_check = _if_condition_and_tail(check_text)
+                            if parsed_check is None:
+                                # Stop if `ret_var` is overwritten before being checked.
+                                if re.search(rf"\b{re.escape(ret_var)}\s*=\s*(?!=)", check_text):
+                                    break
+                                continue
+                            cond, tail = parsed_check
+                            esc_ret = re.escape(ret_var)
+                            if re.fullmatch(
+                                rf"\s*(?:{esc_ret}\s*(?:<\s*0|<=\s*-1)|0\s*>\s*{esc_ret})\s*",
+                                cond,
+                            ):
+                                check_kind = "negative"
+                            elif re.fullmatch(
+                                rf"\s*(?:{esc_ret}\s*!=\s*0|0\s*!=\s*{esc_ret}|{esc_ret})\s*",
+                                cond,
+                            ):
+                                check_kind = "nonzero"
+                            else:
+                                continue
+                            terminates, end_idx = cls._branch_terminates_unconditionally(
+                                lines, check_idx, tail, sink_idx
+                            )
+                            if terminates:
+                                callee_name = cand_callee
+                                args_str = call_args
+                                guard_line_no = lines[check_idx][0]
+                                after_guard_idx = end_idx + 1
+                                break
+
+            if not callee_name or not check_kind:
+                continue
+            args = cls._split_top_level_commas(args_str)
+            arg_index = -1
+            for pos, arg in enumerate(args):
+                if cls._normalize_c_expr(arg) == normalized_target:
+                    arg_index = pos
+                    break
+            if arg_index < 0:
+                continue
+            if expr_modified_between(after_guard_idx, sink_idx):
+                continue
+            candidates.append(
+                {
+                    "callee": callee_name,
+                    "arg_index": arg_index,
+                    "check_kind": check_kind,
+                    "call_line": lines[idx][0],
+                    "guard_line": guard_line_no,
+                }
+            )
+        return candidates
+
+    @classmethod
+    def _extract_c_function_definitions(
+        cls,
+        source_text: str,
+        callee_name: str,
+    ) -> list[Dict[str, Any]]:
+        """Extract all C/C++ definitions of `callee_name` in `source_text` with line numbers."""
+        cleaned = strip_comments_preserve_literals(source_text)
+        raw_lines = cleaned.splitlines()
+        # Strip line-number prefixes (`107 | ...`) if present while preserving physical line numbers.
+        line_numbers: list[int] = []
+        plain_lines: list[str] = []
+        for idx, raw in enumerate(raw_lines, start=1):
+            numbered = re.match(r"^\s*(\d+)\s*\|\s?(.*)$", raw)
+            if numbered:
+                line_numbers.append(int(numbered.group(1)))
+                plain_lines.append(numbered.group(2))
+            else:
+                line_numbers.append(idx)
+                plain_lines.append(raw)
+        plain_source = "\n".join(plain_lines)
+
+        # Build line-start offsets for mapping char offset -> physical line number.
+        line_starts = [0]
+        for line in plain_lines:
+            line_starts.append(line_starts[-1] + len(line) + 1)
+
+        def line_idx_for_offset(offset: int) -> int:
+            lo, hi = 0, len(plain_lines) - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if line_starts[mid] <= offset:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return lo
+
+        definitions: list[Dict[str, Any]] = []
+        pattern = re.compile(rf"\b{re.escape(callee_name)}\s*\(")
+        for match in pattern.finditer(plain_source):
+            start_line_idx = line_idx_for_offset(match.start())
+            prefix_on_line = plain_source[line_starts[start_line_idx] : match.start()].strip()
+            # Skip preprocessor macros and expression/statement contexts.
+            if prefix_on_line.startswith("#"):
+                continue
+            if re.search(
+                r"(?:\b(?:return|if|while|for|switch|else|case|sizeof|goto)\b|[=;,.?:+\-/&|^!~(\[{])",
+                prefix_on_line,
+            ):
+                continue
+            extracted = cls._extract_balanced_parens(plain_source, match.end() - 1)
+            if extracted is None:
+                continue
+            params_str, close_paren = extracted
+            # Skip whitespace / GCC attributes between `)` and `{`.
+            cursor = close_paren + 1
+            length = len(plain_source)
+            while cursor < length and plain_source[cursor].isspace():
+                cursor += 1
+            if cursor >= length or plain_source[cursor] != "{":
+                continue
+            # Walk to the matching closing `}` of the function body.
+            depth = 0
+            body_end = -1
+            for pos in range(cursor, length):
+                ch = plain_source[pos]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        body_end = pos
+                        break
+            if body_end < 0:
+                continue
+            body_start_line_idx = line_idx_for_offset(cursor)
+            body_end_line_idx = line_idx_for_offset(body_end)
+            body_lines = [
+                (line_numbers[i], plain_lines[i])
+                for i in range(body_start_line_idx, body_end_line_idx + 1)
+            ]
+            definitions.append(
+                {
+                    "params": cls._split_top_level_commas(params_str),
+                    "body_lines": body_lines,
+                    "start_line": line_numbers[start_line_idx],
+                }
+            )
+        return definitions
+
+    @classmethod
+    def _collect_callee_definitions(
+        cls,
+        callee_name: str,
+        caller_code: str,
+        issue: Mapping[str, Any],
+        validation_evidence: Optional[Mapping[str, Any]],
+    ) -> list[Dict[str, Any]]:
+        sources: list[str] = []
+        for container in (
+            _as_mapping(validation_evidence),
+            _as_mapping(issue.get("evidence_pack")),
+            issue,
+        ):
+            callee_map = container.get("callee_implementations")
+            if isinstance(callee_map, Mapping):
+                named = callee_map.get(callee_name)
+                if isinstance(named, str) and named.strip():
+                    sources.append(named)
+                elif isinstance(named, Mapping) and str(named.get("code") or "").strip():
+                    sources.append(str(named["code"]))
+            elif isinstance(callee_map, Sequence) and not isinstance(callee_map, str):
+                for entry in callee_map:
+                    if (
+                        isinstance(entry, Mapping)
+                        and str(entry.get("name") or entry.get("function") or "") == callee_name
+                        and str(entry.get("code") or "").strip()
+                    ):
+                        sources.append(str(entry["code"]))
+            for key in ("callee_code", "file_code"):
+                snippet = container.get(key)
+                if isinstance(snippet, str) and snippet.strip():
+                    sources.append(snippet)
+
+        if caller_code:
+            sources.append(caller_code)
+
+        for text in sources:
+            found = cls._extract_c_function_definitions(text, callee_name)
+            if found:
+                return found
+
+        file_path_str = str(issue.get("file_path") or issue.get("file") or "").strip()
+        if file_path_str:
+            try:
+                path = Path(file_path_str)
+                if path.is_file() and path.stat().st_size <= 2 * 1024 * 1024:
+                    file_text = path.read_text(encoding="utf-8", errors="replace")
+                    return cls._extract_c_function_definitions(file_text, callee_name)
+            except OSError:
+                return []
+        return []
+
+    @staticmethod
+    def _parse_c_param(param_decl: str) -> Optional[tuple[str, str]]:
+        cleaned = re.sub(r"\[[^\]]*\]", "", str(param_decl or "").strip()).strip()
+        if not cleaned or cleaned == "void" or cleaned == "...":
+            return None
+        match = re.search(r"(?P<name>[A-Za-z_]\w*)\s*$", cleaned)
+        if not match:
+            return None
+        param_name = match.group("name")
+        param_type = cleaned[: match.start()].strip()
+        return param_type, param_name
+
+    @classmethod
+    def _callee_body_dominating_guard(
+        cls,
+        definition: Mapping[str, Any],
+        arg_index: int,
+        *,
+        need: str,
+        check_kind: str,
+        target_expr: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Check whether `definition` has a dominating error-returning guard on param `arg_index`."""
+        params = definition.get("params") or []
+        if not (0 <= arg_index < len(params)):
+            return None
+        parsed_param = cls._parse_c_param(str(params[arg_index]))
+        if parsed_param is None:
+            return None
+        param_type, param_name = parsed_param
+        if "*" in param_type:
+            return None
+        if need == "nonneg" and re.search(
+            r"\b(?:unsigned|size_t|uint\d+_t|u_int\d+_t|uintptr_t)\b", param_type
+        ):
+            return None
+
+        body_lines: list[tuple[int, str]] = list(definition.get("body_lines") or [])
+        if not body_lines:
+            return None
+
+        full_body_text = "\n".join(text for _no, text in body_lines)
+        has_negative_convention = bool(
+            re.search(r"\bif\s*\([^)]*<\s*0\b", full_body_text)
+            or re.search(r"\breturn\s+0\s*;", full_body_text)
+            or re.search(r"\bret\s*=\s*0\s*;", full_body_text)
+        )
+
+        def is_error_return_expr(ret_expr: str) -> bool:
+            expr = ret_expr.strip().rstrip(";").strip()
+            if not expr:
+                return False
+            # Unary minus (e.g. `-1`, `-EINVAL`) is unambiguously negative (< 0 and != 0).
+            if re.match(r"^-\s*(?:[1-9]\d*|[A-Za-z_(])", expr):
+                return True
+            if check_kind == "nonzero" and re.fullmatch(r"[1-9]\d*", expr):
+                return True
+            # Error-code macro (e.g. `AVERROR(EINVAL)`, `ERR_INVALID`) in a 0-success/<0-error function.
+            if re.match(r"^[A-Z][A-Z0-9_]*ERR(?:OR)?[A-Z0-9_]*\b", expr) and (
+                check_kind == "nonzero" or has_negative_convention
+            ):
+                return True
+            return False
+
+        def label_returns_error(label_name: str, assigned_var: str) -> bool:
+            label_idx = next(
+                (
+                    i
+                    for i, (_no, text) in enumerate(body_lines)
+                    if re.match(rf"^\s*{re.escape(label_name)}\s*:", text)
+                ),
+                -1,
+            )
+            if label_idx < 0:
+                return False
+            for _no, text in body_lines[label_idx + 1 :]:
+                stripped = text.strip()
+                if re.search(rf"\b{re.escape(assigned_var)}\s*=\s*0\b", stripped):
+                    return False
+                ret_m = re.match(r"^return\s+([^;]+);", stripped)
+                if ret_m:
+                    val = ret_m.group(1).strip()
+                    return val == assigned_var or is_error_return_expr(val)
+            return False
+
+        def branch_returns_error(header_idx: int, tail: str) -> tuple[bool, int]:
+            # Collect unconditional top-level statements inside this `if` body.
+            stmts: list[str] = []
+            end_idx = header_idx
+            nested_ctrl_re = re.compile(r"^\s*(?:if|else|for|while|switch)\b")
+            if "{" not in tail:
+                if tail.strip():
+                    stmts.append(tail.strip())
+                else:
+                    next_idx = header_idx + 1
+                    while next_idx < len(body_lines) and not body_lines[next_idx][1].strip():
+                        next_idx += 1
+                    if next_idx >= len(body_lines):
+                        return False, header_idx
+                    first = body_lines[next_idx][1].strip()
+                    if first.startswith("{"):
+                        depth = 0
+                        skip_single = False
+                        for pos in range(next_idx, len(body_lines)):
+                            raw = body_lines[pos][1]
+                            stripped = raw.strip()
+                            if stripped and depth == 1:
+                                if skip_single:
+                                    skip_single = False
+                                elif nested_ctrl_re.match(stripped) and "{" not in stripped:
+                                    if not stripped.endswith(";"):
+                                        skip_single = True
+                                else:
+                                    stmts.append(stripped)
+                            for ch in raw:
+                                if ch == "{":
+                                    depth += 1
+                                elif ch == "}":
+                                    depth -= 1
+                                    if depth <= 0:
+                                        end_idx = pos
+                                        break
+                            if depth <= 0:
+                                break
+                    else:
+                        stmts.append(first)
+                        end_idx = next_idx
+            else:
+                depth = 0
+                for ch in tail:
+                    if ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                inner = tail.lstrip("{").rstrip("}").strip()
+                if depth == 0:
+                    if inner and not nested_ctrl_re.match(inner):
+                        stmts.extend(part.strip() + ";" for part in inner.split(";") if part.strip())
+                else:
+                    skip_single = False
+                    for pos in range(header_idx + 1, len(body_lines)):
+                        raw = body_lines[pos][1]
+                        stripped = raw.strip()
+                        if stripped and depth == 1:
+                            if skip_single:
+                                skip_single = False
+                            elif nested_ctrl_re.match(stripped) and "{" not in stripped:
+                                if not stripped.endswith(";"):
+                                    skip_single = True
+                            else:
+                                stmts.append(stripped)
+                        for ch in raw:
+                            if ch == "{":
+                                depth += 1
+                            elif ch == "}":
+                                depth -= 1
+                                if depth <= 0:
+                                    end_idx = pos
+                                    break
+                        if depth <= 0:
+                            break
+
+            assigned_err_vars: set[str] = set()
+            for stmt in stmts:
+                ret_m = re.match(r"^return\s+([^;]+);", stmt)
+                if ret_m and is_error_return_expr(ret_m.group(1)):
+                    return True, end_idx
+                assign_m = re.match(r"^(?P<var>[A-Za-z_]\w*)\s*=\s*(?P<rhs>[^;]+);", stmt)
+                if assign_m and is_error_return_expr(assign_m.group("rhs")):
+                    assigned_err_vars.add(assign_m.group("var"))
+                goto_m = re.match(r"^goto\s+(?P<label>[A-Za-z_]\w*)\s*;", stmt)
+                if goto_m and any(
+                    label_returns_error(goto_m.group("label"), var) for var in assigned_err_vars
+                ):
+                    return True, end_idx
+            return False, end_idx
+
+        def cond_guards_param(cond: str) -> bool:
+            esc = re.escape(param_name)
+            for disjunct in cls._split_top_level_or(cond):
+                # Reject conjunctive clauses like `size < 0 && strict`.
+                if "&&" in disjunct:
+                    continue
+                cleaned_disj = disjunct.strip().lstrip("(").rstrip(")").strip()
+                if need == "nonneg":
+                    if re.fullmatch(
+                        rf"(?:{esc}\s*(?:<\s*0|<=\s*0|<\s*1|<=\s*-1)|0\s*(?:>|>=)\s*{esc}|1\s*>\s*{esc})",
+                        cleaned_disj,
+                    ):
+                        return True
+                elif need == "upper_bound":
+                    if re.search(
+                        rf"\b{esc}\s*(?:>|>=)\s*(?!0\b|-)(?:[A-Z][A-Z0-9_]*|\d+|[A-Za-z_]\w*)",
+                        cleaned_disj,
+                    ) or re.search(
+                        rf"(?!0\b|-)(?:[A-Z][A-Z0-9_]*|\d+)\s*(?:<|<=)\s*{esc}\b",
+                        cleaned_disj,
+                    ):
+                        return True
+            return False
+
+        # Walk top-level body statements before any non-error return or param mutation.
+        depth = 0
+        esc_param = re.escape(param_name)
+        param_mut_re = re.compile(
+            rf"(?<!->)(?<!\.)\b{esc_param}\s*(?:=(?!=)|\+=|-=|\*=|/=|\+\+|--)|(?:\+\+|--)\s*{esc_param}\b"
+        )
+        idx = 0
+        while idx < len(body_lines):
+            line_no, raw = body_lines[idx]
+            stripped = raw.strip()
+            depth_before = depth
+            for ch in raw:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth = max(0, depth - 1)
+            if depth_before == 0:
+                idx += 1
+                continue
+            if depth_before == 1 and stripped:
+                if param_mut_re.search(stripped):
+                    return None
+                # Handle multi-line `if (...)` header at depth 1.
+                if re.match(r"^if\s*\(", stripped):
+                    header_text = stripped
+                    header_end = idx
+                    while (
+                        header_end + 1 < len(body_lines)
+                        and header_text.count("(") > header_text.count(")")
+                        and header_end - idx < 4
+                    ):
+                        header_end += 1
+                        header_text += " " + body_lines[header_end][1].strip()
+                    parsed_if = _if_condition_and_tail(header_text)
+                    if parsed_if is not None:
+                        cond, tail = parsed_if
+                        returns_err, branch_end = branch_returns_error(header_end, tail)
+                        if returns_err and cond_guards_param(cond):
+                            # Verify the callee does not overwrite the caller's member field
+                            # with an unrelated value after the guard.
+                            field_part = (
+                                target_expr.split("->", 1)[1]
+                                if "->" in target_expr
+                                else (target_expr.split(".", 1)[1] if "." in target_expr else "")
+                            )
+                            if field_part:
+                                field_write_re = re.compile(
+                                    rf"(?:->|\.)\s*{re.escape(field_part)}\s*=\s*(?P<rhs>[^;]+);"
+                                )
+                                for _later_no, later_text in body_lines[branch_end + 1 :]:
+                                    fw = field_write_re.search(later_text)
+                                    if fw and cls._normalize_c_expr(fw.group("rhs")) != param_name:
+                                        return None
+                            return {
+                                "param_name": param_name,
+                                "guard_line": line_no,
+                                "guard_condition": cond.strip(),
+                            }
+                        # If an earlier `if` branch can return success before our guard, bail out.
+                        branch_text = "\n".join(
+                            text for _bno, text in body_lines[idx : branch_end + 1]
+                        )
+                        for ret_m in re.finditer(r"\breturn\s+([^;]+);", branch_text):
+                            if not is_error_return_expr(ret_m.group(1)):
+                                return None
+                        # Advance past the checked branch cleanly.
+                        if branch_end > idx:
+                            for pos in range(idx + 1, branch_end + 1):
+                                for ch in body_lines[pos][1]:
+                                    if ch == "{":
+                                        depth += 1
+                                    elif ch == "}":
+                                        depth = max(0, depth - 1)
+                            idx = branch_end + 1
+                            continue
+                elif re.search(r"\breturn\b", stripped):
+                    # Any non-error top-level return before seeing our guard means no dominance.
+                    top_ret_m = re.search(r"\breturn\s+([^;]+);", stripped)
+                    if not top_ret_m or not is_error_return_expr(top_ret_m.group(1)):
+                        return None
+            idx += 1
+        return None
+
+    @classmethod
+    def _find_single_hop_callee_guard(
+        cls,
+        issue: Mapping[str, Any],
+        validation_evidence: Optional[Mapping[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        rule = str(issue.get("rule_id") or issue.get("rule") or "").lower()
+        defect_class = str(issue.get("defect_class") or "").lower()
+        if rule in cls._CALLEE_GUARD_NONNEG_RULES or (
+            defect_class == "signed_unsigned" and not rule
+        ):
+            need = "nonneg"
+        elif rule in cls._CALLEE_GUARD_UPPER_BOUND_RULES:
+            need = "upper_bound"
+        else:
+            return None
+
+        code = (
+            cls._function_code(validation_evidence, issue)
+            or str(issue.get("review_function_context") or "")
+        )
+        if not code:
+            func_name = str(issue.get("function") or "").strip()
+            file_path_str = str(issue.get("file_path") or issue.get("file") or "").strip()
+            if func_name and file_path_str:
+                try:
+                    path = Path(file_path_str)
+                    if path.is_file() and path.stat().st_size <= 2 * 1024 * 1024:
+                        defs = cls._extract_c_function_definitions(
+                            path.read_text(encoding="utf-8", errors="replace"), func_name
+                        )
+                        if len(defs) == 1:
+                            code = "\n".join(
+                                f"{no} | {text}" for no, text in defs[0]["body_lines"]
+                            )
+                except OSError:
+                    code = ""
+        if not code:
+            code = str(issue.get("code_snippet") or "")
+        if not code or len(code) > 64 * 1024:
+            return None
+
+        lines = cls._parse_numbered_lines(code)
+        if not lines:
+            return None
+
+        sink = str(issue.get("sink") or "").strip()
+        target_line = int(issue.get("line") or 0)
+        sink_idx = -1
+        if target_line > 0:
+            sink_idx = next((i for i, (no, _text) in enumerate(lines) if no == target_line), -1)
+        if sink_idx < 0 and sink:
+            sink_idx = next((i for i, (_no, text) in enumerate(lines) if sink in text), -1)
+        if sink_idx < 0:
+            return None
+
+        sink_text = lines[sink_idx][1] or sink
+        expr = cls._extract_guarded_length_expr(issue, sink_text)
+        if not expr:
+            return None
+
+        calls = cls._find_dominating_checked_callee_calls(lines, sink_idx, expr)
+        for call in calls:
+            callee_name = str(call["callee"])
+            definitions = cls._collect_callee_definitions(
+                callee_name, code, issue, validation_evidence
+            )
+            if not definitions:
+                continue
+            # Soundness: if multiple definitions of `callee_name` exist (e.g. `#ifdef` variants),
+            # every visible definition must satisfy the dominating guard.
+            matched_guards: list[Dict[str, Any]] = []
+            all_guarded = True
+            for definition in definitions:
+                guard_info = cls._callee_body_dominating_guard(
+                    definition,
+                    int(call["arg_index"]),
+                    need=need,
+                    check_kind=str(call["check_kind"]),
+                    target_expr=expr,
+                )
+                if guard_info is None:
+                    all_guarded = False
+                    break
+                matched_guards.append(guard_info)
+            if not all_guarded or not matched_guards:
+                continue
+            guard = matched_guards[0]
+            return {
+                "code": code,
+                "expr": expr,
+                "need": need,
+                "callee": callee_name,
+                "call_line": int(call["call_line"]),
+                "guard_line": int(call["guard_line"]),
+                "callee_guard_line": int(guard["guard_line"]),
+                "callee_guard_condition": str(guard["guard_condition"]),
+                "callee_param": str(guard["param_name"]),
+                "sink_line": lines[sink_idx][0],
+            }
+        return None
+
+    @classmethod
+    def _callee_guard_dominance_proof(
+        cls,
+        issue: Mapping[str, Any],
+        validation_evidence: Optional[Mapping[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Prove a length/bounds candidate is guarded by a single-hop dominating callee."""
+        witness = cls._find_single_hop_callee_guard(issue, validation_evidence)
+        if witness is None:
+            return None
+        callee = witness["callee"]
+        expr = witness["expr"]
+        return {
+            "outcome": "reject",
+            "proof_kind": "guard_dominates_sink",
+            "producer_engine": "clang_ast_cfg_callee_guard_dominance",
+            "fact_ids": [
+                f"cfg:{witness['call_line']}:callee_call:{callee}",
+                f"cfg:{witness['guard_line']}:callee_error_check",
+                f"callee:{callee}:{witness['callee_guard_line']}:guard",
+                f"cfg:{witness['sink_line']}:sink",
+            ],
+            "cfg_nodes": [
+                str(witness["call_line"]),
+                str(witness["guard_line"]),
+                str(witness["sink_line"]),
+            ],
+            "subject_identity": expr,
+            "code_hash": cls._code_hash(witness["code"], issue),
+            "facts": ["guard_dominates_sink"],
+            "completeness": "complete",
+            "scope": f"单跳被调函数 `{callee}` 对 `{expr}` 的前置校验",
+            "summary": (
+                f"第 {witness['call_line']} 行调用 `{callee}` 并在第 {witness['guard_line']} 行检查错误返回；"
+                f"`{callee}` 第 {witness['callee_guard_line']} 行的支配性参数校验"
+                f"（`{witness['callee_guard_condition']}`）已拦截非法 `{expr}`，支配第 {witness['sink_line']} 行汇点"
+            ),
+        }
+
+    @classmethod
+    def _callee_guard_dominance_fact(
+        cls,
+        issue: Mapping[str, Any],
+        validation_evidence: Optional[Mapping[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Surface a protective single-hop callee guard as a structured guard_dominance fact."""
+        witness = cls._find_single_hop_callee_guard(issue, validation_evidence)
+        if witness is None:
+            return None
+        callee = witness["callee"]
+        expr = witness["expr"]
+        return {
+            "fact_kind": "guard_dominance",
+            "polarity": "negative",
+            "producer_engine": "clang_ast_cfg_callee_guard_dominance",
+            "resolves_fact_kinds": ["guard_dominance"],
+            "satisfies_fact_kinds": [],
+            "callee": callee,
+            "callee_param": witness["callee_param"],
+            "callee_guard_line": witness["callee_guard_line"],
+            "callee_guard_condition": witness["callee_guard_condition"],
+            "call_line": witness["call_line"],
+            "caller_error_check_line": witness["guard_line"],
+            "sink_line": witness["sink_line"],
+            "subject_identity": expr,
+            "summary": (
+                f"单跳被调函数 `{callee}` 第 {witness['callee_guard_line']} 行对参数 `{witness['callee_param']}` "
+                f"存在支配性校验 `{witness['callee_guard_condition']}`，调用点第 {witness['call_line']} 行已检查错误返回"
+            ),
+        }
+
     @staticmethod
     def _distinct_object_identity_proof(
         issue: Mapping[str, Any],
@@ -4055,7 +5205,10 @@ class EvidenceCompletionQueue:
         # by a coincidentally matching event pair. A local declaration/use
         # pair, size addition, or runtime-looking array expression is detector
         # evidence rather than an all-path proof and remains in the typed
-        # Validator lane.
+        # Validator lane. Pointer backtracking, length-field copies, strchr
+        # uses, aggregate sends and descriptor closes have the same limit:
+        # their local events leave guard, initialization or ownership
+        # questions open. Preserve those events for review.
         rule_contracts = {
             "clang_cfg_header_length_reaches_copy_without_wire_bound": {
                 "header_length",
@@ -4064,10 +5217,6 @@ class EvidenceCompletionQueue:
             "clang_cfg_wide_count_before_magic_reaches_memory_sink": {
                 "wide_count_read",
                 "wide_count_sink",
-            },
-            "clang_cfg_external_length_field_reaches_copy": {
-                "length_field_load",
-                "copy_length_use",
             },
             "clang_cfg_offset_length_copy_without_source_bound": {
                 "offset_pointer",
@@ -4088,10 +5237,6 @@ class EvidenceCompletionQueue:
                 "probe_error_condition",
                 "success_possible_return",
             },
-            "clang_cfg_unchecked_pointer_backtrack": {
-                "pointer_backtrack",
-                "backtracked_pointer_sink",
-            },
             # A callback that traverses scheduler state and then takes an
             # object lock is only one side of a possible lock-order cycle.
             # The detector itself records that an opposite reachable path is
@@ -4099,7 +5244,6 @@ class EvidenceCompletionQueue:
             # evidence rather than minting a V0 confirmation proof.
             "clang_cfg_free_derived_pointer_alias": {"pointer_derivation", "invalid_free_alias"},
             "clang_cfg_realloc_lost_original": {"realloc_assign"},
-            "clang_cfg_fd_closed_without_owner_invalidation": {"fd_close"},
             # ``requested_permission_not_applied_to_mode`` is intentionally
             # not a direct confirmation contract.  Its two local events prove
             # only that a fixed mode is compared with a request; they do not
@@ -4118,7 +5262,6 @@ class EvidenceCompletionQueue:
                 "locked_registration_lookup",
                 "path_state_check",
             },
-            "clang_cfg_unchecked_strchr_result": {"strchr_result", "unchecked_pointer_use"},
             "clang_cfg_shared_resource_freed_without_refcount_protocol": {
                 "free_without_refcount",
                 "refcount_state",
@@ -4135,7 +5278,6 @@ class EvidenceCompletionQueue:
             "clang_cfg_slot_overwrite_without_existing_owner_cleanup": {"slot_overwrite"},
             "clang_cfg_role_specific_release_argument_mismatch": {"role_check", "role_release"},
             "clang_cfg_shell_command_concat_env": {"command_concat", "environment_source"},
-            "clang_cfg_partial_aggregate_sent_with_sizeof": {"aggregate_decl", "aggregate_send"},
         }
         rule = str(issue.get("rule") or "").lower()
         matched = rule_contracts.get(rule)

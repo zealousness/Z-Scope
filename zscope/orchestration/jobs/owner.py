@@ -28,6 +28,7 @@ import json
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ...reporting.json_io import read_report
+from ..validation_store import mark_validation_interrupted
 from .fingerprint import compute_input_fingerprint, diff_components
 from .identity import self_start_ticks, system_boot_id
 from .models import (
@@ -64,16 +66,45 @@ from .store import JobStore
 from .work_queue import read_bound_queue_counts
 
 _REPORT_MARKDOWN_CANDIDATES = ("zscope_batch_report.md", "report.md")
+_TRANSIENT_STORE_TOKENS = (
+    "locked",
+    "busy",
+    "disk i/o error",
+    "i/o error",
+    "unable to open database file",
+    "protocol error",
+)
+
+
+def _is_transient_store_error(exc: BaseException) -> bool:
+    """Return True for transient SQLite I/O or lock errors worth bounded retry."""
+    seen: set[int] = set()
+    current: Optional[BaseException] = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        message = str(current).lower()
+        if isinstance(current, sqlite3.OperationalError) and any(
+            token in message for token in _TRANSIENT_STORE_TOKENS
+        ):
+            return True
+        if any(token in message for token in _TRANSIENT_STORE_TOKENS):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
 
 
 class _OwnerFailure(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, transient: bool = False) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.transient = transient
 
 
 class Owner:
+    _STORE_RETRY_ATTEMPTS = 5
+    _STORE_RETRY_BASE_SLEEP = 0.5
+    _STORE_TRANSIENT_GRACE_SECONDS = 30.0
     def __init__(
         self,
         *,
@@ -121,7 +152,29 @@ class Owner:
             self._log(f"failed to append event {kind}: {exc}")
 
     def _reload_job(self) -> Dict[str, Any]:
-        job = self.store.get_job(self.job_id)
+        last_exc: Optional[Exception] = None
+        job: Optional[Dict[str, Any]] = None
+        for attempt in range(self._STORE_RETRY_ATTEMPTS):
+            try:
+                job = self.store.get_job(self.job_id)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < self._STORE_RETRY_ATTEMPTS and _is_transient_store_error(exc):
+                    time.sleep(min(2.0, self._STORE_RETRY_BASE_SLEEP * (attempt + 1)))
+                    continue
+                raise _OwnerFailure(
+                    "store_unavailable",
+                    f"cannot reload job: {exc}",
+                    transient=_is_transient_store_error(exc),
+                ) from exc
+        if last_exc is not None:
+            raise _OwnerFailure(
+                "store_unavailable",
+                f"cannot reload job: {last_exc}",
+                transient=_is_transient_store_error(last_exc),
+            ) from last_exc
         if job is None:
             raise _OwnerFailure("job_missing", "job row disappeared from the store")
         if job.get("run_id") != self.run_id:
@@ -166,10 +219,29 @@ class Owner:
             return
         self._last_heartbeat = now
         at = utc_now_iso()
-        try:
-            accepted = self.store.heartbeat(self.job_id, owner_token=self.token, at=at)
-        except Exception as exc:
-            raise _OwnerFailure("store_unavailable", f"heartbeat failed: {exc}") from exc
+        accepted = False
+        last_exc: Optional[Exception] = None
+        for attempt in range(self._STORE_RETRY_ATTEMPTS):
+            try:
+                accepted = self.store.heartbeat(self.job_id, owner_token=self.token, at=at)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < self._STORE_RETRY_ATTEMPTS and _is_transient_store_error(exc):
+                    time.sleep(min(2.0, self._STORE_RETRY_BASE_SLEEP * (attempt + 1)))
+                    continue
+                raise _OwnerFailure(
+                    "store_unavailable",
+                    f"heartbeat failed: {exc}",
+                    transient=_is_transient_store_error(exc),
+                ) from exc
+        if last_exc is not None:
+            raise _OwnerFailure(
+                "store_unavailable",
+                f"heartbeat failed: {last_exc}",
+                transient=_is_transient_store_error(last_exc),
+            ) from last_exc
         if not accepted:
             raise _OwnerFailure(
                 "attempt_superseded",
@@ -420,6 +492,11 @@ class Owner:
         # in the job store).  A session without these identifiers keeps its
         # current unwired behaviour.
         scanner_env = dict(os.environ)
+        # Stage 1 live Linux profiling showed 157 glibc 64 MiB arenas under high
+        # validator thread counts when MALLOC_ARENA_MAX is unset. Converge to a
+        # small arena count by default while honoring explicit caller overrides.
+        if sys.platform.startswith("linux"):
+            scanner_env.setdefault("MALLOC_ARENA_MAX", "4")
         if self.launch.get("static_only"):
             scanner_env["ZSCOPE_STATIC_JOB"] = "1"
         scanner_env[JOB_ENV_STORE] = str(self.store.db_path)
@@ -649,6 +726,7 @@ class Owner:
             f"job reached terminal state {status}",
             {"status": status, "exit_code": exit_code, "error_code": error_code},
         )
+        mark_validation_interrupted(self.store.db_path.parent, self.job)
 
     # -- main loop ---------------------------------------------------------------
 
@@ -708,10 +786,26 @@ class Owner:
         terminal_status: Optional[str] = None
         terminal_error: Optional[tuple[str, str]] = None
         report_info: Optional[Dict[str, Any]] = None
+        transient_store_since: Optional[float] = None
         while True:
             exit_code = self._scanner.poll()
-            self._heartbeat()
-            job = self._reload_job()
+            try:
+                self._heartbeat()
+                job = self._reload_job()
+                transient_store_since = None
+            except _OwnerFailure as exc:
+                if not exc.transient:
+                    raise
+                now = time.monotonic()
+                if transient_store_since is None:
+                    transient_store_since = now
+                    self._log(
+                        f"transient job store error while monitoring scanner; retrying: {exc.message}"
+                    )
+                if now - transient_store_since >= self._STORE_TRANSIENT_GRACE_SECONDS:
+                    raise
+                time.sleep(min(1.0, self._STORE_RETRY_BASE_SLEEP))
+                continue
             if self._stop_signal is not None:
                 self._update({"phase": PHASE_STOPPING})
                 self._event("cancel_observed", f"owner received signal {self._stop_signal}")
@@ -910,6 +1004,7 @@ def _mark_failed(store: JobStore, owner: Owner, code: str, message: str) -> None
             message=f"job failed: {code}",
             data={"status": "failed", "error_code": code},
         )
+        mark_validation_interrupted(store.db_path.parent, job)
     except Exception:
         pass
 

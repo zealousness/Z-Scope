@@ -12,7 +12,7 @@ import yaml
 
 from test_review_memory_promotion import suggestion
 from test_review_memory_quality import AuditModel, feedback
-from test_web_projects import create, library
+from test_web_projects import create, http, library
 from test_wiki_ingestion_multiformat import _pdf
 from test_wiki_llm_compiler import FakeLLM
 from zscope.cli.init import render_project_config
@@ -128,6 +128,44 @@ def test_listener_auth_and_delegation(assistant, library, tmp_path):
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("count", [24, 25, 26, 31])
+def test_wiki_search_pages_match_web_and_mcp(assistant, http, library, tmp_path, count):
+    root = tmp_path / "pages"
+    pid = create(library, root)["project_id"]
+    docs = root / "docs"
+    docs.mkdir()
+    for i in range(count):
+        (docs / f"policy{i}.md").write_text(f"# Policy {i}\n\nMeetingbook details.\n")
+    tool = next(t for t in assistant.list_tools() if t["name"] == "zscope.wiki.search")
+    assert "next_offset" in tool["description"]
+    props = tool["inputSchema"]["properties"]
+    assert props["limit"]["default"] == 25 and props["query"]["maxLength"] == 500
+    args = {"query": "abcxyz " * 24 + "Meetingbook"}
+    first = call(assistant, pid, "wiki.search", **args)
+    assert first["total"] == count
+    assert first["returned"] == len(first["results"]) == min(count, 25)
+    assert first["truncated"] == first["has_more"] == (count > 25)
+    assert first["next_offset"] == (25 if count > 25 else None)
+    hits = first["results"].copy()
+    if first["truncated"]:
+        args["offset"] = first["next_offset"]
+        code, page = http("/api/wiki/search", project=pid, method="POST", payload=args)
+        assert code == 200 and page == call(assistant, pid, "wiki.search", **args)
+        assert page["next_offset"] is None and not page["truncated"]
+        hits.extend(page["results"])
+    assert len({item["ref_id"] for item in hits}) == len(hits) == count
+    assert hits == call(assistant, pid, "wiki.search", query="Meetingbook", limit=100)["results"]
+
+
+@pytest.mark.parametrize("bad", [{"limit": 0}, {"limit": 101}, {"offset": -1}, {"offset": False}])
+def test_wiki_search_rejects_invalid_pages(assistant, http, library, tmp_path, bad):
+    pid = create(library, tmp_path / "invalid-page")["project_id"]
+    args = {"query": "book", **bad}
+    with pytest.raises(ValueError):
+        call(assistant, pid, "wiki.search", **args)
+    assert http("/api/wiki/search", project=pid, method="POST", payload=args)[0] == 400
 
 
 def test_wiki_lifecycle_isolated_receipts_and_search(assistant, library, tmp_path):
@@ -305,7 +343,7 @@ def test_review_feedback_clarify_and_restore_by_build(assistant, library, tmp_pa
     listing = call(assistant, a, "findings.list", view="default")
     first, second = listing["findings"]
     assert (
-        first["issue_id"] == second["issue_id"]
+        first["issue_id"] != second["issue_id"]
         and first["build_context_id"] != second["build_context_id"]
     )
     update = {
@@ -314,13 +352,13 @@ def test_review_feedback_clarify_and_restore_by_build(assistant, library, tmp_pa
         "validation_status": "rejected",
         "user_rebuttal": "误报",
     }
-    for fields in ({}, {"build_context_id": ""}, {"build_context_id": "other"}):
+    for fields in ({"build_context_id": ""}, {"build_context_id": "other"}, {"build_context_id": "b"}):
         with pytest.raises(ValueError):
             call(assistant, a, "findings.feedback", items=[dict(update, **fields)])
     pair = [
         dict(update, build_context_id="a", validation_status="validated", user_rebuttal="构建 A"),
         dict(
-            update, build_context_id="b", validation_status="needs_review", user_rebuttal="构建 B"
+            update, issue_id=second["issue_id"], build_context_id="b", validation_status="needs_review", user_rebuttal="构建 B"
         ),
     ]
     with pytest.raises(ValueError):

@@ -18,6 +18,21 @@ from ..common.scan_profile import external_command
 from typing import Any, Dict, Iterator, Mapping, Optional, Sequence
 
 logger = logging.getLogger(__name__)
+FAST_STATIC_HEADROOM_MB = 2048
+FAST_STATIC_RESERVATION_MB = 512
+FAST_STATIC_MIN_BUILDS = 8
+FAST_STATIC_AUTO_WORKERS = 16
+
+
+def fast_static_policy(requested: Optional[int]) -> dict[str, Any]:
+    """Describe the same limits to project preparation, scan plans and operators."""
+    return {
+        "max_workers": requested if requested is not None else FAST_STATIC_AUTO_WORKERS,
+        "automatic": requested is None,
+        "min_builds": FAST_STATIC_MIN_BUILDS,
+        "headroom_mb": FAST_STATIC_HEADROOM_MB,
+        "reservation_mb": FAST_STATIC_RESERVATION_MB,
+    }
 
 
 def observed(phase: str):
@@ -77,6 +92,9 @@ def resource_limits() -> Dict[str, Any]:
         len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1),
     )
     available: Optional[int] = None
+    memory_limit: Optional[int] = None
+    host_available: Optional[int] = None
+    cgroup_available: Optional[int] = None
     if os.name == "nt":
 
         class MemoryStatus(ctypes.Structure):
@@ -98,13 +116,17 @@ def resource_limits() -> Dict[str, Any]:
         kernel32 = getattr(ctypes, "windll").kernel32  # only on Windows
         if kernel32.GlobalMemoryStatusEx(ctypes.byref(state)):
             available = int(state.available)
+            memory_limit = int(state.total)
     else:
         try:
             for line in Path("/proc/meminfo").read_text().splitlines():
                 if line.startswith("MemAvailable:"):
                     available = int(line.split()[1]) * 1024
+                elif line.startswith("MemTotal:"):
+                    memory_limit = int(line.split()[1]) * 1024
         except (OSError, ValueError):
             pass
+        host_available = available
         roots = [Path("/sys/fs/cgroup")]
         v1_memory = {Path("/sys/fs/cgroup/memory")}
         v1_cpu = {Path("/sys/fs/cgroup/cpu"), Path("/sys/fs/cgroup/cpu,cpuacct")}
@@ -144,8 +166,14 @@ def resource_limits() -> Dict[str, Any]:
             pass
         for root in set(roots):
             maximum, used = _integer(root / "memory.max"), _integer(root / "memory.current")
+            if maximum is not None and maximum > 0:
+                memory_limit = min(memory_limit, maximum) if memory_limit is not None else maximum
             if maximum is not None and used is not None:
                 remaining = max(0, maximum - used)
+                cgroup_available = (
+                    min(cgroup_available, remaining)
+                    if cgroup_available is not None else remaining
+                )
                 available = min(available, remaining) if available is not None else remaining
             try:
                 quota_text, period_text = (root / "cpu.max").read_text().split()
@@ -156,8 +184,14 @@ def resource_limits() -> Dict[str, Any]:
         for root in v1_memory:
             maximum = _integer(root / "memory.limit_in_bytes")
             used = _integer(root / "memory.usage_in_bytes")
+            if maximum is not None and maximum > 0:
+                memory_limit = min(memory_limit, maximum) if memory_limit is not None else maximum
             if maximum is not None and used is not None:
                 remaining = max(0, maximum - used)
+                cgroup_available = (
+                    min(cgroup_available, remaining)
+                    if cgroup_available is not None else remaining
+                )
                 available = min(available, remaining) if available is not None else remaining
         for root in v1_cpu:
             quota = _integer(root / "cpu.cfs_quota_us")
@@ -166,29 +200,61 @@ def resource_limits() -> Dict[str, Any]:
                 cpus = min(cpus, max(1, math.floor(quota / period)))
     return {
         "cpu_count": cpus,
+        "memory_limit_bytes": memory_limit,
         "available_memory_bytes": available,
+        "host_available_memory_bytes": (
+            host_available if os.name != "nt" else available
+        ),
+        "cgroup_available_memory_bytes": cgroup_available,
         "task_memory_budget_bytes": int(available * 0.75) if available is not None else None,
     }
 
 
 def admitted_workers(
-    requested: int, count: int, reservation_mb: int, limits: Optional[Mapping[str, Any]] = None
+    requested: int, count: int, reservation_mb: int, limits: Optional[Mapping[str, Any]] = None,
+    *, cpu_bound: bool = True,
 ) -> int:
     if count <= 0:
         return 0
     state = dict(limits) if limits is not None else resource_limits()
-    workers = min(max(1, requested), count, int(state["cpu_count"]))
+    workers = min(max(1, requested), count)
+    if cpu_bound:
+        workers = min(workers, int(state["cpu_count"]))
     budget = state.get("task_memory_budget_bytes")
     if budget is None:
         return min(workers, 1)
     return min(workers, int(budget) // max(1, reservation_mb * 1024 * 1024))
 
 
-def local_workers(requested: int, count: int, reservation_mb: int = 128) -> int:
-    workers = admitted_workers(requested, count, reservation_mb)
+def local_workers(requested: int, count: int, reservation_mb: int = 128, *, cpu_bound: bool = True) -> int:
+    workers = admitted_workers(requested, count, reservation_mb, cpu_bound=cpu_bound)
     if workers < 1:
         raise RuntimeError(f"Insufficient local resources for {reservation_mb} MiB worker")
     return workers
+
+
+def admitted_fast_static_workers(
+    build_count: int,
+    requested: Optional[int] = None,
+    reservation_mb: int = FAST_STATIC_RESERVATION_MB,
+    headroom_mb: int = FAST_STATIC_HEADROOM_MB,
+    max_auto_workers: int = FAST_STATIC_AUTO_WORKERS,
+    *,
+    limits: Optional[Mapping[str, Any]] = None,
+) -> int:
+    """Admit spawn workers while reserving memory and one CPU for the owner."""
+    if build_count < FAST_STATIC_MIN_BUILDS or requested == 1:
+        return 1
+    mib = 1024 * 1024
+    state = resource_limits() if limits is None else limits
+    available = state.get("available_memory_bytes")
+    if available is None:
+        return 1
+    usable = max(0, int(available) - headroom_mb * mib)
+    memory_workers = (usable * 3 // 4) // (reservation_mb * mib)
+    cpu_workers = max(1, int(state["cpu_count"]) - 1)
+    upper_bound = max_auto_workers if requested is None else requested
+    return max(1, min(build_count, memory_workers, cpu_workers, upper_bound))
 
 
 def process_rss(pid: int) -> Optional[int]:

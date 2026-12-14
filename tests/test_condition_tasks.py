@@ -20,7 +20,7 @@ class ConditionTransport:
         self.calls = 0
         self.schemas = []
 
-    def __call__(self, url, payload):
+    def __call__(self, url, payload, *, api_key=None):
         self.calls += 1
         self.schemas.append(json.dumps(payload["tools"], separators=(",", ":")).encode())
         current, recorded, progress = None, None, {}

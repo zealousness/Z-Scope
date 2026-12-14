@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -124,3 +125,97 @@ def test_saber_budget_uses_its_own_factor_before_launch(tmp_path: Path, monkeypa
     assert status["timed_out"] is False
     monkeypatch.setenv("Z_SCOPE_SVF_SABER_MEMORY_FACTOR", "400")
     assert not analyzer._memory_budget_exceeded("saber", bc)
+
+
+def test_partial_prelink_memory_budget_skips_succeed_when_in_budget_groups_complete(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """When in-budget SVF groups succeed, prelink skips of oversized clusters yield partial coverage, not fatal failure."""
+    from zscope.retrieval import svf_analyzer as svf_mod
+
+    analyzer = make_analyzer(tmp_path, heap_limit_mb=8192)
+    bc = make_bc(tmp_path, size_mb=1)
+    cc = tmp_path / "compile_commands.json"
+    cc.write_text("[]", encoding="utf-8")
+    budget_skips = [{
+        "group_name": "saber:saber_cluster_big",
+        "entries": ["big_entry"],
+        "input_bc_bytes": 40 * 1024 * 1024,
+        "max_cluster_bc_bytes": 11 * 1024 * 1024,
+        "reason": "skipped_memory_budget",
+    }]
+
+    class FakeBuilder:
+        def __init__(self, *args, **kwargs):
+            self.output_dir = tmp_path / ".zscope_bc"
+            self.output_dir.mkdir(exist_ok=True)
+            self.failed_tus = []
+            self.failed_links = []
+            self._compile_preparation = None
+            self.max_compile_workers = 1
+            self._manifest = {"memory_budget_skips": list(budget_skips)}
+
+        def build(self, **kwargs):
+            return {"default": bc}
+
+    class FakeRunner:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run_ander(self, bc_path: Path, output_dir: Path) -> SvfResult:
+            output_dir.mkdir(parents=True, exist_ok=True)
+            dot = output_dir / "callgraph_final.dot"
+            dot.write_text("digraph { }\n", encoding="utf-8")
+            return SvfResult(tool="wpa-ander", success=True, output_file=dot)
+
+    monkeypatch.setattr(svf_mod, "BitcodeBuilder", FakeBuilder)
+    monkeypatch.setattr(svf_mod, "SvfRunner", FakeRunner)
+    analyzer._compile_preparation = type("Prep", (), {"validate": lambda self: None})()
+
+    ok = analyzer.run(tmp_path, tmp_path, cc)
+    assert ok is True
+    assert analyzer._partial_memory_budget is True
+    assert analyzer._materialization_current(tmp_path) is True
+    skipped_status = analyzer._load_tool_status("saber", "saber:saber_cluster_big")
+    assert skipped_status["status"] == "skipped_memory_budget"
+
+    from types import SimpleNamespace
+
+    from zscope.retrieval.code_index import CodeIndex
+
+    backend = SimpleNamespace(_svf=analyzer, _svf_available=True, run_svf=lambda **_: True)
+    index = CodeIndex(
+        tmp_path, indexing_config=SimpleNamespace(backend="unified"),
+        wait_for_cpg=False, backend=backend, defer_svf=True,
+    )
+    assert index.run_svf()
+    svf = index.capability_status()["svf"]
+    assert svf["active"] and svf["status"] == "degraded"
+    assert svf["reason"] == "svf_partial_memory_budget"
+
+    budget_skips.clear()
+    assert analyzer.run(tmp_path, tmp_path, cc)
+    assert json.loads(analyzer._db.get_metadata("svf_run_stats:ander"))["cache_reused"] == 1
+    svf = index.capability_status()["svf"]
+    assert svf["status"] == "complete" and not svf["reason"]
+
+
+def test_small_bc_admits_worker_even_when_available_budget_is_below_heap_ceiling(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A 100 KiB linked bitcode cluster must not fail with insufficient_memory just
+    because host free RAM is below the 8 GiB heap_limit ceiling."""
+    monkeypatch.setattr(
+        "zscope.retrieval.indexing_runtime.resource_limits",
+        lambda: {"cpu_count": 16, "task_memory_budget_bytes": 5 * 1024**3},
+    )
+    analyzer = make_analyzer(tmp_path, heap_limit_mb=8192)
+    bc = make_bc(tmp_path, size_mb=0.1)
+    runner = FakeWpaRunner()
+
+    had_timeout = analyzer._run_wpa_groups(runner, {"small_cluster": bc}, tmp_path)
+
+    assert had_timeout is False
+    assert len(runner.calls) == 1
+    status = analyzer._load_tool_status("ander", "small_cluster")
+    assert status.get("status") == "success"

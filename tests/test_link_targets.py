@@ -430,3 +430,41 @@ def test_cpp_scoped_overloads_and_multiline_template(tmp_path):
         assert checked == {"11", "22", "value + 3"}
     finally:
         backend.close()
+
+
+def test_code_index_linked_targets_caches_and_fails_closed_on_object_edit(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    compiler = native_compiler()
+    for name, text in (
+        ("a.c", "int helper(void);\nint main(void) { return helper(); }\n"),
+        ("b.c", "int helper(void) { return 7; }\n"),
+    ):
+        (tmp_path / name).write_text(text)
+    rows = [
+        {
+            "file": str(tmp_path / name),
+            "directory": str(tmp_path),
+            "arguments": [compiler, "-c", str(tmp_path / name), "-o", str(tmp_path / name.replace(".c", ".o"))],
+        }
+        for name in ("a.c", "b.c")
+    ]
+    db = tmp_path / "compile_commands.json"
+    db.write_text(json.dumps(rows))
+    record_link(tmp_path, db, [compiler, "a.o", "b.o", "-o", "app"], directory=tmp_path)
+    backend, index = native_index(tmp_path, tmp_path / "a.c", db)
+    try:
+        caller = index.get_function_program_facts("main", str(tmp_path / "a.c"))["build_context_id"]
+        helper_usr = index.get_function_program_facts("helper", str(tmp_path / "b.c"))["function_identity"]["usr"]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            objs = list(pool.map(lambda _: index.linked_targets(), range(8)))
+        assert len({id(obj) for obj in objs}) == 1
+        resolved = objs[0].resolve(caller, helper_usr)
+        assert resolved["complete"] and resolved.get("link_target")
+
+        # Mutating a linked object file on disk must still fail closed on the cached LinkedTargets.
+        (tmp_path / "b.o").write_bytes((tmp_path / "b.o").read_bytes() + b"\x00")
+        stale = index.linked_targets().resolve(caller, helper_usr)
+        assert not stale["complete"]
+    finally:
+        backend.close()

@@ -35,3 +35,14 @@ findings when they do not prove a source-to-sink path, even if the code could be
 made more defensive. A missing guard matters only when the relevant input can
 reach the sink in the shown path. For mitigations, cite the concrete guard,
 range proof, ownership transfer, cleanup path, or synchronization rule.
+
+Keep every conclusion within the scope of the evidence. A local provider
+returning `not_found` or `exhaustive=false` leaves the question open. It cannot
+establish that a check, contract, or cleanup is absent elsewhere. Only an
+explicit exhaustive `proven_absent` result addresses absence in its stated scope.
+
+Separate the caller's obligations from the callee's. A hypothetical violation
+of a documented precondition alone does not justify a verified finding against
+the callee. For framework callbacks, distinguish states the framework supplies
+from fabricated states that violate its invariants. If the contract or the
+origin of the state is unknown, describe that uncertainty.

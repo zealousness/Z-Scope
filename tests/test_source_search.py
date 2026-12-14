@@ -320,3 +320,97 @@ def test_source_directories_and_business_values_remain_readable(tmp_path):
         ]
         == "forbidden"
     )
+
+
+def test_fast_scan_preserves_redaction_live_exclusions_and_change_detection(tmp_path):
+    write(tmp_path, "src/cfg.txt", 'api_key = "super-secret-value"\nvisible_token = 1;\n')
+    write(tmp_path, "src/other.c", "int plain = 42;\n")
+    access = ProjectSourceAccess(tmp_path)
+
+    # Searching for the raw secret value must never match after redaction.
+    assert access.search({"scope": "text", "query": "super-secret-value"})["data"]["matches"] == []
+    # Searching for fragments overlapping [REDACTED] must still match redacted lines.
+    for probe in ("[REDACTED]", "REDACTED", "TED]\"", 'api_key = "[RED'):
+        hits = access.search({"scope": "text", "query": probe})["data"]["matches"]
+        assert len(hits) == 1 and hits[0]["file"] == "src/cfg.txt"
+        assert "super-secret-value" not in hits[0]["text"]
+    # Normal code match still produces the exact raw-byte revision.
+    plain_hits = access.search({"scope": "text", "query": "plain"})["data"]["matches"]
+    assert len(plain_hits) == 1
+    assert plain_hits[0]["revision"] == access.read("src/other.c")[1]
+
+    # Mutating excluded paths dynamically must immediately deny matching paths.
+    access.excluded = ((tmp_path / "src/other.c").resolve(),)
+    assert not access.allowed("src/other.c")
+    assert access.search({"scope": "text", "query": "plain"})["data"]["matches"] == []
+
+    # Replacing a watched file between scan and _unchanged must expire the view.
+    access.excluded = ()
+    first = access.search({"scope": "text", "query": "plain", "limit": 1})
+    view_id = first["data"]["view_id"]
+    write(tmp_path, "src/other.c", "int plain = 9999;\n")
+    expired = access.search(
+        {"scope": "text", "query": "plain", "limit": 1, "offset": 0, "view_id": view_id}
+    )
+    assert expired["error"]["code"] == "search_view_expired"
+
+
+def test_fast_scan_binary_peek_bom_crlf_and_fifo_cancellation(tmp_path):
+    import threading
+    from zscope.common.cancellation import (
+        CancellationError,
+        CancellationToken,
+        bind_cancellation_token,
+    )
+    from zscope.tools.source_access import _FifoScanOwner
+
+    # Binary files > 4096 bytes: NUL in head (ELF-like) and NUL past 4096 bytes.
+    (tmp_path / "src").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src" / "head_nul.o").write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"A" * 6000)
+    (tmp_path / "src" / "tail_nul.o").write_bytes(b"A" * 5000 + b"\x00" + b"B" * 1000)
+    # UTF-8 BOM + LF multi-match line + CRLF + non-ASCII secret redaction.
+    (tmp_path / "src" / "bom.c").write_bytes(
+        b"\xef\xbb\xbfint needle = needle;\nint second_needle = 2;\n"
+    )
+    (tmp_path / "src" / "crlf.c").write_bytes(b"first\r\nint needle = 3;\r\n")
+    (tmp_path / "src" / "unicode.txt").write_text(
+        '注释 password = "hidden-secret-value"\nint needle = 4;\n', encoding="utf-8"
+    )
+
+    access = ProjectSourceAccess(tmp_path)
+    res = access.search({"scope": "text", "query": "needle", "limit": 20})
+    matches = res["data"]["matches"]
+    assert res["coverage"]["details"]["excluded_count"] == 2
+    assert [(m["file"], m["line"], m["column"]) for m in matches] == [
+        ("src/bom.c", 1, 5),
+        ("src/bom.c", 2, 12),
+        ("src/crlf.c", 2, 5),
+        ("src/unicode.txt", 2, 5),
+    ]
+    assert access.search({"scope": "text", "query": "hidden-secret-value"})["data"]["matches"] == []
+
+    # Cancelling a queued waiter in _FifoScanOwner must never wedge subsequent callers.
+    owner = _FifoScanOwner()
+    owner.acquire()
+    tok = CancellationToken()
+    waiter_started = threading.Event()
+    waiter_exc: list[BaseException] = []
+
+    def cancelled_waiter() -> None:
+        with bind_cancellation_token(tok):
+            waiter_started.set()
+            try:
+                owner.acquire()
+            except BaseException as exc:
+                waiter_exc.append(exc)
+
+    th = threading.Thread(target=cancelled_waiter)
+    th.start()
+    assert waiter_started.wait(timeout=2.0)
+    tok.cancel("stop waiter")
+    th.join(timeout=2.0)
+    assert waiter_exc and isinstance(waiter_exc[0], CancellationError)
+    owner.release()
+    # Baton must be cleanly acquirable after the cancelled waiter departed.
+    owner.acquire()
+    owner.release()

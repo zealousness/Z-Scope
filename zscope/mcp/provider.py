@@ -190,7 +190,7 @@ class ZScopeMcpProvider:
             {
                 "uri": "zscope://reports/latest",
                 "name": "Latest Z-SCOPE Report",
-                "description": "Latest completed report including effective scan and token telemetry.",
+                "description": "Latest report and telemetry. Check report_status and available before interpreting counts.",
                 "mimeType": "application/json",
             },
             {
@@ -925,39 +925,38 @@ class ZScopeMcpProvider:
         return {"available": True, "path": str(db_path), "counts": counts}
 
     def _latest_report(self) -> Dict[str, Any]:
-        if self.profile != "default":
-            from ..common.readonly import ReadonlyStateError, read_bytes
-            from ..reporting.shared_objects import decode_storage
+        from ..common.readonly import ReadonlyStateError, read_bytes
+        from ..reporting.json_io import read_report, require_findings_report
+        from ..reporting.shared_objects import decode_storage
 
-            for name in ("zscope_batch_report.json", "report.json"):
-                try:
-                    value = decode_storage(
-                        json.loads(read_bytes(self.config.project.project_root, name))
-                    )
-                    return {
-                        "available": isinstance(value, dict),
-                        "path": name,
-                        "report": value if isinstance(value, dict) else {},
-                    }
-                except FileNotFoundError:
-                    continue
-                except (OSError, ValueError, ReadonlyStateError):
-                    return {"available": False, "reason": "report_unavailable"}
-            return {"available": False}
+        root = self.config.project.project_root
         for name in ("zscope_batch_report.json", "report.json"):
-            path = self.config.project.project_root / name
-            if not path.is_file():
-                continue
+            path = root / name
+            location = str(path) if self.profile == "default" else name
             try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                return {"available": False, "path": str(path), "error": str(exc)}
+                if self.profile == "default":
+                    value = read_report(path, immutable=True)
+                else:
+                    value = decode_storage(json.loads(read_bytes(root, name)))
+                report = require_findings_report(value)
+            except FileNotFoundError:
+                continue
+            except (OSError, RuntimeError, ValueError, ReadonlyStateError) as exc:
+                return {
+                    "available": False,
+                    "path": location,
+                    "report_status": "invalid" if isinstance(exc, ValueError) else "unreadable",
+                    "reason": "report_unavailable",
+                    "error": "报告读取失败，请确认文件完整且可读取。",
+                }
+            partial = report.get("report_status") == "partial"
             return {
-                "available": isinstance(value, dict),
-                "path": str(path),
-                "report": value if isinstance(value, dict) else {},
+                "available": not partial,
+                "report_status": "partial" if partial else "available",
+                "path": location,
+                "report": report,
             }
-        return {"available": False, "path": ""}
+        return {"available": False, "report_status": "missing", "path": ""}
 
     def _query_knowledge(
         self,

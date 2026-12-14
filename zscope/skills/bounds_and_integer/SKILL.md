@@ -44,3 +44,11 @@ sufficient when `total` was already computed by `input * k` or `a + b` and could
 have wrapped. Treat it as valid only if there is a precondition before the
 operation, for example `input <= SIZE_MAX / k`, `a <= SIZE_MAX - b`, or an
 equivalent proven bound on each operand.
+
+For a low-level operation on caller-provided buffers, a hypothetical negative
+length outside the input contract is insufficient evidence against the helper.
+Keep valid boundary values, including zero where permitted, within the review.
+Unsigned wraparound alone is also insufficient. A counter used only for state
+tracking has no demonstrated memory impact. Do not report a verified bounds
+issue without evidence of a consequence for an allocation, copy, index or
+other safety-sensitive operation.

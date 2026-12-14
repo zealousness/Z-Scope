@@ -8,7 +8,8 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, Iterable, List, Optional
 
-from .identity import utc_now
+from .extractor import audited_record
+from .identity import stable_id, utc_now
 from .matcher import finding_tokens, pattern_tokens
 from .schema import validate_pattern, validate_pattern_match, validate_review_record
 from ..common.issue_identity import same_build_context
@@ -173,16 +174,45 @@ class ReviewMemoryStore:
         return {"valid": True, "events": count, "last_hash": previous_hash}
 
     def save_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            return self._save_record(conn, record)
+
+    def save_feedback(
+        self, record: Dict[str, Any], *, enqueue: bool
+    ) -> tuple[Dict[str, Any], Optional[str]]:
+        """Reuse a live event, or start a new one after a reversal, even in the same second."""
+        validate_review_record(record)
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            review_id = record["review_id"]
+            while (existing := self._get_record(conn, review_id)) is not None:
+                if existing["status"] == "superseded":
+                    review_id = stable_id("review", {"previous_review_id": review_id})
+                    continue
+                if not (self.records_dir / f"{review_id}.json").is_file():
+                    self._save_record(conn, existing)
+                job = conn.execute(
+                    "SELECT job_id FROM extraction_jobs WHERE review_ids_json=? "
+                    "AND status IN ('pending', 'running') LIMIT 1",
+                    (json.dumps([review_id]),),
+                ).fetchone()
+                return existing, job[0] if job and existing["status"] == "pending_extraction" else None
+
+            saved = self._save_record(conn, dict(record, review_id=review_id))
+            job_id = self._create_extraction_job(conn, [review_id])["job_id"] if enqueue else None
+            return saved, job_id
+
+    def _save_record(self, conn: sqlite3.Connection, record: Dict[str, Any]) -> Dict[str, Any]:
         validate_review_record(record)
         record_path = self.records_dir / f"{record['review_id']}.json"
-        existing = self.get_record(str(record["review_id"]))
+        indexed = self._get_record(conn, str(record["review_id"]))
         # SQLite is an index/cache of the JSON archive, not the archive's
         # authority.  If the JSON event was removed or lost, allow the next
         # Web feedback submission to recreate it instead of treating the
         # stale database row as an existing immutable event.
         record_file_missing = not record_path.is_file()
-        if record_file_missing:
-            existing = None
+        existing = None if record_file_missing else indexed
         if existing is not None:
             immutable = ("project_id", "finding", "user_rebuttal", "source_context", "evidence_refs", "repository_identity", "created_at")
             if any(existing.get(key) != record.get(key) for key in immutable):
@@ -192,8 +222,20 @@ class ReviewMemoryStore:
         now = str((existing or {}).get("created_at") or record.get("created_at") or utc_now())
         record = dict(record, created_at=now)
         self._atomic_json(record_path, record)
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute("INSERT OR REPLACE INTO review_records VALUES (?, ?, ?, ?, ?)", (record["review_id"], record["project_id"], record["status"], json.dumps(record, ensure_ascii=False), now))
+        # BEGIN IMMEDIATE protects the lookup above. Update in place so rowid
+        # still orders events created in the same second, even on SQLite 3.8.
+        fields = (record["project_id"], record["status"], json.dumps(record, ensure_ascii=False), now)
+        if indexed is None:
+            conn.execute(
+                "INSERT INTO review_records VALUES (?, ?, ?, ?, ?)",
+                (record["review_id"], *fields),
+            )
+        else:
+            conn.execute(
+                "UPDATE review_records SET project_id=?, status=?, record_json=?, created_at=? "
+                "WHERE review_id=?",
+                (*fields, record["review_id"]),
+            )
         self.append_audit("review_record_updated" if existing is not None else "review_record_created", {"review_id": record["review_id"], "project_id": record["project_id"], "recreated_missing_file": record_file_missing})
         return record
 
@@ -203,7 +245,7 @@ class ReviewMemoryStore:
         if status:
             query += " WHERE status = ?"
             args = (status,)
-        query += " ORDER BY created_at DESC"
+        query += " ORDER BY created_at DESC, rowid DESC"
         with sqlite3.connect(self.db_path) as conn:
             return [json.loads(row[0]) for row in conn.execute(query, args)]
 
@@ -212,32 +254,69 @@ class ReviewMemoryStore:
     ) -> Dict[str, Any]:
         with sqlite3.connect(self.db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute(
-                "SELECT pattern_json FROM pattern_proposals WHERE pattern_id=?",
-                (proposal["pattern_id"],),
-            ).fetchone()
-            existing = json.loads(row[0]) if row else {}
-            was_disabled = existing.get("status") == "disabled"
-            proposal = dict(proposal)
-            if existing.get("overturn_count"):
-                proposal["overturn_count"] = max(
-                    int(existing["overturn_count"]), int(proposal.get("overturn_count", 0))
-                )
-            if preserve_disabled and was_disabled:
-                proposal["status"] = "disabled"
-            validate_pattern(proposal)
-            now = str(proposal.get("updated_at") or utc_now())
-            proposal.update(updated_at=now, created_at=proposal.get("created_at") or now)
-            self._atomic_json(self.proposals_dir / f"{proposal['pattern_id']}.json", proposal)
-            conn.execute("INSERT OR REPLACE INTO pattern_proposals VALUES (?, ?, ?, ?, ?)", (proposal["pattern_id"], proposal["project_id"], proposal["status"], json.dumps(proposal, ensure_ascii=False), now))
-            if self.fts_available:
-                conn.execute("DELETE FROM patterns_fts WHERE pattern_id=?", (proposal["pattern_id"],))
-                conn.execute("INSERT INTO patterns_fts VALUES (?, ?)",
-                             (proposal["pattern_id"], " ".join(sorted(pattern_tokens(proposal)))))
+            saved = self._save_proposal(conn, proposal, preserve_disabled=preserve_disabled)
+        self._publish_active()
+        return saved
+
+    def save_extraction(
+        self, record: Dict[str, Any], proposal: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Only publish an extraction if its input is still the current review."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._is_current_extraction(conn, record):
+                return None
+            saved = self._save_proposal(conn, proposal, preserve_disabled=True)
+            self._save_record(conn, audited_record(record, saved))
+        self._publish_active()
+        return saved
+
+    def fail_extraction(self, record: Dict[str, Any], error: str) -> bool:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._is_current_extraction(conn, record):
+                return False
+            failed = dict(
+                record, status="proposal_failed", extraction_error=error, extraction_attempted_at=utc_now()
+            )
+            self._save_record(conn, failed)
+            self.append_audit("extraction_failed", {"review_id": record["review_id"], "error": error})
+            return True
+
+    def _is_current_extraction(self, conn: sqlite3.Connection, record: Dict[str, Any]) -> bool:
+        return (
+            record["status"] not in {"superseded", "local_only"}
+            and self._get_record(conn, record["review_id"]) == record
+        )
+
+    def _save_proposal(
+        self, conn: sqlite3.Connection, proposal: Dict[str, Any], *, preserve_disabled: bool
+    ) -> Dict[str, Any]:
+        row = conn.execute(
+            "SELECT pattern_json FROM pattern_proposals WHERE pattern_id=?",
+            (proposal["pattern_id"],),
+        ).fetchone()
+        existing = json.loads(row[0]) if row else {}
+        was_disabled = existing.get("status") == "disabled"
+        proposal = dict(proposal)
+        if existing.get("overturn_count"):
+            proposal["overturn_count"] = max(
+                int(existing["overturn_count"]), int(proposal.get("overturn_count", 0))
+            )
+        if preserve_disabled and was_disabled:
+            proposal["status"] = "disabled"
+        validate_pattern(proposal)
+        now = str(proposal.get("updated_at") or utc_now())
+        proposal.update(updated_at=now, created_at=proposal.get("created_at") or now)
+        self._atomic_json(self.proposals_dir / f"{proposal['pattern_id']}.json", proposal)
+        conn.execute("INSERT OR REPLACE INTO pattern_proposals VALUES (?, ?, ?, ?, ?)", (proposal["pattern_id"], proposal["project_id"], proposal["status"], json.dumps(proposal, ensure_ascii=False), now))
+        if self.fts_available:
+            conn.execute("DELETE FROM patterns_fts WHERE pattern_id=?", (proposal["pattern_id"],))
+            conn.execute("INSERT INTO patterns_fts VALUES (?, ?)",
+                         (proposal["pattern_id"], " ".join(sorted(pattern_tokens(proposal)))))
         self.append_audit("proposal_saved", {"pattern_id": proposal["pattern_id"], "status": proposal["status"]})
         if was_disabled and proposal["status"] == "advisory":
             self.append_audit("review_pattern_reenabled", {"pattern_id": proposal["pattern_id"]})
-        self._publish_active()
         return proposal
 
     def _publish_active(self) -> Dict[str, Any]:
@@ -281,7 +360,11 @@ class ReviewMemoryStore:
 
     def get_record(self, review_id: str) -> Optional[Dict[str, Any]]:
         with sqlite3.connect(self.db_path) as conn:
-            row = conn.execute("SELECT record_json FROM review_records WHERE review_id=?", (review_id,)).fetchone()
+            return self._get_record(conn, review_id)
+
+    @staticmethod
+    def _get_record(conn: sqlite3.Connection, review_id: str) -> Optional[Dict[str, Any]]:
+        row = conn.execute("SELECT record_json FROM review_records WHERE review_id=?", (review_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
     def update_record(self, record: Dict[str, Any]) -> Dict[str, Any]:
@@ -463,6 +546,12 @@ class ReviewMemoryStore:
             return [json.loads(row[0]) for row in conn.execute(query, args)]
 
     def create_extraction_job(self, review_ids: List[str]) -> Dict[str, Any]:
+        with sqlite3.connect(self.db_path) as conn:
+            return self._create_extraction_job(conn, review_ids)
+
+    def _create_extraction_job(
+        self, conn: sqlite3.Connection, review_ids: List[str]
+    ) -> Dict[str, Any]:
         job_id = hashlib.sha256(
             json.dumps({"reviews": review_ids, "at": utc_now()}, sort_keys=True).encode("utf-8")
         ).hexdigest()[:24]
@@ -478,11 +567,10 @@ class ReviewMemoryStore:
             "created_at": now,
             "updated_at": now,
         }
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                "INSERT INTO extraction_jobs VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (job["job_id"], job["status"], json.dumps(job["review_ids"]), 0, "", now, now),
-            )
+        conn.execute(
+            "INSERT INTO extraction_jobs VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (job["job_id"], job["status"], json.dumps(job["review_ids"]), 0, "", now, now),
+        )
         self.append_audit("extraction_job_created", {"job_id": job["job_id"], "review_count": len(review_ids)})
         return job
 

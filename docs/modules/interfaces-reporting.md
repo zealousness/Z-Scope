@@ -7,6 +7,7 @@ covers:
 sources:
   - zscope/cli/serve.py
   - zscope/mcp/assistant.py
+  - zscope/mcp/assistant_reviews.py
   - zscope/mcp/assistant_knowledge.py
   - zscope/mcp/assistant_findings.py
   - zscope/mcp/skills/zscope-assistant/SKILL.md
@@ -17,6 +18,7 @@ sources:
   - zscope/reporting/artifact_reuse.py
   - zscope/reporting/schema.py
   - zscope/reporting/json_io.py
+  - zscope/reporting/indexed_report.py
   - zscope/reporting/shared_objects.py
   - zscope/reporting/immutable_evidence.py
   - zscope/reporting/job_result_projection.py
@@ -34,6 +36,8 @@ sources:
   - zscope/mcp/http_server.py
   - zscope/mcp/security.py
   - zscope/web/static/index.html
+  - zscope/web/static/dashboard_semantics.js
+  - zscope/web/static/dashboard_semantics.css
   - zscope/web/static/dashboard_review_memory.js
   - zscope/web/static/dashboard_wiki.js
   - zscope/web/static/dashboard_review_memory.css
@@ -46,11 +50,18 @@ tests:
   - tests/test_assistant_server.py
   - tests/test_assistant_knowledge.py
   - tests/test_semantics_ui.py
+  - tests/test_catalog_reviews.py
+  - tests/test_catalog_contract_promotion.py
+  - tests/fixtures/catalog_contract_promotion.cjs
+  - tests/test_ten_category_contract_integration.py
+  - tests/fixtures/ten_category_promotion.cjs
   - tests/test_report_assembler.py
   - tests/test_shared_read_cache.py
   - tests/test_report_schema_v2.py
   - tests/test_sarif_exporter.py
   - tests/test_web_dashboard_server.py
+  - tests/test_indexed_report.py
+  - tests/test_web_large_report.py
   - tests/test_config_editor_http.py
   - tests/test_web_projects.py
   - tests/test_scan_schedules.py
@@ -65,6 +76,7 @@ tests:
   - tests/test_mcp_jobs.py
   - tests/test_job_result_projection.py
   - tests/test_job_result_http_binding.py
+  - tests/test_validation_resume_and_live_results.py
   - tests/test_instance_coverage_ui.py
   - tests/test_lightweight_instance_metadata.py
   - tests/test_mcp_read_only.py
@@ -88,6 +100,18 @@ evidence references or source identity.
 
 # 接口与报告
 
+## 验证进度与实时问题
+
+Web 作业问题链接绑定 `job`、`run` 和所选 `issue`。同轮从实时结果切到正式报告时只按精确问题身份恢复选择。旧链接缺少运行身份、已经换轮或问题消失时清空选择并提示重新打开。MCP `zscope.findings.detail` 可传 `view` 和 `build_context_id` 区分同一位置的不同构建。复核写回时检查 `snapshot_sync_pending`，快照版本冲突或写入失败时，当前报告仍可保存，`snapshot_persistence.unsynced` 列出未同步目标。
+
+MCP `zscope.scan.status`、Web `/api/jobs` 和 `/api/jobs/detail` 提供 `validation_progress`，其中 `total = completed + pending`，`resumed` 是已完成义务中由历史结果恢复的数量。`completed` 由已验证、待复核、已排除、已折叠（`suppressed`）、已合并（`deduplicated_alias`）及其他终态（`other`）六个互斥分桶组成。其他终态包含引擎失败、影子记录等，保留原始状态。工作台可见问题数量与已结算义务数量分别统计。
+
+传入 `job_id` 后，MCP `zscope.scan.result`、`zscope.findings.list`、`zscope.findings.detail` 及 Web `/api/jobs/result`、`/api/findings`、`/api/issue_report` 可以读取当前运行已经提交的结果。扫描中和中断后可查看已验证、待复核和已抑制结果及证据。`partial: true` 表示只读的实时结果，`report_available` 此时为 false。人工复核、业务回答和处置等回写等到正式报告生成后开放。绑定报告发布后，同一作业查询返回正式报告和最终进度，`partial` 为 false。
+
+Web 的作业页和问题工作台均可进入实时结果，工作台会随已提交窗口更新。正式报告发布后，正在查看该作业的工作台切换到该轮正式报告。若作业快照与项目报告共享复核范围，成功保存复核或恢复折叠项后，工作台会跟随已更新的项目报告，保留同一报告、问题和构建下的其他草稿及待同步状态。作业快照本身保持不变。
+
+实时结果和正式报告都可通过 Web 和 MCP 查看折叠项的证据。折叠项不进入正式报告的离线复核目录，需先恢复才能在工作台复核。
+
 报告的 `metadata.artifact_reuse` 分开汇总分层摘要和初始结构化裁决的查询、命中、重算原因、本轮模型任务与 Token；分层摘要另列跨构建命中数。单入口和批量 Markdown 显示同一复用摘要。零查询的命中率为 null，历史产物用量不计入本轮，模型任务数不能当作包含重试的物理请求次数。真实扫描用量继续由 `llm_usage` 记录，复用统计不改 Finding 与报告视图的语义。
 
 ## 项目知识库与误报记忆
@@ -95,6 +119,8 @@ evidence references or source identity.
 两个一级页面共用已选 YAML 的 `X-ZScope-Project`。新建向导复用 CLI 模板。旧工程可以分别启用两项功能，保存后刷新对应工程上下文并启动已配置的自动抽取 Worker。
 
 知识库管理位于 `/api/wiki`。上传使用 JSON 的 `files` 数组，每项提供 `filename`、`content_base64`，可选 `doc_kind`、`scope_paths`。收据列出已跳过的扫描页。预览通过登记的导入或来源 ID 读取。增量重编返回 202，可通过 `GET /api/wiki/rebuild` 轮询当前工程任务。人工钉选保存后随下一版本发布。
+
+侧栏的冲突数按上次发布版本中标记为 `conflicted` 的约束条数统计。`GET /api/wiki/conflicts` 按该版本的 `conflicts_with` 关系分组，并返回编译时保存的文档出处、行号和原文片段。项目知识库页顶部可以展开每组逐条对照。若 `GET /api/wiki/overview` 的 `sources_current` 为 `false`，页面会提示文档清单已变化。这些记录仅供查阅，运行时查询仍须通过当前文档清单校验。
 
 误报记忆管理位于 `/api/review_memory`。质检、整理草稿与推翻使用报告颁发的 `report_id`、`issue_id` 和 `build_context_id`，未知构建传空字符串。补全保留原始反驳并生成新的抽取记录。推翻从当前报告的折叠行解析模式，撤销同点基线，把该行移到含需复核视图。已确认视图的数量保持原值。「知识升级建议」展示当前模式的草稿、核验条件及例外，按当前工程语言和建议状态提供升级按钮。
 
@@ -104,9 +130,23 @@ evidence references or source identity.
 
 ## 项目原语 Web 接口
 
+`GET /api/semantics/entries` 和 `zscope.semantics.entries` 用 `state=catalog` 查看主要接口，用 `state=interfaces` 查看十大类完整目录。`category`、`kind` 和 `q` 按组筛选。`decision` 可筛选已登记、已忽略和未处理关系。`directory_details` 给既有资源卡补充公开别名、编译分支和定义。`relation_reviews` 与 `pair_reviews` 分开，均返回逐项/逐接口 `support`、阻塞/受限 `missing_capabilities` 与汇总计数（`directory_contract_counts` / `contract_counts`）。目录批量勾选保存（`POST /api/semantics/recommendations`）固定为 `catalog_only`；符合条件的具体函数关系（`api:<id>` 且 `support.can_promote=true`）与推荐配对共用独立转正接口 `POST /api/semantics/recommendations/promote` 写入或撤销 `zscope.semantics.yaml`。编程助手的目录与转正建议分别经 `review_recommendations` / `promote_recommendations` 预览，用户在 `confirm_review` 表单（默认全不选）或关联网页勾选并提交一次，相同请求读取原回执。
+
+任务历史只显示最近 50 条，`task_total` 和 `tasks_truncated` 标明范围。接口目录按当前工程最近一次成功的目录任务单独查询，并核验输入是否仍有效。预检与提交返回相同的 `review_conditions`，其中 `auto_promoted` 标出从未知改为无条件生效的占位条目。审阅备注不再截取前 8,000 个字符。
+
+CLI 与 Web 任务页在 `model_contract_proposals` 阶段显示处理进度。`eligible` 是符合提取条件的函数实例总数，`completed` 是已处理数，其中包含缓存命中数 `cache_hits` 和失败数 `failed`，`remaining` 是剩余数。Web 任务的 `proposal_progress` 保留最新计数，重新进入任务页时可以直接读取。
+
 一级“项目原语”与概览、扫描、设置中的引导共用 `SemanticsService`。所有 `/api/semantics` 请求沿用 `X-ZScope-Project` 的已选 YAML 身份隔离；Java 不适用。读取包含状态、document、分页 entries/entry、精确 symbols 和登记 evidence；写入包含 declare/primitive、validate/save/draft、review/complete、tasks/cancel 与单向 migrate。保存携带文档版本，条目审阅同时携带 row_version 和 evidence_version；整批正式校验通过才原子写入，冲突返回 409 并保留本地草稿。
 
+`semantics.entries` 与 Web 的 `/api/semantics/entries` 共用分页和查找。`state=catalog` 按静态调用覆盖合并已核验组、推荐组和精选接口。`resources`、`recommended`、`optional` 分别返回已核验结果、推荐配对、可选线索。`todo` 只列待决定的条目。CLI 的 `review-semantics --catalog all|interfaces|resources|recommended|optional` 复用相同投影，可加 `--json` 获取证据。`directory_builds` 仅返回本页相关的编译单元和分支布尔开关。详情中的 `contrary_evidence` 展示冲突依据。`resource_summary.disputed` 根据当前条目刷新，`automatic_ready` 表示无需额外完成操作。
+
+Web 和 MCP 在原始 `rows` 旁返回当前页的 `pair_reviews`（含结构化 `protocol_spec` 与逐对/逐接口 `support` 及 `missing_capabilities`）、全目录的 `review_counts` 与 `contract_counts` 及标签表。`state=recommended` 可用 `decision=registered|ignored|unreviewed` 筛选。`POST /api/semantics/recommendations` 按精确配对键和行版本保存目录说明与 `protocol_spec`，登记范围固定为 `catalog_only`，不得修改 `zscope.semantics.yaml`。将符合条件的推荐配对转为正式可执行契约或撤销转正须走独立接口 `POST /api/semantics/recommendations/promote`（`scope=executable_contract`），由同一版本守卫、工程锁与正式契约校验器原子落盘；高级 YAML 编辑禁止篡改只读 `catalog_promoted`/`catalog_pair_keys`/`catalog_pair_peers`/`catalog_spec_digests` 字段。CLI `review-semantics --catalog recommended` 在文本与 JSON 输出中同步展示结构化协议、支持度与缺失能力。
+
+`zscope-serve` 的 `semantics.review(preview=true)`、`semantics.review_recommendations` 和 `semantics.promote_recommendations` 仅预检并创建临时请求。`semantics.confirm_review` 只接收工程和预检编号。支持表单的客户端在 [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 响应中收到一次 `elicitation/create`（默认全部不勾选，展示结构化协议、支持度与缺失能力），用户勾选后直接提交。其他客户端通过 `web_path` 引导用户在同一服务的网页选择，在 MCP 查询回执。两种入口互斥，服务端按原预检内容取所选子集并再次校验。重复请求只返回状态，取消不会写入。测试入口见 `tests/test_catalog_reviews.py` 与 `tests/test_catalog_contract_promotion.py`。
+
 源码只从绑定工程的登记条目读取，证据限于工程登记的语义证据目录。历史证据可阅读，失效证据不能确认当前条目。发现任务不生成漏洞报告，也不能借用报告写入权限。原 C/C++ 工作簿执行语义写入返回迁移提示；问题复核和业务回答仍走独立报告绑定链路。
+
+`zscope.semantics.declare_primitive[s]` 和 `POST /api/semantics/primitive[s]` 支持全部 26 个 `EXECUTABLE_ROLES`（覆盖内存、对象、句柄、锁、同步、线程、回调、数据与系统九大可执行类别，支持 `lock` 的 `lock_mode` 及扩展 `condition`），对同一目录的 1–100 条批量声明共用一次版本检查、目录读取和 YAML 发布。每条遵守单条声明的精确构建身份与替换规则，重复或无效条目使整批失败。保存后仍为待审声明。详见[项目原语指南](../guides/project-semantics.md#批量声明已知接口)。
 
 运行 manifest 记录 `validation_policy_version`；缺失或不匹配的历史报告不能直接跳过重扫。Validator 缓存 v10 撤销旧的义务丢失/仅按评分晋升路径，历史文件本身保持可读。这是结果复用身份检查，不增加用户操作步骤。
 
@@ -155,6 +195,7 @@ evidence references or source identity.
 - 展示主项优先保留 confirmed 和完整证明，汇总成员的 CWE、类别、来源和 occurrence。成员以 `deduplicated_alias` 保留自身身份与主项引用。
 - 报告 schema 变更必须保持明确版本、向后兼容策略和对应测试。
 - 默认 JSON 使用自包含的 `zscope.shared-json.v1` 存储封套：根对象与按内容摘要寻址的对象表保留完整逻辑数据和顺序。`reporting/json_io.py` 统一读取新旧格式；消费者不得直接对报告使用 `json.load`。对象校验拒绝缺失引用、摘要错误和环。共享对象按访问懒加载，修改隔离；从磁盘读取不会恢复进程内证明权限。
+- 文件写入时，`StreamingObjectEncoder` 按对象计算内容摘要并直接写入同目录临时文件，最后回填固定宽度的根引用，保留索引读取所需的紧凑文件头和对象顺序。额外内存主要随唯一摘要数和最大单个节点增长。检查点和进程内共享视图仍可使用内存对象表。
 - 共享视图的只读缓存不代表内容变化；嵌套写入使自身及祖先失效，未修改的投影仍复用内容引用。dataclass 输出保留共享视图的独立副本，不通过字典子类构造或展开全部证据完成转换。
 - 契约、决策事实切片和证明的 JSON 输出使用数组，内部不可变 tuple 保持不变；证据池继续保留真正非 JSON 内部值的类型。不能因这些标准输出携带 tuple 而使整份候选回退为深拷贝。
 - 报告组装与最终注释完成后只发布一次，原子替换并同步文件和目录；序列化失败保留旧报告。旁路 `*.timings.json` 记录对象表、序列化和落盘耗时，不为补计时重写报告。`zscope-report export --input report.json --output report.legacy.json --format legacy-json` 完整展开旧格式。
@@ -247,7 +288,9 @@ Dashboard 默认进入项目概览，以扫描任务、问题工作台、覆盖�
 
 `dashboard_navigation.js` 只管理展示、过滤与 hash 定位，不增加 HTTP API 或配置 schema。问题链接绑定报告 scope 与 issue；任务快照链接分别携带 job/run/input、外层 artifact 摘要和内层 report scope，不能混用两种报告身份。恢复时复用原始加载与绑定检查；失效链接阻止展示可编辑的当前结果，需用户显式回到当前报告。当前报告列表刷新只在同 report、issue、BuildContext 范围内保留复核草稿，不向另一构建复制；业务回答和处置继续使用各自版本检查。
 
-结构化配置编辑以载入时的表单为比较基线；未改动的可选字段、环境变量引用及命名模型 profile 保持原值，包括省略的 `semantics_file`。显式编辑语义路径或从 Java 切换到 C/C++ 时才写入相应字段，切换到 Java 时移除 C/C++ 专属字段。
+结构化配置编辑以载入时的表单为比较基线。未改动的可选字段、环境变量引用及命名模型 profile 保持原值，包括省略的 `semantics_file`。显式编辑语义路径或从 Java 切换到 C/C++ 时才写入相应字段。保存语言变更时重置 `indexing`，让新语言使用默认后端和工具设置，转到 Java 时还移除 C/C++ 专属并发和工程字段。一键启用知识库或误报记忆会把服务实际写入的字段合入表单基线，保留其他草稿。
+
+普通内网 HTTP 下，工作台可用 `crypto.getRandomValues` 生成与本机访问相同格式的请求 ID。旧报告的视图计数与列表共用兼容读取逻辑，包含嵌套在函数结果中的问题和旧 `findings` 列表。
 
 新建扫描统一由模式选择与单个启动按钮发起，显式停止时间同样应用于快速检查。Java、多目标、未保存配置与后台 capabilities 的原门禁保持。重新尝试仍创建新 run，不继承旧截止窗口。未知工作量与覆盖保持未测量，已记录缺口数不宣称完整覆盖。
 
@@ -259,7 +302,17 @@ Dashboard 分开展示两个维度：系统结论来自 `acceptance`（已确认
 
 hash 中的 `tab` 在项目与原语引导加载前同步决定首屏页签，报告与 issue 绑定仍由 `restoreNavigationRoute()` 核验。顶栏面包屑与侧栏分组同名，二级显示子页；设置子导航不再重复“项目原语”入口。单条 Markdown 将同一文件的绝对/相对坐标视为同一位置：已有当前源码摘录覆盖的坐标不再提示读取失败；扫描片段与当前源码逐行一致时只保留当前摘录并注明一致，不一致时保留并标注“与当前源码不同”；纯函数名调用路径渲染为 `a → b` 链，其他形状保留原始 JSON。第一方静态资源修改后运行 `scripts/portable/web_assets.py --refresh-first-party` 离线刷新锁。
 
-问题工作台布局（2026-12-05）：顶部只保留一行报告工具栏（报告编号可复制、视图名、刷新/导入导出/保存草稿/快捷键），列表与详情占据其余视口；断点只保留 `dashboard_redesign.css` 的 1100/768 两档。列表头显示计数与“筛选”开关，搜索、系统结论和已生效条件常驻，验证状态、严重度、范围、高级检索、排序与状态说明收进筛选面板。卡片显示严重度、验证状态与来源、系统结论、标题和一行“工程相对路径:行 · 函数”；完整路径、函数和 BuildContext 在悬停提示中，同一 `文件:行` 存在多个构建时才显示构建角标。工程根依次取准备结果、项目登记的 YAML 目录，或由同一问题的绝对坐标与相对 `sink_loc/source_loc` 推断，仅用于显示。详情头为标题、可复制位置、标签行、分页（`n / 总数`）和 source → sink 数据流行。章节导航在 ≥1440px 为左侧目录并随滚动高亮，较窄时为“跳转到章节”下拉。快捷键 `j/k`、`/`、`f`、`1/2/3`、`?`、`Esc` 只在问题工作台生效，输入框内或带修饰键时不触发。单条 Markdown 的“分析说明”只在显示时省略与 Source/Sink/正反证据逐字重复的 `来源/汇点/正向证据/反向证据/验证说明` 行，存储的 `reasoning` 不变；代码块行高收紧为 1.55。
+问题工作台布局（2026-12-05）：顶部只保留一行报告工具栏（报告编号可复制、视图名、刷新/导入导出/保存草稿/快捷键），列表与详情占据其余视口；断点只保留 `dashboard_redesign.css` 的 1100/768 两档。列表头显示计数与“筛选”开关，搜索、系统结论和已生效条件常驻，验证状态、严重度、范围、高级检索、排序与状态说明收进筛选面板。卡片显示严重度、验证状态与来源、系统结论、标题和一行“工程相对路径:行 · 函数”；完整路径、函数和 BuildContext 在悬停提示中，同一 `文件:行` 存在多个构建时才显示构建角标。工程根依次取准备结果、项目登记的 YAML 目录，或由同一问题的绝对坐标与相对 `sink_loc/source_loc` 推断，仅用于显示。详情头为标题、可复制位置、标签行、分页（`n / 总数`）和 source → sink 数据流行。章节导航在 ≥1440px 为左侧目录并随滚动高亮，较窄时为“跳转到章节”下拉。快捷键 `j/k`、`/`、`f`、`1/2/3`、`?`、`Esc` 只在问题工作台生效，输入框内或带修饰键时不触发。单条 Markdown 的“分析说明”只在显示时省略与 Source/Sink/正反证据逐字重复的 `来源/汇点/正向证据/反向证据/验证说明` 行，存储的 `reasoning` 不变；代码块行高收紧为 1.55。第四档验收修正（2026-12-11）：单条 Markdown 问题概述的严重度显示为中文（未知值原样保留），位置、类别与规则以行内代码呈现；前端用 `diagnosticText()` 为已知的英文诊断（如未设置的环境变量）补中文说明并保留原配置路径与变量名，其他文本原样显示。
+
+### 问题工作台的大报告读取
+
+普通 Web `/api/findings` 对未生成的报告返回 `report_status=missing` 和空的 `report_id`。已有报告解析失败或无法读取时返回 HTTP 503 和 `report_unavailable`，状态分别为 `invalid` 和 `unreadable`。只有成功读到报告时才按条目数判断是否零问题。
+
+直接打开问题页时只请求当前视图。侧栏通过 `/api/review_memory/badges` 读取待完善和冲突数量，进入误报记忆页才读取包含报告统计的完整概览。项目原语和配置也推迟到相关页面初始化。问题列表分批显示，每次增加 50 条，搜索、筛选和键盘导航仍覆盖当前视图的全部问题。
+
+当前工程报告由 `ReportFeedbackService` 按文件版本共用一次读取和各视图的投影。对于至少 16 MiB 的紧凑 `zscope.shared-json.v1` 报告，`json_io.read_report(indexed=True)` 顺序检查对象摘要和引用，记录对象位置，访问时再从同一文件句柄读取并校验节点结构。原子替换后，新请求重建索引，旧请求仍读取原文件。小文件、旧格式和严格校验沿用原读取路径。
+
+普通 `/api/findings` 的 `summary` 和 `run_manifest` 保留标量，省去逐项分析记录和调用日志。单条详情和处置仍从原始问题计算证据版本，显式 `full_report=1` 仍返回完整报告。带 `job_id` 的作业结果继续核验绑定快照。
 
 ### Dashboard 视觉与交互约定
 
@@ -271,7 +324,7 @@ Dashboard 使用随包提供的 Tailwind 工具类、Alpine.js 和项目自有 C
 
 `zscope --web`（保留 `--dashboard` 别名）可以不传配置，先进入最近工程、执行机目录浏览与创建向导。`ProjectLibrary` 的 registry 是执行用户的 `~/.zscope/web/projects.json`，只记录配置路径、工程身份与最近打开时间，不另存模型或密钥。`/api/projects`、`/api/projects/browse` 与打开／创建接口只负责定位、校验和创建 YAML；browse 展示服务器实际运行机器上的目录，不能误称为浏览器本地上传或本机文件授权。创建只接受现有工程目录和工程内相对编译数据库路径，以独占创建写入 YAML，不覆盖旧文件。
 
-选择工程后，业务请求通过 `X-ZScope-Project` 绑定 registry 中的明确工程，响应与写入仍属该工程的配置、反馈与作业服务；不依赖服务器全局“当前工程”切换其他标签页。缺失、未知、失效或符号链接重定向的身份拒绝请求，不能自动借用另一工程。配置密钥不写 registry 或导航链接；配置保存仍使用既有 parser、草稿与空密码保留语义。
+选择工程后，业务请求通过 `X-ZScope-Project` 绑定 registry 中的明确工程，响应与写入仍属该工程的配置、反馈与作业服务；不依赖服务器全局“当前工程”切换其他标签页。缺失、未知、失效或符号链接重定向的身份拒绝请求，不能自动借用另一工程。配置密钥不写 registry 或导航链接。模型配置表单中，密钥留空会保留原设置，填写新密钥或环境变量引用会用单个 `api_key` 替换该配置原有的 `api_keys` 列表。
 
 公共 v3 都以 YAML 父目录为唯一工程根，配置不再接受独立 `project.root` / `source_root`。v3 preset 与扫描深度统一为 `fast|balanced|deep`，Java 仅 fast；旧预设必须显式迁移。配置中的工程内相对路径可随工程迁移，但绝对编译数据库、链接记录及 native 收据要在目标执行机重建；历史报告可读不代表缓存获得新机器上的当前证据权限。
 
@@ -289,7 +342,15 @@ Dashboard 从当前报告投影中的 `metadata.entry_instances` 展示精确 Bu
 
 `zscope-serve` 和 `zscope --serve` 共享监听器。WebUI 使用根路径，Assistant MCP 默认使用 `/mcp`。握手和工具发现可以在空目录完成。工程选择器返回的 `project_id` 绑定后续配置、文件、原语、预检和作业请求。工程内文件读取检查解析后的真实路径。工具发现及 Prompt 可从 [Assistant provider](../../zscope/mcp/assistant.py) 查看。
 
-`onboard.inspect` 与 `config.apply` 的 `readiness` 列出缺项、歧义、建议追问与下一步，并附带保留 `${VAR}` 引用的当前配置对象。`config.get` 返回当前结构化配置、单一真源 v3 JSON Schema 与对应语言的注释参考模板（同时通过 MCP 资源 `zscope://config/schema`、`zscope://config/reference/c_cpp`、`zscope://config/reference/java` 暴露）。`config.apply` 同时支持增量深合并 `patch`（自动保留未改动的 `llms`/`wiki`/`review_memory`/`targets`，`null` 删除可选键，显式超时 `null` 保留）与全量 `config` 替换。配置就绪后，`scan.plan` 返回预计规格，扫描报告的 `metadata.adaptive_spec` 保存实际开扫时的规格。运行期间，会话通过绑定到当前尝试的 `JobWindowHook` 上报索引与准备阶段（如 `indexing_clang`、`indexing_bitcode`、`indexing_svf_wpa`、`compiling_wiki`、`discovering_entries`）、节流后的实测进度与 `phase_changed` 事件；`scan.status` 默认附带 `scanner.log` 尾部 `log_tail` 与 `log_size_bytes`（可通过 `log_tail_bytes` 控制，0 为关闭）。
+多工程副驾驶在 MCP 初始化响应的 `instructions` 中给出新建与继续工作的入口。单工程 MCP 沿用自己的工具清单。连接后可以先用 `projects.list` 找到已有工程。未注册的执行机绝对目录可用 `projects.overview` 只读查看，最多检查 2048 个目录项、下探 10 层，不跟随子符号链接。返回的相对路径和语言建议来自文件名抽样，`truncated` 提示结果可能不全。YAML 是否有效仍由 `projects.open` 确认，混合语言和多个编译数据库要核对实际使用的目标。
+
+`onboard.inspect` 与 `config.apply` 的 `readiness` 列出缺项、歧义、建议追问与下一步。`checks` 区分未解析的变量、待人工选择的事项、目标提示和本次未实测的步骤。仅模型变量缺失时仍检查构建和原语，但不能据此放行任务。工程路径含未解析变量时，先补齐变量再检查，避免误判路径缺失。
+
+`config.get` 默认返回保留 `${VAR}` 引用的当前配置及文件、版本和语言。需要完整的原返回内容时，同时传 `include_schema=true` 和 `include_reference=true`，也可单独索取字段定义或语言模板。对应的 MCP 资源仍为 `zscope://config/schema`、`zscope://config/reference/c_cpp`、`zscope://config/reference/java`。`config.apply` 同时支持增量深合并 `patch`（自动保留未改动的 `llms`/`wiki`/`review_memory`/`targets`，`null` 删除可选键，显式超时 `null` 保留）与全量 `config` 替换。配置就绪后，`scan.plan` 返回预计规格，扫描报告的 `metadata.adaptive_spec` 保存实际开扫时的规格。运行期间，会话通过绑定到当前尝试的 `JobWindowHook` 上报索引与准备阶段（如 `indexing_clang`、`indexing_bitcode`、`indexing_svf_wpa`、`compiling_wiki`、`discovering_entries`）、节流后的实测进度与 `phase_changed` 事件；`scan.status` 默认附带 `scanner.log` 尾部 `log_tail` 与 `log_size_bytes`（可通过 `log_tail_bytes` 控制，0 为关闭）。
+
+多工程 `jobs.list` 要求 `project_id`，按创建时间从新到旧返回 `data.jobs`。可按 `status` 筛选，`limit` 默认 20、最大 100，按 `next_offset` 续页。`latest_job_id` 和创建能力反映整个工程。列表复用作业服务核对活动状态，但不逐项读取日志和验证快照。失败、失联和未完成的作业可用 `scan.status` 获取 `diagnosis`，其中 `summary` 来自作业记录，`log_hint` 只由已返回的日志尾部提取，`next_tool` 和 `next_step` 提供核对建议。
+
+`findings.list` 返回 `report_available` 和 `report_status`，区分正式报告（`available`）、不存在（`missing`）、无效（`invalid`）、无法读取（`unreadable`）、实时结果（`partial`）及指定作业暂无可读结果（`unavailable`）。查指定作业时，列表和详情应沿用同一 `job_id`，不能回退到其他作业的报告。`coverage_status=reported` 仅表示有覆盖数据，完整程度见 `coverage`。缺少数据时为 `unknown`。列表数量为零不能单独证明检查完成。详情中的工程内 Linux 绝对路径与工程相对路径均可读取，解析后仍须位于允许的源码根目录。
 
 同端口的 Web 请求沿用客户端地址和密码校验。`PATCH /api/wiki/imports/<id>` 更新导入状态或标题，`PUT /api/wiki/brief` 保存钉选；对 MCP endpoint 使用这两种方法均返回 405。
 

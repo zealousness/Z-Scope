@@ -179,36 +179,49 @@ class GraphCandidateGenerator(
             rf"\b(?P<api>{self._names_pattern(free_names)})\s*\(",
         )
 
+    def _current_intrinsics(self) -> frozenset[str]:
+        from .regex import current_compiler_intrinsic_names
+
+        facts = self._current_program_facts
+        cached_facts = getattr(self, "_cached_intrinsics_facts", None)
+        cached_value = getattr(self, "_cached_intrinsics_value", None)
+        if cached_facts is facts and facts is not None and isinstance(cached_value, frozenset):
+            return cached_value
+        value = current_compiler_intrinsic_names(facts)
+        self._cached_intrinsics_facts = facts
+        self._cached_intrinsics_value = value
+        return value
+
     def _semantic_api_pattern(self, pattern: str) -> str:
-        from .regex import _consumer_api_pattern, current_compiler_intrinsic_names
+        from .regex import _consumer_api_pattern
 
         return _consumer_api_pattern(
             pattern,
             self.semantics,
             self.restrict_to_semantics,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self._current_program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     def _literal_api_pattern(self, pattern: str) -> str:
-        from .regex import _consumer_api_pattern, current_compiler_intrinsic_names
+        from .regex import _consumer_api_pattern
 
         return _consumer_api_pattern(
             pattern,
             self.semantics,
             self.restrict_to_semantics,
             expand_slots=False,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self._current_program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     def _semantic_call_allowed(self, name: str, *roles: str) -> bool:
-        from .regex import _semantic_call_allowed, current_compiler_intrinsic_names
+        from .regex import _semantic_call_allowed
 
         return _semantic_call_allowed(
             self.semantics,
             self.restrict_to_semantics,
             name,
             *roles,
-            exact_compiler_intrinsics=current_compiler_intrinsic_names(self._current_program_facts),
+            exact_compiler_intrinsics=self._current_intrinsics(),
         )
 
     def _program_facts_for_view(self, view: FunctionView) -> Dict[str, Any]:

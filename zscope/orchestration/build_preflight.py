@@ -10,21 +10,67 @@ import subprocess
 import sys
 import time
 import uuid
-from collections import Counter
+from collections import Counter, deque
+from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, TextIO
 
 from ..config.config import ConfigLoader
 from ..config.project_env import project_id
-from ..retrieval.compile_commands_prepare import _lock, apply_compile_flags
+from ..retrieval.compile_commands_prepare import (
+    MANAGED_DIRECTORY,
+    _lock,
+    _write,
+    apply_compile_flags,
+    original_database,
+    sanitize_make_arguments,
+)
 from ..retrieval.compile_preflight import CheckTool, compiler_offset, preflight, probe_arguments
 from ..retrieval.compiler_compat import expand_arguments, adjust_arguments
-from ..retrieval.indexing_identity import atomic_json, command_identity, digest_json, load_commands
+from ..retrieval.indexing_identity import (
+    atomic_json,
+    command_arguments,
+    command_identity,
+    digest_json,
+    load_commands,
+    source_path,
+)
 from .jobs.identity import probe_process, read_process_start_ticks, system_boot_id
 
 
 def _finding(category: str, **evidence: Any) -> dict[str, Any]:
     return {"category": category, **evidence}
+
+
+def _quick_source_allowed(
+    source_path: Path,
+    *,
+    include_paths: list[Any],
+    exclude_paths: list[Any],
+) -> bool:
+    candidates = {source_path.absolute()}
+    try:
+        candidates.add(source_path.resolve())
+    except OSError:
+        pass
+
+    def _matches(configured: list[Any]) -> bool:
+        for raw in configured:
+            base = Path(raw)
+            roots = {base.absolute()}
+            try:
+                roots.add(base.resolve())
+            except OSError:
+                pass
+            if any(cand.is_relative_to(root) for cand in candidates for root in roots):
+                return True
+        return False
+
+    if exclude_paths and _matches(exclude_paths):
+        return False
+    if include_paths and not _matches(include_paths):
+        return False
+    return True
 
 
 def _failure(row: dict[str, Any]) -> dict[str, Any]:
@@ -59,6 +105,103 @@ def _failure(row: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+_BUILD_ERROR_RE = re.compile(
+    r"(?:^|\s)(?:fatal\s+)?error:|"
+    r"\*\*\*\s+\[|"
+    r"undefined reference to|"
+    r"multiple definition of|"
+    r"cannot stat\b|"
+    r"No such file or directory|"
+    r"Permission denied|"
+    r"Command failed|"
+    r"Segmentation fault|"
+    r"\bKilled\b",
+    re.IGNORECASE,
+)
+
+
+def _scan_log_lines(log: TextIO) -> Iterator[tuple[str, bool]]:
+    # Compiler commands can have very long physical lines. Keep a short
+    # preview while scanning the rest in fixed-size pieces.
+    size = 64 * 1024
+    while part := log.readline(size):
+        preview = part[:400].rstrip("\n")
+        match = _BUILD_ERROR_RE.search(part)
+        if match and match.end() > 320:
+            preview = "…" + part[max(0, match.start() - 80) : match.start() + 319].rstrip("\n")
+        while len(part) == size and not part.endswith("\n"):
+            overlap = part[-256:]
+            part = log.readline(size)
+            if match is None and part:
+                segment = overlap + part
+                match = _BUILD_ERROR_RE.search(segment, 1)
+                if match:
+                    preview = "…" + segment[
+                        max(0, match.start() - 80) : match.start() + 319
+                    ].rstrip("\n")
+        yield preview, match is not None
+
+
+def _extract_log_error_excerpts(
+    log_path: Path, max_matches: int = 12, context_lines: int = 1
+) -> list[str]:
+    excerpts: list[str] = []
+    excerpt: list[str] = []
+    preceding: deque[tuple[int, str]] = deque(maxlen=context_lines)
+    hits = end = 0
+    try:
+        with log_path.open(encoding="utf-8", errors="replace") as log:
+            for number, (text, matched) in enumerate(_scan_log_lines(log), 1):
+                if matched and hits < max_matches:
+                    if excerpt and number - context_lines > end + 1:
+                        excerpts.append("\n".join(excerpt))
+                        excerpt = []
+                        end = 0
+                    excerpt.extend(line for line_no, line in preceding if line_no > end)
+                    end = number + context_lines
+                    hits += 1
+                line = f"L{number}: {text}"
+                if number <= end:
+                    excerpt.append(line)
+                if hits >= max_matches and number >= end:
+                    break
+                preceding.append((number, line))
+    except OSError:
+        return excerpts
+    if excerpt:
+        excerpts.append("\n".join(excerpt))
+    return excerpts
+
+
+def _compile_row_merge_key(row: dict[str, Any]) -> tuple[str, str, str]:
+    directory = Path(row["directory"])
+    file_path = str(source_path(row, directory))
+    output = str(row.get("output") or "")
+    if output:
+        return (str(directory), file_path, f"out:{(directory / output).resolve()}")
+    return (str(directory), file_path, "args:" + "\0".join(command_arguments(row)))
+
+
+def _merge_compile_rows(
+    existing: list[dict[str, Any]], incoming: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    merged = {_compile_row_merge_key(row): row for row in existing}
+    merged.update((_compile_row_merge_key(row), row) for row in incoming)
+    return list(merged.values())
+
+
+def _resolve_compile_directories(rows: list[dict[str, Any]], base: Path) -> None:
+    for row in rows:
+        row["directory"] = str((base / (row.get("directory") or ".")).resolve())
+
+
+def _database_stamp(path: Path) -> tuple[int, int, int, int] | None:
+    with suppress(FileNotFoundError):
+        stat = path.stat()
+        return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    return None
+
+
 class BuildPreflightService:
     def __init__(self, config_path: Path):
         self.path = Path(config_path).resolve()
@@ -89,13 +232,22 @@ class BuildPreflightService:
                 rows = load_commands(original_database(db))
                 if not rows:
                     raise ValueError("Compilation database contains no translation units")
+                matched_rows = 0
                 for row in rows:
                     identity = command_identity(row, db.parent)
                     cwd, source = Path(identity["directory"]), identity["source"]
+                    if not _quick_source_allowed(
+                        Path(source),
+                        include_paths=config.project.include_paths,
+                        exclude_paths=config.project.exclude_paths,
+                    ):
+                        continue
+                    matched_rows += 1
                     expanded = expand_arguments(identity["arguments"], cwd)
-                    adjusted = apply_compile_flags(
-                        expanded[compiler_offset(expanded) :], config.indexing.compile_flags
+                    sanitized, _ = sanitize_make_arguments(
+                        expanded[compiler_offset(expanded) :], source, cwd
                     )
+                    adjusted = apply_compile_flags(sanitized, config.indexing.compile_flags)
                     arguments, cxx = probe_arguments(adjusted, source, cwd)
                     key = (*arguments, str(cwd))
                     if key in samples:
@@ -159,6 +311,10 @@ class BuildPreflightService:
                             )
                         )
                     checks.append(sample)
+                if matched_rows == 0:
+                    raise ValueError(
+                        "No compilation database entries remain after include_paths/exclude_paths filtering"
+                    )
             except (ValueError, OSError, KeyError, IndexError, subprocess.SubprocessError) as exc:
                 diagnostics.append(_finding("missing_headers_or_source_error", reason=str(exc)))
         headers = [row["headers_reachable"] for row in checks]
@@ -222,8 +378,53 @@ class BuildPreflightService:
             ]
         knowledge = KnowledgeDB(idx.knowledge_db_path)
         try:
+            if not entries and idx.svf_scope != "full" and getattr(project, "entry_discovery", None):
+                ed_cfg = project.entry_discovery
+                try:
+                    has_funcs = bool(
+                        knowledge._conn.execute("SELECT 1 FROM functions LIMIT 1").fetchone()
+                    )
+                except Exception:
+                    has_funcs = False
+                if has_funcs and getattr(ed_cfg, "enabled", True):
+                    from ..retrieval.clang_backend import ClangBackend
+                    from ..retrieval.code_index import CodeIndex
+                    from .entry_discovery import EntryDiscovery
+
+                    readonly_backend = ClangBackend.attach_readonly(
+                        knowledge,
+                        source_path=self.root,
+                        compile_commands_path=str(db),
+                        include_paths=project.include_paths,
+                        exclude_paths=project.exclude_paths,
+                    )
+                    ci = CodeIndex(
+                        self.root,
+                        db,
+                        source_root=self.root,
+                        indexing_config=idx,
+                        backend=readonly_backend,
+                        include_paths=project.include_paths,
+                        exclude_paths=project.exclude_paths,
+                        wait_for_cpg=True,
+                        defer_svf=True,
+                    )
+                    try:
+                        discovered = EntryDiscovery(
+                            ci,
+                            max_functions=ed_cfg.max_functions,
+                            interface_files=list(ed_cfg.interface_files or []) or None,
+                            project_root=self.root,
+                            source_root=self.root,
+                            search_root=ed_cfg.search_root,
+                            publish_callbacks=False,
+                        ).discover(max_candidates=int(ed_cfg.max_entries or 2000))
+                        entries = discovered.to_function_entries()
+                    finally:
+                        ci.close()
             analyzer = SvfAnalyzer(
                 knowledge,
+                heap_limit_mb=idx.svf_heap_limit_mb,
                 scope=idx.svf_scope,
                 entry_depth=idx.svf_entry_depth,
                 max_selected_tus=idx.svf_max_selected_tus,
@@ -290,6 +491,19 @@ class BuildPreflightService:
                     **failure,
                 )
             )
+        budget_skip_findings = [
+            _finding(
+                "svf_memory_or_scale_exceeded",
+                group=skip.get("group_name"),
+                input_bc_bytes=skip.get("input_bc_bytes"),
+                max_cluster_bc_bytes=skip.get("max_cluster_bc_bytes"),
+                reason=skip.get("reason") or "skipped_memory_budget",
+            )
+            for skip in (manifest.get("memory_budget_skips", []) or [])
+            if isinstance(skip, dict)
+        ]
+        if not outputs and budget_skip_findings:
+            diagnostics.extend(budget_skip_findings)
         if (not outputs or builder.failed_links or builder.failed_tus) and not diagnostics:
             diagnostics.append(
                 _finding(
@@ -299,6 +513,8 @@ class BuildPreflightService:
                 )
             )
         state = "needs_attention" if diagnostics else "ready"
+        if outputs and budget_skip_findings:
+            diagnostics.extend(budget_skip_findings)
         diagnostics.extend(
             _finding("duplicate_external_symbols", **row)
             for row in manifest.get("resolved_link_conflicts", [])
@@ -432,19 +648,58 @@ class BuildPreflightService:
             atomic_json(self.state / (kind + ".json"), result)
             return result
 
-    def _generate_database(self, command: list[str], cwd: Path, run_id: str) -> dict[str, Any]:
+    def _generate_database(
+        self, command: list[str], cwd: Path, run_id: str, *, append: bool = False
+    ) -> dict[str, Any]:
         config = ConfigLoader.load(str(self.path), read_only=True)
-        dest = config.project.compile_commands_path
-        if dest is None:
+        configured = config.project.compile_commands_path
+        if configured is None:
             raise ValueError("A C/C++ build target with a compilation database is required")
+        dest = configured.resolve()
+        # Some build tools and project scripts write directly to the configured
+        # database. Serialize the capture as well as the read/merge/publication.
+        with _lock(dest.parent / MANAGED_DIRECTORY):
+            previous = _database_stamp(dest)
+            existing_rows: list[dict[str, Any]] = []
+            backup: bytes | None = None
+            mode = (dest.stat().st_mode & 0o777) if previous is not None else 0o600
+            if append and previous is not None:
+                existing_rows = load_commands(original_database(configured))
+                _resolve_compile_directories(existing_rows, configured.parent)
+                backup = dest.read_bytes()
+            try:
+                source, rows = self._capture_database(command, cwd, run_id, configured, append=append)
+                captured_count = len(rows)
+                if append or source.resolve() != dest:
+                    _resolve_compile_directories(rows, source.parent)
+                    rows = _merge_compile_rows(existing_rows, rows) if append else rows
+                    _write(
+                        dest,
+                        (json.dumps(rows, sort_keys=True, separators=(",", ":")) + "\n").encode(),
+                        mode=mode,
+                    )
+            except BaseException:
+                if append and _database_stamp(dest) != previous:
+                    if backup is None:
+                        dest.unlink(missing_ok=True)
+                    else:
+                        _write(dest, backup, mode=mode)
+                raise
+        return {
+            "state": "ready",
+            "compile_commands": str(configured),
+            "generated_from": str(source),
+            "captured_commands": captured_count,
+            "total_commands": len(rows),
+            "appended": bool(append and existing_rows),
+        }
+
+    def _capture_database(
+        self, command: list[str], cwd: Path, run_id: str, dest: Path, *, append: bool
+    ) -> tuple[Path, list[dict[str, Any]]]:
         tool = Path(command[0]).name
         candidates: list[Path] = []
-        prior = {}
-        for candidate in {cwd / "compile_commands.json", dest}:
-            if candidate.is_file():
-                st = candidate.stat()
-                prior[candidate] = (st.st_ino, st.st_size, st.st_mtime_ns)
-        capturing = False
+        capture: Path | None = None
         if tool == "cmake" and not any(
             arg in command for arg in ("--build", "--install", "-E", "-P")
         ):
@@ -466,29 +721,41 @@ class BuildPreflightService:
                 if not arg.startswith("-")
             )
         elif tool in {"make", "gmake", "ninja"} and shutil.which("bear"):
-            capturing = True
+            self.state.mkdir(parents=True, exist_ok=True)
             capture = self.state / ("capture-" + run_id + ".json")
             command = ["bear", "--output", str(capture), "--", *command]
             candidates.append(capture)
         elif tool == "bear" and "--output" in command:
             candidates.append(cwd / command[command.index("--output") + 1])
-        subprocess.run(command, check=True, cwd=cwd, stdin=subprocess.DEVNULL)
-        for source in dict.fromkeys([*candidates, cwd / "compile_commands.json", dest]):
-            if not source.is_file():
+        candidates = list(dict.fromkeys([*candidates, cwd / "compile_commands.json", dest]))
+        prior = {path: _database_stamp(path) for path in candidates}
+        try:
+            subprocess.run(command, check=True, cwd=cwd, stdin=subprocess.DEVNULL)
+        except subprocess.CalledProcessError as exc:
+            if capture is not None and capture.is_file():
+                try:
+                    partial_rows = load_commands(capture)
+                except Exception:
+                    partial_rows = []
+                if partial_rows:
+                    raise RuntimeError(
+                        f"Build command exited with code {exc.returncode} after compiling "
+                        f"{len(partial_rows)} commands (partial capture saved at {capture}). "
+                        "Inspect build.diagnostics error_excerpts before retrying; re-running make "
+                        "without cleaning (e.g. make clean or make -B) will skip already-built "
+                        "objects already compiled by the failed run. Recover those commands "
+                        "from the saved capture or rebuild them before retrying."
+                    ) from exc
+            raise
+        for source in candidates:
+            stamp = _database_stamp(source)
+            if stamp is None:
                 continue
-            if capturing and source != capture:
-                stat = source.stat()
-                if prior.get(source) == (stat.st_ino, stat.st_size, stat.st_mtime_ns):
-                    continue
+            if (append or capture is not None) and stamp == prior[source]:
+                continue
             rows = load_commands(source)
-            if not rows:
-                continue
-            if source.resolve() != dest.resolve():
-                for row in rows:
-                    row["directory"] = str((source.parent / row.get("directory", ".")).resolve())
-                with _lock(dest.parent / ".zscope-compile-commands"):
-                    atomic_json(dest, rows)
-            return {"state": "ready", "compile_commands": str(dest), "generated_from": str(source)}
+            if rows:
+                return source, rows
         raise ValueError(
             "Build finished without compilation commands. Check the build directory or rerun a compile target with bear."
         )
@@ -517,7 +784,9 @@ class BuildPreflightService:
                 cwd = (self.root / current["args"].get("directory", ".")).resolve(strict=True)
                 if not cwd.is_relative_to(self.root):
                     raise ValueError("Build directory leaves selected project")
-                result = self._generate_database(command, cwd, run_id)
+                result = self._generate_database(
+                    command, cwd, run_id, append=bool(current["args"].get("append", False))
+                )
         except Exception as exc:
             result = {"state": "needs_attention", "error": str(exc)}
             if revision is not None:
@@ -535,9 +804,14 @@ class BuildPreflightService:
             for row in phase.get("diagnostics", []):
                 counts.update(row.get("options", []))
             if phase.get("log_path"):
-                with Path(phase["log_path"]).open("rb") as log:
+                log_file = Path(phase["log_path"])
+                with log_file.open("rb") as log:
                     log.seek(max(0, os.fstat(log.fileno()).st_size - 4096))
                     phase["log_tail"] = log.read().decode(errors="replace")
+                if phase.get("state") == "needs_attention" or phase.get("error"):
+                    excerpts = _extract_log_error_excerpts(log_file)
+                    if excerpts:
+                        phase["error_excerpts"] = excerpts
         return {**result, "frequent_options": counts.most_common()}
 
 

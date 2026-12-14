@@ -729,10 +729,35 @@ class RegexProtocolOwnershipLogicRules:
                     or handler.get("function_reference") is True
                 )
 
+            def is_connectionless_sendto(call_item: Dict[str, Any]) -> bool:
+                if call_item.get("callee") != "sendto":
+                    return False
+                arguments = call_item.get("arguments") or []
+                if len(arguments) < 6:
+                    return False
+                if re.search(r"\b(?:SOCK_STREAM|SOCK_SEQPACKET|MSG_FASTOPEN)\b", text):
+                    return False
+                dest_addr = arguments[4] or {}
+                addrlen = arguments[5] or {}
+                dest_is_null = bool(
+                    dest_addr.get("null_pointer_constant") is True
+                    or dest_addr.get("macro_name") == "NULL"
+                    or dest_addr.get("kind") in {"CXXNullPtrLiteralExpr", "GNUNullExpr", "IntegerLiteral"}
+                    or dest_addr.get("constant") == "0"
+                )
+                if dest_is_null or addrlen.get("constant") == "0":
+                    return False
+                return True
+
             by_line = {line.number: line for line in lines}
             for call in calls:
                 slot = {"send": 3, "sendto": 3, "sendmsg": 2}.get(call["callee"])
-                if slot is None or len(call["arguments"]) <= slot or signal_policy_before(call):
+                if (
+                    slot is None
+                    or len(call["arguments"]) <= slot
+                    or signal_policy_before(call)
+                    or is_connectionless_sendto(call)
+                ):
                     continue
                 flag = call["arguments"][slot].get("constant")
                 if flag is None or (int(flag) and (not isinstance(mask, int) or int(flag) & mask)):

@@ -253,7 +253,7 @@ def test_http_400_strict_schema_rejection_retries_once_with_portable_schema(
     payloads = []
 
     class _Session:
-        def post(self, _url, *, json, timeout, stream):
+        def post(self, _url, *, json, timeout, stream, **_request_options):
             del timeout, stream
             payloads.append(json)
             return responses.pop(0)
@@ -289,7 +289,7 @@ def test_curl_http_400_strict_schema_rejection_also_falls_back_once(
     client._transport = "curl"
     payloads = []
 
-    def fake_curl(_url, payload):
+    def fake_curl(_url, payload, **_kwargs):
         payloads.append(payload)
         if len(payloads) == 1:
             raise RuntimeError("HTTP 400: invalid strict function schema")

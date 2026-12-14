@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import as_completed, wait
 
 from zscope.orchestration.scheduler import (
     ENTRY_ROLE,
@@ -8,6 +9,30 @@ from zscope.orchestration.scheduler import (
     VALIDATOR_ROLE,
     ScanScheduler,
 )
+
+
+def test_shutdown_notifies_waiters_for_cancelled_queue_entries() -> None:
+    started, release = threading.Event(), threading.Event()
+
+    def block() -> None:
+        started.set()
+        release.wait(timeout=5)
+
+    scheduler = ScanScheduler(entry_workers=1, validator_workers=1, investigator_workers=1)
+    try:
+        running = scheduler.submit(ENTRY_ROLE, block)
+        assert started.wait(timeout=2)
+        queued = scheduler.submit(ENTRY_ROLE, lambda: None)
+        already_cancelled = scheduler.submit(ENTRY_ROLE, lambda: None)
+        assert already_cancelled.cancel()
+        scheduler.shutdown(wait=False, cancel_futures=True)
+    finally:
+        release.set()
+        scheduler.shutdown()
+    assert queued.cancelled() and already_cancelled.cancelled()
+    futures = {running, queued, already_cancelled}
+    assert wait(futures, timeout=0.5).done == futures
+    assert set(as_completed(futures, timeout=0.5)) == futures
 
 
 def test_scan_scheduler_uses_one_bounded_pool_per_role() -> None:

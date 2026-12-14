@@ -408,6 +408,60 @@ def test_interrupted_inflight_work_defers_with_honest_reason(session_env):
     assert pending["items"][0]["scope_key"] == "a"
 
 
+@pytest.mark.parametrize("stop", [None, "window", "cancel"])
+def test_long_work_renews_live_lease_and_obeys_real_stop(session_env, stop):
+    env = session_env
+    scheduler = env.factory(lease_seconds=0.6, finalize_grace_seconds=0.2)
+    lease_renewed = threading.Event()
+    completed = threading.Event()
+    interrupted = threading.Event()
+    started = threading.Event()
+
+    def handler(work):
+        started.set()
+        try:
+            deadline = time.monotonic() + 1.3
+            while time.monotonic() < deadline:
+                work.cancellation.raise_if_cancelled()
+                time.sleep(0.01)
+        except Exception:
+            interrupted.set()
+            raise
+        completed.set()
+        return WorkComplete()
+
+    scheduler.register_handler("entry", handler)
+    scheduler.submit([item("long")])
+    renew = scheduler._queue.renew_lease
+
+    def observe(*args, **kwargs):
+        result = renew(*args, **kwargs)
+        if result is not None:
+            lease_renewed.set()
+        return result
+
+    scheduler._queue.renew_lease = observe
+    summary = {}
+    thread = threading.Thread(target=lambda: summary.update(scheduler.run()), daemon=True)
+    thread.start()
+    assert started.wait(4) and lease_renewed.wait(4)
+    if stop == "cancel":
+        set_job_field(env.store, env.job["job_id"], {"cancel_requested_at": utc_now_iso()})
+    if stop == "window":
+        set_job_field(env.store, env.job["job_id"], {"stop_at_epoch": time.time() + 0.05})
+    if stop is not None:
+        assert interrupted.wait(1)
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    if stop is None:
+        assert completed.is_set() and summary["counts"]["completed"] == 1
+        assert summary["deferred_this_run"] == 0
+        assert queue_rows(env.queue_path)[1][0]["total_attempts"] == 1
+    else:
+        assert summary["status"] == ("cancelled" if stop == "cancel" else "window_closed")
+        assert summary["counts"]["completed"] == 0
+
+
 # ---------------------------------------------------------------------------
 # cancel: interrupt in-flight, persist remaining, never touch job status
 

@@ -107,6 +107,8 @@ Validator 必须明确核实历史前提、排除反例，并引用本次当前�
 
 本子系统负责从多种事实源收集和归一化候选，维护全局 Candidate Ledger，并完成分层证据闭合、Validator 三态判断、评分、抑制/baseline 和最终 finding 投影。规则驱动扫描、LLM 主动发现的 hypothesis 与外部 SARIF 告警都在这一层进入相同的候选和验证语义。
 
+集中验证先按各精确作用域内最高候选优先级排序。每窗最多准备 32 个作用域，候选数以 `max(validator_workers * 4, 32)` 为目标，单个超大的作用域单独处理，以保留镜像共享和原有裁决。每窗批量核对派生快照的原生事实，完成主验证及镜像重试后就释放该窗的临时分析器和快照。进度日志记录完成作用域数和进程 RSS。
+
 它不负责构建 Clang/SVF/Joern 底层事实，不负责 LLM 传输实现，也不负责最终 JSON、Markdown 或 SARIF 序列化。
 
 ## 主入口和数据流
@@ -124,10 +126,15 @@ Validator 必须明确核实历史前提、排除反例，并引用本次当前�
 - C++ 资源域另外识别两种精确机制：函数内 raw `new` 只在成功 guard 中转移、失败状态直接返回；以及返回聚合成员由可信工厂创建、构造函数保存该聚合、析构函数遗漏该成员。后者优先在真实 link group 中分析；若项目没有 link record，只允许对 name/file/signature 在全部 BuildContext 中唯一的当前实例做一次项目级观测，并记录 `unlinked_project_observation=true`、`formal_proof=false` 和链接 coverage gap，不能据此宣称 formal 链接闭合。
 - 三模式的项目静态 pass 成功后，逐入口 workflow 只补报告上下文；失败则整批原子回退逐入口静态发现。deep 只消费成功发布的精确事实清单，失败时保存 gap，不回退名称级主动发现。
 - Validation runner 保留 V0/V1 和 provider 加速路径，balanced/deep 共享 V3 自主调查：全部非 shadow 未闭合义务均可调查，不再限于 high/critical、外部可达或固定 provider 可闭合的缺口。模型提出正反解释，自主组合只读查询；时间、迭代、重复查询和取消边界继续生效。
+- V3 按条件方向解释工具事实。当前引用若仅推翻义务中的安全条件，例如发现一次未持锁访问，就可以回答相应的锁集合问题。推翻漏洞成立的必要条件会阻止确认。提交 `verified` 时，终态工具核对已引用及随答案登记的事实，并把仍缺的事实种类返回给模型，在原调查预算内补录。
+- 局部反驳可以提前结束调查。普通候选需要对其必要条件给出直接矛盾，引用候选位置的源码，可辅以本次构建已定位的直接被调函数或宏定义。调查仍有缺口时，共享对象与专门协议规则继续核验各自的局部见证，全域反驳仍需完整覆盖。报告保留其余待查事实和关键上下文缺口。
+- balanced/deep 定向补证可从当前编译实例提取候选算术表达式的操作数和结果类型，再把精确位宽、符号性、源码位置和摘要写回证据切片。没有匹配的表达式时保留 `not_found`。调用点列表本身只能作为调查线索，锁和时序问题沿用已有的同对象冲突判定。
 - balanced 和 deep 对回调借用寿命、共享指针发布和描述符条件关闭补充当前编译实例可核验的调用点、调用事件或局部 CFG 守卫，供 V3 定向追查。调用者列表限于当前编译单元有收据的直接调用。关闭守卫描述分支条件，实际值域仍需查证来源。同一缺口在候选和决策切片中同步维护，裁决仍请求的事实继续保持未完成。
-- Validator v3 的 provider wire schema 保留完整十二字段 `required`，不向兼容网关发送会覆盖外层 required 的顶层 `oneOf`；verified/rejected/uncertain 的条件组合仍由严格 parser 逐字段复核。wire schema 按候选收窄 `missing_fact_request.fact_kind`。V1/V2 的 `evidence_refs` 用当前候选引用目录生成枚举。V3 调查的终态 schema 在会话内固定，终态处理器按当前引用目录验收。每个确定性候选先按 `canonical rule ID + revision` 绑定 `zscope.validation-obligation-catalog.v2`；profile 明确 source/sink/path/guard/ownership/lock/state 等角色、实际 provider 和正反 claim checker，无规则 hierarchical hypothesis 按受治理的缺陷机制绑定相同验证 profile；未知规则 ID 仍不能借此绕过绑定。provider 只发布 `resolved / proven_absent / unsupported / failed`：协议认识 fact kind 不等于当前 provider 可执行，空 provider 列表不得冒充穷尽反证。Fast 在 V0 后只把事实义务闭合的 canonical candidate 送入 Validator，并保证 decision-ready 候选 1:1 裁决；无 provider 或补证失败者不消耗 LLM，固定数量抽样与 96 组上限均不存在。
+- Validator v3 的 provider wire schema 保留完整十二字段 `required`，不向兼容网关发送会覆盖外层 required 的顶层 `oneOf`；verified/rejected/uncertain 的条件组合仍由严格 parser 逐字段复核。wire schema 按候选收窄 `missing_fact_request.fact_kind`。V1/V2 的 `evidence_refs` 用当前候选引用目录生成枚举。V3 调查的终态 schema 在会话内固定，终态处理器按当前引用目录验收。每个确定性候选先按 `canonical rule ID + revision` 绑定 `zscope.validation-obligation-catalog.v2`；profile 明确 source/sink/path/guard/ownership/lock/state 等角色、实际 provider 和正反 claim checker，无规则 hierarchical hypothesis 按受治理的缺陷机制绑定相同验证 profile；未知规则 ID 仍不能借此绕过绑定。协议认识 fact kind 不等于当前 provider 可执行。Fast 在 V0 后只把事实义务闭合的 canonical candidate 送入 Validator，并保证 decision-ready 候选 1:1 裁决；无 provider 或补证失败者不消耗 LLM，固定数量抽样与 96 组上限均不存在。
+- 补证结果分为 `resolved / not_found / proven_absent / unsupported / failed`。局部查询未命中时，查询记录标注 `not_found` 和 `exhaustive=false`，保留待核实项，不创建可引用的事实或触发无新增证据的复查。只有明确标明来源、查询对象和穷尽范围的否定结果才能支持相应的 `absent:<fact_kind>`。旧版本对局部查询自动生成的否定记录不具备该权限。
+- 指针回溯、外部长度字段拷贝、`strchr` 结果使用、聚合对象发送和文件描述符关闭这五类规则的局部事件交给 Validator 核实上下文。即使函数内路径完整，也不能仅凭这些事件自动确认。回放旧的 `deterministic_cfg_obligation_path` 记录时同样适用。
 
-- `verified` 只有在当前 BuildContext、候选/源码身份、可读 fact/edge 引用和 profile 必需角色全部重放成功且不存在 blocking counterfact 时才成为 confirmed；`rejected` 区分确定性 checker 重放的反证明、自主调查中具备当前证据/精确对象与构建/完整事实且无未决假设的具体前提反驳（`replay_semantic_counter_claim`），以及 `fast` 模式下局部切片完整、无缺失事实/无裁剪遗漏/带可读引用且显式声明 blocking negative evidence 的单轮局部语义反驳（`replay_local_semantic_counter_claim`）；后两者记为 rejected_with_evidence，不记为确定性证明；全路径/无其他访问者等普遍性否定仍要求覆盖证明。`final_score`、path/contract/confidence 均标为 `ranking_only`，不授权升降级。供应商 DSML 兼容只接受单一 terminal-tool framing，随后仍执行完整 schema/UID/ref 校验；首次严格解析失败（包括 `finish_reason=length` 与畸形 terminal framing）只允许同证据的一次紧凑重试，不从残缺载荷猜测字段，首次错误与重试响应均进入审计。该修复调用是机械格式化边界：在 provider 支持的 request-local `thinking` 开关上关闭隐藏推理，避免第二次把全部 completion budget 消耗在不可见 reasoning；正常初次裁决仍保留模型推理。报告分别计数 repair、thinking-disabled 与最终 exhausted，不能把 output-limit 伪装成合法裁决。原始响应、解析错误、provider 四态、evidence delta、BuildContext currentness、claim replay 与最终 disposition 都进入同一候选事件；缓存协议 v22 绑定 obligation UID，只允许 fast 在精确构建、证据、规则 revision 和环境指纹一致时复用。balanced/deep 的 review/investigation 结果仍不跨运行复用。
+- `verified` 只有在当前 BuildContext、候选/源码身份、可读 fact/edge 引用和 profile 必需角色全部重放成功且不存在 blocking counterfact 时才成为 confirmed；`rejected` 区分确定性 checker 重放的反证明、自主调查中具备当前证据/精确对象与构建/完整事实且无未决假设的具体前提反驳（`replay_semantic_counter_claim`），以及 `fast` 模式下局部切片完整、无缺失事实/无裁剪遗漏/带可读引用且显式声明 blocking negative evidence 的单轮局部语义反驳（`replay_local_semantic_counter_claim`）；后两者记为 rejected_with_evidence，不记为确定性证明；全路径/无其他访问者等普遍性否定仍要求覆盖证明。`final_score`、path/contract/confidence 均标为 `ranking_only`，不授权升降级。供应商 DSML 兼容只接受单一 terminal-tool framing，随后仍执行完整 schema/UID/ref 校验；首次严格解析失败（包括 `finish_reason=length` 与畸形 terminal framing）只允许同证据的一次紧凑重试，不从残缺载荷猜测字段，首次错误与重试响应均进入审计。该修复调用是机械格式化边界：在 provider 支持的 request-local `thinking` 开关上关闭隐藏推理，避免第二次把全部 completion budget 消耗在不可见 reasoning；正常初次裁决仍保留模型推理。报告分别计数 repair、thinking-disabled 与最终 exhausted，不能把 output-limit 伪装成合法裁决。原始响应、解析错误、provider 查询状态、evidence delta、BuildContext currentness、claim replay 与最终 disposition 都进入同一候选事件；缓存协议 v22 绑定 obligation UID，只允许 fast 在精确构建、证据、规则 revision 和环境指纹一致时复用。balanced/deep 的 review/investigation 结果仍不跨运行复用。
 - 三条路径状态键规则要求串起路径状态、键推导和注册结果。队列规则要求消费与通知证据，信号规则要求信号上下文可达及不安全操作的证据。锁覆盖和锁配平仍可作为调查线索，单独引用它们会保留待复核。
 - balanced V1 直拒还要求裁决引用本构建、候选和规则义务绑定的局部反证。当前支持由原生 CFG 证明的两类情形：告警所指的出参槽读取本身就是分配失败检查，以及同一赋值处的单个常量加法或乘法可由运算类型和目标类型表示。critical、未闭合的调用依赖、所有权出口、并发、发布和信号义务继续调查。
 - Graph 在已编译的函数视图中按位置读取 Clang 形参名，契约匹配继续使用规范签名，构建与 USR 标识函数。只有源码时，会读取完整的多行声明。分配位置和提前退出位置分别保留，便于追查同一处泄漏。
@@ -156,6 +163,8 @@ Validator 必须明确核实历史前提、排除反例，并引用本次当前�
 
 - 执行记录的 `source_digests` 保存输入身份被接受、build/run 之前的源码、harness 与输入摘要；证明登记和最终裁决比较该快照，登记时不得重新采样或丢弃缺失文件来取得确认。进程内执行能力同时保存实际二进制路径、摘要与绑定状态（含构建后产物），登记和最终裁决对已绑定文件的修改、删除或不可读均撤销确认；符号路径 fake 仍需测试专用授权注入。
 - 构建与运行都把计划内存限额传入 RSS 采样看门狗；这是采样边界，不能表述为内核硬限额。构建内存或输出超限记为 `engine_failed/build_resource_exhaustion`，不进入候选确认。stdout/stderr 分别经管道写入有硬字节上限的日志，达到上限后以一次有界读取区分真实 EOF 与超限；恰好等于上限且完整 EOF 的输出不误报截断。主进程退出后仍按原共享 deadline、取消和资源边界读取后代持有的管道，不另设延长计时；日志读取失败不能视为完整 EOF。结束时按启动时保存的自有进程组 ID 清理，包括已经关闭管道的后代，不依赖已退出主进程的 `getpgid`。
+
+未链接单 TU 的 worker 通过只读索引收集本地、图和后端证据。主进程按原 BuildContext 顺序计算累计入口归属，worker 使用该归属标注候选身份、合并证据和去重。主进程随后按序登记。
 
 ## 必须保持的不变量
 
@@ -345,7 +354,7 @@ Validator 的运行时配置 `validation_v1_thinking_mode` 默认沿用模型设
 
 复制长度 matcher 使用编译器给出的数组或字面量容量。两侧容量都未知时，候选需要实际的危险长度信号，例如从文件描述符读入后未经上界检查的长度。资源平衡 matcher 按单个对象跟踪退出、转交和释放。整数守卫识别反向比较和更严格的常数边界。自定义分配和释放调用按当前函数的编译符号和已生效契约识别。重复释放候选要能对应到同一对象的两次释放位置；C++ 分支泄漏还要对应同一分配和退出位置。两端都有原生事实时采用原生结果，缺少事实时保留局部 CFG 候选。同一源码行上不同对象或不同释放位置保留各自的候选身份。
 
-V0 可确认局部泄漏、资源族错配、重复释放、释放非堆对象及常量越界。它会在当前构建中重新核对对象、源码位置和可达路径。常量长度可以来自编译器求值的 `sizeof`。单个局部指针通过 `if (!p) return;` 后直接退出时，泄漏见证取自分配成功的分支。基础类型的内置 new/delete 可沿唯一正常后继追踪，复杂控制流和外部效果交由后续验证。
+V0 可确认局部泄漏、资源族错配、重复释放、释放非堆对象及常量越界。它会在当前构建中重新核对对象、源码位置和可达路径。常量长度可以来自编译器求值的 `sizeof`。局部泄漏检测会跳过 `if (!p) { return; }` 这样的空指针失败出口，并继续检查分配成功的路径。基础类型的内置 new/delete 可沿唯一正常后继追踪，复杂控制流和外部效果交由后续验证。
 
 V3 逐条消解假设。每条假设需引用实际读到的完整源码行、同一构建的读取凭据和当前源码修订。回放时会再查编译依赖。进程重启或凭据过期后，需要重新读取源码。调查中的 `read_code` 省略构建参数或显式传 `null` 时采用当前候选的构建。配额主张可引用取反、逻辑与或逻辑或条件中的实际 I/O 调用。普通数字转换还需独立的外部来源。解锁点按同一文件和实际读到的行范围核对。
 

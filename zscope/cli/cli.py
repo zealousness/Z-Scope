@@ -122,7 +122,7 @@ def __getattr__(name):
     "--discover-primitives",
     is_flag=True,
     default=False,
-    help="Discover project interfaces derived from reviewed C/C++ primitives, write pending YAML rows, then exit.",
+    help="Discover project resources and wrappers, adopt verified contracts and list disputes.",
 )
 @click.option(
     "--infer-user-config",
@@ -395,12 +395,34 @@ def main(
                 )
             from ..orchestration.primitive_preparation import run_preparation
 
-            result = run_preparation(
-                zscope_config, progress=lambda stage, details: click.echo(f"{stage}: {details}")
-            )
+            def show_progress(stage, details):
+                if stage == "model_contract_proposals":
+                    click.echo(
+                        f"LLM 契约提取  已处理 {details['completed']}/{details['eligible']}"
+                        f" · 缓存命中 {details['cache_hits']} · 失败 {details['failed']}"
+                        f" · 剩余 {details['remaining']}"
+                    )
+                else:
+                    click.echo(f"{stage}: {details}")
+
+            result = run_preparation(zscope_config, progress=show_progress)
             receipt, merge = result["receipt"], result["merge"]
-            click.echo(f"Primitive discovery complete: {receipt['interface_candidates']} interfaces; {merge}")
-            click.echo(f"Review {result['path']}, then run zscope-config review-semantics --complete.")
+            skipped = int(receipt.get("skipped_function_instances") or 0)
+            skipped_note = f"; skipped {skipped} incomplete function(s)" if skipped else ""
+            click.echo(
+                f"Primitive discovery complete: {receipt['interface_candidates']} interfaces{skipped_note}; {merge}"
+            )
+            from ..config.project_semantics import ProjectSemanticsStore
+            from ..config.semantics_workflow import resource_summary_text, workflow_status
+
+            document = ProjectSemanticsStore(Path(result["path"])).read(
+                allow_unbound_primitive_proposals=True
+            )
+            status = workflow_status(
+                document, Path(zscope_config.project.project_root), zscope_config.config_path
+            )
+            click.echo(resource_summary_text(status))
+            click.echo("项目原语已就绪。" if status["ready"] else "\n".join(status["reasons"]))
             sys.exit(0)
 
         if plan_entries:
@@ -564,8 +586,7 @@ def main(
             token_usage_ledger = ensure_scan_token_usage_ledger(zscope_config)
 
             llm_client = LLMClient(
-                api_key=llm_cfg.api_key,
-                base_url=getattr(llm_cfg, "base_urls", None) or llm_cfg.base_url,
+                endpoint_slots=llm_cfg.endpoint_slots,
                 models=llm_cfg.models,
                 timeout=llm_cfg.timeout,
                 max_retries=llm_cfg.max_retries,

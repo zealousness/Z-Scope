@@ -1650,7 +1650,7 @@ def test_scoped_prefetch_uses_current_native_ranges_and_observed_links(tmp_path,
             assert not resolved["complete"]
         start, end = 3, 2 + len(body.splitlines())
         evidence = {
-            "obligation": {"function": "candidate", "location": f"{source}:{start + 2}"},
+            "obligation": {"candidate_uid": "CAND_SITE", "function": "candidate", "location": f"{source}:{start + 2}"},
             "code": {
                 "function_context": body, "function_code": body,
                 "location_snippet": index.get_file_snippet(source.name, end - 1, end + 1),
@@ -1680,6 +1680,9 @@ def test_scoped_prefetch_uses_current_native_ranges_and_observed_links(tmp_path,
         assert "read_receipt" not in payload and "symbol_id" not in payload
         block = json.loads(payload)
         ref = block["candidate"]["evidence_ref"]
+        assert session.tool_fact_catalog[ref]["candidate_function_span"] == {
+            "candidate_uid": "CAND_SITE", "file": source.name, "start_line": start, "end_line": end,
+        }
         assert block["candidate"] == {
             "file": source.name, "name": "candidate", "kind": "function",
             "start_line": start, "end_line": end, "evidence_ref": ref,
@@ -1703,6 +1706,7 @@ def test_scoped_prefetch_uses_current_native_ranges_and_observed_links(tmp_path,
         for row in block["reads"]:
             assert row["evidence_ref"].startswith("TOOLFACT_") and not row["truncated"]
             record = session.tool_fact_catalog[row["evidence_ref"]]
+            assert record.get("local_dependency_of") == (None if row["evidence_ref"] == ref else "CAND_SITE")
             assert row["dependency_code_hash"] == record["source_revision"]
             assert record["build_context_ids"] == [
                 resolved["build_context_id"] if row["file_path"] == "helper.c" else build

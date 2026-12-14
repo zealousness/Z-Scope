@@ -1008,3 +1008,63 @@ def test_status_link_needs_unique_healthy_definition_and_strong_symbol(problem):
     )
     assert lookup.resolve("a", usr) is None
     assert not lookup("a", usr)
+
+
+def test_consumer_api_pattern_does_not_split_backslash_escape_sequences():
+    import re
+    from zscope.core.candidates.regex import _consumer_api_pattern
+    from zscope.semantics.models import LocalPatternSemantics
+
+    semantics = LocalPatternSemantics()
+    semantics.contracts.shadowed_symbols.update({"s", "b", "bind"})
+
+    # `\b` + `ind` must NOT match builtin `bind` across the backslash boundary.
+    pat_bind = _consumer_api_pattern(
+        r"\bind\s*=\s*strchr\s*\(", semantics, True, expand_slots=False
+    )
+    compiled = re.compile(pat_bind)
+    assert compiled is not None
+    assert r"\(?!" not in pat_bind
+    assert r"\bind\s*=\s*" in pat_bind
+
+    # Real `\bbind\s*\(` after `\b` still matches and is gated by shadowed_symbols.
+    pat_real_bind = _consumer_api_pattern(
+        r"\bbind\s*\(", semantics, True, expand_slots=False
+    )
+    assert re.compile(pat_real_bind) is not None
+    assert "(?!)" in pat_real_bind
+
+    # Single-letter shadowed symbol `s` must NOT rewrite `\s` inside regex escapes.
+    pat_ws = _consumer_api_pattern(r"\bfoo\s*=\s*strchr\s*\(", semantics, True, expand_slots=False)
+    assert re.compile(pat_ws) is not None
+    assert r"\s*" in pat_ws
+
+
+def test_consumer_pattern_cache_rechecks_build_and_same_size_contract_replacement():
+    import re
+
+    from zscope.core.candidates.regex import _consumer_api_pattern
+    from zscope.semantics.build_scope import bind_build_scope
+    from zscope.semantics.contracts import ApiContract, ObjectBinding, SymbolIdentity
+    from zscope.semantics.models import LocalPatternSemantics
+
+    semantics = LocalPatternSemantics()
+    contract = ApiContract(
+        SymbolIdentity("free", build_context_id="build-a"), "deallocator", ObjectBinding("parameter", 0)
+    )
+    semantics.contracts.add(contract)
+
+    def allows_free():
+        regex = _consumer_api_pattern(r"\bfree\s*\(", semantics, True, expand_slots=False)
+        return bool(re.search(regex, "free("))
+
+    with bind_build_scope({"build_context_id": "build-a"}):
+        assert allows_free()
+    with bind_build_scope({"build_context_id": "build-b"}):
+        assert not allows_free()
+    with bind_build_scope({"build_context_id": "build-a"}):
+        assert allows_free()
+        semantics.contracts.contracts[0] = ApiContract(
+            SymbolIdentity("other_free", build_context_id="build-a"), contract.role, contract.carrier
+        )
+        assert not allows_free()

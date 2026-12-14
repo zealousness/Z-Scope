@@ -569,7 +569,7 @@ class SourceIndex:
         )
 
     def search_sections(self, query):
-        terms = re.findall(r"\w+", query.casefold())[:24]
+        terms = tuple(dict.fromkeys(re.findall(r"\w+", query.casefold())))
         ranks = {}
         if terms and self.fts_enabled:
             # The persistent DB may be rebuilt by a different scan. Run BM25
@@ -597,14 +597,15 @@ class SourceIndex:
         hits = []
         for ref, item in self._knowledge.items():
             heading = " ".join(item["heading_path"] + [str(item["source_name"])]).casefold()
+            body = item["text"].casefold()
             reasons = []
             if any(t in heading for t in terms):
                 reasons.append("title")
-            if any(("`" + t + "`") in item["text"].casefold() for t in terms):
+            if any(("`" + t + "`") in body for t in terms):
                 reasons.append("symbol")
             if ref in ranks:
                 reasons.append("bm25")
-            elif any(t in item["text"].casefold() for t in terms):
+            elif any(t in body for t in terms):
                 reasons.append("text")
             if reasons:
                 hits.append(

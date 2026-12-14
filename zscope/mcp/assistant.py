@@ -21,6 +21,7 @@ MAX_PROBE_TIMEOUT_SECONDS = 600
 ARGUMENTS = {
     "projects.list": "",
     "projects.browse": "?path",
+    "projects.overview": "path",
     "projects.open": "path",
     "projects.create": "directory language ?filename ?target_id ?compile_commands ?preset",
     "workspace.read_files": "paths",
@@ -31,12 +32,13 @@ ARGUMENTS = {
     "config.apply": "?config ?patch",
     "config.prepare": "",
     "entries.preview_patterns": "patterns ?search_root",
+    "jobs.list": "?status ?limit ?offset",
     "schedules.list": "",
     "schedules.create": "request_id scan_depth end_mode ?start_at ?stop_at ?daily_window ?maintain",
     "schedules.cancel": "schedule_id base_revision request_id ?stop_running",
     "build.preflight": "level ?scan_depth",
     "build.diagnostics": "?scan_depth",
-    "build.run_compile_db": "command ?directory",
+    "build.run_compile_db": "command ?directory ?append",
     "build.record_links": "?command ?cmake_link_file ?directory",
     "scan.plan": "?scan_depth ?diff_base ?diff_head ?diff_paths ?maintain",
     "scan.run": "request_id ?scan_depth ?stop_at ?diff_base ?diff_head ?diff_paths ?maintain",
@@ -44,7 +46,7 @@ ARGUMENTS = {
     "scan.events": "job_id ?after_seq",
     "scan.result": "job_id",
     "findings.list": "?job_id ?view ?path_prefix ?function ?severity ?acceptance ?validation_status ?category ?query ?page ?limit",
-    "findings.detail": "issue_id ?report_id ?job_id",
+    "findings.detail": "issue_id ?report_id ?job_id ?build_context_id ?view",
     "wiki.overview": "",
     "wiki.enable": "",
     "wiki.import_files": "paths ?doc_kind ?scope_paths",
@@ -55,7 +57,7 @@ ARGUMENTS = {
     "wiki.set_brief_overrides": "human_overrides",
     "wiki.rebuild": "",
     "wiki.rebuild_status": "",
-    "wiki.search": "query ?doc_kind ?module_hint",
+    "wiki.search": "query ?doc_kind ?module_hint ?offset ?limit",
     "review_memory.overview": "",
     "review_memory.enable": "",
     "review_memory.records": "?status",
@@ -63,22 +65,26 @@ ARGUMENTS = {
     "review_memory.overturn": "report_id issue_id build_context_id ?reason",
     "review_memory.patterns": "",
     "review_memory.promote": "pattern_id target ?destination ?suggestion_version",
-    "findings.feedback": "items",
-    "findings.disposition": "report_id issue_id action base_revision base_context_revision ?reason ?expires_at ?duplicate_of",
-    "findings.business_review": "report_id issue_id context_revision answers",
+    "findings.feedback": "items ?job_id",
+    "findings.disposition": "report_id issue_id action base_revision base_context_revision ?reason ?expires_at ?duplicate_of ?job_id",
+    "findings.business_review": "report_id issue_id context_revision answers ?job_id",
     "scan.cancel": "job_id base_revision request_id",
     "scan.resume": "job_id base_revision request_id",
     "semantics.status": "",
     "semantics.initialize": "",
     "semantics.search_symbols": "?q ?page",
-    "semantics.entries": "?state ?q ?page",
+    "semantics.entries": "?state ?q ?page ?decision ?category ?kind",
     "semantics.entry_detail": "collection id",
     "semantics.run_task": "mode version request_id",
     "semantics.task_status": "id ?cursor",
     "semantics.declare_none": "version ?evidence_version",
-    "semantics.declare_primitive": "version inventory_version symbol_id role ?evidence_version ?carrier ?argument ?members ?dereference ?condition ?resource_family ?pairs",
+    "semantics.declare_primitive": "version inventory_version symbol_id role ?evidence_version ?carrier ?argument ?members ?dereference ?condition ?resource_family ?pairs ?lock_mode ?replace",
+    "semantics.declare_primitives": "version inventory_version items ?evidence_version",
     "semantics.skip": "reason ?version",
-    "semantics.review": "items version evidence_version",
+    "semantics.review": "items version evidence_version ?preview",
+    "semantics.review_recommendations": "items version evidence_version",
+    "semantics.promote_recommendations": "items version evidence_version",
+    "semantics.confirm_review": "review_id",
     "semantics.complete": "version evidence_version",
 }
 TYPES = {
@@ -88,9 +94,11 @@ TYPES = {
     "profiles": "object",
     "include_schema": "boolean",
     "include_reference": "boolean",
+    "preview": "boolean",
     "items": "array",
     "answers": "array",
     "limit": "integer",
+    "offset": "integer",
     "patterns": "array",
     "diff_paths": "array",
     "maintain": "boolean",
@@ -98,6 +106,8 @@ TYPES = {
     "scope_paths": "array",
     "human_overrides": "array",
     "enabled": "boolean",
+    "replace": "boolean",
+    "append": "boolean",
     "daily_window": "object",
     "stop_running": "boolean",
     "timeout_seconds": "number",
@@ -123,10 +133,10 @@ SEMANTICS_GET = {
 }
 SEMANTICS_POST = {
     "declare_primitive": "/primitive",
+    "declare_primitives": "/primitives",
     "declare_none": "/declare",
     "skip": "/skip",
     "run_task": "/tasks",
-    "review": "/review",
     "complete": "/complete",
     "initialize": "/initialize",
 }
@@ -155,6 +165,9 @@ def _schema(name: str) -> dict[str, Any]:
         props["doc_kind"]["enum"] = list(DOC_KINDS)
     if "scan_depth" in props:
         props["scan_depth"]["enum"] = ["fast", "balanced", "deep"]
+    for timestamp in ("start_at", "stop_at"):
+        if timestamp in props:
+            props[timestamp]["description"] = "ISO 8601 timestamp with an explicit UTC offset."
     if "diff_head" in props:
         props["diff_head"]["description"] = (
             "Target Git ref (default 'HEAD'). Pass 'WORKTREE' to compare diff_base against "
@@ -163,12 +176,212 @@ def _schema(name: str) -> dict[str, Any]:
     if name == "projects.create":
         props["language"]["enum"] = ["c_cpp", "java"]
         props["preset"]["enum"] = ["fast", "balanced", "deep"]
+        props["preset"]["description"] = "Java supports fast only."
+        props["compile_commands"]["description"] = "C/C++ compile database path relative to directory."
+    elif name == "jobs.list":
+        from ..orchestration.jobs.models import JOB_STATUSES
+
+        props["status"]["enum"] = list(JOB_STATUSES)
+        props["limit"].update(minimum=1, maximum=100, default=20)
+        props["offset"].update(minimum=0, default=0)
     elif name == "build.preflight":
         props["level"]["enum"] = ["quick", "deep"]
     elif name == "schedules.create":
         props["end_mode"]["enum"] = ["complete", "deadline"]
+        props["daily_window"].update(
+            required=["timezone", "start", "end"],
+            properties={
+                "timezone": {"type": "string", "description": "IANA zone, e.g. Asia/Taipei."},
+                "start": {"type": "string", "description": "Local HH:MM."},
+                "end": {"type": "string", "description": "Local HH:MM, exclusive."},
+            },
+            additionalProperties=False,
+        )
     elif name == "semantics.run_task":
         props["mode"]["enum"] = ["inventory", "discovery"]
+    elif name == "semantics.entries":
+        from ..config.api_directory import CATEGORIES, KINDS
+
+        props["category"].update(enum=list(CATEGORIES), description="API documentation section.")
+        props["kind"].update(enum=list(KINDS), description="Public entry type, including aliases.")
+        props["decision"].update(
+            enum=["registered", "ignored", "unreviewed"],
+            description="Filter state=recommended or interfaces by human catalog decision.",
+        )
+    elif name in {"semantics.review_recommendations", "semantics.promote_recommendations"}:
+        from ..config.catalog_reviews import (
+            DECISIONS,
+            HANDLE_CLOSE_ON_ERROR,
+            HANDLE_VALIDITY_KINDS,
+            OWNERSHIP_KINDS,
+            PROMOTE_ACTIONS,
+            PROTOCOLS,
+            RECLAMATION_SCOPES,
+            RELEASE_SEMANTICS,
+            SUCCESS_CONDITIONS,
+        )
+
+        protocol_spec_schema = {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "ownership_domain": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {"type": "string", "enum": list(OWNERSHIP_KINDS)},
+                        "domain_name": {"type": "string"},
+                        "acquire_param_index": {"type": ["integer", "null"], "minimum": 0},
+                        "release_param_index": {"type": ["integer", "null"], "minimum": 0},
+                        "global_name": {"type": "string"},
+                        "same_instance_required": {"type": "boolean"},
+                    },
+                },
+                "acquire_carrier": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["return", "output_argument"]},
+                        "argument_index": {"type": ["integer", "null"], "minimum": 0},
+                    },
+                },
+                "release_carrier": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["argument", "domain_only"]},
+                        "argument_index": {"type": ["integer", "null"], "minimum": 0},
+                    },
+                },
+                "success_condition": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {"type": "string", "enum": list(SUCCESS_CONDITIONS)},
+                        "invalid_value": {"type": ["integer", "null"]},
+                    },
+                },
+                "handle_validity": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {"type": "string", "enum": list(HANDLE_VALIDITY_KINDS)},
+                        "invalid_value": {"type": ["integer", "null"]},
+                        "close_on_error": {"type": "string", "enum": list(HANDLE_CLOSE_ON_ERROR)},
+                    },
+                },
+                "reclamation_scope": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "kind": {"type": "string", "enum": list(RECLAMATION_SCOPES)},
+                        "retains_container": {"type": "boolean"},
+                        "invalidates_borrowed_pointers": {"type": "boolean"},
+                    },
+                },
+                "release_semantics": {"type": "string", "enum": list(RELEASE_SEMANTICS)},
+            },
+        }
+        common_props = {
+            "key": {"type": "string", "description": "Use pair_reviews[].key or relation_reviews[].key (api:<id>) from entries."},
+            "row_version": {"type": "string"},
+            "protocol": {"type": "string", "enum": list(PROTOCOLS)},
+            "condition": {"type": "string"},
+            "note": {"type": "string"},
+            "protocol_spec": protocol_spec_schema,
+        }
+        if name == "semantics.review_recommendations":
+            props["items"].update(
+                minItems=1,
+                maxItems=100,
+                items={
+                    "type": "object",
+                    "required": ["key", "row_version", "decision"],
+                    "additionalProperties": False,
+                    "properties": {
+                        **common_props,
+                        "custom_label": {"type": "string", "maxLength": 64,
+                                         "description": "User-selected project category for a custom directory relation."},
+                        "decision": {"type": "string", "enum": list(DECISIONS)},
+                    },
+                },
+            )
+        else:
+            props["items"].update(
+                minItems=1,
+                maxItems=100,
+                items={
+                    "type": "object",
+                    "required": ["key", "row_version", "action"],
+                    "additionalProperties": False,
+                    "properties": {
+                        **common_props,
+                        "action": {"type": "string", "enum": list(PROMOTE_ACTIONS)},
+                    },
+                },
+            )
+    elif name == "semantics.review":
+        props["preview"].update(
+            enum=[True],
+            description="Must be true. Direct writes are disabled. Use the returned confirmation.",
+        )
+        props["items"].update(
+            minItems=1,
+            maxItems=100,
+            items={
+                "type": "object",
+                "required": ["collection", "id", "row_version", "decision"],
+                "properties": {
+                    "collection": {"type": "string"},
+                    "id": {"type": "string"},
+                    "row_version": {"type": "string"},
+                    "decision": {"type": "string", "enum": ["confirmed", "rejected", "pending"]},
+                    "reason": {"type": "string", "description": "Required when rejecting."},
+                    "cases": {"type": "array", "items": {"type": "object"},
+                              "description": "Explicit conditions for a confirmed interface."},
+                },
+            },
+        )
+    elif name == "semantics.declare_primitives":
+        single = _schema("semantics.declare_primitive")
+        fields = single["properties"]
+        for common in ("project_id", "version", "inventory_version", "evidence_version"):
+            fields.pop(common)
+        props["items"].update(
+            minItems=1,
+            maxItems=100,
+            items={
+                "type": "object",
+                "properties": fields,
+                "required": [key for key in single["required"] if key in fields],
+                "additionalProperties": False,
+            },
+        )
+    elif name == "semantics.declare_primitive":
+        from ..config.api_directory import ROLE_SECTIONS
+
+        props["role"].update(
+            enum=[role for roles in ROLE_SECTIONS.values() for role in roles],
+            description="Executable primitive role across memory, objects, handles, locks, sync, threads, callbacks, data and system categories.",
+        )
+        props["carrier"].update(
+            enum=["return", "argument"],
+            description="Carrier root (defaults to 'return' for allocator/calloc/reallocator/io_acquire, 'argument' for other roles).",
+        )
+        props["condition"].update(
+            enum=["always", "return_nonnull", "return_zero", "return_nonnegative", "return_nonzero"],
+            description="Activation condition (default 'always').",
+        )
+        props["lock_mode"].update(
+            enum=["exclusive", "shared"],
+            description="Optional lock mode for role=lock (defaults to 'exclusive').",
+        )
+        props["pairs"]["description"] = (
+            "Comma-separated paired interface IDs (e.g. 'project:primitive:...' or 'builtin:free')."
+        )
+        props["replace"]["description"] = (
+            "Set true to update an existing pending unbound primitive declaration for the same symbol_id."
+        )
     elif name == "semantics.skip":
         props["reason"].update(
             enum=["user_declined_discovery"],
@@ -176,7 +389,7 @@ def _schema(name: str) -> dict[str, Any]:
         )
     elif name == "llm.configure":
         props["profiles"]["description"] = (
-            "Map of profile name (e.g. 'default') to {base_urls, models, api_key, ...}. "
+            "Map of profile name (e.g. 'default') to base_urls, models, and either api_key or api_keys. "
             "Credentials are stored in ~/.zscope/envs/<project_id>.env and referenced as ${VAR} in zscope.yaml."
         )
         props["env"]["description"] = (
@@ -184,10 +397,17 @@ def _schema(name: str) -> dict[str, Any]:
         )
     if name == "wiki.import_files":
         props["paths"]["minItems"] = 1
+    elif name == "wiki.search":
+        props["query"].update(minLength=1, maxLength=500)
+        props["module_hint"]["maxLength"] = 300
+        props["offset"].update(minimum=0, default=0)
+        props["limit"].update(minimum=1, maximum=100, default=25)
     if name == "findings.list":
         props["view"].update(enum=["with_needs_review", "default", "suppressed"], default="with_needs_review")
         props["page"].update(minimum=1, default=1)
         props["limit"].update(minimum=1, maximum=100, default=20)
+    elif name == "findings.detail":
+        props["view"].update(enum=["with_needs_review", "default", "suppressed"])
     elif name == "findings.feedback":
         props["items"].update(
             minItems=1,
@@ -209,12 +429,12 @@ def _schema(name: str) -> dict[str, Any]:
         props["action"]["enum"] = ["duplicate", "risk_accept", "followup", "clear"]
     elif name == "config.get":
         props["include_schema"].update(
-            default=True,
-            description="Include the single-source public config v3 JSON Schema (default true).",
+            default=False,
+            description="Include the v3 JSON Schema when checking field names or types.",
         )
         props["include_reference"].update(
-            default=True,
-            description="Include a commented v3 reference YAML for this project's language (default true).",
+            default=False,
+            description="Include the commented reference YAML for this project's language.",
         )
     elif name == "config.apply":
         props["patch"]["description"] = (
@@ -253,6 +473,14 @@ def _inside(root: Path, raw: str) -> Path:
     return target
 
 
+def _resolve_inside(root: Path, raw: str) -> Path:
+    resolved_root = root.resolve()
+    target = (resolved_root / raw).resolve(strict=False)
+    if not target.is_relative_to(resolved_root):
+        raise ValueError("Path leaves the selected project")
+    return target
+
+
 def _read_job_log_tail(
     root: Path, job: dict[str, Any], max_bytes: int
 ) -> tuple[str, int] | None:
@@ -285,62 +513,6 @@ def _read_job_log_tail(
     return None
 
 
-def _inspect(path: Path) -> dict[str, Any]:
-    from ..config.v3_preparation import prepare_saved_config
-
-    missing, choices, questions, actions = [], [], [], []
-    try:
-        prepared = prepare_saved_config(str(path))
-        for reason in prepared["version3"]["start_capability"]["reasons"]:
-            code = reason["code"]
-            if code == "multi_target_execution_unwired":
-                choices.append(code)
-                questions.append("本次要扫描哪个构建目标？")
-            elif code not in missing:
-                missing.append(code)
-                questions.append(reason["message"])
-            actions.append(
-                "zscope.semantics.status"
-                if "semantics" in code
-                else "zscope.build.preflight" if "compile" in code else "zscope.config.apply"
-            )
-    except (ValueError, OSError) as exc:
-        message = str(exc)
-        missing.append(message)
-        if "unset environment variable" in message:
-            from ..config.editor import _available_environment
-            from ..config.project_env import project_environment
-            from ..config.support import load_yaml_unique
-
-            _, unresolved = _available_environment(
-                load_yaml_unique(path), project_environment(path)
-            )
-            missing = sorted({name for names in unresolved.values() for name in names})
-            actions.append("zscope.llm.configure")
-        else:
-            actions.append("zscope.config.apply")
-        questions.append(message)
-        prepared = {}
-    from ..config.editor import read_structured_document
-    from ..retrieval.indexing_runtime import resource_limits
-
-    try:
-        current_config = read_structured_document(path)["config"]
-    except (ValueError, OSError):
-        current_config = {}
-    return {
-        "config": current_config,
-        "preparation": prepared,
-        "resources": resource_limits(),
-        "readiness": {
-            "missing_required": missing,
-            "ambiguous_choices": choices,
-            "suggested_questions": questions,
-            "next_actions": list(dict.fromkeys(actions)),
-        },
-    }
-
-
 def _probe(
     path: Path, profile: str = "default", timeout_seconds: float = DEFAULT_PROBE_TIMEOUT_SECONDS
 ) -> dict[str, Any]:
@@ -354,18 +526,23 @@ def _probe(
             f"timeout_seconds must be between {MIN_PROBE_TIMEOUT_SECONDS} and {MAX_PROBE_TIMEOUT_SECONDS}"
         )
     from ..retrieval.indexing_identity import file_digest
+    from ..config.config import llm_credential_fingerprint
 
     config_digest = file_digest(path)
     llm = ConfigLoader.load(str(path), read_only=True).llms[profile]
 
-    def probe(pair: tuple[str, str]) -> dict[str, Any]:
-        url, model = pair
+    credentials = sorted({key for _url, key in llm.endpoint_slots if key}, key=len, reverse=True)
+
+    def probe(pair: tuple[int, str, str, str]) -> dict[str, Any]:
+        slot, url, key, model = pair
         started = time.monotonic()
         endpoint = url.rstrip("/")
         if not endpoint.endswith("/chat/completions"):
             endpoint += "/chat/completions"
         row: dict[str, Any] = {
             "endpoint": url,
+            "slot": slot,
+            "quota_fingerprint": llm_credential_fingerprint(key),
             "profile": profile,
             "model": model,
             "reachable": False,
@@ -391,16 +568,16 @@ def _probe(
                         async with client.stream(
                             "POST",
                             endpoint,
-                            headers={"Authorization": "Bearer " + llm.api_key},
+                            headers={"Authorization": "Bearer " + key},
                             json=data,
                         ) as response:
                             row["status"] = response.status_code
                             if response.status_code != 200:
                                 async for part in response.aiter_bytes(chunk_size=1200):
                                     detail = part.decode("utf-8", errors="replace")
-                                    row["error_detail"] = detail.replace(llm.api_key, "[redacted]")[
-                                        :300
-                                    ]
+                                    for credential in credentials:
+                                        detail = detail.replace(credential, "[redacted]")
+                                    row["error_detail"] = detail[:300]
                                     break
                                 if response.status_code in {400, 422}:
                                     continue
@@ -454,7 +631,11 @@ def _probe(
         row["latency_ms"] = round((time.monotonic() - started) * 1000)
         return row
 
-    pairs = [(url, model) for url in llm.base_urls for model in llm.models]
+    pairs = [
+        (slot, url, key, model)
+        for slot, (url, key) in enumerate(llm.endpoint_slots, start=1)
+        for model in llm.models
+    ]
     from ..retrieval.indexing_runtime import local_workers
 
     with ThreadPoolExecutor(max_workers=local_workers(4, len(pairs), 16)) as pool:
@@ -477,8 +658,27 @@ def _probe(
 
 class AssistantProvider:
     protocol_version = "2025-06-18"
+    instructions = (
+        "Start with zscope.projects.list for known projects or zscope.projects.overview "
+        "for an absolute directory on the execution host. Use zscope.projects.open for an "
+        "existing config or zscope.projects.create to create one. Reuse its project_id. "
+        "For setup, call zscope.onboard.inspect and group unresolved questions. "
+        "To continue previous work, call zscope.jobs.list, then zscope.scan.status using "
+        "the selected job_id. Check report_available, partial and coverage before interpreting "
+        "an empty findings list. Follow next_offset when has_more is true for results "
+        "that must be complete. Report any prevalidation_plan or snapshot_sync_pending "
+        "warnings. Never approve semantics on the user's behalf or assume blanket consent. "
+        "Preview with semantics.review(preview=true), semantics.review_recommendations, "
+        "or semantics.promote_recommendations. "
+        "Explain scope, then use exactly one user selection via the MCP form or Web link. "
+        "Never fill in the user's choices or write YAML to bypass review. "
+        "Request zscope.guided_setup_and_scan for the full walkthrough."
+    )
 
     def __init__(self, library: ProjectLibrary | None = None):
+        from .assistant_reviews import ReviewInbox
+
+        self.review_inbox = ReviewInbox()
         self._library = library
         self._lock = threading.Lock()
 
@@ -560,36 +760,78 @@ class AssistantProvider:
 
     def list_tools(self, version: str = "") -> list[dict[str, Any]]:
         descriptions = {
-            "scan.plan": "Preview full, Git diff (diff_base, optional diff_head='HEAD'|'WORKTREE' and diff_paths), or maintain mode.",
+            "projects.list": "Start here for known projects. Returns saved config paths, availability and project_id on this host.",
+            "projects.browse": "Find directories and .yaml/.yml files on the execution host. Use projects.overview to identify a project.",
+            "projects.overview": "Inspect an absolute host directory before setup. Samples languages, build files and config names without writing or registering a project.",
+            "projects.open": "Open an existing YAML or a directory containing zscope.yaml. Reuse the returned project_id for this project.",
+            "projects.create": "Write a new v3 config in the selected host directory. Use projects.overview first to check language and existing files.",
+            "workspace.read_files": "Read project text files, up to 128000 characters each. Check per-path exists, error and truncated fields.",
+            "onboard.inspect": "First setup check after opening a project. Read readiness, missing settings, suggested questions, next_actions and checks not yet run.",
+            "llm.configure": "Save named LLM profiles in the Linux user environment. Pass base_urls, models and api_key or api_keys for each profile, or paste env text for the configured variables.",
+            "config.get": "Read saved v3 settings with ${VAR} references intact. Request include_schema or include_reference for field definitions or examples.",
+            "config.probe_llm": "Send a test request to the chosen profile (defaults to 'default'). Check reachability, timing and structured responses.",
+            "config.apply": "Save a deep-merged patch or replace the entire config. Use config.get with include_schema=true before editing unknown fields.",
+            "config.prepare": "Check saved configuration and start capability without running a build, model probe or job.",
+            "entries.preview_patterns": "Check interface file patterns against the selected project and its path filters. Returns counts and example paths.",
+            "jobs.list": "Find recent jobs for this project, newest first. Filter by status and use a returned job_id with scan.status or scan.result.",
+            "schedules.list": "List scheduled runs and their states. Use jobs.list for past and current jobs.",
+            "schedules.create": "Schedule a run. Use a time-zone-qualified stop_at only for deadline. Daily windows may cross midnight.",
+            "schedules.cancel": "Cancel a schedule using its latest revision. Set stop_running=true only to stop its active run as well.",
+            "build.preflight": "quick checks compiler options and real includes (respecting include_paths/exclude_paths). deep starts cached bitcode compilation/linking; poll build.diagnostics instead of re-calling level=deep (calling deep after a completed run launches a new run).",
+            "build.diagnostics": "Read quick and deep checks, build log tails and per-target diagnostics.",
+            "build.run_compile_db": "Run a build tool or project-internal script argv in the selected Linux project (inline interpreter flags such as python3 -c are disallowed). Set append=true to merge incremental build targets into existing compile_commands.json instead of overwriting. Poll build.diagnostics for logs and error_excerpts.",
+            "build.record_links": "Record a C/C++ link target from its actual command arguments or a project CMake link.txt file.",
+            "scan.plan": "Preview full, Git diff (diff_base, optional diff_head='HEAD'|'WORKTREE' and diff_paths), or maintain mode. workers estimates current concurrency, worker_caps gives limits. C/C++ fast_static_workers is rechecked against unlinked units, thresholds and resources at runtime.",
             "scan.run": "Start the planned static job using a stable request_id. Pass diff_head='WORKTREE' to scan uncommitted local changes. maintain and diff_base are mutually exclusive.",
-            "scan.status": "Check durable job status, live indexing/analysis phase and progress counts, and the latest scanner.log tail (log_tail).",
-            "findings.list": "Page through a project or bound job report. path_prefix selects a module directory.",
-            "findings.detail": "Read the finding's Markdown evidence, source excerpts, human review and writeback revisions.",
-            "findings.feedback": "Save human decisions and explanations. confirmed and false_positive map to validated and rejected.",
-            "findings.disposition": "Save a disposition using revision and context_revision from the detail disposition.",
-            "findings.business_review": "Answer business questions with id, answer, source_note and expected_revision from detail.",
+            "scan.status": "Read progress, phase, revision, optional diagnosis and log tail. Check validation_progress.streaming_limits and prevalidation_plan for recovery warnings. If job_id is unknown, use jobs.list first.",
+            "scan.events": "Read the job timeline. Pass after_seq to fetch later events without repeating earlier ones.",
+            "scan.result": "Read the selected job's report availability, progress and results. Partial results are read-only.",
+            "findings.list": "Page through the current or selected job report. Check report_status, report_available, partial and coverage before interpreting counts. Filter by path_prefix for one module.",
+            "findings.detail": "Read evidence and review revisions. Reuse issue_id, report_id, view, build_context_id and any job_id from the list. Old IDs require the exact build.",
+            "wiki.overview": "Check whether project knowledge is enabled and list imported documents and their status.",
+            "wiki.enable": "Enable project knowledge and automatic maintenance in the saved configuration.",
             "wiki.import_files": "Import Linux project-relative documents and return one conversion receipt per file, including skipped scanned pages.",
             "wiki.import_markdown": "Import UTF-8 Markdown text with a plain .md or .markdown filename. Check the returned receipt.",
+            "wiki.update_import": "Change an imported document's title or enabled state using its import_id from wiki.overview.",
+            "wiki.remove_import": "Remove a document from project knowledge by import_id. Check wiki.overview before removing it.",
+            "wiki.brief": "Read the current project brief and human pins before replacing any overrides.",
             "wiki.set_brief_overrides": "Replace the human pins and start incremental Wiki maintenance.",
-            "wiki.search": "Search cited sections and constraints. Optional filters are doc_kind and module_hint.",
+            "wiki.rebuild": "Start incremental compilation of project knowledge. Poll wiki.rebuild_status for completion.",
+            "wiki.rebuild_status": "Check rebuild progress, compiler_limits and errors. A chunk_planning failure gives the file, lines, estimated tokens and input budget before extraction.",
+            "wiki.search": "Search cited sections and constraints (1–500 characters). Filter by doc_kind or module_hint. Check total and truncated. Repeat with the same query and filters using next_offset as offset until null (limit 1–100, default 25). Snippets are previews of up to 420 characters.",
+            "review_memory.overview": "Check the project's review memory settings and extraction status.",
+            "review_memory.enable": "Enable project review memory and automatic extraction in the saved configuration.",
+            "review_memory.records": "List previous review records and follow-up questions. Use review_id with review_memory.clarify.",
             "review_memory.clarify": "Submit a verifiable explanation for an existing review and queue it for extraction.",
             "review_memory.overturn": "Restore a suppressed finding using its exact report, issue and build identity.",
+            "review_memory.patterns": "List proposed knowledge updates and suggestion versions for human review before promotion.",
             "review_memory.promote": "After explicit human approval, promote the stored suggestion. C/C++ primitives enter human review as pending.",
-            "llm.configure": "Save named LLM profiles in the Linux user environment. Pass profiles mapping names to base_urls, models and api_key, or paste env text for the configured variables.",
-            "config.get": "Read the saved v3 configuration (preserving ${VAR} references), single-source v3 JSON Schema, and commented reference YAML for this project.",
-            "config.apply": "Validate and atomically update zscope.yaml. Prefer patch (deep-merged onto the saved v3 document, preserving llms/wiki/review_memory/targets) or pass config for full v3 document replacement. Call zscope.config.get first to check exact v3 field names.",
-            "build.preflight": "quick checks compiler options and real includes. deep starts cached bitcode compilation/linking.",
-            "build.run_compile_db": "Run the supplied build argv in the selected Linux project. Poll build.diagnostics for logs.",
-            "build.diagnostics": "Read quick and deep checks, build log tails and per-target diagnostics.",
-            "semantics.skip": "Only after the user explicitly declines discovery. Pass reason=user_declined_discovery.",
+            "findings.feedback": "Save 1–50 human decisions. confirmed and false_positive map to validated and rejected. Check snapshot_sync_pending even on success. Refresh and review conflicts before retrying.",
+            "findings.disposition": "Save a disposition using revision and context_revision from the detail disposition.",
+            "findings.business_review": "Answer business questions with id, answer, source_note and expected_revision from detail.",
+            "scan.cancel": "Request cancellation of a queued or running job using its current revision and a stable request_id.",
+            "scan.resume": "Resume an interrupted job with the current revision from scan.status. Reuse request_id only to retry the same request.",
+            "semantics.status": "Check C/C++ project declaration readiness, document version and review progress.",
+            "semantics.initialize": "Create an empty C/C++ project declaration file if missing. Existing declarations are preserved.",
+            "semantics.search_symbols": "Find symbols in the current C/C++ inventory by name and page. Use returned IDs for declarations.",
+            "semantics.entries": "Use state=catalog for featured APIs, interfaces for the full 10-category directory and relation_reviews (with per-relation support & missing_capabilities), resources for verified groups, recommended for pairs and pair_reviews, optional for clues or todo for outstanding decisions. Filter by category, kind, q and page. Directory registration alone is catalog-only; eligible relations can be promoted via promote_recommendations.",
+            "semantics.entry_detail": "Read one declaration's evidence and current revision before submitting a human decision.",
             "semantics.run_task": "Start inventory or discovery, bound to the current document version.",
-            "semantics.review": "Review selected items with collection, id, row_version, decision and reason.",
-            "schedules.create": "Use absolute timestamps and end_mode=complete or deadline. A daily_window may cross midnight.",
+            "semantics.task_status": "Poll an inventory or discovery task by id. Use cursor to continue reading its progress.",
+            "semantics.declare_none": "Record that no project primitives are known before discovery. This does not skip discovery.",
+            "semantics.declare_primitive": "Record a known C/C++ interface using the current inventory symbol and document versions.",
+            "semantics.declare_primitives": "Declare 1–100 distinct pending interfaces from one current inventory in a single atomic save. Pass shared versions once. An invalid item rejects the whole batch.",
+            "semantics.skip": "Only after the user explicitly declines discovery. Pass reason=user_declined_discovery.",
+            "semantics.review": "Preview manual decisions with preview=true. Explain review_conditions including auto_promoted (unknown becomes unconditional). Never accept all by default. Only the user selects what to save in the returned confirmation.",
+            "semantics.review_recommendations": "Preview selected pair_reviews or relation_reviews. Relations accept key, row_version, decision, optional note, condition and custom_label for custom categories only. Explain scope. Never select on behalf of the user. After user confirmation, read the receipt without resubmission.",
+            "semantics.promote_recommendations": "Preview promoting eligible advisory pairs (pair_reviews) or 10-category directory relations (relation_reviews with api:<id> key and support.can_promote=true) into formal executable contracts in zscope.semantics.yaml, or demoting already-promoted items. Explain support level, missing limitations and compiled roles. Never promote without user selection via confirm_review.",
+            "semantics.confirm_review": "For confirmation.mode=form, open the client's selection form once. For web, give the user confirmation.web_path on this server and check the receipt here. Never operate the form, link or other write tools on their behalf. saved=true is final.",
+            "semantics.complete": "Finish a reviewed C/C++ declaration set using the current document and evidence versions.",
         }
         return [
             {
                 "name": "zscope." + name,
-                "description": descriptions.get(name, name.replace(".", " ").replace("_", " ")),
+                "description": descriptions[name],
                 "inputSchema": _schema(name),
             }
             for name in ARGUMENTS
@@ -644,8 +886,18 @@ class AssistantProvider:
             return self.library.list()
         if name == "projects.browse":
             return self.library.browse(args.get("path", ""))
+        if name == "projects.overview":
+            from .assistant_onboarding import project_overview
+
+            return project_overview(args["path"])
         if name == "projects.open":
-            return self.library.open(args["path"])
+            try:
+                return self.library.open(args["path"])
+            except FileNotFoundError as exc:
+                raise ValueError(
+                    "未找到指定路径或 zscope.yaml。用 zscope.projects.overview 查看工程目录，"
+                    "再用 zscope.projects.open 打开已有配置或用 zscope.projects.create 新建。"
+                ) from exc
         if name == "projects.create":
             return self.library.create(args)
         if name.startswith(("wiki.", "review_memory.")):
@@ -656,13 +908,36 @@ class AssistantProvider:
             from .assistant_findings import findings_tool
 
             return findings_tool(self.library.context(args.pop("project_id")), name, args)
-        path = self.library.resolve_path(args.pop("project_id"))
+        project_id = args.pop("project_id")
+        path = self.library.resolve_path(project_id)
         root = path.parent
+        if name == "jobs.list":
+            from .assistant_jobs import list_jobs
+
+            return list_jobs(path, args)
         if name.startswith("semantics."):
             action = name.split(".")[1]
             from ..web.semantics_service import SemanticsService
 
             service = SemanticsService(path)
+            if action in {"review", "review_recommendations", "promote_recommendations"}:
+                if action == "review" and args.get("preview") is not True:
+                    return {
+                        "success": False, "saved": False, "code": "human_confirmation_required",
+                        "error": "请先用 preview=true 预检，由用户在表单或网页中选择。禁止代替用户提交。",
+                    }
+                endpoint = "/api/semantics/" + {
+                    "review": "review",
+                    "review_recommendations": "recommendations",
+                    "promote_recommendations": "recommendations/promote",
+                }[action]
+                return self.review_inbox.prepare(service, project_id, endpoint, args)
+            if action == "confirm_review":
+                try:
+                    result = self.review_inbox.request(service, args["review_id"])
+                except ValueError as exc:
+                    return {"success": False, "code": "review_unavailable", "error": str(exc)}
+                return {**result, "success": result["state"] != "failed"}
             if action in SEMANTICS_GET:
                 status, data = service.get(
                     "/api/semantics" + SEMANTICS_GET[action], urlencode(args)
@@ -722,6 +997,7 @@ class AssistantProvider:
             from dataclasses import asdict
             from ..config.config import ConfigLoader
             from ..orchestration.adaptive_spec import AdaptiveSpecPlanner
+            from ..orchestration.jobs.prevalidation_plan import prevalidation_plan_limits
 
             from ..orchestration.jobs.models import JobError
             from ..orchestration.jobs.runner import scan_options
@@ -733,6 +1009,9 @@ class AssistantProvider:
                 raise ValueError(str(exc)) from exc
             return {
                 **asdict(AdaptiveSpecPlanner().plan(config)),
+                "prevalidation_plan_limits": (
+                    prevalidation_plan_limits() if config.project.language == "c_cpp" else None
+                ),
                 **options,
                 "static_only": True,
                 "scan_mode": (
@@ -752,27 +1031,72 @@ class AssistantProvider:
                     raise ValueError("log_tail_bytes must be between 0 and 32768")
             result = dict(
                 getattr(
-                    McpJobsAdapter(path, static_only=True), "start" if action == "run" else action
+                    McpJobsAdapter(path, static_only=action == "run"),
+                    "start" if action == "run" else action,
                 )(args)
             )
             if action == "status" and result.get("success"):
                 job_data = (result.get("data") or {}).get("job")
                 if isinstance(job_data, dict):
+                    result["validation_progress"] = job_data.get("validation_progress")
+                    if job_data.get("prevalidation_plan"):
+                        result["prevalidation_plan"] = job_data["prevalidation_plan"]
                     tail = _read_job_log_tail(root, job_data, log_tail_bytes)
                     if tail is not None:
                         result["log_tail"], result["log_size_bytes"] = tail
+                    from .assistant_jobs import add_job_diagnosis
+
+                    add_job_diagnosis(result)
             if result.get("success") and build is not None:
                 result["preflight"] = quick
             return result
         if name == "workspace.read_files":
+            resolved_root = root.resolve()
             files = []
             for raw in args["paths"]:
-                target = _inside(root, raw)
-                with target.open(encoding="utf-8", errors="replace") as stream:
-                    content = stream.read(128001)
+                target = _resolve_inside(resolved_root, raw)
+                rel = str(target.relative_to(resolved_root))
+                if not target.exists():
+                    files.append(
+                        {
+                            "path": rel,
+                            "exists": False,
+                            "text": None,
+                            "truncated": False,
+                            "error": "File not found",
+                        }
+                    )
+                    continue
+                if target.is_dir():
+                    files.append(
+                        {
+                            "path": rel,
+                            "exists": True,
+                            "is_dir": True,
+                            "text": None,
+                            "truncated": False,
+                            "error": "Path is a directory",
+                        }
+                    )
+                    continue
+                try:
+                    with target.open(encoding="utf-8", errors="replace") as stream:
+                        content = stream.read(128001)
+                except OSError as exc:
+                    files.append(
+                        {
+                            "path": rel,
+                            "exists": target.exists(),
+                            "text": None,
+                            "truncated": False,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
                 files.append(
                     {
-                        "path": str(target.relative_to(root)),
+                        "path": rel,
+                        "exists": True,
                         "text": content[:128000],
                         "truncated": len(content) > 128000,
                     }
@@ -852,9 +1176,9 @@ class AssistantProvider:
             }
             if parse_error is not None:
                 payload["parse_error"] = parse_error
-            if args.get("include_schema", True):
+            if args.get("include_schema", False):
                 payload["schema"] = public_json_schema()
-            if args.get("include_reference", True):
+            if args.get("include_reference", False):
                 payload["reference_yaml"] = reference_config_yaml(
                     language if language in {"c_cpp", "java"} else "c_cpp"
                 )
@@ -880,8 +1204,8 @@ class AssistantProvider:
                     "success": False,
                     "error": str(exc),
                     "hint": (
-                        "Call zscope.config.get to inspect the current config, v3 JSON Schema, "
-                        "and commented reference YAML. Prefer patch for incremental edits."
+                        "Call zscope.config.get with include_schema=true to check v3 fields. "
+                        "For examples set include_reference=true. Prefer patch for incremental edits."
                     ),
                     "readiness": {
                         "missing_required": [str(exc)],
@@ -890,4 +1214,6 @@ class AssistantProvider:
                         "next_actions": ["zscope.config.get", "zscope.config.apply"],
                     },
                 }
-        return _inspect(path)
+        from .assistant_onboarding import inspect_project
+
+        return inspect_project(path)

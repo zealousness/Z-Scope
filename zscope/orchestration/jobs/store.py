@@ -25,6 +25,7 @@ from typing import (
     Iterator,
     List,
     Literal,
+    Mapping,
     Optional,
     Sequence,
     Tuple,
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
         RecoveryIdentity,
         TrustedInstanceResultReceipt,
     )
+    from .prevalidation_plan import TrustedPreValidationPlanReceipt
     from .work_queue import WorkQueue
 
 from .models import ACTIVE_STATUSES, TERMINAL_STATUSES, JobError, bounded_event_data, utc_now_iso
@@ -49,6 +51,7 @@ SCHEMA_ID = "zscope.scan-jobs.store"
 SCHEMA_VERSION = 1
 
 _SQLITE_PRAGMA_LOCK = threading.Lock()
+_WAL_CONFIGURED_FILES: set[tuple[int, int]] = set()
 
 
 @dataclass
@@ -607,13 +610,27 @@ class JobStore:
         connection = sqlite3.connect(str(self.db_path), timeout=30.0, factory=_StoreConnection)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 30000")
-        with _SQLITE_PRAGMA_LOCK:
-            try:
-                connection.execute("PRAGMA journal_mode = WAL")
-            except sqlite3.OperationalError:
-                # Another connection is switching journal mode; WAL is best
-                # effort here because correctness comes from busy_timeout.
-                pass
+        db_key: tuple[int, int] | None = None
+        try:
+            st = self.db_path.stat()
+            db_key = (st.st_dev, st.st_ino)
+        except OSError:
+            db_key = None
+        if db_key is None or db_key not in _WAL_CONFIGURED_FILES:
+            with _SQLITE_PRAGMA_LOCK:
+                if db_key is None or db_key not in _WAL_CONFIGURED_FILES:
+                    try:
+                        mode_row = connection.execute("PRAGMA journal_mode = WAL").fetchone()
+                        if mode_row is not None and str(mode_row[0]).lower() == "wal":
+                            try:
+                                st = self.db_path.stat()
+                                _WAL_CONFIGURED_FILES.add((st.st_dev, st.st_ino))
+                            except OSError:
+                                pass
+                    except sqlite3.OperationalError:
+                        # Another connection is switching journal mode; WAL is best
+                        # effort here because correctness comes from busy_timeout.
+                        pass
         connection.execute("PRAGMA synchronous = NORMAL")
         return connection
 
@@ -886,6 +903,20 @@ class JobStore:
 
     # -- job lifecycle -------------------------------------------------------
 
+    @staticmethod
+    def _require_project_idle(connection: sqlite3.Connection) -> None:
+        active = connection.execute(
+            "SELECT job_id, status FROM jobs "
+            "WHERE status IN ('queued', 'running', 'stopping') LIMIT 1"
+        ).fetchone()
+        if active is not None:
+            raise JobError(
+                "project_scan_active",
+                "another scan job is already active for this project",
+                status_code=409,
+                details={"active_job_id": active["job_id"], "status": active["status"]},
+            )
+
     def create_job(self, fields: Dict[str, Any]) -> Dict[str, Any]:
         payload = {column: fields.get(column) for column in _JOB_COLUMNS}
         for key, default in (
@@ -902,20 +933,7 @@ class JobStore:
         placeholders = ", ".join(f":{column}" for column in _JOB_COLUMNS)
         try:
             with self._write() as connection:
-                active = connection.execute(
-                    "SELECT job_id, status FROM jobs "
-                    "WHERE status IN ('queued', 'running', 'stopping') LIMIT 1"
-                ).fetchone()
-                if active is not None:
-                    raise JobError(
-                        "project_scan_active",
-                        "another scan job is already active for this project",
-                        status_code=409,
-                        details={
-                            "active_job_id": active["job_id"],
-                            "status": active["status"],
-                        },
-                    )
+                self._require_project_idle(connection)
                 connection.execute(
                     f"INSERT INTO jobs ({columns}) VALUES ({placeholders})",
                     payload,
@@ -1208,7 +1226,7 @@ class JobStore:
             return (
                 directory.is_relative_to(job_dir)
                 and path.is_relative_to(directory)
-                and path.suffix == ".json"
+                and (path.suffix == ".json" or path.name.endswith(".json.gz"))
             )
         except (OSError, RuntimeError, ValueError):
             return False
@@ -1263,6 +1281,19 @@ class JobStore:
                     raise JobError(
                         "invalid_checkpoint_binding",
                         "checkpoint coordinates do not match the run",
+                        status_code=409,
+                    )
+                if kind == "prevalidation_plan_persisted" and not self._prevalidation_plan_data_bound(
+                    payload,
+                    job_id=job_id,
+                    run_id=run_id,
+                    run_dir=str(job["run_dir"]),
+                    input_revision=str(job["input_revision"]),
+                    plan_fingerprint=plan,
+                ):
+                    raise JobError(
+                        "invalid_prevalidation_plan_binding",
+                        "prevalidation plan coordinates do not match the run",
                         status_code=409,
                     )
                 if input_current_guard is not None:
@@ -1613,7 +1644,8 @@ class JobStore:
                         "instance result receipt exceeds event bounds",
                         status_code=409,
                     )
-            input_current_guard()
+            if receipt is not None or prepared is not None:
+                input_current_guard()
             result = queue.settle(
                 claim.item_id,
                 action="complete",
@@ -1674,6 +1706,141 @@ class JobStore:
                     else None
                 ),
             )
+
+    @staticmethod
+    def _prevalidation_plan_data_bound(
+        data: Mapping[str, Any],
+        *,
+        job_id: str,
+        run_id: str,
+        run_dir: str,
+        input_revision: str,
+        plan_fingerprint: str,
+    ) -> bool:
+        from .prevalidation_plan import PREVALIDATION_ARTIFACT_DIR
+
+        if (
+            data.get("job_id") != job_id
+            or data.get("producer_run_id") != run_id
+            or data.get("input_revision") != input_revision
+            or data.get("plan_fingerprint") != plan_fingerprint
+            or not plan_fingerprint
+        ):
+            return False
+        content_sha = data.get("content_sha256")
+        comp_sha = data.get("compressed_sha256")
+        rec_digest = data.get("recovery_identity_digest")
+        comp_bytes = data.get("compressed_byte_count")
+        artifact_raw = data.get("artifact_path")
+        if (
+            not isinstance(content_sha, str)
+            or len(content_sha) != 64
+            or not isinstance(comp_sha, str)
+            or len(comp_sha) != 64
+            or not isinstance(rec_digest, str)
+            or len(rec_digest) != 64
+            or type(comp_bytes) is not int
+            or comp_bytes <= 0
+            or not isinstance(artifact_raw, str)
+            or not artifact_raw
+        ):
+            return False
+        try:
+            expected_dir = (Path(run_dir).resolve() / PREVALIDATION_ARTIFACT_DIR).resolve()
+            artifact = Path(artifact_raw)
+            if not artifact.is_absolute():
+                return False
+            if artifact.parent.resolve() != expected_dir:
+                return False
+            if artifact.name != f"plan.{content_sha}.json.gz":
+                return False
+        except OSError:
+            return False
+        return True
+
+    def trusted_prevalidation_plan(
+        self,
+        *,
+        current: "CurrentAttempt",
+        expected: "RecoveryIdentity",
+    ) -> Optional["TrustedPreValidationPlanReceipt"]:
+        """Read a bound pre-validation plan receipt matching the exact RecoveryIdentity."""
+        from .prevalidation_plan import (
+            PREVALIDATION_PLAN_EVENT_KIND,
+            TrustedPreValidationPlanReceipt,
+            recovery_identity_digest,
+            recovery_identity_to_dict,
+        )
+
+        if (
+            current.job_id != expected.job_id
+            or current.input_revision != expected.input_revision
+            or not expected.plan_fingerprint
+        ):
+            return None
+        expected_digest = recovery_identity_digest(expected)
+        expected_identity_dict = recovery_identity_to_dict(expected)
+        try:
+            with self._write() as connection:
+                self._checked_bound_job(
+                    connection,
+                    job_id=current.job_id,
+                    run_id=current.run_id,
+                    owner_token=current.owner_token,
+                    input_revision=current.input_revision,
+                )
+                rows = connection.execute(
+                    "SELECT e.*,r.run_dir AS receipt_run_dir,r.input_revision AS receipt_input_revision,"
+                    "r.plan_fingerprint AS receipt_plan FROM bound_event_receipts r "
+                    "JOIN events e ON e.seq=r.event_seq AND e.job_id=r.job_id AND e.run_id=r.run_id "
+                    "WHERE r.job_id=? AND r.input_revision=? AND r.plan_fingerprint=? "
+                    "AND e.kind=? ORDER BY r.event_seq DESC LIMIT 8",
+                    (
+                        current.job_id,
+                        current.input_revision,
+                        expected.plan_fingerprint,
+                        PREVALIDATION_PLAN_EVENT_KIND,
+                    ),
+                ).fetchall()
+                for row in rows:
+                    try:
+                        data = json.loads(row["data_json"])
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if not self._prevalidation_plan_data_bound(
+                        data,
+                        job_id=current.job_id,
+                        run_id=str(row["run_id"]),
+                        run_dir=str(row["receipt_run_dir"]),
+                        input_revision=current.input_revision,
+                        plan_fingerprint=expected.plan_fingerprint,
+                    ):
+                        continue
+                    if (
+                        data.get("recovery_identity_digest") != expected_digest
+                        or data.get("recovery_identity") != expected_identity_dict
+                    ):
+                        continue
+                    return TrustedPreValidationPlanReceipt(
+                        seq=int(row["seq"]),
+                        job_id=current.job_id,
+                        producer_run_id=str(row["run_id"]),
+                        run_dir=Path(str(row["receipt_run_dir"])).resolve(),
+                        input_revision=str(row["receipt_input_revision"]),
+                        plan_fingerprint=str(row["receipt_plan"]),
+                        artifact_path=Path(str(data["artifact_path"])),
+                        content_sha256=str(data["content_sha256"]),
+                        compressed_sha256=str(data["compressed_sha256"]),
+                        compressed_byte_count=int(data["compressed_byte_count"]),
+                        recovery_identity_digest=expected_digest,
+                    )
+                return None
+        except sqlite3.Error as exc:
+            raise JobError(
+                "store_unreadable", "cannot read a bound prevalidation plan", status_code=503
+            ) from exc
 
     def trusted_completion(
         self,
@@ -1911,20 +2078,7 @@ class JobStore:
                 if existing is not None:
                     self._raise_on_marker_mismatch(existing, request_id, endpoint, payload_hash)
                     return RequestReservation(False, str(existing["job_id"]))
-                active = connection.execute(
-                    "SELECT job_id, status FROM jobs "
-                    "WHERE status IN ('queued', 'running', 'stopping') LIMIT 1"
-                ).fetchone()
-                if active is not None:
-                    raise JobError(
-                        "project_scan_active",
-                        "another scan job is already active for this project",
-                        status_code=409,
-                        details={
-                            "active_job_id": active["job_id"],
-                            "status": active["status"],
-                        },
-                    )
+                self._require_project_idle(connection)
                 connection.execute(f"INSERT INTO jobs ({columns}) VALUES ({placeholders})", payload)
                 self._insert_request(
                     connection,
@@ -1956,6 +2110,7 @@ class JobStore:
         request_id: str,
         endpoint: str,
         payload_hash: str,
+        before_rearm: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> RequestReservation:
         """Atomically re-arm the job for a new attempt and register the marker.
 
@@ -2006,6 +2161,11 @@ class JobStore:
                     status_code=409,
                     details={"job_id": job_id, "status": current["status"]},
                 )
+            self._require_project_idle(connection)
+            if before_rearm is not None:
+                # Keep this exact old run reserved throughout bounded orphan
+                # cleanup. Failure leaves its identity and request key intact.
+                before_rearm(current)
             connection.execute(
                 f"UPDATE jobs SET {', '.join(assignments)} "
                 "WHERE job_id = :job_id AND revision = :expected_revision",

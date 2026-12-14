@@ -430,6 +430,23 @@ def test_claim_token_required_and_reassignment_rebinds_current_claim(tmp_path: P
     assert done["status"] == "completed"
 
 
+def test_renew_lease_only_extends_the_current_live_claim(tmp_path: Path) -> None:
+    queue = make_queue(tmp_path / "queue.db", lease_seconds=10.0)
+    queue.enqueue([item("x")], batch_no=1)
+    claim = _claim_one(queue, now=100.0)
+    item_id, token = claim["item_id"], claim["claim_token"]
+
+    assert queue.renew_lease(item_id, claim_token=token, extend_seconds=10, now=105) == 115
+    assert queue.renew_lease(item_id, claim_token=token, extend_seconds=1, now=106) == 115
+    assert queue.claim_batch(1, now=110)["claimed"] == []
+    assert queue.renew_lease(item_id, claim_token=token, extend_seconds=10, now=115) is None
+
+    replacement = _claim_one(queue, now=115.0)
+    assert replacement["claim_token"] != token
+    assert queue.renew_lease(item_id, claim_token=token, extend_seconds=30, now=116) is None
+    assert queue.snapshot(now=116)["remaining"][0]["claim_expires_at"] == 125
+
+
 def test_stale_claim_rejected_across_reopen_and_input_recovery(tmp_path: Path) -> None:
     path = tmp_path / "queue.db"
     queue = make_queue(path, lease_seconds=1.0)
@@ -1188,3 +1205,34 @@ def test_parked_discovery_deferral_is_not_claimable_or_attempt_failed(tmp_path: 
     assert snap["discovery_blocked_count"] == 0
     revived = queue.claim_batch(1, now=1202.0)["claimed"]
     assert [entry["scope_key"] for entry in revived] == ["parent"]
+
+
+def test_validation_work_item_stays_within_payload_limit_for_large_entry_counts(
+    tmp_path: Path,
+) -> None:
+    from zscope.orchestration.jobs.scan_work import validation_work_item
+
+    identities = [f"{i:064x}" for i in range(1500)]
+    child = validation_work_item(identities=identities)
+    assert child["kind"] == "instance_validation"
+    assert child["scope_key"] == "scan-validation"
+    assert child["payload"]["identity_count"] == 1500
+    assert len(child["payload"]["identities_sha256"]) == 64
+    assert "identities" not in child["payload"]
+
+    small_child = validation_work_item(identities=identities[:3])
+    assert small_child["payload"]["identity_count"] == 3
+    assert small_child["payload"]["identities"] == sorted(identities[:3])
+
+    queue = make_queue(tmp_path / "queue.db")
+    queue.enqueue([item("parent")], batch_no=1)
+    claimed = _claim_one(queue, now=1000.0)
+    result = queue.settle(
+        claimed["item_id"],
+        action="complete",
+        claim_token=claimed["claim_token"],
+        discoveries=[child],
+        now=1001.0,
+    )
+    assert result["status"] == "completed"
+    assert [entry["scope_key"] for entry in result["enqueued"]] == ["scan-validation"]

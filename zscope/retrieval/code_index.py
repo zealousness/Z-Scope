@@ -175,6 +175,9 @@ class CodeIndex:
         self._index_ready = False
         self._index_epoch = 0
         self._job_runtime_outputs: Optional["_JobRuntimeOutputs"] = None
+        self._linked_targets_lock = threading.RLock()
+        self._cached_linked_targets: Optional[Any] = None
+        self._cached_linked_targets_key: Optional[Any] = None
         self._callback_registration_payload: Optional[Dict[str, Any]] = None
         self._callback_registration_checked_stats: Optional[Dict[str, Any]] = None
         self._cache_lock = threading.RLock()
@@ -465,16 +468,23 @@ class CodeIndex:
         ok = bool(getattr(self._backend, "run_svf")(entry_functions=entries))
         if ok:
             self._clear_function_impl_cache()
+        status, reason = self._svf_success_capability() if ok else ("failed", "svf_execution_failed")
         self._set_engine_capability(
             "svf",
             configured=True,
             active=ok,
-            status="complete" if ok else "failed",
-            reason="" if ok else "svf_execution_failed",
+            status=status,
+            reason=reason,
         )
         if not ok and self._require_configured_backend:
             raise RuntimeError("configured unified backend failed SVF enrichment")
         return ok
+
+    def _svf_success_capability(self) -> tuple[str, str]:
+        analyzer = getattr(self._backend, "_svf", None)
+        if getattr(analyzer, "_partial_memory_budget", False):
+            return "degraded", "svf_partial_memory_budget"
+        return "complete", ""
 
     def settle_native_facts(self, *, timeout_seconds: float = 300.0) -> Dict[str, Any]:
         """Reach a stable native fact boundary before exact receipt freezing."""
@@ -526,8 +536,7 @@ class CodeIndex:
             svf_available = bool(getattr(backend, "_svf_available", False))
             existing = self._engine_capabilities.get("svf", {})
             if svf_available:
-                svf_status = "complete"
-                svf_reason = ""
+                svf_status, svf_reason = self._svf_success_capability()
             elif existing.get("status") == "failed":
                 svf_status = "failed"
                 svf_reason = str(existing.get("reason") or "svf_execution_failed")
@@ -1798,9 +1807,42 @@ class CodeIndex:
     # ── Core retrieval methods ──
 
     def linked_targets(self) -> Any:
-        from .link_targets import LinkedTargets
+        from .link_targets import DIRECTORY, LinkedTargets
 
-        return LinkedTargets(self)
+        receipt_dir = Path(self.project_root) / DIRECTORY
+        try:
+            receipts_stamp = tuple(
+                sorted(
+                    (str(path), LinkedTargets._file_version(path.stat()))
+                    for path in receipt_dir.glob("*.json")
+                )
+            )
+        except OSError:
+            receipts_stamp = ()
+        backend = getattr(self, "_backend", None)
+        clang = getattr(backend, "_clang", None) or backend
+        db = getattr(clang, "_db", None) or getattr(clang, "db", None)
+        db_stamp = LinkedTargets._knowledge_db_stamp(db) if db is not None else None
+        runtime = getattr(self, "_job_runtime_outputs", None)
+        runtime_key = (
+            (id(runtime), bool(getattr(runtime, "_active", False)))
+            if runtime is not None
+            else None
+        )
+        cache_key = (receipts_stamp, db_stamp, getattr(self, "_index_epoch", 0), runtime_key)
+        with self._linked_targets_lock:
+            cached = self._cached_linked_targets
+            if (
+                cached is not None
+                and self._cached_linked_targets_key == cache_key
+                and db_stamp is not None
+            ):
+                return cached
+            fresh = LinkedTargets(self)
+            if db_stamp is not None:
+                self._cached_linked_targets = fresh
+                self._cached_linked_targets_key = cache_key
+            return fresh
 
     def _prepare_job_runtime_outputs(
         self, *, context: Any, plan: Any, queue_path: Path, report_paths: Sequence[Path]
@@ -1893,6 +1935,17 @@ class CodeIndex:
         path = self._native_fact_path(file_path) if file_path else ""
         values = getter(name, path)
         return [dict(value) for value in values] if isinstance(values, list) else []
+
+    def preload_build_facts(self, context_id: str) -> Any:
+        """Return a context manager preloading one build's compilation facts in memory."""
+        from contextlib import nullcontext
+
+        if not str(context_id or "").strip():
+            return nullcontext()
+        backend = getattr(self._backend, "_clang", None) or self._backend
+        database = getattr(backend, "db", None) or getattr(backend, "_db", None)
+        preloader = getattr(database, "preload_build_facts", None)
+        return preloader(str(context_id)) if callable(preloader) else nullcontext()
 
     def get_compilation_facts(
         self,
@@ -5051,6 +5104,21 @@ class CodeIndex:
 _JOB_RUNTIME_ISSUER = object()
 
 
+def _publish_semantics_cache(target: Path, raw: bytes) -> None:
+    """Publish a rebuilt bundle atomically, including after a same-key cache miss."""
+    import uuid
+
+    if target.is_symlink():
+        raise ValueError("semantics_cache_symlink")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".bundle-{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class _JobRuntimeOutputs:
     """One live index's exact output namespace and real job transaction fence."""
 
@@ -5067,7 +5135,7 @@ class _JobRuntimeOutputs:
         from ..orchestration.entry_instances import EntryInstancePlan
         from ..orchestration.instance_semantics_context import _native_inputs_current
         from ..orchestration.jobs.scheduler_hook import SessionJobContext
-        from .build_context import context_input_status
+        from .build_context import context_input_status, input_validation_pass
         from .indexing_identity import (
             _RuntimeNamespaceView,
             _runtime_lookup_candidates,
@@ -5107,6 +5175,10 @@ class _JobRuntimeOutputs:
         self._scopes = tuple(instance_scope_from_entry_instance(item) for item in plan.instances)
         self._contexts: Dict[str, Dict[str, Any]] = {}
         self._native_rows: Dict[str, str] = {}
+        self._native_verified_stamp: Optional[Tuple[Any, ...]] = None
+        self._native_verified_builds: set[str] = set()
+        self._stamp_epoch: int = 0
+        self._conn_watermarks: Dict[int, Tuple[Any, int, int]] = {}
         from .knowledge_db import KnowledgeDB
 
         clang = getattr(index._backend, "_clang", None) or index._backend
@@ -5119,58 +5191,69 @@ class _JobRuntimeOutputs:
         protected: set[Path] = set()
         provenance: set[Path] = set()
         candidates: set[Path] = set()
+        lookup_path_caches: Dict[str, Dict[Any, Any]] = {}
         all_contexts = index.get_build_contexts()
-        for scope in self._scopes:
-            matching = [
-                row for row in all_contexts if row.get("build_context_id") == scope.build_context_id
-            ]
-            if len(matching) != 1 or context_input_status(matching[0]) != "current":
-                raise ValueError("job_runtime_output_current_native_receipt_required")
-            row = matching[0]
-            # The first job-store connection can create WAL/SHM files. Check
-            # emitting bytes and physical host-header trust before that gate,
-            # using the same verifier retained at every later consumption.
-            if not _native_inputs_current(row):
-                raise ValueError("job_runtime_output_native_inputs_not_current")
-            if row.get("source") != scope.source:
-                raise ValueError("job_runtime_output_exact_native_source_required")
-            facts = index.get_function_program_facts(
-                scope.usr, scope.source, build_context_id=scope.build_context_id
-            )
-            identity = facts.get("function_identity")
-            if (
-                facts.get("complete") is not True
-                or not isinstance(identity, dict)
-                or identity.get("usr") != scope.usr
-                or identity.get("build_context_id") != scope.build_context_id
-            ):
-                raise ValueError("job_runtime_output_exact_native_owner_required")
-            footer = index.get_compilation_facts(scope.build_context_id, kinds=("complete",))
-            if (
-                len(footer) != 1
-                or footer[0].get("success") is not True
-                or footer[0].get("include_lookups") != row.get("include_lookups")
-                or footer[0].get("include_probes") != row.get("include_probes")
-            ):
-                raise ValueError("job_runtime_output_lookup_native_membership_required")
-            self._contexts[scope.build_context_id] = row
-            self._native_rows[scope.build_context_id] = self._native_db.verify_and_digest_compilation_facts(
-                scope.build_context_id, verified_blobs=verified_blobs
-            )
-            candidates.update(_runtime_lookup_candidates(row))
-            for lookup_root in (
-                row["include_lookups"]["search_directories"]
-                + row["include_lookups"]["configured_directories"]
-            ):
-                path = Path(lookup_root["path"])
-                provenance.add(path)
-                provenance.add(path.resolve())
-            protected.update(Path(name) for name in row["dependencies"])
-            protected.add(Path(row["compilation_database"]["path"]))
-            protected.update(Path(name) for name in row["command"]["response_files"])
-            binary = row["tool"]["binary"]
-            protected.add(Path(binary["path"]))
-            protected.update(Path(name) for name in binary["shared_libraries"])
+        contexts_by_id: Dict[str, List[Dict[str, Any]]] = {}
+        for context_row in all_contexts:
+            cid = str(context_row.get("build_context_id") or "")
+            if cid:
+                contexts_by_id.setdefault(cid, []).append(context_row)
+        with input_validation_pass():
+            for scope in self._scopes:
+                cid = scope.build_context_id
+                row = self._contexts.get(cid)
+                if row is None:
+                    matching = contexts_by_id.get(cid, [])
+                    if len(matching) != 1 or context_input_status(matching[0]) != "current":
+                        raise ValueError("job_runtime_output_current_native_receipt_required")
+                    row = matching[0]
+                    # The first job-store connection can create WAL/SHM files. Check
+                    # emitting bytes and physical host-header trust before that gate,
+                    # using the same verifier retained at every later consumption.
+                    if not _native_inputs_current(row):
+                        raise ValueError("job_runtime_output_native_inputs_not_current")
+                if row.get("source") != scope.source:
+                    raise ValueError("job_runtime_output_exact_native_source_required")
+                facts = index.get_function_program_facts(
+                    scope.usr, scope.source, build_context_id=cid
+                )
+                identity = facts.get("function_identity")
+                if (
+                    facts.get("complete") is not True
+                    or not isinstance(identity, dict)
+                    or identity.get("usr") != scope.usr
+                    or identity.get("build_context_id") != cid
+                ):
+                    raise ValueError("job_runtime_output_exact_native_owner_required")
+                if cid not in self._contexts:
+                    footer = index.get_compilation_facts(cid, kinds=("complete",))
+                    if (
+                        len(footer) != 1
+                        or footer[0].get("success") is not True
+                        or footer[0].get("include_lookups") != row.get("include_lookups")
+                        or footer[0].get("include_probes") != row.get("include_probes")
+                    ):
+                        raise ValueError("job_runtime_output_lookup_native_membership_required")
+                    self._contexts[cid] = row
+                    self._native_rows[cid] = self._native_db.verify_and_digest_compilation_facts(
+                        cid, verified_blobs=verified_blobs
+                    )
+                    candidates.update(
+                        _runtime_lookup_candidates(row, path_caches=lookup_path_caches)
+                    )
+                    for lookup_root in (
+                        row["include_lookups"]["search_directories"]
+                        + row["include_lookups"]["configured_directories"]
+                    ):
+                        path = Path(lookup_root["path"])
+                        provenance.add(path)
+                        provenance.add(path.resolve())
+                    protected.update(Path(name) for name in row["dependencies"])
+                    protected.add(Path(row["compilation_database"]["path"]))
+                    protected.update(Path(name) for name in row["command"]["response_files"])
+                    binary = row["tool"]["binary"]
+                    protected.add(Path(binary["path"]))
+                    protected.update(Path(name) for name in binary["shared_libraries"])
         # A runtime write may not overwrite bytes the index already read, even
         # when that translation unit is not part of this entry plan. Protection
         # is a conservative collision veto only: an unselected context's inputs
@@ -5187,8 +5270,11 @@ class _JobRuntimeOutputs:
             and row.get("dependencies_complete")
             and row.get("include_lookups")
         }
+        self._all_indexed_contexts_complete = len(all_contexts) == (
+            len(self._contexts) + len(self._navigation_contexts)
+        )
         for row in self._navigation_contexts.values():
-            candidates.update(_runtime_lookup_candidates(row))
+            candidates.update(_runtime_lookup_candidates(row, path_caches=lookup_path_caches))
         for row in all_contexts:
             dependencies = row.get("dependencies")
             if not isinstance(dependencies, dict):
@@ -5227,16 +5313,25 @@ class _JobRuntimeOutputs:
             views = self._views if key in self._contexts else self._navigation_views
             views[key] = identical_views[view_key]
         self._all_namespace_views = tuple(identical_views.values())
-        paths = [self._store_path, queue_path]
-        for database in (self._store_path, queue_path):
+        from ..orchestration.validation_store import validation_path
+
+        validation_db_path = validation_path(self._store_path.parent, self._job_id)
+        paths = [self._store_path, queue_path, validation_db_path]
+        for database in (self._store_path, queue_path, validation_db_path):
             paths.extend(Path(str(database) + suffix) for suffix in ("-wal", "-shm", "-journal"))
         paths.extend(
             self._run_dir / name
             for name in (
+                "owner.json",
+                "owner.json.tmp",
                 "pending.json",
                 "pending.json.tmp",
+                "report.json",
+                "report.json.tmp",
                 "instance-checkpoint.json",
                 "instance-checkpoint.json.tmp",
+                "instance-checkpoint.json.gz",
+                "instance-checkpoint.json.gz.tmp",
                 "instance-report.md",
             )
         )
@@ -5247,18 +5342,26 @@ class _JobRuntimeOutputs:
         for path in paths:
             self._declare(path)
         self._declare(self._run_dir / "instance-results", directory=True)
+        self._declare(self._run_dir / "prevalidation-plan", directory=True)
         backup_root = index.project_root / ".zscope_knowledge" / "backups"
         self._declare(backup_root, directory=True)
+        semantics_cache_root = index.project_root / ".zscope_knowledge" / "semantics_cache"
+        self._declare(semantics_cache_root, directory=True)
         # This is a conservative collision veto, never a subtree allowance.
         # The codec's UUID temporary is unregistered and exists only under the
         # shared writer lock; an input anywhere in its publishing directory is
         # refused before the original codec can open an unpredictable name.
         result_root = self._run_dir / "instance-results"
+        plan_root = self._run_dir / "prevalidation-plan"
         for path in protected | candidates:
             if path == result_root or result_root in path.parents:
                 raise ValueError("job_runtime_output_lookup_result_directory_overlap")
+            if path == plan_root or plan_root in path.parents:
+                raise ValueError("job_runtime_output_lookup_plan_directory_overlap")
             if path == backup_root or backup_root in path.parents:
                 raise ValueError("job_runtime_output_lookup_backup_directory_overlap")
+            if path == semantics_cache_root or semantics_cache_root in path.parents:
+                raise ValueError("job_runtime_output_lookup_semantics_cache_directory_overlap")
         for report in report_paths:
             for path in protected | candidates:
                 if (
@@ -5318,10 +5421,11 @@ class _JobRuntimeOutputs:
             expected_input_revision=revision,
         ) as bound:
             self._check_bound(store, bound, revision)
-        from .build_context import context_input_status
+        from .build_context import context_input_status, input_validation_pass
 
-        if any(context_input_status(row) != "current" for row in self._contexts.values()):
-            raise ValueError("job_runtime_output_initial_binding_changed_raw_namespace")
+        with input_validation_pass():
+            if any(context_input_status(row) != "current" for row in self._contexts.values()):
+                raise ValueError("job_runtime_output_initial_binding_changed_raw_namespace")
         self._input_revision = revision
         return revision
 
@@ -5365,28 +5469,158 @@ class _JobRuntimeOutputs:
             self._check_bound(store, job, self._input_revision)
             yield
 
+    def _db_mutation_stamp(self) -> Optional[Tuple[Any, ...]]:
+        """Capture a conservative database-wide stamp across all threads/connections.
+
+        Unlike raw ``PRAGMA data_version`` / ``conn.total_changes`` (which are
+        connection-local and differ across threads even with zero writes), this
+        combines on-disk SQLite DB/WAL/SHM headers with per-connection
+        watermarks so multi-threaded readers share one warm stamp while any
+        committed or uncommitted mutation immediately invalidates it.
+        """
+        import weakref
+
+        db = self._native_db
+        db_path = getattr(db, "_db_path", None)
+        if not db_path:
+            return None
+        path = Path(db_path)
+
+        def _stat_key(target: Path) -> Optional[Tuple[int, int, int, int]]:
+            try:
+                st = target.stat()
+                return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+            except OSError:
+                return None
+
+        def _read_head(target: Path, size: int) -> Optional[bytes]:
+            try:
+                with target.open("rb") as handle:
+                    return handle.read(size)
+            except OSError:
+                return None
+
+        def _read_wal_edges(target: Path, wal_size: int) -> Optional[Tuple[bytes, bytes]]:
+            try:
+                with target.open("rb") as handle:
+                    head = handle.read(32)
+                    if wal_size <= 64:
+                        handle.seek(0)
+                        tail = handle.read(wal_size)
+                    else:
+                        handle.seek(wal_size - 64)
+                        tail = handle.read(64)
+                    return (head, tail)
+            except OSError:
+                return None
+
+        db_stat = _stat_key(path)
+        if db_stat is None:
+            return None
+        db_header = _read_head(path, 100)
+        if db_header is None:
+            return None
+        wal_path = Path(str(path) + "-wal")
+        wal_stat = _stat_key(wal_path)
+        wal_edges = _read_wal_edges(wal_path, wal_stat[2]) if wal_stat is not None else None
+        shm_header = _read_head(Path(str(path) + "-shm"), 48)
+        try:
+            conn = db._conn
+            if getattr(conn, "in_transaction", False):
+                return None
+            dv_row = conn.execute("PRAGMA data_version").fetchone()
+            data_version = int(dv_row[0]) if dv_row is not None else -1
+            total_changes = int(conn.total_changes)
+        except Exception:
+            return None
+        conn_id = id(conn)
+        try:
+            conn_ref: Any = weakref.ref(conn)
+        except TypeError:
+            conn_ref = None
+        with self._lock:
+            prev = self._conn_watermarks.get(conn_id)
+            if prev is not None:
+                prev_ref, prev_dv, prev_tc = prev
+                same_conn = (prev_ref is None and conn_ref is None) or (
+                    prev_ref is not None and prev_ref() is conn
+                )
+                if same_conn and (prev_dv != data_version or prev_tc != total_changes):
+                    self._stamp_epoch += 1
+            self._conn_watermarks[conn_id] = (conn_ref, data_version, total_changes)
+            if len(self._conn_watermarks) > 64:
+                self._conn_watermarks = {
+                    k: v
+                    for k, v in self._conn_watermarks.items()
+                    if v[0] is None or v[0]() is not None
+                }
+            epoch = self._stamp_epoch
+        return (db_stat, db_header, wal_stat, wal_edges, shm_header, epoch)
+
     def native_current(self, builds: set[str] | None = None) -> bool:
         self._issued()
-        current = {
-            str(row.get("build_context_id")): row for row in self._index.get_build_contexts()
-        }
+        target_keys = (
+            set(self._contexts) if builds is None else builds.intersection(self._contexts)
+        )
+        stamp = self._db_mutation_stamp()
+        verified_stamp = getattr(self, "_native_verified_stamp", None)
+        verified_builds = getattr(self, "_native_verified_builds", None)
+        if (
+            stamp is not None
+            and stamp == verified_stamp
+            and isinstance(verified_builds, set)
+            and target_keys.issubset(verified_builds)
+        ):
+            return True
+        keys_to_check = (
+            target_keys - verified_builds
+            if (stamp is not None and stamp == verified_stamp and isinstance(verified_builds, set))
+            else target_keys
+        )
+        getter = getattr(self._index, "get_build_context", None)
+        if callable(getter):
+            current = {key: getter(key) for key in keys_to_check}
+        else:
+            current = {
+                str(row.get("build_context_id")): row for row in self._index.get_build_contexts()
+            }
         verified_blobs: set[str] = set()
         try:
-            return all(
-                current.get(key) == row
-                and self._native_db.verify_and_digest_compilation_facts(key, verified_blobs=verified_blobs)
+            ok = all(
+                current.get(key) == self._contexts[key]
+                and self._native_db.verify_and_digest_compilation_facts(
+                    key, verified_blobs=verified_blobs
+                )
                 == self._native_rows[key]
-                for key, row in self._contexts.items()
-                if builds is None or key in builds
+                for key in keys_to_check
             )
         except ValueError:
             return False
+        if ok and stamp is not None:
+            lock = getattr(self, "_lock", None)
+            if lock is not None:
+                with lock:
+                    if stamp != getattr(self, "_native_verified_stamp", None):
+                        self._native_verified_stamp = stamp
+                        self._native_verified_builds = set(keys_to_check)
+                    else:
+                        self._native_verified_builds.update(keys_to_check)
+            else:
+                if stamp != getattr(self, "_native_verified_stamp", None):
+                    self._native_verified_stamp = stamp
+                    self._native_verified_builds = set(keys_to_check)
+                else:
+                    self._native_verified_builds.update(keys_to_check)
+        return ok
 
     def _namespace_current(self) -> bool:
-        return all(
-            view.current(view.raw)
-            for view in {id(view): view for view in self._views.values()}.values()
-        )
+        from .indexing_identity import validation_pass_cache
+
+        with validation_pass_cache():
+            return all(
+                view.current(view.raw)
+                for view in {id(view): view for view in self._views.values()}.values()
+            )
 
     def activate(self, semantics: Any) -> None:
         from ..orchestration.instance_semantics_context import InstanceSemanticsContext
@@ -5401,12 +5635,10 @@ class _JobRuntimeOutputs:
             or set(semantics.snapshots) | set(semantics.unavailable) != set(semantics.scopes)
         ):
             raise ValueError("job_runtime_output_complete_factory_semantics_required")
-        # Native membership is verified before taking the write fence; the
-        # fence still re-checks the owner binding, so a handoff in between is
-        # refused instead of activating stale outputs.
-        if not self.native_current(
-            {value.scope.build_context_id for value in semantics.snapshots.values()}
-        ):
+        # Native membership is verified before taking the write fence; check all
+        # issued contexts here so the warm DB stamp immediately covers subsequent
+        # require_current() calls without re-hashing unchanged compilation_facts.
+        if not self.native_current():
             raise ValueError("job_runtime_output_native_membership_changed")
         with self.binding():
             with self._lock:
@@ -5430,13 +5662,13 @@ class _JobRuntimeOutputs:
             raise ValueError("job_runtime_output_context_not_issued")
         return _RuntimeInputValidator(self._views[key], self)
 
-    def require_current(self) -> None:
-        if not self._active or not self.native_current():
+    def require_current(self, builds: set[str] | None = None) -> None:
+        if not self._active or not self.native_current(builds):
             raise ValueError("job_runtime_output_native_membership_not_current")
-        self._semantics.require_all(set(self._contexts))
+        self._semantics.require_all(set(self._contexts) if builds is None else builds)
 
     @contextmanager
-    def writer(self) -> Iterator[None]:
+    def writer(self, *, builds: set[str] | None = None) -> Iterator[None]:
         # The SQL fence is always acquired before any filesystem publication,
         # and no SQL or callbacks are permitted inside the pure filesystem
         # publisher's namespace block.
@@ -5447,7 +5679,7 @@ class _JobRuntimeOutputs:
         # including the owner heartbeat, which then aborts the job. Verify
         # before the fence, then verify again inside it after publishing, so an
         # input change in between still aborts before anything is accepted.
-        self.require_current()
+        self.require_current(builds)
         with self.binding():
             with self._lock:
                 if not self._namespace_current():
@@ -5465,7 +5697,7 @@ class _JobRuntimeOutputs:
                     self._writer_frames.pop(thread, None)
                     if previous is not None:
                         self._writer_frames[thread] = previous
-            self.require_current()
+            self.require_current(builds)
 
     def prepare_backup(self, path: Path) -> Dict[str, Tuple[int, int, int, int]]:
         """Register the producer's exact target inside its real writer fence.
@@ -5501,8 +5733,11 @@ class _JobRuntimeOutputs:
     @contextmanager
     def sql_writer(self) -> Iterator[None]:
         """Only fixed proved queue names; never hold namespace across SQL."""
+        # Pre-check outside the jobs.db write lock (just like writer()) so a
+        # cold currentness pass never starves the owner heartbeat; post-yield
+        # re-verifies inside the lock before the fence closes.
+        self.require_current()
         with self.binding():
-            self.require_current()
             with self._lock:
                 if not self._namespace_current():
                     raise ValueError("job_runtime_output_namespace_not_current")
@@ -5550,7 +5785,7 @@ class _JobRuntimeOutputs:
             )
         except (OSError, ValueError) as error:
             return codec.RecoveryMiss(instance=payload.instance, reason=str(error))
-        with self.writer():
+        with self.writer(builds={snapshot.scope.build_context_id}):
             # This is the only post-issuance path registration. The complete
             # original codec helpers derive it from the real immutable export.
             self._declare(target)
@@ -5562,3 +5797,64 @@ class _JobRuntimeOutputs:
             ):
                 raise ValueError("job_runtime_output_codec_path_disagreement")
             return encoded
+
+    def prepare_prevalidation_plan(self, payload: Any) -> Any:
+        """Encode and publish a RecoveryIdentity-bound neutral pre-validation plan."""
+        from ..orchestration.jobs import prevalidation_plan as codec
+
+        if not isinstance(payload, codec.PreValidationPlanPayload):
+            raise ValueError("job_runtime_output_typed_prevalidation_plan_required")
+        if (
+            not self._active
+            or payload.producer_run_id != self._run_id
+            or payload.identity.job_id != self._job_id
+            or payload.identity.input_revision != self._input_revision
+            or payload.identity.semantics_digest != self._semantics.manifest_digest()
+        ):
+            raise ValueError("job_runtime_output_prevalidation_plan_binding_mismatch")
+        streamed: Any = None
+        try:
+            streamed = codec._stream_encode_prevalidation_plan(payload)
+            content_sha256 = streamed.content_sha256
+            compressed_sha256 = streamed.compressed_sha256
+            target = codec.prevalidation_plan_artifact_path(self._run_dir, content_sha256)
+        except (OSError, ValueError, TypeError) as error:
+            return codec.PreValidationPlanMiss.from_error(error)
+        try:
+            with self.writer():
+                self._declare(target)
+                encoded = codec.prepare_prevalidation_plan(
+                    payload,
+                    producer_run_dir=self._run_dir,
+                    _streamed=streamed,
+                )
+                if isinstance(encoded, codec.PreparedPreValidationPlan) and (
+                    encoded.artifact_path != target
+                    or encoded.content_sha256 != content_sha256
+                    or encoded.compressed_sha256 != compressed_sha256
+                ):
+                    raise ValueError("job_runtime_output_prevalidation_plan_path_disagreement")
+                return encoded
+        finally:
+            if streamed is not None:
+                try:
+                    streamed.staging_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def write_semantics_cache(self, target: Path, raw: bytes) -> bool:
+        """Atomically persist a verifiable semantics bundle inside the runtime fence."""
+        self._issued()
+        cache_root = (self._index.project_root / ".zscope_knowledge" / "semantics_cache").resolve()
+        resolved_target = target.resolve()
+        if (
+            not self._active
+            or target.is_symlink()
+            or resolved_target.parent != cache_root
+            or re.fullmatch(r"bundle_[0-9a-f]{24}\.json\.gz", resolved_target.name) is None
+        ):
+            raise ValueError("job_runtime_output_semantics_cache_path_untrusted")
+        with self.writer():
+            self._declare(resolved_target)
+            _publish_semantics_cache(resolved_target, raw)
+        return True

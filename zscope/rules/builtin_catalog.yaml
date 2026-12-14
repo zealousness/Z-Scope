@@ -23,7 +23,7 @@ rules:
   cwe: CWE-127
   skill: bounds_and_integer
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Unchecked Pointer Backtrack
   summary: A legacy polymorphic detector for buffer underread and buffer underwrite sinks.
@@ -1456,7 +1456,7 @@ rules:
   cwe: CWE-404
   skill: resource_lifecycle
   default_severity: high
-  revision: 10
+  revision: 11
   status: stable
   title: Write Without Sigpipe Handling
   summary: Built-in cpp_regex detector for sigpipe unhandled.
@@ -1475,7 +1475,7 @@ rules:
   status: stable
   default_enabled: true
   title: Acquire Without Release On Exit
-  summary: Built-in cpp_clang_cfg detector for memory leak.
+  summary: A locally acquired resource can reach an exit without release or transfer. An exit only taken when acquisition returned null carries no resource.
   required_capabilities:
   - source_text
   - clang_structure
@@ -1634,7 +1634,7 @@ rules:
   cwe: CWE-125
   skill: bounds_and_integer
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: External Length Field Reaches Copy
   summary: Built-in cpp_clang_cfg detector for bounds.
@@ -1666,7 +1666,7 @@ rules:
   cwe: CWE-672
   skill: resource_lifecycle
   default_severity: high
-  revision: 11
+  revision: 12
   status: stable
   title: Fd Closed Without Owner Invalidation
   summary: A closed persistent descriptor can reach another I/O use without invalidation or parent release.
@@ -2099,7 +2099,7 @@ rules:
   cwe: CWE-457
   skill: bounds_and_integer
   default_severity: high
-  revision: 7
+  revision: 8
   status: stable
   title: Partial Aggregate Sent With Sizeof
   summary: Built-in cpp_clang_cfg detector for uninitialized read.
@@ -2566,7 +2566,7 @@ rules:
   cwe: CWE-476
   skill: null_and_failure
   default_severity: high
-  revision: 9
+  revision: 10
   status: stable
   title: Unchecked Strchr Result
   summary: Built-in cpp_clang_cfg detector for null pointer dereference.

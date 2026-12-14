@@ -1,6 +1,8 @@
 # Markdown 报告与离线复核
 
-Dashboard 的“离线导出”下载服务端已保存的结果。存在未保存编辑时，先回写；导出不会清除本地草稿。ZIP 解压后包含 `zscope-report/index.html` 和 `zscope-report/issues/<issue-id>.md`。默认视图与含复核视图共享 issue 文件，原视图归属保存在 HTML 目录索引中。HTML 内嵌阅读器、样式、第三方依赖和许可证，正文及复核数据始终来自 `.md`。
+在「问题工作台」保存复核草稿。如果正在查看某次任务，先点「返回项目报告」，再选「导入与导出 → 离线导出」。实时结果只供查看，请等正式报告生成后再导出。
+
+解压 `zscope-report.zip` 后，`zscope-report/index.html` 是离线阅读器，`zscope-report/issues/` 中每个 Markdown 文件对应一条问题。已折叠的误报不在离线包中，需要复核时请先在网页里恢复。
 
 ## 离线操作
 
@@ -8,7 +10,7 @@ Dashboard 的“离线导出”下载服务端已保存的结果。存在未保�
 2. 不支持目录写入、授权被拒绝或取消时，可以使用“选择 Markdown / ZIP”。此模式通过下载修改包保存副本，不会声称已写入原文件。
 3. 选择 issue，编辑验证状态和本次说明；说明支持 Markdown 预览。切换 issue 保留草稿，关闭页面时提示未保存修改。
 4. 直接保存会先比较文件当前内容与读取时的内容。发现外部修改或写入失败时保留草稿，可以下载修改包；成功关闭文件写入流后才显示“已保存”。
-5. 线上使用“导入”选择一个或多个 `.md` / ZIP，或者“导入目录”。只合并有效复核；冲突需逐条选择保留线上或采用离线。
+5. 回到网页，打开「导入与导出」，选择「导入 Markdown / ZIP」或「导入目录」。如果同一条问题已被其他人修改，逐条选择保留线上版本或采用离线修改。
 
 **本次说明缺失、为空或只有空白时，整条跳过，即使状态不同或历史说明非空，也不会修改报告、snapshot、baseline 或 suppression。** 已经应用的相同复核不重复写入。旧版单 HTML 导入已停止，请重新导出 Markdown 包。
 
@@ -35,17 +37,11 @@ Dashboard 的“离线导出”下载服务端已保存的结果。存在未保�
 
 代码围栏的 `zscope:` JSON 附带文件位置、真实行号、关键行及来源。无法可靠定位的片段使用片段内行号；`ir_path_slices:149` 之类的记录编号显示未定位。
 
-### 结构化证据解读
+### 结构化证据和复核说明
 
-线上和离线的“结构化证据”或“结构化证据解读”整章默认折叠，点击标题展开，再次点击收起；章节导航跳转会自动展开。展开后可直接阅读关键事实、调用与参数路径、证据完整度及限制，长内容沿主阅读区滚动。服务端根据明确字段生成普通 Markdown 表格和条目，不调用 LLM 改写证据，不将候选事件、规则置信度或已配置引擎列表当作 Validator 结论。保护条件扫描不具决定性、事实覆盖不足和工具命令尚未执行等限制随证据展示。
+如果问题附带结构化证据，Markdown 的「结构化证据」一节会列出原始 JSON。复核时只需修改验证状态和本次说明，保留历史说明、代码摘录和原始证据。
 
-技术附录默认折叠为“路径与保护条件”“AST/CFG 与语义模型”“规则与工具信息”“身份与追踪数据”，未知字段归入“其他字段”。重复调用边、规则描述和事实切片合并呈现，并保留字段来源路径。完整原始 JSON 单独展开、复制；JSON 不显示源码行号，也没有独立的纵向滚动框。
-
-附录通过 `json zscope:{"kind":"evidence-appendix","version":1}` 围栏标识，内容为 `zscope.evidence-presentation.v1` 展示数据（`groups`、中文 `labels` 和完整 `raw`）。这只扩展只读正文；报告 frontmatter、复核版本及导入行为保持不变。未知附录版本或损坏的附录会显示原文，不阻断其他章节。旧 Markdown 仍能读取、导入，重新导出获得优化后的离线页面。
-
-AST 事件仅在所属文件和函数范围内使用记录行号；调用位置必须有对应调用者文件。入口的明确文件/函数签名可用于匹配调用者，但不会从其他函数位置、IR 编号、哈希或不透明 UID 推断源码行号。缺少范围或存在坐标冲突时明确标注未定位/冲突，不生成误导性跳转。位置链接可跳到现有代码摘录并复制 `文件:行号`。
-
-本次说明具有固定边界，初始为空。提示文字必须放在边界之外：
+直接编辑 Markdown 时，请把本次说明写在下面两行注释之间，保留两行注释。
 
 ```markdown
 ## 本次人工反驳 / 复核说明
@@ -90,13 +86,9 @@ POST /api/import_reviews/resolve
 
 ## 开发验证
 
-Linux/WSL 中安装 `.[dev,browser-test]` 和 Playwright Chromium 后执行：
+在 Linux 或 WSL2 的开发环境中，可用以下命令检查报告导入、导出及网页资源。
 
 ```bash
-python -m pytest -q tests/test_issue_markdown.py tests/test_markdown_report_browser.py
-python -m pytest -q tests/test_evidence_presentation.py
-python -m pytest -q tests/test_web_user_config_workbook_api.py tests/test_portable_release.py tests/test_agent_docs.py
+python -m pytest -q tests/test_issue_markdown.py
 python scripts/portable/web_assets.py
 ```
-
-浏览器测试覆盖真实 `file://` 断网加载、编辑/下载/重开及线上导入；目录系统权限窗口采用句柄替身，验证读写顺序、写入失败和外部文件冲突。操作系统权限窗口需在目标浏览器上手动授权。

@@ -148,7 +148,7 @@ def test_default_tool_loop_compacts_and_preserves_complete_transcript(client, mo
     ]
     sent = []
 
-    def transport(_url, payload):
+    def transport(_url, payload, **_kwargs):
         sent.append(deepcopy(payload))
         assert _fits(client, payload["messages"], tools=payload.get("tools"))
         index = len(sent) - 1
@@ -185,7 +185,7 @@ def test_window_failure_returns_incomplete_loop_with_all_evidence(client, monkey
     payload["coverage"]["missing"] = [f"gap-{index}" for index in range(100000)]
     calls = []
 
-    def transport(_url, _payload):
+    def transport(_url, _payload, **_kwargs):
         calls.append(1)
         if len(calls) > 1:
             raise ProviderContextError("provider context limit exceeded")
@@ -316,7 +316,7 @@ def _install_transport(client, monkeypatch, transport, responses=None):
     def response():
         return {"role": "assistant", "content": "done"}, "stop", None
 
-    def curl(_url, payload):
+    def curl(_url, payload, **_kwargs):
         sent.append(deepcopy(payload))
         return response()
 

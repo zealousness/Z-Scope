@@ -275,6 +275,53 @@ scan:
     return value, engine, clock
 
 
+@pytest.mark.parametrize("expired", [False, True])
+def test_real_schedule_retries_project_lock_only_in_open_window(tmp_path, expired):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from zscope.config.semantics_workflow import project_activity
+
+    value, engine, clock = real_service(tmp_path)
+    deadline = datetime.fromtimestamp(clock[0], timezone.utc) + timedelta(minutes=5)
+    reply = value.create(
+        request_id="busy", scan_depth="fast", end_mode="deadline", stop_at=deadline.isoformat()
+    )
+    assert reply.status_code == 202
+    clock[0] += 1
+    with ThreadPoolExecutor(max_workers=1) as pool, project_activity(tmp_path):
+        pool.submit(value.tick).result(timeout=15)
+    waiting = current(value)
+    assert waiting["status"] == "waiting"
+    assert waiting["job_id"] is None
+    assert not waiting["error"]
+    if expired:
+        clock[0] = deadline.timestamp()
+    value.tick()
+    row = current(value)
+    assert row["status"] == ("expired" if expired else "running")
+    jobs = engine._locate_store().list_jobs()
+    assert [job["job_id"] for job in jobs] == ([] if expired else [row["job_id"]])
+
+
+def test_real_schedule_blocks_on_non_busy_semantics_conflict(tmp_path, monkeypatch):
+    from zscope.config import semantics_workflow
+
+    value, engine, clock = real_service(tmp_path)
+    reply = value.create(request_id="not-ready", scan_depth="fast", end_mode="complete")
+    assert reply.status_code == 202
+
+    def reject(config):
+        raise semantics_workflow.SemanticsConflict("project semantics require review")
+
+    monkeypatch.setattr(semantics_workflow, "require_workflow", reject)
+    clock[0] += 1
+    value.tick()
+    row = current(value)
+    assert row["status"] == "blocked"
+    assert row["error"]["code"] == "project_semantics_not_ready"
+    assert not engine._locate_store().list_jobs()
+
+
 def test_real_job_window_rearm_preserves_identity_and_new_deadline(tmp_path):
     value, engine, clock = real_service(tmp_path)
     local = datetime.fromtimestamp(clock[0], timezone.utc)

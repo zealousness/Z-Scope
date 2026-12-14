@@ -1016,6 +1016,7 @@ def test_partial_output_retains_valid_effect_and_unreplaced_native_draft(tmp_pat
     assert unit["status"] == "partial"
     assert unit["rejected_contracts"][0]["index"] == 1
     assert all(row["status"] == "pending" for row in rows)
+    assert not list((tmp_path / ".zscope_snapshots").rglob("*.json"))
 
 
 def test_truncated_review_preserves_draft_and_specific_correction(tmp_path):
@@ -1303,6 +1304,226 @@ def test_missing_batch_target_preserves_independent_result(tmp_path):
     assert len(rows) == 1
     assert audit["reviewed"] == 1
     assert len(audit["errors"]) == 1
+
+
+def test_reused_proposal_requires_matching_target_id(tmp_path):
+    work, roots = setup(tmp_path)
+    work["b"] = [function(tmp_path, "make_item", "b", {"name": "heap_root", "usr": "root:heap"})]
+
+    class WrongTarget:
+        def chat_completion(self, messages, **kwargs):
+            packet = json.loads(messages[1]["content"])
+            answer = {"results": [{"id": "foreign", "contracts": [contract(packet)]}]}
+            return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    rows, audit = propose_contracts(
+        WrongTarget(), work=work, roots=roots, link_groups=[], existing=[], root=tmp_path
+    )
+    assert audit["deduplicated_packets"] == 1
+    assert not rows
+    assert [(unit["status"], unit["proposal_ids"]) for unit in audit["units"]] == [
+        ("error", []),
+        ("error", []),
+    ]
+
+
+def test_cached_proposals_revalidate_dependencies_and_keep_human_decisions(tmp_path):
+    from zscope.config.project_semantics import ProjectSemanticsStore, empty_project_semantics
+    from zscope.orchestration.primitive_discovery import _write_discovery_evidence
+
+    work, roots = setup(tmp_path)
+    store = ProjectSemanticsStore(tmp_path / "zscope.semantics.yaml")
+    store.write(empty_project_semantics())
+
+    class Model:
+        models = ["first"]
+
+        def chat_completion(self, messages, **kwargs):
+            packet = json.loads(messages[1]["content"])
+            answer = {"contracts": [contract(packet)]}
+            return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    model = Model()
+
+    def discover():
+        rows, audit = propose_contracts(
+            model, work=work, roots=roots, link_groups=[["a", "b"]], existing=[], root=tmp_path
+        )
+        assert len(rows) == 2 and all(row["status"] == "pending" for row in rows)
+        ref = _write_discovery_evidence(
+            tmp_path,
+            receipt={"contract_proposals": audit},
+            interfaces=rows,
+            dispatchers=[],
+            pointer_bindings=[],
+        )
+        store.merge_discovery(interfaces=rows, receipt={"evidence_ref": ref})
+        return audit
+
+    assert discover()["requests"] > 0
+    doc = store.read()
+    for row in doc["interfaces"]:
+        row["status"] = "confirmed"
+    store.write(doc)
+    audit = discover()
+    assert audit["cache_hits"] == audit["reviewed"] == 2
+    assert audit["requests"] == audit["request_input_chars"] == 0
+    assert all(row["status"] == "confirmed" for row in store.read()["interfaces"])
+
+    # A caller edit affects only that caller. A callee edit affects both packets.
+    for build, expected_hits in (("b", 1), ("a", 0)):
+        scope, impl, *_ = work[build][0]
+        impl["code"] = impl["code"].replace("(n);", "(n + 1);")
+        (tmp_path / (scope.function_names[0] + ".c")).write_text(impl["code"])
+        assert discover()["cache_hits"] == expected_hits
+        if build == "b":
+            (stale,) = [row for row in store.read()["interfaces"] if row["status"] == "stale"]
+            assert stale["selector"]["name"] == "forward_item"
+    model.models = ["second"]
+    assert discover()["cache_hits"] == 0
+
+
+def test_proposal_queue_processes_every_target_and_reuses_empty_results(tmp_path):
+    work = [
+        function(tmp_path, f"item_{i}", "a", {"name": "heap_root", "usr": "root:heap"})
+        for i in range(501)
+    ]
+
+    class Model:
+        def chat_completion(self, messages, **kwargs):
+            return {"choices": [{"message": {"content": '{"contracts":[]}'}}]}
+
+    def run():
+        return propose_contracts(
+            Model(),
+            work={"a": work},
+            roots={"a": [Root()]},
+            link_groups=[],
+            existing=[],
+            root=tmp_path,
+        )[1]
+
+    first = run()
+    assert first["eligible"] == first["batches"] == first["reviewed"] == 501
+    assert first["requests"] == 501 and not first["errors"]
+    assert all(unit["status"] == "no_contract" for unit in first["units"])
+    warm = run()
+    assert warm["cache_hits"] == warm["reviewed"] == 501
+    assert warm["requests"] == 0
+
+
+def test_proposal_checkpoint_survives_interruption_and_retries_failures(tmp_path):
+    from zscope.orchestration.primitive_preparation import PreparationCancelled
+
+    work, roots = setup(tmp_path)
+    events = []
+
+    class Model:
+        effective_max_concurrent_requests = 1
+        fail = False
+
+        def chat_completion(self, messages, **kwargs):
+            if self.fail:
+                raise RuntimeError("unavailable")
+            packet = json.loads(messages[1]["content"])
+            answer = {"contracts": [contract(packet)]}
+            return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    model = Model()
+
+    def run(progress=None):
+        return propose_contracts(
+            model,
+            work=work,
+            roots=roots,
+            link_groups=[["a", "b"]],
+            existing=[],
+            root=tmp_path,
+            progress=progress,
+        )[1]
+
+    def cancel(stage, counts):
+        if counts["completed"] == 1:
+            raise PreparationCancelled()
+
+    with pytest.raises(PreparationCancelled):
+        run(cancel)
+    model.fail = True
+    audit = run(lambda stage, counts: events.append(counts))
+    assert audit["cache_hits"] == audit["reviewed"] == len(audit["errors"]) == 1
+    assert events[0]["remaining"] == 2
+    assert events[-1] == {
+        "eligible": 2,
+        "completed": 2,
+        "cache_hits": 1,
+        "failed": 1,
+        "remaining": 0,
+    }
+    model.fail = False
+    audit = run()
+    assert audit["cache_hits"] == 1 and audit["reviewed"] == 2
+    assert not audit["errors"]
+    cache_dir = tmp_path / ".zscope_snapshots" / "semantics" / "proposal-cache"
+    next(cache_dir.glob("*.json")).write_text("{")
+    assert run()["cache_hits"] == 1
+
+
+def test_fast_proposal_is_saved_while_first_request_is_in_flight(tmp_path):
+    from threading import Event
+
+    release = Event()
+    work, roots = setup(tmp_path)
+
+    class Model:
+        effective_max_concurrent_requests = 2
+
+        def chat_completion(self, messages, **kwargs):
+            packet = json.loads(messages[1]["content"])
+            if packet["name"] == "forward_item":
+                assert release.wait(5)
+            return {"choices": [{"message": {"content": '{"contracts":[]}'}}]}
+
+    def progress(stage, counts):
+        if counts["completed"] == 1:
+            cache_dir = tmp_path / ".zscope_snapshots" / "semantics" / "proposal-cache"
+            assert len(list(cache_dir.glob("*.json"))) == 1
+            release.set()
+
+    _, audit = propose_contracts(
+        Model(),
+        work=work,
+        roots=roots,
+        link_groups=[["a", "b"]],
+        existing=[],
+        root=tmp_path,
+        progress=progress,
+    )
+    assert audit["reviewed"] == 2
+    assert [u["name"] for u in audit["units"]] == ["forward_item", "make_item"]
+
+
+def test_cached_deduplicated_proposals_rebind_to_each_build(tmp_path):
+    work, roots = setup(tmp_path)
+    work["b"] = [function(tmp_path, "make_item", "b", {"name": "heap_root", "usr": "root:heap"})]
+
+    class Model:
+        def chat_completion(self, messages, **kwargs):
+            packet = json.loads(messages[1]["content"])
+            answer = {"contracts": [contract(packet)]}
+            return {"choices": [{"message": {"content": json.dumps(answer)}}]}
+
+    def run():
+        return propose_contracts(
+            Model(), work=work, roots=roots, link_groups=[], existing=[], root=tmp_path
+        )
+
+    rows, first = run()
+    assert first["batches"] == first["deduplicated_packets"] == 1
+    assert {r["variants"][0]["build_context_id"] for r in rows} == {"a", "b"}
+    cached, warm = run()
+    assert cached == rows and warm["cache_hits"] == 2 and warm["requests"] == 0
+    work["b"][0][2]["functions"][0]["complete"] = True
+    assert run()[1]["cache_hits"] == 0
 
 
 def test_macro_keeps_independent_mappable_effect_and_exact_build(tmp_path):

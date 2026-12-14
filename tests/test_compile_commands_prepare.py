@@ -417,12 +417,17 @@ def test_standalone_bitcode_uses_prepared_database_before_tasks(tmp_path, monkey
     gclang, get_bc = shutil.which("gclang"), shutil.which("get-bc")
     if not link or not matching_clang(link) or (wrapper and not (gclang and get_bc)):
         pytest.skip("matching LLVM/gllvm toolchain required")
-    path = database(tmp_path, ["-m32", "-Werror", "-Xclang", "-funknown-zscope"])
+    defines = ['-DLABEL="${HOME}/cache"', "-D", 'OTHER="$(literal) $shell"', '-D__FILENAME__="$shell"']
+    rpath = "-Wl,-rpath,${ORIGIN}/lib"
+    path = database(tmp_path, ["-m32", "-Werror", "-Xclang", "-funknown-zscope", *defines, rpath])
     rows = json.loads(path.read_text())
     if wrapper:
         rows[0]["arguments"].insert(0, "ccache")
         path.write_text(json.dumps(rows))
-    (tmp_path / "tu0.c").write_text("#warning allowed\nint main(void) { return 0; }\n")
+    (tmp_path / "tu0.c").write_text(
+        '#warning allowed\nconst char label[] = LABEL ":" OTHER ":" __FILENAME__;\n'
+        'int main(void) { return 0; }\n'
+    )
     monkeypatch.setenv("Z_SCOPE_BITCODE_MEMORY_MB", "256")
     builder = BitcodeBuilder(
         tmp_path,
@@ -435,6 +440,11 @@ def test_standalone_bitcode_uses_prepared_database_before_tasks(tmp_path, monkey
     assert builder.build() and not builder.failed_tus
     attempts = list(builder._manifest["attempts"].values())
     assert len(attempts) == 1 and attempts[0]["status"] == "compiled"
+    assert rpath in attempts[0]["argument_adjustments"]["effective_arguments"]
+    ir = subprocess.check_output(
+        [str(Path(link).with_name("llvm-dis")), attempts[0]["bitcode"], "-o", "-"], text=True
+    )
+    assert "${HOME}/cache:$(literal) $shell:$shell" in ir
     assert len(attempts[0]["argument_adjustments"]["attempts"]) == 1
     assert attempts[0]["argument_adjustments"]["removed_unknown_options"] == []
     assert "-m32" not in path.read_text() and "-m64" in path.read_text()
@@ -521,3 +531,189 @@ def test_unified_deferred_svf_keeps_same_preparation_receipt(tmp_path, monkeypat
         assert backend.run_svf() and observed == [receipt.effective_digest]
     finally:
         backend.close()
+
+
+@pytest.mark.parametrize(
+    "raw,source,expected",
+    [
+        (
+            ["gcc", '-D__FILE__="$(notdir $<)"', "-DKEEP=1", "-c", "src/foo.c"],
+            "src/foo.c",
+            ["gcc", "-DKEEP=1", "-c", "src/foo.c"],
+        ),
+        (
+            ["gcc", "-D", '__FILE__="$(notdir $(abspath $<))"', "-DKEEP=1", "-c", "src/foo.c"],
+            "src/foo.c",
+            ["gcc", "-DKEEP=1", "-c", "src/foo.c"],
+        ),
+        (
+            ["gcc", '-D__FILE__="$(notdir', '$<)"', "-DKEEP=1", "-c", "src/foo.c"],
+            "src/foo.c",
+            ["gcc", "-DKEEP=1", "-c", "src/foo.c"],
+        ),
+        (
+            [
+                "gcc",
+                r"""-D__FILENAME__='\"$notdir""",
+                r"""\$(patsubst""",
+                r"""\"%\",%,src/main.c))\"'""",
+                "-DKEEP=1",
+                "-c",
+                "src/main.c",
+            ],
+            "src/main.c",
+            ["gcc", '-D__FILENAME__="main.c"', "-DKEEP=1", "-c", "src/main.c"],
+        ),
+        (
+            [
+                "gcc",
+                "-D",
+                r"""__VOSFILENAME__='\"$(notdir $(patsubst \"%\",%,src/platform.c))\"'""",
+                "-c",
+                "src/platform.c",
+            ],
+            "src/platform.c",
+            ["gcc", '-D__VOSFILENAME__="platform.c"', "-c", "src/platform.c"],
+        ),
+        (
+            [
+                "gcc",
+                '-D__FILE__="custom.c"',
+                "-Wl,-rpath,${ORIGIN}/lib",
+                "-DKEEP=1",
+                "--",
+                "src/foo.c",
+            ],
+            "src/foo.c",
+            [
+                "gcc",
+                '-D__FILE__="custom.c"',
+                "-Wl,-rpath,${ORIGIN}/lib",
+                "-DKEEP=1",
+                "--",
+                "src/foo.c",
+            ],
+        ),
+    ],
+)
+def test_sanitize_make_arguments(raw, source, expected):
+    cleaned, _ = prep.sanitize_make_arguments(raw, source)
+    assert cleaned == expected
+
+
+def test_make_cleanup_preserves_literal_operands_in_both_compilation_paths():
+    from zscope.retrieval.build_llvm import BitcodeBuilder
+
+    args = [
+        "clang",
+        '-DLABEL="${HOME}/cache"',
+        "-D",
+        'OTHER="$(literal) $shell"',
+        '-D__FILENAME__="$shell"',
+        "-Wl,-rpath,${ORIGIN}/lib",
+        "-Xunknown",
+        "$(literal)",
+        "-c",
+        "tu0.c",
+    ]
+    assert prep.sanitize_make_arguments(args, "tu0.c") == (args, [])
+    assert BitcodeBuilder._sanitize_args(args, "tu0.c") == args
+    adjacent = ["clang", '-D__FILE__="$(notdir $<)"', "$(literal)", "-c", "tu0.c"]
+    assert BitcodeBuilder._sanitize_args(adjacent, "tu0.c") == [
+        "clang",
+        "$(literal)",
+        "-c",
+        "tu0.c",
+    ]
+
+
+def test_prepare_cleans_unexpanded_make_file_macro(tmp_path, real_checker):
+    path = database(tmp_path, ['-D__FILE__="$(notdir $<)"', "-DKEEP=1"])
+    original = path.read_bytes()
+    receipt = prep.prepare_compile_commands(path, [real_checker], host_arch="x86_64")
+    effective = json.loads(path.read_text())[0]["arguments"]
+    assert not any("notdir" in arg or "__FILE__" in arg for arg in effective)
+    assert "-DKEEP=1" in effective
+    report = json.loads(Path(receipt.report_path).read_text())
+    assert report["stats"]["unverified"] == 0
+    assert report["stats"]["sanitized"] == 1
+    backup = tmp_path / prep.MANAGED_DIRECTORY / "original" / (receipt.original_digest + ".json")
+    assert backup.read_bytes() == original
+
+
+def test_prepared_arguments_preserve_literal_dollars(tmp_path, real_checker):
+    compiler = shutil.which("clang")
+    if not compiler:
+        pytest.skip("requires Clang")
+    path = database(
+        tmp_path,
+        ['-DLABEL="${HOME}/cache"', "-D", 'OTHER="$(literal) $shell"', '-D__FILENAME__="$shell"'],
+    )
+    (tmp_path / "tu0.c").write_text('const char *value = LABEL " " OTHER " " __FILENAME__;\n')
+    prep.prepare_compile_commands(path, [real_checker])
+    args = json.loads(path.read_text())[0]["arguments"][1:]
+    assert '-DLABEL="${HOME}/cache"' in args and 'OTHER="$(literal) $shell"' in args
+    subprocess.run([compiler, *args], cwd=tmp_path, check=True)
+
+
+def test_preflight_run_keeps_cc1_outside_response_file(tmp_path, monkeypatch):
+    from zscope.retrieval import compile_preflight as probe
+
+    captured = []
+
+    def fake_run(command, **_kwargs):
+        captured.append(list(command))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(probe.subprocess, "run", fake_run)
+    huge = ["-I", "/dir/" + ("a" * 200)] * 200
+    probe._run(
+        ["/bundle/bin/clang", "-cc1", *huge, "-help"],
+        tmp_path,
+        time.monotonic() + 10,
+        {},
+    )
+    assert len(captured) == 1
+    assert captured[0][0] == "/bundle/bin/clang"
+    assert captured[0][1] == "-cc1"
+    assert captured[0][2].startswith("@")
+
+
+def test_apply_compile_flags_handles_split_options_and_rejects_operand_strip():
+    raw = [
+        "gcc",
+        "-D",
+        "DROP_ME=1",
+        "-D",
+        "__FILENAME__=bad",
+        "-I",
+        "/drop/inc",
+        "-isystem",
+        "/keep/sys",
+        "-U",
+        "OLD_MACRO",
+        "-c",
+        "a.c",
+    ]
+    out = prep.apply_compile_flags(
+        raw,
+        {
+            "strip_flags": ["-DDROP_ME=1", "-I/drop/inc", "-UOLD_MACRO"],
+            "replace_flags": {
+                "-D__FILENAME__=bad": "-D__FILENAME__=__FILE__",
+                "-isystem": "-I",
+            },
+            "extra_flags": ["-DEXTRA=1"],
+        },
+    )
+    assert out == [
+        "gcc",
+        "-D__FILENAME__=__FILE__",
+        "-I",
+        "/keep/sys",
+        "-c",
+        "a.c",
+        "-DEXTRA=1",
+    ]
+    with pytest.raises(ValueError, match="strip_flag_pairs"):
+        prep.apply_compile_flags(["gcc", "-I", "/bad/dir", "-c", "a.c"], {"strip_flags": ["-I"]})

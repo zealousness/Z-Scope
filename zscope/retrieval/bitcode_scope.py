@@ -1428,19 +1428,12 @@ class EntryBitcodeSelector:
                 pass
         return pattern.replace("\\", "/") in src_text
 
-    def _expand_symbol_closure(
-        self,
-        selected_bcs: Set[Path],
-        all_bcs: Sequence[Path],
-        bc_to_src: Mapping[Path, Path],
-    ) -> Set[Path]:
+    def _symbol_providers_for_bcs(self, all_bcs: Sequence[Path]) -> Dict[str, List[Path]]:
+        cache_key = tuple(all_bcs)
+        cached: Optional[tuple[tuple[Path, ...], Dict[str, List[Path]]]] = getattr(self, "_symbol_providers_cache", None)
+        if cached is not None and cached[0] == cache_key:
+            return cached[1]
         providers: Dict[str, List[Path]] = {}
-        logger.info(
-            "SVF symbol closure: scanning symbols for %d/%d selected .bc file(s)",
-            len(selected_bcs),
-            len(all_bcs),
-        )
-        pool_by_bc = self._pool_by_bc(all_bcs, bc_to_src)
         for idx, bc in enumerate(all_bcs, start=1):
             if idx == 1 or idx % 100 == 0 or idx == len(all_bcs):
                 logger.info(
@@ -1448,28 +1441,41 @@ class EntryBitcodeSelector:
                     idx,
                     len(all_bcs),
                 )
+            resolved_bc = Path(bc).resolve()
             symbols = self._read_symbols_cached(self._symbol_cache, bc)
             for symbol in symbols.defined:
-                providers.setdefault(symbol, []).append(Path(bc).resolve())
+                providers.setdefault(symbol, []).append(resolved_bc)
+        self._symbol_providers_cache = (cache_key, providers)
+        return providers
+
+    def _expand_symbol_closure(
+        self,
+        selected_bcs: Set[Path],
+        all_bcs: Sequence[Path],
+        bc_to_src: Mapping[Path, Path],
+    ) -> Set[Path]:
+        logger.info(
+            "SVF symbol closure: scanning symbols for %d/%d selected .bc file(s)",
+            len(selected_bcs),
+            len(all_bcs),
+        )
+        pool_by_bc = self._pool_by_bc(all_bcs, bc_to_src)
+        providers = self._symbol_providers_for_bcs(all_bcs)
 
         added: Set[Path] = set()
+        unresolved_symbols: Set[str] = set()
+        defined_in_selection: Set[str] = set()
+        for bc in selected_bcs:
+            symbols = self._read_symbols_cached(self._symbol_cache, bc)
+            unresolved_symbols.update(symbols.undefined)
+            defined_in_selection.update(symbols.defined)
         changed = True
         iteration = 0
         while changed:
             changed = False
             iteration += 1
-            unresolved_symbols: Set[str] = set()
-            for bc in list(selected_bcs):
-                symbols = self._read_symbols_cached(self._symbol_cache, bc)
-                unresolved_symbols.update(symbols.undefined)
-
-            defined_in_selection: Set[str] = set()
-            for bc in selected_bcs:
-                defined_in_selection.update(
-                    self._read_symbols_cached(self._symbol_cache, bc).defined
-                )
-
             before_count = len(selected_bcs)
+            newly_added: List[Path] = []
             for symbol in sorted(unresolved_symbols - defined_in_selection):
                 provider_bcs = [
                     provider
@@ -1483,7 +1489,12 @@ class EntryBitcodeSelector:
                 ):
                     selected_bcs.add(provider)
                     added.add(provider)
+                    newly_added.append(provider)
                     changed = True
+            for provider in newly_added:
+                symbols = self._read_symbols_cached(self._symbol_cache, provider)
+                unresolved_symbols.update(symbols.undefined)
+                defined_in_selection.update(symbols.defined)
             if changed:
                 logger.info(
                     "SVF symbol closure: iteration %d added %d .bc file(s), selected=%d",

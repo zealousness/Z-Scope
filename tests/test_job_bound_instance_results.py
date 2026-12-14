@@ -160,6 +160,153 @@ def test_artifact_without_bound_receipt_does_not_authorize_reuse(settled_context
     assert trusted(settled_context) == ()
 
 
+def test_batch_release_during_open_does_not_leak_or_restart_workers(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    import threading
+    from zscope.common.cancellation import CancellationError
+    from zscope.orchestration.jobs.scan_work import InstanceWorkHandlers
+
+    opening, proceed = threading.Event(), threading.Event()
+    opened, abandoned = [], []
+
+    def open_batch(plan):
+        opened.append(object())
+        opening.set()
+        assert proceed.wait(5)
+        return opened[0]
+
+    handlers = InstanceWorkHandlers(
+        analyzer=SimpleNamespace(
+            open_instance_batch=open_batch, abandon_instance_batch=abandoned.append
+        ),
+        plan=SimpleNamespace(instances=[]),
+        input_revision="current",
+        run_dir=tmp_path,
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(handlers._ensure_batch) for _ in range(2)]
+        assert opening.wait(5)
+        handlers.release()
+        proceed.set()
+        for future in futures:
+            with pytest.raises(CancellationError, match="instance_batch_closed"):
+                future.result(timeout=5)
+    assert len(opened) == 1 and abandoned == opened
+    assert handlers._batch is None
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_concurrent_instance_preparation_has_one_durable_barrier(
+    settled_context, monkeypatch, blocked
+):
+    """All workers finish before the first acknowledgement. Only the writer can see the last one."""
+    import threading
+    from types import SimpleNamespace
+    from zscope.orchestration.jobs import scan_work
+    from zscope.orchestration.jobs.session_scheduler import SessionWorkScheduler, WorkComplete
+    from zscope.orchestration.parallel_analyzer import InstanceWorkBatch
+
+    _, store, _, current, recovery, first, prepared, _, _ = settled_context
+    assert settle(settled_context).committed
+    keys = [replace(first, identity=f"entry-{i}", usr=f"u{i}") for i in range(3)] + [first]
+    plan = SimpleNamespace(instances=keys)
+    snapshots = {
+        key.identity: SimpleNamespace(digest=prepared.payload.instance_semantics_digest)
+        for key in keys
+    }
+    context = SimpleNamespace(
+        snapshots=snapshots,
+        scopes={key.identity: key for key in keys},
+        snapshot=lambda scope: snapshots[scope.identity],
+        code_index=None,
+    )
+    opened, projections, restored, lookups, children = [], [], [], [], []
+    simultaneous = threading.Barrier(3, timeout=10)
+    prepared_together = threading.Barrier(4, timeout=15)
+
+    def open_batch(plan):
+        opened.append(InstanceWorkBatch(analyzer, plan, [(None, key) for key in keys]))
+        return opened[-1]
+
+    def project(batch, identities):
+        projections.extend(identities)
+        simultaneous.wait()
+
+    analyzer = SimpleNamespace(
+        _instance_semantics_context=context,
+        _fast_static_scan_state={
+            "activated": True,
+            "completed_build_contexts": [first.build_context_id],
+        },
+        cancellation_token=None,
+        open_instance_batch=open_batch,
+        run_instance_batch=project,
+        restore_instance_result=lambda batch, admitted: restored.append(admitted.payload.instance),
+        require_instance_collection_closed=lambda *args, **kwargs: None,
+        export_instance_result=lambda batch, identity, **kw: replace(
+            prepared.payload, instance=context.scopes[identity]
+        ),
+    )
+    lookup = store_module.JobStore.trusted_instance_results
+
+    def record_lookup(self, **kwargs):
+        lookups.append(len(kwargs["instances"]))
+        return lookup(self, **kwargs)
+
+    monkeypatch.setattr(store_module.JobStore, "trusted_instance_results", record_lookup)
+    monkeypatch.setattr(scan_work, "current_recovery_identity", lambda **kw: recovery)
+    coordinates = dict(
+        store_path=store.db_path,
+        job_id=current.job_id,
+        run_id=current.run_id,
+        owner_token=current.owner_token,
+        run_dir=current.run_dir,
+    )
+    handlers = scan_work.InstanceWorkHandlers(
+        plan=plan,
+        analyzer=analyzer,
+        input_revision=current.input_revision,
+        plan_fingerprint=recovery.plan_fingerprint,
+        **coordinates,
+    )
+    scheduler = SessionWorkScheduler(
+        **coordinates,
+        worker_count=4,
+        claim_batch_size=4,
+        max_batches=1 if blocked else 2,
+        work_queue_path=current.run_dir / "parallel-queue.db",
+    )
+
+    def handle(work):
+        outcome = handlers.handle_instance_analysis(work)
+        prepared_together.wait()
+        return outcome
+
+    def observe_child(work):
+        children.append((work.payload, set(opened[0].settled_instances)))
+        return WorkComplete()
+
+    scheduler.register_handler(scan_work.WORK_KIND_INSTANCE, handle)
+    scheduler.register_handler(scan_work.WORK_KIND_VALIDATION, observe_child)
+    scheduler.submit(scan_work.instance_work_items(plan))
+    scheduler.run()
+    assert handlers.analysis_error is None
+    assert len(opened) == 1 and lookups == [4] and restored == [first]
+    assert sorted(projections) == ["entry-0", "entry-1", "entry-2"]
+    all_ids = set(context.scopes)
+    if blocked:
+        assert not children and len(opened[0].settled_instances) == 3
+        assert scheduler.snapshot()["unresolved_count"] == 1
+    else:
+        assert children == [
+            (scan_work.validation_work_item(identities=list(all_ids))["payload"], all_ids)
+        ]
+        assert opened[0].restored_instances == {first.identity}
+        assert opened[0].executed_instances == set(projections)
+        assert scheduler.snapshot()["unresolved_count"] == 0
+
+
 def test_actual_settlement_commits_queue_and_joined_receipt(settled_context):
     ack = settle(settled_context)
     assert ack.committed is True and ack.mode == "executed"

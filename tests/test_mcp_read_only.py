@@ -162,6 +162,26 @@ def test_profile_intersects_user_policy_and_blocks_direct_runtime(tmp_path):
         provider.get_prompt("zscope.entry_discovery")
 
 
+@pytest.mark.parametrize("profile", ["default", "read_only"])
+def test_latest_report_distinguishes_missing_invalid_and_empty(tmp_path, profile):
+    from zscope.reporting.json_io import write_report_atomic
+
+    config = ConfigLoader.load(str(project(tmp_path)), read_only=True)
+    provider = ZScopeMcpProvider(config, profile=profile, code_index=object() if profile == "default" else None)
+
+    def latest():
+        return json.loads(provider.read_resource("zscope://reports/latest")["contents"][0]["text"])
+
+    assert latest()["report_status"] == "missing"
+    path = tmp_path / "report.json"
+    path.write_bytes(b"{")
+    assert latest()["report_status"] == "invalid"
+    write_report_atomic(path, {"issues": []})
+    result = latest()
+    assert result["report_status"] == "available" and result["report"] == {"issues": []}
+    provider.close()
+
+
 def test_review_profile_reports_are_separate_from_blind_corpus(tmp_path):
     config = ConfigLoader.load(str(project(tmp_path)), read_only=True)
     (tmp_path / "report.json").write_text('{"findings": ["PRIVATE_VERDICT"]}')

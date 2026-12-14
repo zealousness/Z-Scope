@@ -5,11 +5,23 @@ const vm = require('node:vm');
 const location = {hash:''};
 const listeners={};
 const context = vm.createContext({window:{location, history:{pushState(_a,_b,hash){location.hash=hash;}},addEventListener(type,listener){(listeners[type] ||= []).push(listener);}},URLSearchParams,Date});
-for (const name of ['dashboard_workbench.js','dashboard_navigation.js']) vm.runInContext(fs.readFileSync('zscope/web/static/'+name,'utf8'),context);
+for (const name of ['dashboard_workbench.js','dashboard_navigation.js','dashboard_review_memory.js']) vm.runInContext(fs.readFileSync('zscope/web/static/'+name,'utf8'),context);
 function app() { return {...context.window.ZScopeWorkbench,...context.window.ZScopeNavigation, findings:[],findingFilters:[],filterQuery:'',currentReportId:'report-1',
   findingSearchText:item=>String(item.description||'').toLowerCase(),selectFinding(item){this.selectedFinding=item;},loadRules(){},loadJobs(){},
   loadJob:async function(id){this.job={job_id:id,run_id:'run-1',report:{report_id:'report-1'}};}}; }
 (async()=>{
+  let releaseBadges;
+  const memory={...context.window.ZScopeReviewMemory,managementRequest(path){
+    if (path==='review_memory/badges') return new Promise(resolve=>{releaseBadges=resolve;});
+    assert.equal(path,'review_memory/overview');
+    return {mode:'off',pending_count:0,conflict_count:0};
+  }};
+  const badges=memory.loadMemoryBadges();
+  await memory.loadMemory();
+  releaseBadges({pending_count:42,conflict_count:1});
+  await badges;
+  assert.equal(memory.memoryOverview.mode,'off');
+  assert.equal(memory.memoryBadgeText(),'','a delayed sidebar response cannot replace the full overview');
   const current=app(); assert.equal(current.activeTab,'overview');
   assert.equal(current.coverageGapCount(),'未测量');current.acceptanceCoverage={gaps:[]};assert.equal(current.coverageGapCount(),0);
   location.hash='#tab=findings&report=r';assert.equal(vm.runInContext('zscopeInitialTab()',context),'findings');location.hash='#tab=bogus';assert.equal(vm.runInContext('zscopeInitialTab()',context),'overview');location.hash='';
@@ -22,6 +34,7 @@ function app() { return {...context.window.ZScopeWorkbench,...context.window.ZSc
   assert.equal(labels.findingFacetCount('impact_level','low'),1);assert.equal(labels.findingFacetCount('validation_status','validated'),1);assert.equal(labels.findingFacetCount('acceptance','pending'),1);
   assert.match(labels.statusRelationText(),/已验证 2 条中，1 条/);assert.equal(labels.activeFindingFilterChips().length,1);labels.clearAllFindingFilters();assert.equal(labels.filteredFindings().length,3);
   labels.activeTab='warnings';assert.equal(labels.pageTitle(),'覆盖与诊断');assert.equal(labels.pageSubtitle(),'工具与配置告警');
+  assert.match(labels.diagnosticText('config.llms.default.base_urls[0] references unset environment variable(s): Z_SCOPE_LLM_BASE_URL'),/^配置项 config\.llms\.default\.base_urls\[0\] 引用的环境变量未设置：Z_SCOPE_LLM_BASE_URL。/);assert.equal(labels.diagnosticText('other text'),'other text');
   const paths=app();paths.preparation={project:{root:'/w/p'}};assert.equal(paths.displayPath('/w/p/src/a.c'),'src/a.c');assert.equal(paths.displayPath('/other/deep/src/a.c'),'…/src/a.c');
   const inferred=app();inferred.findingModulePath=item=>String(item.location).split(':')[0];inferred.findings=[{location:'/scan/proj/src/a.c:3',sink_loc:'src/a.c:3'}];
   assert.equal(inferred.projectRootPath(),'/scan/proj');assert.equal(inferred.findingShortLocation(inferred.findings[0]),'src/a.c:3');
@@ -53,6 +66,11 @@ function app() { return {...context.window.ZScopeWorkbench,...context.window.ZSc
   drafts.dirtyValidationFindings=()=>[draft];
   let result=drafts.ingestFindingsPayload({report_id:'report-1',findings:[{issue_id:'same',build_context_id:'build-1',user_rebuttal:''},{issue_id:'same',build_context_id:'other-build',user_rebuttal:''}]});
   assert.equal(result.findings[0].user_rebuttal,'typed while loading');assert.equal(result.findings[1].user_rebuttal,'');
+  drafts.dirtyValidationFindings=()=>[{...draft,_validation_dirty:false,_snapshot_sync_pending:true}];
+  result=drafts.ingestFindingsPayload({report_id:'report-1',findings:[{issue_id:'same',build_context_id:'build-1',user_rebuttal:'server review'}]});
+  assert.equal(result.findings[0]._snapshot_sync_pending,true);
+  assert.equal(result.findings[0].user_rebuttal,'server review');
+  drafts.dirtyValidationFindings=()=>[draft];
   result=drafts.ingestFindingsPayload({report_id:'other-report',findings:[{issue_id:'same',build_context_id:'build-1',user_rebuttal:''}]});assert.equal(result.findings[0].user_rebuttal,'');
   let release;current.loadJob=()=>new Promise(resolve=>{release=resolve;});
   location.hash='#tab=acceptance&job=job-1&run=run-1&report=report-1';const pending=current.restoreNavigationRoute();current.navigate('overview');release();await pending;assert.equal(current.activeTab,'overview');assert.equal(current.routeError,'');
@@ -89,12 +107,19 @@ async function browserRoutes() {
     browser=await chromium.launch({headless:true,executablePath:process.env.ZSCOPE_UI_CHROMIUM||undefined});
     const page=await browser.newPage(),errors=[];page.on('pageerror',error=>errors.push(error.message));
     const base='http://127.0.0.1:'+server.address().port;
+    const reportReads = [];
+    page.on('request', request => {
+      const {pathname,searchParams} = new URL(request.url());
+      if (pathname === '/api/findings') reportReads.push(searchParams.get('view'));
+      if (pathname === '/api/issue_report') reportReads.push(searchParams.get('issue_id'));
+    });
     await page.goto(base+'/#tab=findings&report=inner-report&issue=issue-a&view=with_needs_review');
     await page.waitForFunction(()=>window.Alpine&&Alpine.$data(document.querySelector('[x-data]')).selectedFinding?.issue_id==='issue-a'&&!Alpine.$data(document.querySelector('[x-data]')).navigationRestoring);
     assert.equal(await page.evaluate(()=>Alpine.$data(document.querySelector('[x-data]')).routeError),'');
     await page.setViewportSize({width:1024,height:768});
     await page.getByRole('button',{name:'技术详情'}).click();
     await page.locator('.ui-context-details').waitFor({state:'visible',timeout:5000});
+    assert.deepEqual(reportReads, ['with_needs_review', 'issue-a'], 'opening a report loads one list and one selected detail');
     await page.setViewportSize({width:1280,height:800});
     await page.getByRole('button',{name:'报告与证据'}).click();
     await page.getByRole('button',{name:/^筛选/}).click();await page.getByRole('button',{name:'＋ 添加条件'}).click();
@@ -124,6 +149,57 @@ async function browserRoutes() {
     assert.equal(await page.evaluate(()=>Alpine.$data(document.querySelector('[x-data]')).routeError),'');
     await page.reload();await page.waitForFunction(()=>{const s=Alpine.$data(document.querySelector('[x-data]'));return !s.navigationRestoring&&s.acceptanceSource==='job-a';});
     assert.equal(await page.evaluate(()=>Alpine.$data(document.querySelector('[x-data]')).activeTab),'coverage');
+    const large = await browser.newPage();
+    large.on('pageerror',error=>errors.push(error.message));
+    const requests = [];
+    const setupReads = [];
+    large.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      if (['/api/semantics','/api/config/structured','/api/scan/prepare','/api/user_config/workbook'].includes(path)) setupReads.push(path);
+    });
+    await large.route('**/api/semantics',route=>route.fulfill({json:{applicable:true,stage:'ready',ready:true}}));
+    await large.route('**/api/semantics/entries?*',route=>route.fulfill({json:{rows:[],total:0}}));
+    let finishDefault;
+    const held = new Promise(resolve => {finishDefault=resolve;});
+    await large.route('**/api/findings?*', async route => {
+      const view = new URL(route.request().url()).searchParams.get('view');
+      requests.push(view);
+      if (view === 'default') await held;
+      const rows = Array.from({length:121},(_,i)=>({...finding,issue_id:'row-'+i,description:'条目 '+i}));
+      return route.fulfill({json:{...payload,view,findings:rows}});
+    });
+    await large.goto(base+'/#tab=findings&view=default');
+    await large.waitForFunction(()=>window.Alpine && Alpine.$data(document.body).findingsLoading);
+    await large.getByRole('button',{name:'刷新',exact:true}).click();
+    finishDefault();
+    const cards = large.locator('.finding-list-scroll .audit-card');
+    await cards.first().waitFor();
+    assert.deepEqual(requests, ['default']);
+    assert.equal(await cards.count(),50);
+    await large.locator('.finding-list-scroll').getByRole('button',{name:/继续显示/}).click();
+    assert.equal(await cards.count(),100);
+    await large.locator('.finding-queue-pane').getByLabel('查找问题',{exact:true}).fill('条目 120');
+    await cards.filter({hasText:'条目 120'}).waitFor();
+    assert.equal(await cards.count(),1,'search must include rows not yet rendered');
+    assert.deepEqual(requests, ['default']);
+    assert.deepEqual(setupReads, [], 'a direct findings link bypasses project and scan preparation');
+    await large.evaluate(() => {
+      const ui = Alpine.$data(document.body);
+      ui.navigate('overview');
+      ui.navigate('prepare');
+      ui.navigate('project');
+    });
+    await large.waitForFunction(()=>{const ui=Alpine.$data(document.body);return ui.semStatus?.ready && ui.preparation && ui.v3Form;});
+    assert.deepEqual(setupReads.sort(), ['/api/config/structured','/api/scan/prepare','/api/semantics']);
+    await large.goto(base+'/#tab=findings&view=with_needs_review');
+    setupReads.length=0;
+    await large.reload();
+    await cards.first().waitFor();
+    assert.deepEqual(setupReads, []);
+    await large.goto(base+'/#tab=config');
+    await large.waitForFunction(()=>{const ui=Alpine.$data(document.body);return ui.activeTab==='semantics' && !ui.navigationRestoring;});
+    assert.ok(setupReads.includes('/api/semantics'), 'a legacy configuration link resolves native project semantics on demand');
+    await large.close();
     assert.deepEqual(errors,[]);console.log('Real shipped page browser routes: current issue, stale report refusal, exact snapshot scope and reload passed.');
   } finally {if(browser) await browser.close();await new Promise(resolve=>server.close(resolve));}
 }

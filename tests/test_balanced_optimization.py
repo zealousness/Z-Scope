@@ -146,6 +146,80 @@ def test_balanced_scheduler_cancels_inflight_scopes(monkeypatch):
         scheduler.shutdown(cancel_futures=True)
 
 
+def test_instance_validation_streams_priority_windows_and_releases_helpers(monkeypatch):
+    from weakref import WeakSet
+    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
+
+    owner = object.__new__(ParallelAnalyzer)
+    owner.base_config = SimpleNamespace(scan=SimpleNamespace(depth="fast"), project=None)
+    owner._cancellation_token = CancellationToken()
+    owner._validation_semantics_snapshots = {}
+    owner._validation_semantics_receipts = {}
+    owner._validation_semantics_fact_receipts = {}
+    owner._validation_contracts_by_build = {}
+    owner._prepare_validation_semantic_window = lambda scopes: admissions.append(len(scopes))
+    owner._require_validation_window_current = lambda scopes: rechecks.append(len(scopes))
+    live = WeakSet()
+    admissions = []
+    rechecks = []
+    created = []
+    first_counts = []
+
+    class Helper:
+        def __init__(self, scope):
+            self._instance_semantics_snapshot = SimpleNamespace(scope=scope)
+            runner = object.__new__(ValidationRunner)
+            runner.config = owner.base_config
+            runner._instance_scope = scope
+            runner.input_current_guard = self._require_instance_semantics_current
+            self.validation_runner = runner
+
+        def _require_instance_semantics_current(self):
+            return None
+
+    def build_helper(scope):
+        helper = Helper(scope)
+        live.add(helper)
+        created.append(len(live))
+        return helper
+
+    def work(self, item, **kwargs):
+        if not first_counts:
+            first_counts.append(len(created))
+        return _ValidationWorkerResult(item.index, item.raw_issue, item.issue_func, True)
+
+    owner._instance_validation_helper = build_helper
+    monkeypatch.setattr(ValidationRunner, "_prepare_validation_group", lambda self, state, issues, fast: (
+        issues, [_PreparedValidation(i, issue, "entry", "code", {}) for i, issue in enumerate(issues)]
+    ))
+    monkeypatch.setattr(ValidationRunner, "_assign_v3_investigation_budget", lambda self, prepared: prepared)
+    monkeypatch.setattr(ValidationRunner, "_validate_with_deadline", work)
+    monkeypatch.setattr(ValidationRunner, "_finish_validation_group", lambda *args: None)
+    monkeypatch.setattr(ValidationRunner, "_apply_validation_worker_result", lambda self, state, result: (
+        state["issues"].append(result.raw_issue["id"])
+    ))
+    groups = [
+        (
+            InstanceScope("build", f"usr-{i}", f"scope-{i}", function_names=("entry",)),
+            [{"id": (i, j), "severity": "high" if i % 2 else "low"} for j in range(2)],
+        )
+        for i in range(41)
+    ]
+    state = {"issues": [], "observations": [], "validation_queue_drained": False}
+    with ScanScheduler(entry_workers=1, validator_workers=2, investigator_workers=1) as scheduler:
+        owner._scheduler = scheduler
+        owner._run_instance_validation_windows(
+            state, groups, validator_workers=2, started=time.monotonic()
+        )
+        assert not live
+    expected_order = [*range(1, 41, 2), *range(0, 41, 2)]
+    assert state["issues"] == [(i, j) for i in expected_order for j in range(2)]
+    assert state["validation_queue_drained"] and state["pending_new_issues"] == []
+    assert sum(admissions) == 41 and max(admissions) <= 16
+    assert first_counts and first_counts[0] <= 16 and max(created) <= 16
+    assert sum(rechecks) >= 41 * 2
+
+
 @pytest.mark.parametrize("depth", ["fast", "balanced", "deep"])
 def test_instance_helpers_preserve_result_cache_scope(monkeypatch, depth):
     from zscope.core.validation.runner import ValidationResultCache
@@ -1332,3 +1406,123 @@ def test_rule_effect_source_receipts_cannot_relabel_one_failure(batch2_compiled,
     assert observable in missing([repeated])
     assert observable in missing([first, repeated])
     assert not missing([first, effect])
+
+
+def test_evidence_completion_queue_lazy_executor_and_runner_close():
+    from zscope.core.validation.evidence_completion import EvidenceCompletionQueue
+
+    queue = EvidenceCompletionQueue(enabled=True, max_workers=4)
+    assert queue._fact_provider_executor is None
+    executor = queue._get_fact_provider_executor()
+    assert executor is not None and queue._fact_provider_executor is executor
+    queue.close(wait=True)
+    assert queue._fact_provider_executor is None
+    assert executor._shutdown is True
+
+
+def test_knowledge_db_reaps_dead_thread_connections_and_filters_globals(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from zscope.retrieval.knowledge_db import KnowledgeDB
+
+    db = KnowledgeDB(str(tmp_path / "knowledge.db"))
+    try:
+        db._conn.executemany(
+            "INSERT INTO global_variables (name, type_str, file_path, line, is_extern, storage_class, qualifiers, initializer, definition_kind) "
+            "VALUES (?, 'int', ?, ?, 0, 'static', '', '', 'definition')",
+            [(f"g_{i}", "a.c", i + 1) for i in range(50)],
+        )
+        db._conn.execute(
+            "INSERT INTO function_symbol_refs (function_name, function_file, symbol_name, symbol_kind, symbol_file, reference_line, access_kind) "
+            "VALUES ('fn_uses_one', 'a.c', 'g_7', 'global', 'a.c', 10, 'read')"
+        )
+        db._conn.commit()
+
+        ctx_empty = db.get_function_symbol_context("fn_uses_none", "a.c")
+        assert ctx_empty["referenced_globals"] == []
+        ctx_one = db.get_function_symbol_context("fn_uses_one", "a.c")
+        assert len(ctx_one["referenced_globals"]) == 1
+        assert ctx_one["referenced_globals"][0]["name"] == "g_7"
+        assert ctx_one["referenced_globals"][0]["line"] == 8
+
+        # Spawn short-lived threads that each open a thread-local SQLite connection;
+        # once those threads exit, opening a fresh connection must reap them.
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(lambda _: db._conn.execute("SELECT 1").fetchone(), range(6)))
+        assert len(db._connections) >= 2
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(lambda: db._conn.execute("SELECT 1").fetchone()).result()
+        # Only the main thread + the one worker thread (at most 2) should remain tracked.
+        assert len(db._connections) <= 2
+    finally:
+        db.close()
+
+
+def test_instance_validation_scales_window_scopes_for_high_worker_count(monkeypatch):
+    from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
+
+    owner = object.__new__(ParallelAnalyzer)
+    owner.base_config = SimpleNamespace(scan=SimpleNamespace(depth="balanced"), project=None)
+    owner._cancellation_token = CancellationToken()
+    owner._validation_semantics_snapshots = {}
+    owner._validation_semantics_receipts = {}
+    owner._validation_semantics_fact_receipts = {}
+    owner._validation_contracts_by_build = {}
+    admissions: list[int] = []
+    owner._prepare_validation_semantic_window = lambda scopes: admissions.append(len(scopes))
+    owner._require_validation_window_current = lambda scopes: None
+
+    class Helper:
+        def __init__(self, scope):
+            self._instance_semantics_snapshot = SimpleNamespace(scope=scope)
+            runner = object.__new__(ValidationRunner)
+            runner.config = owner.base_config
+            runner._instance_scope = scope
+            runner._input_current_guard = self._require_instance_semantics_current
+            self.validation_runner = runner
+
+        def _require_instance_semantics_current(self):
+            return None
+
+    owner._instance_validation_helper = Helper
+    monkeypatch.setattr(
+        ValidationRunner,
+        "_prepare_validation_group",
+        lambda self, state, issues, fast: (
+            issues,
+            [_PreparedValidation(i, issue, "entry", "code", {}) for i, issue in enumerate(issues)],
+        ),
+    )
+    monkeypatch.setattr(ValidationRunner, "_assign_v3_investigation_budget", lambda self, prepared: prepared)
+    monkeypatch.setattr(
+        ValidationRunner,
+        "_validate_with_deadline",
+        lambda self, item, **kwargs: _ValidationWorkerResult(
+            item.index, item.raw_issue, item.issue_func, True
+        ),
+    )
+    monkeypatch.setattr(ValidationRunner, "_finish_validation_group", lambda *args: None)
+    monkeypatch.setattr(
+        ValidationRunner,
+        "_apply_validation_worker_result",
+        lambda self, state, result: state["issues"].append(result.raw_issue["id"]),
+    )
+
+    # 60 single-issue scopes with 48 validator workers (target=192, max_window_scopes=128)
+    # should execute in a single window instead of getting artificially split at 32 scopes.
+    groups = [
+        (
+            InstanceScope("build", f"usr-{i}", f"scope-{i}", function_names=("entry",)),
+            [{"id": i, "severity": "high"}],
+        )
+        for i in range(60)
+    ]
+    state = {"issues": [], "observations": [], "validation_queue_drained": False}
+    with ScanScheduler(entry_workers=1, validator_workers=4, investigator_workers=1) as scheduler:
+        owner._scheduler = scheduler
+        owner._run_instance_validation_windows(
+            state, groups, validator_workers=48, started=time.monotonic()
+        )
+    assert sum(admissions) == 60
+    assert owner._streaming_admission_limits(48)[0] >= 32
+    assert len(state["issues"]) == 60
+    assert state["validation_queue_drained"] is True

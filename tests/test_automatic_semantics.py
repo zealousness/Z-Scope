@@ -135,6 +135,21 @@ def test_native_forwarder_maps_real_effects(automatic_project, name, role):
     assert any(c["role"] == role for c in result["contracts"]), result
 
 
+def test_discovery_compaction_keeps_signed_release_status(automatic_project):
+    from zscope.orchestration.primitive_discovery import _compact_discovery_body
+
+    full, contexts, registry = derive(automatic_project, ["close_status", "close_hidden"])
+    for context in contexts.values():
+        facts = context["program_facts"]
+        facts["functions"] = [_compact_discovery_body(body) for body in facts["functions"]]
+        facts["events"] = facts["functions"][0]["events"]
+    compact = derive_automatic_contracts(contexts, registry)
+    for result in (full, compact):
+        assert {(c["symbol"]["name"], c["role"]) for c in result["contracts"]} == {
+            ("close_status", "io_release")
+        }
+
+
 @pytest.mark.parametrize(
     "name",
     [

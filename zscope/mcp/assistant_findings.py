@@ -11,16 +11,48 @@ from typing import Any, TYPE_CHECKING
 from urllib.parse import urlencode
 
 from ..common.issue_identity import issue_build_context_id
-from ..reporting.issue_markdown import endpoint_location, issue_identity, parse_location, same_issue_revision
-from ..reporting.views import findings_for_view
+from ..orchestration.validation_store import READ_ONLY_MESSAGE, has_partial_identity
+from ..reporting.acceptance import acceptance_coverage
+from ..reporting.issue_markdown import endpoint_location, parse_location
+from ..reporting.schema import COMPLETENESS_STATUSES
 from ..web.review_reports import ReportReviewService
 
 if TYPE_CHECKING:
     from ..web.projects import ProjectContext
+    from ..web.services import ReportFeedbackService
 
 
 # Keep human-facing names interoperable with the statuses already stored by the Web UI.
 STATUS_ALIASES = {"confirmed": "validated", "false_positive": "rejected"}
+
+
+def _current_findings(feedback: ReportFeedbackService, view: str) -> dict[str, Any]:
+    """Use one cache read for both the current report's identity and its availability."""
+
+    def project(report: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **feedback.project_report(report, feedback.report_filename, view=view),
+            "partial": report.get("report_status") == "partial",
+        }
+
+    try:
+        projected: dict[str, Any] = feedback.cached_report_value(
+            "assistant_findings_" + view, project, require_report=True
+        )
+        return projected
+    except FileNotFoundError:
+        status = "missing"
+    except (OSError, RuntimeError):
+        status = "unreadable"
+    except (ValueError, TypeError, AttributeError):
+        status = "invalid"
+    return {
+        "report_status": status,
+        "report_id": None,
+        "view": view,
+        "coverage": acceptance_coverage({}),
+        "findings": [],
+    }
 
 
 def _card(issue: dict[str, Any], root: Path) -> dict[str, Any]:
@@ -120,33 +152,6 @@ def _page(projected: dict[str, Any], root: Path, args: dict[str, Any]) -> dict[s
     }
 
 
-def _bind_feedback_builds(report: dict[str, Any], updates: list[dict[str, Any]]) -> None:
-    """Bind every update before writing; legacy callers can omit an unambiguous build."""
-    targets: dict[str, dict[str, dict[str, Any]]] = {item["issue_id"]: {} for item in updates}
-    conflicts = set()
-    for view in ("default", "with_needs_review"):
-        for issue in findings_for_view(report, view):
-            key = issue_identity(issue)
-            if key in targets:
-                scope = issue_build_context_id(issue)
-                first = targets[key].setdefault(scope, issue)
-                if not same_issue_revision(first, issue):
-                    conflicts.add((key, scope))
-    seen = set()
-    for update in updates:
-        key = update["issue_id"]
-        builds = targets[key]
-        build = update.get("build_context_id")
-        if build is None and len(builds) == 1:
-            build = next(iter(builds))
-        if build not in builds or (key, build) in conflicts:
-            raise ValueError("问题不存在或构建身份有歧义，请刷新报告")
-        if (key, build) in seen:
-            raise ValueError("同一问题与构建重复提交")
-        seen.add((key, build))
-        update["build_context_id"] = build
-
-
 def findings_tool(ctx: ProjectContext, name: str, args: dict[str, Any]) -> dict[str, Any]:
     feedback = ctx._report_feedback_service
     acceptance = ctx._acceptance_review_service
@@ -154,6 +159,13 @@ def findings_tool(ctx: ProjectContext, name: str, args: dict[str, Any]) -> dict[
     if view not in {"default", "with_needs_review", "suppressed"}:
         raise ValueError("Unknown report view")
     bound = None
+    projected: dict[str, Any] = {}
+    live_fields: dict[str, Any] = {}
+    writing = name in {"findings.feedback", "findings.disposition", "findings.business_review"}
+    if writing and (
+        has_partial_identity(args) or any(has_partial_identity(item) for item in args.get("items", []))
+    ):
+        raise ValueError(READ_ONLY_MESSAGE)
     if "job_id" in args:
         from ..reporting.job_result_projection import project_job_result
 
@@ -165,31 +177,60 @@ def findings_tool(ctx: ProjectContext, name: str, args: dict[str, Any]) -> dict[
             view=view,
             full_report=name == "findings.detail",
         )
-        if status != 200 or not envelope.get("report_available"):
+        if status != 200 or not (envelope.get("report_available") or envelope.get("partial")):
             return {
                 "success": False,
+                "report_available": False,
+                "report_status": "unavailable",
+                "partial": False,
+                "coverage_status": "unknown",
                 "reason": envelope.get("reason"),
                 "error": envelope.get("error"),
                 "job_id": args["job_id"],
             }
         projected = envelope["findings"]
+        live_fields = {key: envelope.get(key) for key in ("partial", "validation_progress")}
+        if writing:
+            if envelope.get("partial"):
+                raise ValueError(READ_ONLY_MESSAGE)
+            if not envelope["review_scope"]["shared_with_current"]:
+                raise ValueError("本轮报告与当前项目报告不同，请在当前项目报告中复核")
+            args = {key: value for key, value in args.items() if key != "job_id"}
+            if name == "findings.feedback":
+                args["items"] = [{"report_id": projected["report_id"], **item} for item in args["items"]]
         if name == "findings.detail":
             bound = (projected["report"], envelope["review_scope"]["filename"])
     if name == "findings.list":
         if "job_id" not in args:
-            projected = feedback.cached_report_value(
-                "assistant_findings_" + view,
-                lambda report: feedback.project_report(report, feedback.report_filename, view=view),
-            )
+            projected = _current_findings(feedback, view)
         page = _page(projected, ctx.config_path.parent, args)
         if view == "suppressed":
             feedback.add_origin_rebuttals(page["findings"])
-        return page
+        partial = bool(live_fields.get("partial") or projected.get("partial"))
+        coverage = page["coverage"]
+        measured = (
+            coverage["completeness"] in COMPLETENESS_STATUSES
+            or (coverage["build_coverage"] or {}).get("scan_complete") is not None
+        )
+        return {
+            **page,
+            **live_fields,
+            "report_available": page["report_id"] is not None and not partial,
+            "report_status": "partial" if partial else projected.get("report_status", "available"),
+            "partial": partial,
+            "coverage_status": "reported" if measured else "unknown",
+        }
     review = ReportReviewService(feedback, ctx._source_snippet_service, bound=bound)
     if name == "findings.detail":
-        result = review.issue_report(args["issue_id"])
+        result = review.issue_report(
+            args["issue_id"], build_context_id=args.get("build_context_id"), view=args.get("view")
+        )
         if args.get("report_id", result["report_id"]) != result["report_id"]:
             raise ValueError("报告已变化，请重新载入")
+        if live_fields.get("partial"):
+            result["disposition"] = {"success": False, "writable": False, "reason": READ_ONLY_MESSAGE}
+            result["business_review"]["context_revision"] = result["business_review"]["base_revision"]
+            return {**result, **live_fields}
         resolve = None
         if bound:
             from ..config.acceptance_feedback import resolver_from_report
@@ -200,7 +241,7 @@ def findings_tool(ctx: ProjectContext, name: str, args: dict[str, Any]) -> dict[
         )
         result["disposition"] = {**disposition, "success": status == 200}
         result["business_review"]["context_revision"] = result["business_review"]["base_revision"]
-        return result
+        return {**result, **live_fields}
     if name == "findings.feedback":
         items = args["items"]
         if not 1 <= len(items) <= 50:
@@ -217,9 +258,7 @@ def findings_tool(ctx: ProjectContext, name: str, args: dict[str, Any]) -> dict[
             if state not in {"validated", "rejected", "needs_review"} or not item["issue_id"]:
                 raise ValueError("Invalid feedback status or missing issue_id")
             updates.append({**item, "validation_status": state})
-        with feedback._report_cache_lock:
-            _bind_feedback_builds(feedback.load_report(), updates)
-            return feedback.save_validation_feedback(updates)
+        return feedback.save_validation_feedback(updates)
     if name == "findings.business_review":
         result = review.save_business_review(
             {

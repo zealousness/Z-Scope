@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import gzip
-import json
 import re
 import stat
 import subprocess
@@ -27,6 +25,7 @@ from .indexing_identity import (
     include_probes_current,
     InputValidator,
 )
+from .clang_fact_storage import FactDictionary, wire_records
 from .indexing_runtime import run_process
 from .compiler_compat import (
     POLICY_VERSION,
@@ -254,12 +253,18 @@ def _fresh_native_probes(
                 "timed_out", "memory_exceeded", "cancelled",
             )):
                 return None
-            with gzip.open(output, "rb") as handle:
-                header = json.loads(next(handle))
-                last = b""
-                for last in handle:
-                    pass
-                footer = json.loads(last)
+            header: Dict[str, Any] = {}
+            footer: Dict[str, Any] = {}
+            footer_dictionary: Optional[FactDictionary] = None
+            for ordinal, (row, dictionary) in enumerate(wire_records(output)):
+                if ordinal == 0:
+                    header = row
+                footer = row
+                footer_dictionary = dictionary
+            if not header or not footer:
+                return None
+            if footer_dictionary is not None:
+                footer = footer_dictionary.hydrate(footer)
         if (
             header.get("protocol") != capability["protocol"]
             or header.get("clang_version") != version
@@ -405,7 +410,7 @@ def compile_tu(builder: Any, command: Dict[str, Any], ordinal: int) -> None:
         return
     injected = builder._inject_flags(arguments)
     unchanged_flags = injected == arguments
-    arguments = builder._sanitize_args(injected, str(source))
+    arguments = builder._sanitize_args(injected, str(source), directory)
     arguments, changes = adjust_arguments(arguments)
     adjustments.update(changes)
     adjustments["effective_arguments"] = list(arguments)

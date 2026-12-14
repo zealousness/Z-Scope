@@ -71,6 +71,40 @@ def _document(**overrides: object) -> dict:
     return document
 
 
+@pytest.mark.parametrize(
+    "urls, expected_keys",
+    [(["http://one.invalid/v1"], ["first", "second", "third"]),
+     (["http://one.invalid/v1", "http://two.invalid/v1", "http://one.invalid/v1/"],
+      ["first", "second", "third"])],
+)
+def test_llm_key_lists_expand_pair_and_deduplicate(tmp_path, monkeypatch, urls, expected_keys):
+    for i, value in enumerate(expected_keys):
+        monkeypatch.setenv(f"ZSCOPE_TEST_KEY_{i}", value)
+    profile = {"base_urls": urls, "models": ["unit"],
+               "api_keys": [f"${{ZSCOPE_TEST_KEY_{i}}}" for i in range(3)]}
+    path = _write(tmp_path, _document(llms={"default": profile}))
+    llm = ConfigLoader.load(str(path), read_only=True).llm
+    expected_urls = urls * 3 if len(urls) == 1 else urls
+    assert llm.endpoint_slots == list(zip((url.rstrip("/") for url in expected_urls), expected_keys))
+    if len(urls) == 1:
+        profile["api_keys"].append("${ZSCOPE_TEST_KEY_0}")
+        _write(tmp_path, _document(llms={"default": profile}))
+        assert ConfigLoader.load(str(path), read_only=True).llm.endpoint_slots == llm.endpoint_slots
+    assert not any(key in repr(llm) for key in expected_keys)
+
+
+def test_llm_key_lists_reject_ambiguous_pairing(tmp_path):
+    profile = {"base_urls": ["http://one.invalid/v1", "http://two.invalid/v1"], "models": ["unit"],
+               "api_keys": ["one", "two", "three"]}
+    path = _write(tmp_path, _document(llms={"default": profile}))
+    with pytest.raises(ValueError, match="base_urls and api_keys must have equal lengths"):
+        ConfigLoader.load(str(path), read_only=True)
+    profile["api_key"] = "old-key"
+    _write(tmp_path, _document(llms={"default": profile}))
+    with pytest.raises(ValueError, match="exactly one of api_key or api_keys"):
+        ConfigLoader.load(str(path), read_only=True)
+
+
 def _write(root: Path, data: dict, name: str = "zscope.yaml") -> Path:
     path = root / name
     path.write_text(json.dumps(data), encoding="utf-8")
@@ -322,6 +356,8 @@ def test_java_document_composes_the_java_backend(tmp_path: Path) -> None:
 
     assert config.project.language == "java"
     assert config.indexing.backend == "java_unified"
+    assert config.concurrency.fast_static_workers is None
+    assert config.concurrency.wiki_compiler_workers == document["execution"]["max_workers"]
     assert config.project.compile_commands_path is None
     assert config.user_config_v3.project.targets[0].compile_commands is None
 
@@ -754,7 +790,8 @@ def test_json_schema_is_generated_from_the_parsing_model() -> None:
 
     profile = schema["properties"]["llms"]["additionalProperties"]
     assert set(profile["properties"]) == set(LLM_PROFILE_KEYS)
-    assert set(profile["required"]) == {"base_urls", "models", "api_key"}
+    assert set(profile["required"]) == {"base_urls", "models"}
+    assert profile["allOf"] == [{"oneOf": [{"required": ["api_key"]}, {"required": ["api_keys"]}]}]
 
     # The emitted document must stay valid, serializable JSON.
     json.dumps(schema)

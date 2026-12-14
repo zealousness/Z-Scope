@@ -357,9 +357,16 @@ class NativeMemoryFacts:
                     != "applies"
                 ):
                     continue
-                if contract.role in {"allocator", "calloc", "reallocator"}:
+                if contract.role in {"allocator", "calloc", "reallocator"} or (
+                    contract.role == "thread_create"
+                    and contract.source != "builtin_defaults"
+                    and contract.carrier.kind == "return"
+                ):
                     allocate = True
-                elif contract.role == "deallocator" and contract.carrier.argument_index is not None:
+                elif (
+                    contract.role == "deallocator"
+                    or (contract.role == "thread_release" and contract.source != "builtin_defaults")
+                ) and contract.carrier.argument_index is not None:
                     slots.add(contract.carrier.argument_index)
             target = call["context"].get("target_usr")
             if allocate and target:

@@ -58,8 +58,10 @@ ROLES = frozenset(
         "standard_operation",
     }
 )
-ACQUIRE_ROLES = frozenset({"allocator", "calloc", "reallocator", "lock", "io_acquire"})
-RELEASE_ROLES = frozenset({"deallocator", "unlock", "io_release"})
+ACQUIRE_ROLES = frozenset(
+    {"allocator", "calloc", "reallocator", "lock", "io_acquire", "thread_create"}
+)
+RELEASE_ROLES = frozenset({"deallocator", "unlock", "io_release", "thread_release"})
 
 
 def _origin(source: str) -> str:
@@ -1280,11 +1282,24 @@ class ContractRegistry:
         known = dict(facts or {})
         # This query is made for an acquired object, so a null-tolerant release
         # can be evaluated without guessing the value of unrelated arguments.
-        known.setdefault(re.sub(r"\s+", "", acquired_object), object())
+        clean_acquired = re.sub(r"\s+", "", acquired_object)
+        nonnegative_handle = (
+            bool(clean_acquired)
+            and not re.fullmatch(r"[-+]?\d+", clean_acquired)
+            and any(
+                c.role == "io_release"
+                and isinstance(c.protocol, Mapping)
+                and isinstance(c.protocol.get("handle_validity"), Mapping)
+                and c.protocol["handle_validity"].get("kind") == "nonnegative"
+                for c in contracts
+            )
+        )
+        symbolic_acquired: Any = 0 if nonnegative_handle else object()
+        known.setdefault(clean_acquired, symbolic_acquired)
         resolve = object_resolver or (lambda value: value)
         for argument in arguments:
             if resolve(argument) == acquired_object:
-                known.setdefault(re.sub(r"\s+", "", argument), object())
+                known.setdefault(re.sub(r"\s+", "", argument), symbolic_acquired)
         known = {**current_call_values(self, release, arguments, ""), **known}
         if (
             normal_path
@@ -1380,7 +1395,20 @@ class ContractRegistry:
     ) -> str:
         facts: dict[str, Any] = {}
         if acquired and object_name:
-            facts[re.sub(r"\s+", "", object_name)] = object()
+            clean_obj = re.sub(r"\s+", "", object_name)
+            nonnegative_handle = (
+                role == "io_release"
+                and bool(clean_obj)
+                and not re.fullmatch(r"[-+]?\d+", clean_obj)
+                and any(
+                    c.role == "io_release"
+                    and isinstance(c.protocol, Mapping)
+                    and isinstance(c.protocol.get("handle_validity"), Mapping)
+                    and c.protocol["handle_validity"].get("kind") == "nonnegative"
+                    for c in self.find(name, role)
+                )
+            )
+            facts[clean_obj] = 0 if nonnegative_handle else object()
         matches = [
             (m.applicability, m.effects_trusted)
             for _, args in self.calls_in_text({name}, text)

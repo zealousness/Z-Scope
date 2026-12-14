@@ -26,6 +26,10 @@ PROTOCOL_VERSION = "2025-06-18"
 EXPERIMENTAL_HEADER_VALUE = "streamable-http"
 
 
+class RejectedClientResponse(ValueError):
+    """A reply to a server request cannot be accepted on this transport."""
+
+
 class ZScopeStreamableHttpServer(ThreadingHTTPServer):
     """HTTP server carrying a shared MCP provider instance."""
 
@@ -116,6 +120,9 @@ class ZScopeMcpHttpHandler(BaseHTTPRequestHandler):
             response = self._handle_payload(payload)
         except json.JSONDecodeError as exc:
             response = jsonrpc_error(None, -32700, f"Parse error: {exc}")
+        except RejectedClientResponse as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, jsonrpc_error(None, -32600, str(exc)))
+            return
         except ValueError as exc:
             response = jsonrpc_error(None, -32600, str(exc))
 

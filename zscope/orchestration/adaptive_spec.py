@@ -9,10 +9,12 @@ from pathlib import Path
 import shutil
 from typing import Any
 
-from ..config.config import ZScopeConfig
+from ..config.config import ZScopeConfig, llm_credential_fingerprint
 from ..config.project_env import project_id
 from ..retrieval.indexing_identity import file_digest, load_commands
-from ..retrieval.indexing_runtime import admitted_workers, resource_limits
+from ..retrieval.indexing_runtime import (
+    admitted_fast_static_workers, admitted_workers, fast_static_policy, resource_limits,
+)
 from ..retrieval.llvm_toolchain import matching_clang
 
 
@@ -124,8 +126,26 @@ class AdaptiveSpecPlanner:
                 "SVF uses the selected entry scope; the scope plan records actual coverage"
             )
         heap = idx.svf_heap_limit_mb
-        if budget_mb and "indexing.svf.heap_limit_mb" not in explicit:
-            heap = min(heap, max(1, budget_mb // min(cpu, 2)))
+        if "indexing.svf.heap_limit_mb" not in explicit:
+            # Derive the auto SVF heap ceiling from the static host/cgroup
+            # memory limit (quantized to 1024 MiB) so routine MemAvailable
+            # jitter does not mutate SVF cluster_byte_budgets and bust SVF
+            # fast-resume / incremental caches across attempts. Only step down
+            # when current available task budget cannot admit even 1 worker.
+            limit_bytes = resources.get("memory_limit_bytes")
+            stable_budget_mb = (
+                int(limit_bytes * 0.75) // (1024 * 1024)
+                if isinstance(limit_bytes, int) and limit_bytes > 0
+                else budget_mb
+            )
+            if stable_budget_mb:
+                per_worker = max(1, stable_budget_mb // min(cpu, 2))
+                if per_worker >= 1024:
+                    per_worker = (per_worker // 1024) * 1024
+                heap = min(heap, per_worker)
+            if budget_mb and heap > budget_mb:
+                stepped = (budget_mb // 1024) * 1024 if budget_mb >= 1024 else budget_mb
+                heap = min(heap, max(1, stepped))
         reservations = {
             "entry_workers": 256,
             "index_workers": 512,
@@ -138,21 +158,58 @@ class AdaptiveSpecPlanner:
         }
         workers, caps = {}, {}
         max_workers = config.user_config_v3.execution.max_workers if config.user_config_v3 else None
+        llm = config.concurrency.llm_max_inflight
+        if "concurrency.llm_max_inflight" not in explicit and not max_workers:
+            validation_ref = config.scan.llm_profiles.validation
+            profile = config.llms[validation_ref]
+            measured = {
+                (p.get("slot"), p.get("endpoint"), p.get("quota_fingerprint"))
+                for p in probes
+                if p.get("profile", "default") == validation_ref
+                and p.get("reachable") and p.get("model") in profile.models
+            }
+            healthy = sum(
+                (slot, url, llm_credential_fingerprint(key)) in measured
+                or (
+                    (None, url, None) in measured
+                    and sum(other == url for other, _key in profile.endpoint_slots) == 1
+                )
+                for slot, (url, key) in enumerate(profile.endpoint_slots, start=1)
+            )
+            llm = min(64, 16 * (healthy or len(profile.endpoint_slots)))
         for field, reservation in reservations.items():
             declared = getattr(config.concurrency, field)
+            io_worker = field in {"validator_workers", "investigator_workers"}
+            default = cpu
+            if field == "validator_workers":
+                default = min(llm, max_workers) if max_workers else llm
+            elif field == "investigator_workers":
+                default = max_workers or declared
             cap = (
-                declared if declared and "concurrency." + field in explicit else max_workers or cpu
+                declared if declared and "concurrency." + field in explicit
+                else default if io_worker else max_workers or default
             )
             caps[field] = cap
             if field == "svf_workers" and backend != "unified":
                 workers[field] = 0
                 continue
-            tasks = (count or cpu) if field in {"index_workers", "svf_workers"} else cpu
-            workers[field] = admitted_workers(cap, tasks, reservation, resources)
-        llm = config.concurrency.llm_max_inflight
-        if "concurrency.llm_max_inflight" not in explicit and not max_workers:
-            healthy = sum(1 for p in probes if p.get("reachable"))
-            llm = max(llm, min(32, 8 * (healthy or len(config.llm.base_urls))))
+            tasks = cap if io_worker else (count or cpu) if field in {"index_workers", "svf_workers"} else cpu
+            workers[field] = admitted_workers(cap, tasks, reservation, resources, cpu_bound=not io_worker)
+        thresholds = {"entry_tus": self.entry_tus, "low_memory_gib": self.low_memory_gib}
+        if project.language == "c_cpp":
+            requested = config.concurrency.fast_static_workers
+            policy = fast_static_policy(requested)
+            caps["fast_static_workers"] = policy["max_workers"]
+            # The plan only knows the compile database size. The runtime knows
+            # the actual unlinked subset and rechecks available resources.
+            workers["fast_static_workers"] = admitted_fast_static_workers(
+                count if count is not None else max(policy["min_builds"], policy["max_workers"]),
+                requested, limits=resources,
+            )
+            thresholds.update({
+                "fast_static_" + key: policy[key]
+                for key in ("min_builds", "headroom_mb", "reservation_mb")
+            })
         workers["llm_max_inflight"] = llm
         required = ["entry_workers", "index_workers", "validator_workers"]
         if backend == "unified":
@@ -184,7 +241,7 @@ class AdaptiveSpecPlanner:
             caps,
             heap,
             tools,
-            {"entry_tus": self.entry_tus, "low_memory_gib": self.low_memory_gib},
+            thresholds,
             probes,
             "ready" if all(workers[k] for k in required) else "needs_attention",
             learned_profiles,
@@ -203,7 +260,7 @@ class AdaptiveSpecPlanner:
         config.indexing.lazy_bitcode = spec.lazy_bitcode
         config.indexing.svf_heap_limit_mb = spec.heap_limit_mb
         for key, value in spec.workers.items():
-            if value:
+            if value and key != "fast_static_workers":
                 setattr(config.concurrency, key, value)
         config.indexing.max_clangd_threads = config.concurrency.index_workers
         return spec

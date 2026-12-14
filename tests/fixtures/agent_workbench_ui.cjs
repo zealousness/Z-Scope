@@ -100,8 +100,8 @@ if (process.argv.includes('--browser-config')) (async () => {
     await page.getByLabel('配置停止时间',{exact:true}).fill('09:15');
     await page.getByLabel('扫描预设',{exact:true}).selectOption('fast');
     await page.getByLabel('扫描重点',{exact:true}).fill('resources\nmemory');
-    await page.getByText('模型 profile：default',{exact:true}).click();
-    const profile=page.locator('.wb-config-profile').filter({has:page.getByText('模型 profile：default',{exact:true})});
+    await page.getByText('模型配置：default',{exact:true}).click();
+    const profile=page.locator('.wb-config-profile').filter({has:page.getByText('模型配置：default',{exact:true})});
     assert.equal(await profile.getByLabel('替换 API 密钥',{exact:true}).inputValue(),'');
     assert.equal(await profile.getByLabel('模型名称',{exact:true}).inputValue(),'${ZSCOPE_UI_DUMMY_MODEL}');
     await profile.getByLabel('模型名称',{exact:true}).fill('${ZSCOPE_UI_DUMMY_MODEL}\nfallback-model');
@@ -199,6 +199,131 @@ if (process.argv.includes('--browser-config')) (async () => {
 if (!process.argv.some(value => value.startsWith('--browser'))) (async () => {
   assert.equal(utcDeadlineInputValue(new Date('2026-10-14T13:31:00Z')),'2026-10-14T13:31');
   assert.equal(utcDeadlineInputValue(new Date('2026-10-14T13:31:01Z')),'2026-10-14T13:31:01');
+  // The previous detail panel can render once after its selection has cleared.
+  const results = context.zscopeApp();
+  assert.equal(results.findingFullLocation(null), '');
+  assert.equal(results.findingShortLocation(null), '位置未标注');
+
+  // Follow a successful edit only if it still belongs to the active, shared report.
+  results.findingsJobId = 'job-a';
+  results.currentReportId = 'report-a';
+  const draft = {issue_id:'draft', _validation_dirty:true};
+  results.findings = [draft];
+  results.selectedFinding = draft;
+  results.followEditedProjectReport('job-a', 'report-a');
+  assert.equal(results.findingsJobId, 'job-a', 'historical report stays bound');
+  results.findingsSharedScope = true;
+  results.findingsPartial = true;
+  results.followEditedProjectReport('job-a', 'report-a');
+  assert.equal(results.findingsJobId, 'job-a', 'partial results stay bound');
+  results.findingsPartial = false;
+  results.followEditedProjectReport('job-b', 'report-a');
+  results.followEditedProjectReport('job-a', 'report-b');
+  assert.equal(results.findingsJobId, 'job-a', 'ignore late responses');
+  results.followEditedProjectReport('job-a', 'report-a');
+  assert.equal(results.findingsJobId, '');
+  assert.equal(results.currentReportId, 'report-a');
+  assert.equal(results.selectedFinding, draft);
+  assert.equal(results.findings[0], draft);
+  // A cold report can outlast several refreshes or a round trip between views.
+  const list = context.zscopeApp();
+  const reads = [], selections = [];
+  list.selectFinding = item => { list.selectedFinding = item; selections.push(item.issue_id); };
+  transport = url => {
+    const pending = delay();
+    reads.push({url, finish: data => pending.resolve(reply(data))});
+    return pending.promise;
+  };
+  const initial = [list.refreshData(), list.loadAcceptance(), list.refreshData()];
+  assert.deepEqual(reads.map(item => item.url), ['/api/findings?view=with_needs_review']);
+  const firstPayload = {report_id:'one', findings:[{issue_id:'first', validation_status:'pending'}]};
+  reads[0].finish(firstPayload);
+  await Promise.all(initial);
+  assert.deepEqual(selections, ['first']);
+  assert.equal(reads.length, 1, 'a successful read must not prefetch a second view');
+  list.setFindingUserRebuttal(list.selectedFinding, 'local note');
+  assert.equal(list.acceptanceIssues[0].user_rebuttal, undefined, 'overview does not own editor drafts');
+  list.setReportView('default');
+  const stale = list.refreshData();
+  assert.equal(reads.length, 2);
+  list.setReportView('with_needs_review');
+  reads[1].finish({report_id:'stale', findings:[]});
+  await stale;
+  assert.equal(list.currentReportId, 'one');
+  assert.equal(list.reportView, 'with_needs_review');
+  assert.equal(list.selectedFinding.user_rebuttal, 'local note');
+  assert.equal(list.findingsLoading, false);
+  const freshRead = list.refreshData();
+  assert.equal(reads.length, 3, 'a new refresh after completion must consult the server');
+  reads[2].finish({report_id:'two', findings:[]});
+  await freshRead;
+  assert.equal(list.currentReportId, 'two');
+  assert.equal(list.selectedFinding, null);
+  // A link is a request for an exact item. Never briefly open another editable detail.
+  const linked = context.zscopeApp();
+  const opened = [];
+  linked.selectFinding = item => { linked.selectedFinding = item; opened.push(item.issue_id); };
+  const restore = async query => {
+    context.window.location.hash = '#tab=findings&job=j1&' + query;
+    await linked.restoreNavigationRoute();
+  };
+  const final = {run_id:'run1',report_id:'final',review_scope:{shared_with_current:true},
+    findings:[{issue_id:'new-item',dedup_key:'shared'}, {issue_id:'same'}]};
+  transport = async () => reply(final);
+  for (const query of ['run=old&issue=new-item', 'issue=new-item', 'run=run1&issue=missing', 'run=run1&issue=partial:gone']) {
+    await restore(query);
+    assert.equal(linked.selectedFinding, null);
+    assert.ok(linked.routeError);
+    assert.equal(linked.findingsReadOnly(), true);
+  }
+  assert.deepEqual(opened, []);
+  await restore('run=run1&issue=partial:same');
+  assert.equal(linked.routeError, '');
+  assert.equal(linked.selectedFinding.issue_id, 'same');
+  assert.equal(linked.navigationParams().get('run'), 'run1');
+  assert.equal(linked.findingsReadOnly(), false);
+  assert.deepEqual(opened, ['same']);
+  transport = async () => reply({...final, partial:true,report_id:'partial:r',
+    findings:[{issue_id:'partial:gone',dedup_key:'shared'}]});
+  await restore('run=run1&issue=partial:gone');
+  assert.equal(linked.findingsReadOnly(),true);
+  transport = async () => reply(final);
+  await linked.refreshData();
+  assert.equal(linked.selectedFinding,null);
+  assert.ok(linked.routeError);
+  assert.deepEqual(opened, ['same','partial:gone']);
+
+  const feedback = context.zscopeApp();
+  feedback.showToast = () => {};
+  feedback.loadMarkdownReport = () => {};
+  feedback.selectFinding = item => {feedback.selectedFinding = item;};
+  transport = async () => reply({report_status:'missing', report_id:null, findings:[]});
+  await feedback.refreshData();
+  assert.equal(feedback.findingsMissing,true);
+  assert.equal(feedback.findingsReadOnly(),true);
+  transport = async () => reply({error:'报告读取失败'},503);
+  await feedback.refreshData();
+  assert.equal(feedback.findingsJobError,'报告读取失败');
+  transport = async () => reply({report_id:'clean',findings:[]});
+  await feedback.refreshData();
+  assert.equal(feedback.findingsJobError,'');
+  assert.equal(feedback.findingsMissing,false);
+  transport = async () => reply(firstPayload);
+  await feedback.refreshData();
+  feedback.setFindingUserRebuttal(feedback.selectedFinding,'review');
+  const saveReview = async pending => {
+    transport = async () => reply({success:true,db_persisted:true,snapshot_sync_pending:pending,
+      snapshot_persistence:{final_reports_conflicted:pending?1:0}});
+    feedback.saveFindings();
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await saveReview(true);
+  assert.equal(feedback.saveFeedbackType,'warning');
+  assert.match(feedback.saveFeedbackStatus,/版本冲突 1.*刷新/);
+  assert.equal(feedback.dirtyValidationFindings()[0]._snapshot_sync_pending,true);
+  await saveReview(false);
+  assert.equal(feedback.saveFeedbackType,'success');
+  assert.equal(feedback.dirtyValidationFindings().length,0);
   // Contract fixture: exact shipped v3 editor and legacy builder, fake HTTP only.
   const editor = context.zscopeApp();
   editor.showToast = () => {};
@@ -731,7 +856,7 @@ if (process.argv.includes('--browser-jobs')) (async () => {
     // A new attempt must bind changed inputs, not reuse the earlier fingerprint.
     fs.appendFileSync(`${project}/unit.c`,'\n/* changed input for real resume verification */\n');
     fs.writeFileSync(`${project}/scanner-mode.txt`,'complete');
-    const resumed=await uiPost('重新尝试此作业','/api/jobs/resume');
+    const resumed=await uiPost('继续扫描','/api/jobs/resume');
     assert.notEqual(resumed.job.run_id,firstRun); assert.notEqual(resumed.job.input_revision,running.input_revision);
     assert.equal(resumed.job.resolved_stop_time,null);
     await terminal(id,'completed'); await page.getByRole('button',{name:'刷新作业',exact:true}).click();
@@ -815,7 +940,7 @@ if (process.argv.includes('--browser-jobs')) (async () => {
     await page.locator('section[aria-labelledby="wb-jobs-title"]').getByText('部分完成，可重新尝试',{exact:true}).first().waitFor();
     await page.screenshot({path:`${output}/10-real-process-deadline.png`,fullPage:true});
     fs.writeFileSync(`${project}/scanner-mode.txt`,'complete');
-    const retryDeadline=await uiPost('重新尝试此作业','/api/jobs/resume');
+    const retryDeadline=await uiPost('继续扫描','/api/jobs/resume');
     assert.equal(retryDeadline.job.resolved_stop_time,null);
     await terminal(deadlineJob.job.job_id,'completed'); await page.getByRole('button',{name:'刷新作业',exact:true}).click();
     await page.getByRole('heading',{name:'作业完成',exact:true}).waitFor();
@@ -1166,7 +1291,7 @@ if (process.argv.includes('--browser')) (async () => {
     await page.screenshot({path: `${output}/04-contract-running.png`, fullPage: true});
     await page.getByRole('button', {name: '停止并保留已有结果'}).click();
     await page.locator('section[aria-labelledby="wb-jobs-title"]').getByText('部分完成，可重新尝试', {exact: true}).first().waitFor();
-    await page.getByRole('button', {name: '重新尝试此作业'}).click();
+    await page.getByRole('button', {name: '继续扫描', exact: true}).click();
     await page.locator('section[aria-labelledby="wb-jobs-title"]').getByText('正在运行', {exact: true}).first().waitFor();
     disconnected = true;
     await page.getByRole('button', {name: '刷新作业'}).click();

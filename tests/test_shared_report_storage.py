@@ -7,6 +7,48 @@ from zscope.reporting.shared_objects import ObjectEncoder, ObjectDecoder
 from zscope.reporting.json_io import read_report, write_report_atomic, write_json_atomic
 
 
+@pytest.mark.parametrize("value", [None, -0.0, '引号"\n', "λ" * 96, [], {}, (2, 3)])
+def test_streamed_root_matches_v1_storage_bytes(tmp_path, value):
+    path = tmp_path / "shared.json"
+    write_json_atomic(path, value, shared=True)
+    expected = json.dumps(
+        ObjectEncoder().envelope(value), ensure_ascii=False, separators=(",", ":")
+    )
+    assert path.read_bytes() == (expected + "\n").encode()
+
+
+def test_streamed_report_imports_and_deduplicates_across_flushes(tmp_path, monkeypatch):
+    source = {"data": [{"field": str(i) + "Ω" * 96} for i in range(5000)]}
+    decoded = ObjectDecoder(ObjectEncoder().envelope(source)).root
+    changed = deepcopy(decoded)
+    changed["data"][0]["field"] = "edited"
+    payload = {"original": decoded, "copy": source, "changed": changed, "again": source}
+    expected = json.dumps(
+        ObjectEncoder().envelope(payload), ensure_ascii=False, separators=(",", ":")
+    )
+    monkeypatch.setattr(ObjectEncoder, "envelope", lambda *_: pytest.fail("materialized a table"))
+    path = tmp_path / "shared.json"
+    timings = write_report_atomic(path, payload)
+    assert path.read_bytes() == (expected + "\n").encode()
+    assert read_report(path, strict=True) == payload
+    assert json.loads(path.with_suffix(".timings.json").read_bytes()) == timings
+    assert all(
+        timings[name] >= 0
+        for name in ("serialization_seconds", "object_table_seconds", "write_seconds")
+    )
+
+
+def test_streamed_failure_after_flush_keeps_previous_report_and_timings(tmp_path):
+    path = tmp_path / "shared.json"
+    write_report_atomic(path, {"old": True})
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    cycle = ["x" * (512 * 1024)]
+    cycle.append(cycle)
+    with pytest.raises(ValueError, match="cyclic"):
+        write_report_atomic(path, cycle)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
 def test_shared_report_roundtrip_and_independent_mutation(tmp_path):
     evidence = {"code": "complete source" * 1000, "facts": [{"line": 9, "value": 2**80}]}
     original = {

@@ -99,8 +99,8 @@ EFFECT_CONSUMERS: Mapping[str, tuple[str, ...]] = {
     "condition_init": ("shared_access", "async_wait"),
     "condition_destroy": ("shared_access", "async_wait"),
     "condition_signal": ("shared_access", "async_wake"),
-    "thread_create": ("async_paths",),
-    "thread_release": ("async_paths",),
+    "thread_create": ("async_paths", "resource_lifecycle", "clang_ast_cfg"),
+    "thread_release": ("async_paths", "resource_lifecycle", "clang_ast_cfg"),
     "standard_operation": ("protocol_ownership_logic",),
 }
 TOP_LEVEL_KEYS = (
@@ -191,8 +191,9 @@ def render_empty_project_semantics() -> str:
 # 1. Add known project primitives with primitive: true and status: pending.
 #    Or explicitly declare none: zscope-config review-semantics --config zscope.yaml --declare-none
 # 2. Run: zscope -c zscope.yaml --discover-primitives
-# 3. Review every pending/stale row and set it to confirmed or rejected.
-# 4. Validate and complete: zscope-config review-semantics --config zscope.yaml --complete
+# 3. Review outstanding disputes and declarations. Verified results are adopted automatically.
+# 4. Check readiness with zscope-config review-semantics --config zscope.yaml.
+#    Only use --complete when can_complete is true after manual edits or legacy review.
 schema_version: zscope.project-semantics.v1
 interfaces: []
 dispatchers: []
@@ -201,12 +202,25 @@ discovery_receipt: {}
 """
 
 
+_CANONICAL_JSON_ENCODER = json.JSONEncoder(
+    sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+)
+
+
 def canonical_digest(value: Any) -> str:
     return hashlib.sha256(
         json.dumps(
             value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
         ).encode("utf-8")
     ).hexdigest()
+
+
+def streaming_canonical_digest(value: Any) -> str:
+    """Compute canonical_digest without materializing a gigabyte JSON string."""
+    hasher = hashlib.sha256()
+    for chunk in _CANONICAL_JSON_ENCODER.iterencode(value):
+        hasher.update(chunk.encode("utf-8"))
+    return hasher.hexdigest()
 
 
 def file_sha256(path: Path) -> str:
@@ -386,6 +400,11 @@ def validate_project_semantics(
                     f"{path}.effects[{effect_index}].role has no static rule adapter"
                 )
             _validate_object_path(effect.get("carrier"), f"{path}.effects[{effect_index}].carrier")
+            if effect.get("resource_domain") is not None:
+                _validate_object_path(
+                    effect.get("resource_domain"),
+                    f"{path}.effects[{effect_index}].resource_domain",
+                )
             if effect.get("strength", "must_under_guard") not in {"must_under_guard", "may"}:
                 raise ProjectSemanticsError(f"{path}.effects[{effect_index}].strength is invalid")
             preconditions = effect.get("preconditions")
@@ -485,6 +504,55 @@ def load_project_semantics(
     )
 
 
+_LARGE_YAML_FAST_DUMP_MIN_BYTES = 256 * 1024
+
+
+def _leading_header_if_comment_free_body(text: str) -> tuple[str, bool]:
+    """Return ``(header_prefix, True)`` iff the YAML body/tail has no comments.
+
+    Uses libyaml's C tokenizer so ``#`` characters inside quoted or block scalar
+    values (e.g. ``#if defined(...)`` or ``evidence_ref#id``) are never mistaken
+    for YAML comments, while any real inline or trailing reviewer comment returns
+    ``("", False)`` to force full ``ruamel.yaml`` round-trip preservation.
+    """
+    c_loader = getattr(yaml, "CSafeLoader", None)
+    if c_loader is None:
+        return "", False
+    try:
+        loader = c_loader(text)
+        header = ""
+        saw_content = False
+        prev = 0
+        while loader.check_token():
+            token = loader.get_token()
+            start = token.start_mark.index
+            end = token.end_mark.index
+            if isinstance(token, yaml.ScalarToken) and token.style in {"|", ">"}:
+                # The tokenizer includes the block header comment in the
+                # scalar token, along with the literal content below it.
+                header_end = text.find("\n", start, end)
+                if "#" in text[start:end if header_end < 0 else header_end]:
+                    return "", False
+            if not saw_content:
+                if isinstance(token, yaml.StreamStartToken):
+                    prev = end
+                    continue
+                if isinstance(token, yaml.StreamEndToken):
+                    return text, True
+                header = text[:start]
+                saw_content = True
+                prev = end
+                continue
+            if start > prev and "#" in text[prev:start]:
+                return "", False
+            prev = end
+        if "#" in text[prev:]:
+            return "", False
+        return header, True
+    except yaml.YAMLError:
+        return "", False
+
+
 def _yaml_round_trip_dump(path: Path, document: Mapping[str, Any]) -> None:
     """Write atomically with a comment-preserving YAML implementation.
 
@@ -500,6 +568,42 @@ def _yaml_round_trip_dump(path: Path, document: Mapping[str, Any]) -> None:
         raise ProjectSemanticsError(
             "comment-preserving YAML support is unavailable; reinstall Z-SCOPE dependencies"
         ) from exc
+    c_dumper = getattr(yaml, "CSafeDumper", None)
+    if c_dumper is not None and path.exists():
+        try:
+            raw_size = path.stat().st_size
+        except OSError:
+            raw_size = 0
+        if raw_size >= _LARGE_YAML_FAST_DUMP_MIN_BYTES:
+            existing_text = path.read_text(encoding="utf-8")
+            header, comment_free = _leading_header_if_comment_free_body(existing_text)
+            if comment_free:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                descriptor, temporary_name = tempfile.mkstemp(
+                    prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+                )
+                try:
+                    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                        if header:
+                            handle.write(header)
+                            if not header.endswith("\n"):
+                                handle.write("\n")
+                        yaml.dump(
+                            dict(document),
+                            handle,
+                            Dumper=c_dumper,
+                            sort_keys=False,
+                            allow_unicode=True,
+                            width=110,
+                            default_flow_style=False,
+                        )
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(temporary_name, path)
+                finally:
+                    if os.path.exists(temporary_name):
+                        os.unlink(temporary_name)
+                return
     yaml_rt = YAML()
     yaml_rt.preserve_quotes = True
     yaml_rt.default_flow_style = False
@@ -721,9 +825,21 @@ def _fact_symbol(row: Mapping[str, Any]) -> tuple[str, str, str, str, bool]:
     owner = owner if isinstance(owner, Mapping) else {}
     callable_row = row.get("callable")
     callable_row = callable_row if isinstance(callable_row, Mapping) else {}
+    c_usr = str(callable_row.get("usr") or "")
+    usr = c_usr or str(owner.get("usr") or "")
+    name = (
+        str(
+            callable_row.get("qualified_name")
+            or callable_row.get("name")
+            or owner.get("name")
+            or ""
+        )
+        if c_usr
+        else str(owner.get("name") or "")
+    )
     return (
-        str(owner.get("name") or ""),
-        str(owner.get("usr") or ""),
+        name,
+        usr,
         " ".join(str(callable_row.get("canonical_signature") or "").split()),
         str(owner.get("file") or ""),
         callable_row.get("external_linkage") is True,
@@ -786,22 +902,206 @@ def rebind_project_semantics(
             "unresolved": ["native_fact_provider_missing"],
             "contracts": [],
         }
+    confirmed_interfaces = [
+        row
+        for row in data["interfaces"]
+        if row["status"] == "confirmed" and row["basis"] != "external_model"
+    ]
+    needed_fn_usrs = {
+        str((row.get("selector") or {}).get("usr") or "")
+        for row in confirmed_interfaces
+        if str((row.get("selector") or {}).get("kind") or "") != "macro"
+    }
+    needed_fn_usrs.discard("")
+    needed_macro_usrs = {
+        str((row.get("selector") or {}).get("usr") or "")
+        for row in confirmed_interfaces
+        if str((row.get("selector") or {}).get("kind") or "") == "macro"
+    }
+    needed_macro_usrs.discard("")
+    needed_kinds_list: list[str] = []
+    if needed_fn_usrs:
+        needed_kinds_list.extend(("program_function", "call"))
+    if needed_macro_usrs:
+        needed_kinds_list.append("macro")
+    needed_kinds = tuple(needed_kinds_list)
+
     contexts = [row for row in contexts_getter() or [] if isinstance(row, Mapping)]
     build_ids = sorted(
         str(row.get("build_context_id") or "") for row in contexts if row.get("build_context_id")
     )
-    facts_by_build: dict[str, list[dict[str, Any]]] = {}
+    fn_facts_by_usr: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    macro_facts_by_usr: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    caller_builds_by_usr: dict[str, set[str]] = {}
     inventory_gaps: list[str] = []
     from ..common.cancellation import CancellationError
+    from ..retrieval.knowledge_db import KnowledgeDB
 
-    for build in build_ids:
-        try:
-            rows = facts_getter(build, kinds=("program_function", "macro", "call"))
-            facts_by_build[build] = [dict(row) for row in rows or [] if isinstance(row, Mapping)]
-        except CancellationError:
-            raise
-        except Exception as exc:
-            inventory_gaps.append(f"{build}:native_inventory_unavailable:{type(exc).__name__}")
+    clang_backend = getattr(getattr(code_index, "_backend", None), "_clang", None) or getattr(
+        code_index, "_backend", None
+    )
+    native_db = getattr(clang_backend, "db", None) or getattr(clang_backend, "_db", None)
+    use_indexed_db = isinstance(native_db, KnowledgeDB) and bool(build_ids)
+
+    if needed_kinds and use_indexed_db:
+        assert isinstance(native_db, KnowledgeDB)
+        conn = native_db._conn
+        build_set = set(build_ids)
+        needed_fn_names = {
+            str((row.get("selector") or {}).get("name") or "")
+            for row in confirmed_interfaces
+            if str((row.get("selector") or {}).get("kind") or "") != "macro"
+        }
+        needed_fn_names.discard("")
+        needed_macro_names = {
+            str((row.get("selector") or {}).get("name") or "")
+            for row in confirmed_interfaces
+            if str((row.get("selector") or {}).get("kind") or "") == "macro"
+        }
+        needed_macro_names.discard("")
+        def_kinds: list[str] = []
+        if needed_fn_usrs:
+            def_kinds.append("program_function")
+        if needed_macro_usrs:
+            def_kinds.append("macro")
+        all_def_names = sorted(needed_fn_names | needed_macro_names)
+        if def_kinds and all_def_names:
+            kind_ph = ",".join("?" for _ in def_kinds)
+            for idx in range(0, len(all_def_names), 400):
+                chunk = all_def_names[idx : idx + 400]
+                sym_ph = ",".join("?" for _ in chunk)
+                sql = (
+                    "SELECT f.context_id, f.kind, f.data, f.blob_id, b.encoding, b.raw_bytes, b.payload "
+                    "FROM compilation_facts f LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id "
+                    f"WHERE f.symbol IN ({sym_ph}) AND f.kind IN ({kind_ph})"
+                )
+                for db_row in conn.execute(sql, [*chunk, *def_kinds]):
+                    cid = str(db_row["context_id"] or "")
+                    if cid not in build_set:
+                        continue
+                    hydrated = native_db.hydrate_fact_row(db_row)
+                    fk = hydrated.get("kind")
+                    if fk == "program_function" and needed_fn_usrs:
+                        _name, usr, _sig, _raw_file, _ext = _fact_symbol(hydrated)
+                        if usr in needed_fn_usrs:
+                            fn_facts_by_usr.setdefault(usr, []).append((cid, dict(hydrated)))
+                    elif fk == "macro" and needed_macro_usrs:
+                        _name, usr, _sig, _raw_file, _ext = _fact_symbol(hydrated)
+                        if usr in needed_macro_usrs:
+                            macro_facts_by_usr.setdefault(usr, []).append((cid, dict(hydrated)))
+        # Fallback for any legacy/qualified C++ selector whose symbol column differed from selector.name
+        missing_fn_usrs = sorted(needed_fn_usrs - set(fn_facts_by_usr))
+        missing_macro_usrs = sorted(needed_macro_usrs - set(macro_facts_by_usr))
+        for missing_kind, missing_usrs, target_map in (
+            ("program_function", missing_fn_usrs, fn_facts_by_usr),
+            ("macro", missing_macro_usrs, macro_facts_by_usr),
+        ):
+            if not missing_usrs:
+                continue
+            build_list = sorted(build_set)
+            for b_idx in range(0, len(build_list), 200):
+                b_chunk = build_list[b_idx : b_idx + 200]
+                b_ph = ",".join("?" for _ in b_chunk)
+                for idx in range(0, len(missing_usrs), 200):
+                    chunk = missing_usrs[idx : idx + 200]
+                    usr_ph = ",".join("?" for _ in chunk)
+                    sql = (
+                        "SELECT f.context_id, f.data, f.blob_id, b.encoding, b.raw_bytes, b.payload "
+                        "FROM compilation_facts f LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id "
+                        f"WHERE f.context_id IN ({b_ph}) AND f.owner_usr IN ({usr_ph}) AND f.kind=?"
+                    )
+                    for db_row in conn.execute(sql, [*b_chunk, *chunk, missing_kind]):
+                        cid = str(db_row["context_id"] or "")
+                        hydrated = native_db.hydrate_fact_row(db_row)
+                        _name, usr, _sig, _raw_file, _ext = _fact_symbol(hydrated)
+                        if usr in needed_fn_usrs or usr in needed_macro_usrs:
+                            target_map.setdefault(usr, []).append((cid, dict(hydrated)))
+        if needed_fn_usrs and needed_fn_names:
+            callee_names = set(needed_fn_names)
+            for name in list(callee_names):
+                if "::" in name:
+                    callee_names.add(name.rsplit("::", 1)[-1])
+            callee_list = sorted(callee_names)
+            caller_names: set[str] = set()
+            for idx in range(0, len(callee_list), 400):
+                chunk = callee_list[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
+                for edge_row in conn.execute(
+                    f"SELECT DISTINCT caller_name FROM call_edges WHERE callee_name IN ({ph})",
+                    chunk,
+                ):
+                    if edge_row[0]:
+                        caller_names.add(str(edge_row[0]))
+            caller_list = sorted(caller_names)
+            blob_target_cache: dict[str, str] = {}
+            for idx in range(0, len(caller_list), 400):
+                chunk = caller_list[idx : idx + 400]
+                ph = ",".join("?" for _ in chunk)
+                sql = (
+                    "SELECT f.context_id, f.blob_id, f.data, b.encoding, b.raw_bytes, b.payload "
+                    "FROM compilation_facts f LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id "
+                    f"WHERE f.symbol IN ({ph}) AND f.kind='call'"
+                )
+                for db_row in conn.execute(sql, chunk):
+                    cid = str(db_row["context_id"] or "")
+                    if cid not in build_set:
+                        continue
+                    bid = db_row["blob_id"]
+                    if bid:
+                        tusr = blob_target_cache.get(bid)
+                        if tusr is None:
+                            hydrated = native_db.hydrate_fact_row(db_row)
+                            raw_tgt = hydrated.get("target")
+                            tgt_map: Mapping[str, Any] = (
+                                raw_tgt if isinstance(raw_tgt, Mapping) else {}
+                            )
+                            tusr = str(tgt_map.get("usr") or tgt_map.get("referenced_usr") or "")
+                            blob_target_cache[bid] = tusr
+                    else:
+                        hydrated = native_db.hydrate_fact_row(db_row)
+                        raw_tgt = hydrated.get("target")
+                        tgt_map = raw_tgt if isinstance(raw_tgt, Mapping) else {}
+                        tusr = str(tgt_map.get("usr") or tgt_map.get("referenced_usr") or "")
+                    if tusr in needed_fn_usrs:
+                        caller_builds_by_usr.setdefault(tusr, set()).add(cid)
+    elif needed_kinds:
+        query_kinds = (
+            needed_kinds
+            if getattr(code_index, "_backend", None) is not None
+            else ("program_function", "macro", "call")
+        )
+        for build in build_ids:
+            try:
+                rows = facts_getter(build, kinds=query_kinds)
+            except CancellationError:
+                raise
+            except Exception as exc:
+                inventory_gaps.append(
+                    f"{build}:native_inventory_unavailable:{type(exc).__name__}"
+                )
+                continue
+            for raw_row in rows or []:
+                if not isinstance(raw_row, Mapping):
+                    continue
+                fact_kind = raw_row.get("kind")
+                if fact_kind == "program_function" and needed_fn_usrs:
+                    _name, usr, _sig, _raw_file, _ext = _fact_symbol(raw_row)
+                    if usr in needed_fn_usrs:
+                        fn_facts_by_usr.setdefault(usr, []).append((build, dict(raw_row)))
+                elif fact_kind == "macro" and needed_macro_usrs:
+                    _name, usr, _sig, _raw_file, _ext = _fact_symbol(raw_row)
+                    if usr in needed_macro_usrs:
+                        macro_facts_by_usr.setdefault(usr, []).append((build, dict(raw_row)))
+                elif fact_kind == "call" and needed_fn_usrs:
+                    raw_call_target = raw_row.get("target")
+                    call_target: Mapping[str, Any] = (
+                        raw_call_target if isinstance(raw_call_target, Mapping) else {}
+                    )
+                    target_usr = str(
+                        call_target.get("usr") or call_target.get("referenced_usr") or ""
+                    )
+                    if target_usr in needed_fn_usrs:
+                        caller_builds_by_usr.setdefault(target_usr, set()).add(build)
 
     linked_factory = getattr(code_index, "linked_targets", None)
     linked = linked_factory() if callable(linked_factory) else None
@@ -884,25 +1184,25 @@ def rebind_project_semantics(
         expected_usr = str(selector.get("usr") or "")
         expected_signature = " ".join(str(selector.get("signature") or "").split())
         definitions: list[tuple[str, dict[str, Any], bool]] = []
-        for build, facts in facts_by_build.items():
-            for fact in facts:
-                if (kind == "macro") != (fact.get("kind") == "macro"):
-                    continue
-                if kind != "macro" and fact.get("kind") != "program_function":
-                    continue
-                name, usr, signature, raw_file, external = _fact_symbol(fact)
-                if (
-                    _reviewed_name_matches(
-                        expected=expected_name,
-                        actual=name,
-                        expected_usr=expected_usr,
-                        actual_usr=usr,
-                    )
-                    and usr == expected_usr
-                    and _project_relative(project_root, raw_file) == expected_file
-                    and (kind == "macro" or signature == expected_signature)
-                ):
-                    definitions.append((build, fact, external))
+        candidate_facts = (
+            macro_facts_by_usr.get(expected_usr, ())
+            if kind == "macro"
+            else fn_facts_by_usr.get(expected_usr, ())
+        )
+        for build, fact in candidate_facts:
+            name, usr, signature, raw_file, external = _fact_symbol(fact)
+            if (
+                _reviewed_name_matches(
+                    expected=expected_name,
+                    actual=name,
+                    expected_usr=expected_usr,
+                    actual_usr=usr,
+                )
+                and usr == expected_usr
+                and _project_relative(project_root, raw_file) == expected_file
+                and (kind == "macro" or signature == expected_signature)
+            ):
+                definitions.append((build, fact, external))
         if not definitions:
             unresolved.append(f"{identifier}:exact_definition_missing")
             continue
@@ -975,6 +1275,36 @@ def rebind_project_semantics(
                     )
                     if callee_usr:
                         observed_roots.add(f"project-cxx-new:{callee_usr}")
+            if not roots.issubset(observed_roots) and kind != "macro":
+                # Multi-hop wrappers (e.g. llm_source_composition across a static
+                # helper in the same TU) record transitive roots in derived_from.
+                # Verify reachability along current native call edges up to depth 4.
+                callees_getter = getattr(code_index, "get_callees", None)
+                if callable(callees_getter):
+                    frontier = list(observed_roots)
+                    visited_callees = set(observed_roots)
+                    for _depth in range(4):
+                        if roots.issubset(observed_roots) or not frontier:
+                            break
+                        next_frontier: list[str] = []
+                        for callee_name in frontier:
+                            if not callee_name or callee_name.startswith("project-cxx-new:"):
+                                continue
+                            try:
+                                edges = callees_getter(callee_name, limit=64) or []
+                            except Exception:
+                                continue
+                            for edge in edges:
+                                if not isinstance(edge, Mapping):
+                                    continue
+                                target_name = str(
+                                    edge.get("name") or edge.get("callee_name") or ""
+                                )
+                                if target_name and target_name not in visited_callees:
+                                    visited_callees.add(target_name)
+                                    observed_roots.add(target_name)
+                                    next_frontier.append(target_name)
+                        frontier = next_frontier
             if not roots.issubset(observed_roots):
                 unresolved.append(f"{identifier}:reviewed_root_call_changed")
                 continue
@@ -993,20 +1323,7 @@ def rebind_project_semantics(
                 consumers.update(members)
                 if link_id:
                     link_ids.add(link_id)
-            caller_builds: set[str] = set()
-            for build, facts in facts_by_build.items():
-                for fact in facts:
-                    if fact.get("kind") != "call":
-                        continue
-                    raw_call_target = fact.get("target")
-                    call_target: Mapping[str, Any] = (
-                        raw_call_target if isinstance(raw_call_target, Mapping) else {}
-                    )
-                    if (
-                        str(call_target.get("usr") or call_target.get("referenced_usr") or "")
-                        == expected_usr
-                    ):
-                        caller_builds.add(build)
+            caller_builds: set[str] = set(caller_builds_by_usr.get(expected_usr, ()))
             if (
                 not target_memberships
                 and not getattr(linked, "diagnostics", [])
@@ -1014,10 +1331,7 @@ def rebind_project_semantics(
             ):
                 all_definitions = {
                     (build, _fact_symbol(fact)[3])
-                    for build, rows in facts_by_build.items()
-                    for fact in rows
-                    if fact.get("kind") == "program_function"
-                    and _fact_symbol(fact)[1] == expected_usr
+                    for build, fact in fn_facts_by_usr.get(expected_usr, ())
                 }
                 if len(all_definitions) == 1:
                     consumers.update(caller_builds)
@@ -1031,21 +1345,30 @@ def rebind_project_semantics(
                 # gap, but must not suppress unrelated local static analysis.
 
         variants: list[dict[str, Any]] = []
-        definition_build = sorted(definition_builds)[0]
-        definition_fact = next(
-            fact for build, fact, _external in definitions if build == definition_build
-        )
-        receipt_digest = canonical_digest(
-            sorted(
-                digest
-                for _link_id, members, digest in target_memberships
-                if definition_build in members
-            )
-        )
-        source_stamp = definition_stamps.get(definition_build) or {
+        definitions_by_build = {build: fact for build, fact, _external in definitions}
+        default_definition_build = sorted(definition_builds)[0]
+        default_source_stamp = {
             "interface_source_sha256": interface_source_digest(row, source_path)
         }
+        receipt_digests_by_def: dict[str, str] = {}
         for consumer_build in sorted(consumers):
+            definition_build = (
+                consumer_build
+                if consumer_build in definitions_by_build
+                else default_definition_build
+            )
+            definition_fact = definitions_by_build[definition_build]
+            receipt_digest = receipt_digests_by_def.get(definition_build)
+            if receipt_digest is None:
+                receipt_digest = canonical_digest(
+                    sorted(
+                        digest
+                        for _link_id, members, digest in target_memberships
+                        if definition_build in members
+                    )
+                )
+                receipt_digests_by_def[definition_build] = receipt_digest
+            source_stamp = definition_stamps.get(definition_build) or default_source_stamp
             native_hash = canonical_digest(
                 {
                     "definition": definition_fact,
@@ -1091,7 +1414,14 @@ def rebind_project_semantics(
 
     for row in data["interfaces"]:
         if row["status"] == "confirmed" and row["basis"] != "external_model":
-            row["variants"] = current_variants.get(str(row["id"]), [])
+            rebound_variants = current_variants.get(str(row["id"]), [])
+            row["variants"] = rebound_variants
+            if not rebound_variants:
+                # Keep the in-memory execution document valid for partial
+                # rebind: unresolved contracts are already recorded in
+                # audit["unresolved"] and must not crash contract compilation
+                # for other valid interfaces.
+                row["status"] = "stale"
     ready = not unresolved
     audit = {
         "schema": "zscope.project-semantics-rebind.v1",
@@ -1327,11 +1657,15 @@ def compiled_project_contracts(
     document: Mapping[str, Any],
     *,
     build_context_id: str,
+    _prepared_document: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Compile confirmed rows into exact instance-scoped ApiContract payloads."""
 
-    data = validate_project_semantics(runtime_semantics(dict(document)))
-    data["interfaces"] = enrich_derived_interface_pairs(data["interfaces"])
+    if _prepared_document is not None:
+        data = _prepared_document
+    else:
+        data = validate_project_semantics(runtime_semantics(dict(document)))
+        data["interfaces"] = enrich_derived_interface_pairs(data["interfaces"])
     identifiers = {str(row["id"]): row for row in data["interfaces"]}
     result: list[dict[str, Any]] = []
     for row in data["interfaces"]:
@@ -1437,6 +1771,15 @@ def compiled_project_contracts(
                         },
                         "role": str(effect["role"]),
                         "carrier": _binding_from_object_path(effect["carrier"]),
+                        **(
+                            {
+                                "resource_domain": _binding_from_object_path(
+                                    effect["resource_domain"]
+                                )
+                            }
+                            if effect.get("resource_domain") is not None
+                            else {}
+                        ),
                         "pairs": pair_symbols,
                         "resource_family": str(effect.get("resource_family") or ""),
                         "source": (
@@ -1482,6 +1825,7 @@ class ProjectSemanticsStore:
     def merge_discovery(
         self,
         *,
+        project_root: Path | None = None,
         interfaces: Sequence[Mapping[str, Any]],
         dispatchers: Sequence[Mapping[str, Any]] = (),
         pointer_bindings: Sequence[Mapping[str, Any]] = (),
@@ -1489,7 +1833,7 @@ class ProjectSemanticsStore:
         allow_unbound_primitive_proposals: bool = False,
         expected_revision: str | None = None,
     ) -> dict[str, int]:
-        from .semantics_workflow import revision, SemanticsConflict
+        from .semantics_workflow import REVIEW_POLICY, decisions_digest, revision, SemanticsConflict
 
         if expected_revision is not None and revision(self.path) != expected_revision:
             raise SemanticsConflict("语义文档已变化，发现结果未发布。")
@@ -1497,6 +1841,34 @@ class ProjectSemanticsStore:
             allow_unbound_primitive_proposals=allow_unbound_primitive_proposals
         )
         stats = {"added": 0, "refreshed": 0, "preserved": 0, "stale": 0}
+        archived: dict[str, dict[tuple[str, str], dict[str, Any]]] = {}
+
+        def untouched_draft(key: str, old: Mapping[str, Any]) -> bool:
+            from .semantics_workflow import COLLECTIONS, evidence_payload
+
+            reference = str(old.get("evidence_ref") or "").split("#", 1)[0]
+            if not reference or old.get("review_note") or old.get("reviewed_at_epoch"):
+                return False
+            if reference not in archived:
+                try:
+                    archive = evidence_payload(
+                        project_root if project_root is not None else self.path.parent,
+                        reference, copy=False, include_fact_summaries=False,
+                    )
+                    archived[reference] = {
+                        (collection, row["id"]): row
+                        for collection in COLLECTIONS for row in archive.get(collection, [])
+                    }
+                except (OSError, ValueError, KeyError):
+                    archived[reference] = {}
+            original = archived[reference].get((key, old["id"]))
+            return bool(original and {**original, "evidence_ref": old["evidence_ref"]} == old)
+
+        unresolved_primitives = {
+            gap.split("configured_primitive_not_resolved:", 1)[1]
+            for gap in (receipt.get("blocking_coverage_gaps") or [])
+            if isinstance(gap, str) and gap.startswith("configured_primitive_not_resolved:")
+        }
 
         def merge_rows(key: str, generated: Sequence[Mapping[str, Any]]) -> None:
             existing = {str(row.get("id") or ""): row for row in current[key]}
@@ -1525,8 +1897,28 @@ class ProjectSemanticsStore:
             for identifier, old in existing.items():
                 # User-declared primitive roots are discovery inputs, not
                 # outputs.  A discovery refresh must never invalidate one
-                # merely because it was not re-derived from itself.
+                # merely because it was not re-derived from itself.  However,
+                # if a previously-confirmed primitive failed to resolve (for
+                # example after a compiler upgrade rotated build_context_id),
+                # mark it stale so WebUI/MCP can surface and retire it.
                 if old.get("primitive") is True:
+                    if (
+                        key == "interfaces"
+                        and identifier in unresolved_primitives
+                        and old.get("status") == "confirmed"
+                    ):
+                        old["status"] = "stale"
+                        old["stale_reason"] = "configured_primitive_not_resolved"
+                        stats["stale"] += 1
+                    continue
+                # Retire untouched drafts emitted by the former review-all
+                # policy. Never discard edits, prior decisions or user roots.
+                if (
+                    receipt.get("review_policy") == REVIEW_POLICY
+                    and identifier not in generated_ids and old.get("status") == "pending"
+                    and untouched_draft(key, old)
+                ):
+                    current[key].remove(old)
                     continue
                 if (
                     identifier
@@ -1541,6 +1933,8 @@ class ProjectSemanticsStore:
         merge_rows("dispatchers", dispatchers)
         merge_rows("function_pointer_bindings", pointer_bindings)
         current["discovery_receipt"] = deepcopy(dict(receipt))
+        if receipt.get("review_policy") == REVIEW_POLICY:
+            current["discovery_receipt"]["discovery_decisions_digest"] = decisions_digest(current)
         if expected_revision is not None and revision(self.path) != expected_revision:
             raise SemanticsConflict("语义文档已变化，发现结果未发布。")
         self.write(current)

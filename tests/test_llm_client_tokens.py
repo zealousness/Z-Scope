@@ -32,7 +32,7 @@ def test_direct_chat_records_length_finish_as_truncated(monkeypatch, tmp_path, t
         monkeypatch.setattr(
             client,
             "_curl_chat_completion",
-            lambda _url, _payload: (message, "length", None),
+            lambda _url, _payload, **_kwargs: (message, "length", None),
         )
         monkeypatch.setenv("Z_SCOPE_LLM_TRANSPORT", "curl")
         client._transport = "curl"
@@ -688,7 +688,7 @@ def test_run_conversation_with_tools_compacts_old_tool_results(monkeypatch) -> N
             },
         }
 
-    def fake_transport(_url, payload):
+    def fake_transport(_url, payload, **_kwargs):
         response = fake_chat_completion(payload["messages"])
         choice = response["choices"][0]
         return choice["message"], choice["finish_reason"], response["usage"]

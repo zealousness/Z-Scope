@@ -1,41 +1,4 @@
-"""Pure findings projection for a persistent job's bound report snapshot.
-
-This module wires the existing lightweight report projection onto the
-per-attempt report binding that :class:`~zscope.orchestration.jobs.service.ScanJobService`
-maintains, without owning any HTTP surface.  The MCP ``zscope.jobs.result``
-tool uses it today; the shared Web jobs route can adopt the same call.
-
-Contract (mirrors the Web ``ScanJobsHttpService._result`` behaviour exactly,
-so both surfaces serve the same values):
-
-* The outer ``report_id`` stays the byte hash of the bound snapshot artifact.
-  The inner ``report_id`` produced by the review projection is the review
-  scope identity — the bound snapshot's own scope, shared with the current
-  report only when the decoded logical report is still fully equal to the
-  current project report; otherwise it stays independently bound.
-* Findings come only from the *current* attempt's immutable snapshot loaded
-  through the formal reader (``load_bound_report`` re-verifies the byte hash
-  and decodes through ``read_report``/``decode_storage``): never from the
-  live project report replacing a bound one.  A missing/damaged current
-  report therefore never revokes an intact bound historical result.
-* Identity binding: ``job_id``/``run_id``/``revision``/``input_revision``
-  and the attempt's ``report_id`` are read from the job row before AND
-  after the envelope read and again after the snapshot load — the envelope
-  (coverage/questions/artifacts included), the bound snapshot and the
-  published ``binding``/``findings`` all belong to one and the same round.
-  A job that was resumed across any of those reads is retried a bounded
-  number of times and, if it keeps moving, answered with an honest
-  ``attempt_changed`` refusal.  Identical report bytes do not make two
-  attempts the same round.
-* Unknown stays unknown: when the attempt is still active, no report was
-  bound or the artifact is damaged, ``findings`` stays ``None`` with the
-  real reason; nothing is invented.
-
-This module is pure: it constructs no databases, threads or HTTP calls,
-never runs the Validator, and never writes anything.  The projection helpers
-(``project_report`` / ``findings_for_view`` / acceptance) are the existing
-shared ones; no near-copy of their logic lives here.
-"""
+"""Shared MCP and Web projection of bound reports and committed validation windows."""
 
 from __future__ import annotations
 
@@ -44,13 +7,15 @@ import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
+from ..orchestration.validation_store import LIVE_JOB_STATUSES
+
 #: The report filename the product scanner writes into the project root.
 CURRENT_REPORT_FILENAME = "zscope_batch_report.json"
 
 #: How often the attempt binding may be re-read before an honest refusal.
 _MAX_BINDING_ATTEMPTS = 3
 
-_BINDING_FIELDS = ("job_id", "run_id", "report_id", "input_revision")
+_BINDING_FIELDS = ("job_id", "run_id", "report_id", "input_revision", "status", "report_available")
 
 
 def _attempt_binding(service: Any, job_id: str) -> Optional[Dict[str, Any]]:
@@ -69,6 +34,8 @@ def _attempt_binding(service: Any, job_id: str) -> Optional[Dict[str, Any]]:
         "status": job.get("status"),
         "report_id": report.get("report_id"),
         "report_path": report.get("path"),
+        "report_available": bool(report.get("available")),
+        "validation_progress": job.get("validation_progress"),
     }
 
 
@@ -125,6 +92,44 @@ def _review_scope(
     return scope_filename, shared
 
 
+def project_live_validation_result(
+    service: Any, binding: Dict[str, Any], *, view: str, full_report: bool,
+) -> Dict[str, Any]:
+    read = getattr(service, "validation_snapshot", None)
+    if not callable(read) or binding["status"] not in LIVE_JOB_STATUSES:
+        return {}
+    progress, rows = read(binding, include_issues=True)
+    if progress is None:
+        return {}
+    from .schema import REPORT_SCHEMA_VERSION
+    from .views import build_report_views
+    from ..web.services import ReportFeedbackService
+
+    confirmed = [issue for bucket, issue in rows if bucket == "issues" and issue.get("validation_status") == "validated"]
+    review = [issue for bucket, issue in rows if bucket == "observations" and issue.get("validation_status") == "needs_review"]
+    suppressed = [issue for bucket, issue in rows if bucket == "suppressed"]
+    report = {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "report_status": "partial",
+        "run_manifest": {"run_id": binding["run_id"], "project_id": binding["job_id"]},
+        "issues": confirmed,
+        "summary": {
+            key: progress[key]
+            for key in ("validated", "needs_review", "rejected", "suppressed", "deduplicated_alias", "other")
+        },
+        "report_views": build_report_views(confirmed, review, canonical_projection=True, suppressed=suppressed),
+    }
+    scope = str(Path(getattr(service, "config_path", ".")).parent / ".zscope_jobs"
+                / binding["job_id"] / "validation-state.sqlite3")
+    return {
+        "partial": True,
+        "report_status": "partial",
+        "validation_progress": progress,
+        "findings": ReportFeedbackService.project_report(report, scope, view=view, full_report=full_report),
+        "review_scope": {"filename": scope, "shared_with_current": False},
+    }
+
+
 def project_job_result(
     service: Any,
     job_id: str,
@@ -172,11 +177,19 @@ def project_job_result(
         mid = _attempt_binding(service, job_id)
         if before is None or not _binding_matches(before, mid):
             continue
+        assert mid is not None
+        binding = {
+            key: value for key, value in mid.items()
+            if key not in {"report_available", "validation_progress"}
+        }
         if not payload.get("report_available"):
-            # Honest boundary: no bound report, nothing to project.  The
-            # reason (job_status/report_not_produced/...) already says why,
-            # and the attached binding is the same round as this envelope.
-            payload["binding"] = mid
+            if not mid["report_id"] and not mid["report_available"]:
+                live = project_live_validation_result(service, mid, view=view, full_report=full_report)
+                after = _attempt_binding(service, job_id)
+                if not _binding_matches(mid, after):
+                    continue
+                payload.update(live)
+            payload["binding"] = binding
             return 200, payload
         bound = service.load_bound_report(job_id)
         if bound is None:
@@ -217,7 +230,9 @@ def project_job_result(
 
         findings = ReportFeedbackService.project_report(decoded, scope_filename, view=view, full_report=full_report)
         payload["findings"] = findings
-        payload["binding"] = mid
+        payload["partial"] = False
+        payload["validation_progress"] = mid["validation_progress"]
+        payload["binding"] = binding
         payload["review_scope"] = {
             "filename": scope_filename,
             "shared_with_current": shared,

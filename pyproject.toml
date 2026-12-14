@@ -7,7 +7,6 @@ name = "zscope"
 dynamic = ["version"]
 description = "Z-SCOPE: AI-powered defect detection for C/C++ and Java projects"
 readme = "README.md"
-# Python compatibility and the linked SQLite runtime are independent on Linux.
 requires-python = ">=3.13"
 license = {text = "MIT"}
 authors = [
@@ -61,10 +60,8 @@ zscope-review-memory = "zscope.cli.review_memory:main"
 zscope-benchmark = "zscope.cli.benchmark:main"
 zscope-report = "zscope.cli.report_export:main"
 
-# sqlite3 is part of Python's standard library and therefore is not a pip
-# dependency. This constrains the SQLite library reported by
-# ``sqlite3.sqlite_version``. Persistent stores intentionally use SQL syntax
-# available in the oldest supported SQLite runtime.
+# Keep persistent SQL compatible with this floor. The interpreter can require
+# a newer SQLite library (CPython 3.13 requires SQLite 3.15.2 or newer).
 [tool.zscope.runtime-requirements]
 sqlite = ">=3.8.10.2"
 

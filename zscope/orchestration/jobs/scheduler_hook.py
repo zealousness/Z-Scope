@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Mapping, Optional
 
 from .models import JobError, PENDING_SCHEMA_VERSION, TERMINAL_STATUSES
 from .store import JobStore
+from ..validation_store import UNIT as VALIDATION_PROGRESS_UNIT
 
 if TYPE_CHECKING:
     from ...retrieval.code_index import _JobRuntimeOutputs
@@ -405,12 +406,26 @@ class JobWindowHook:
             "deferred": deferred,
             "unit": unit,
         }
+        self._note_measured_progress(progress)
+
+    def note_validation_progress(self, progress: Dict[str, Any]) -> None:
+        self._note_measured_progress(progress)
+
+    def _note_measured_progress(self, progress: Dict[str, Any]) -> None:
         for _ in range(3):
             try:
                 job = self._store.get_job(self._job_id)
-                if job is None or job.get("run_id") != self._run_id:
+                if (
+                    job is None or job.get("run_id") != self._run_id
+                    or job.get("owner_token") != self._owner_token
+                    or job.get("status") in TERMINAL_STATUSES
+                ):
                     return
-                if job.get("progress_json") == progress:
+                previous = job.get("progress_json") or {}
+                if previous == progress or (
+                    previous.get("unit") == VALIDATION_PROGRESS_UNIT
+                    and progress.get("unit") != VALIDATION_PROGRESS_UNIT
+                ):
                     return
                 self._store.update_job(
                     self._job_id,

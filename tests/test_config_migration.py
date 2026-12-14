@@ -9,6 +9,19 @@ from zscope.cli.config_cli import main, migrate_document
 from zscope.config.config import ConfigLoader
 
 
+def test_migration_rejects_hard_link_to_source_even_with_force(tmp_path):
+    source = tmp_path / "old.yaml"
+    source.write_text(yaml.safe_dump(_legacy(tmp_path)), encoding="utf-8")
+    before = source.read_bytes()
+    destination = tmp_path / "zscope.yaml"
+    destination.hardlink_to(source)
+    result = CliRunner().invoke(
+        main, ["migrate", "--input", str(source), "--output", str(destination), "--force"]
+    )
+    assert result.exit_code != 0 and "migration never overwrites source" in result.output
+    assert source.read_bytes() == destination.read_bytes() == before
+
+
 def _legacy(root: Path, language: str = "c_cpp") -> dict:
     return {
         "config_version": 2,

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ..common.issue_identity import issue_build_context_id
 from ..framework.llm_client import LLMClient
-from ..reporting.issue_markdown import issue_identity
+from ..reporting.issue_markdown import issue_identity, scoped_issue_id
 from ..reporting.views import (
     build_suppressed_view,
     findings_for_view,
@@ -37,11 +37,13 @@ class ReviewMemoryService:
         build = data.get("build_context_id")
         if not isinstance(build, str):
             raise ValueError("缺少构建身份")
+        key = data.get("issue_id")
+        identifiers = (key, scoped_issue_id(key, build))
         for view in views:
             found = [
                 item
                 for item in findings_for_view(report, view)
-                if issue_identity(item) == data.get("issue_id")
+                if issue_identity(item) in identifiers
                 and (issue_build_context_id(item) or "") == build
             ]
             if len(found) == 1:
@@ -117,22 +119,29 @@ class ReviewMemoryService:
             },
         )
 
-    def overview(self):
+    def badges(self):
+        """The sidebar only depends on review records, even before a report exists."""
         if self.settings.mode != "off" and self.store is None:
             raise ValueError("误报记忆状态库不可用，请检查工程目录")
         records = self.store.list_records() if self.store else []
-        patterns = self.store.list_proposals() if self.store else []
-        report = self.feedback.load_report()
-        views = report_view_summary(report)
         return {
-            "mode": self.settings.mode,
-            "pattern_count": len(patterns),
-            "language": self.feedback.project_config.language,
             "pending_count": sum(
                 r["status"] in {"local_only", "needs_clarification", "proposal_failed"}
                 for r in records
             ),
             "conflict_count": sum(r["status"] == "conflict_warning" for r in records),
+        }
+
+    def overview(self):
+        badges = self.badges()
+        patterns = self.store.list_proposals() if self.store else []
+        report = self.feedback.load_report()
+        views = report_view_summary(report)
+        return {
+            **badges,
+            "mode": self.settings.mode,
+            "pattern_count": len(patterns),
+            "language": self.feedback.project_config.language,
             "promotion_count": sum(
                 (p.get("promotion_suggestion") or {}).get("target")
                 in {"wiki_constraint", "project_semantics"}
@@ -282,6 +291,8 @@ class ReviewMemoryService:
             resolve_project_state_root(
                 root, self.feedback.user_config_store.db_path.relative_to(root)
             )
+        if method == "GET" and route == ["badges"]:
+            return self.badges()
         if method == "GET" and route == ["overview"]:
             return self.overview()
         if method == "POST" and route in (["evaluate_rebuttal"], ["refine_rebuttal"]):

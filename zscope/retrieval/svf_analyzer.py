@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import hashlib
 import inspect
 import json
+import sys
 from contextvars import copy_context
 from ..common.scan_profile import current_profile, timed
 import logging
@@ -57,6 +60,8 @@ class SvfAnalyzer:
 
     MATERIALIZATION_SCHEMA_VERSION = 2
     MATERIALIZATION_STATE_KEY = "svf_db_materialization"
+    FAST_RESUME_SCHEMA_VERSION = "zscope.svf-fast-resume.v1"
+    FAST_RESUME_RECEIPT_KEY = "svf_fast_resume_receipt"
 
     def __init__(
         self,
@@ -108,6 +113,8 @@ class SvfAnalyzer:
         # identity that lets a signal be attributed to a compile command.
         self._group_identities: Dict[str, Dict[str, Any]] = {}
         self._compile_preparation: Any = None
+        self._partial_memory_budget: bool = False
+        self._run_file_hash_cache: Dict[tuple[str, int, int], str] = {}
 
     @observed("svf-validate-build-analyze-import")
     def run(
@@ -124,6 +131,8 @@ class SvfAnalyzer:
 
         self._project_root = Path(project_root)
         self._group_identities = {}
+        self._partial_memory_budget = False
+        self._run_file_hash_cache.clear()
 
         try:
             if self._compile_preparation is None:
@@ -169,6 +178,16 @@ class SvfAnalyzer:
             )
             builder._compile_preparation = self._compile_preparation
             builder.max_compile_workers = self.compile_workers
+            if (
+                cache_fingerprint
+                and materialization_current
+                and self._try_fast_resume_svf(
+                    builder=builder,
+                    project_root=project_root,
+                    cache_fingerprint=cache_fingerprint,
+                )
+            ):
+                return True
             only_sources: Optional[Set[str]] = None
             if self._scope_config.mode in {"auto", "entry"} and scope_entries:
                 count_commands = getattr(builder, "translation_unit_count", lambda: 0)
@@ -224,17 +243,21 @@ class SvfAnalyzer:
                 normalized_entries,
             )
             old_artifact_hash = self._db.get_metadata("svf_artifact_hash")
+            budget_skips_digest = self._budget_skips_digest(budget_skips)
+            old_budget_skips_digest = self._db.get_metadata("svf_budget_skips_digest") or ""
             if (
                 artifact_fingerprint
                 and artifact_fingerprint == old_artifact_hash
                 and materialization_current
-                and not budget_skips
+                and (not budget_skips or budget_skips_digest == old_budget_skips_digest)
             ):
                 logger.info(
                     "SVF incremental: merged bitcode fingerprint unchanged; "
                     "reusing cached SVF data"
                 )
-                if cache_fingerprint and bitcode_complete:
+                if budget_skips:
+                    self._partial_memory_budget = True
+                elif cache_fingerprint and bitcode_complete:
                     self._db.set_svf_hash(cache_fingerprint)
                 elif not bitcode_complete:
                     logger.info(
@@ -242,18 +265,67 @@ class SvfAnalyzer:
                         "leaving source cache fingerprint unset"
                     )
                 self._save_run_report(builder, bc_paths, cache_hit=True)
+                if budget_skips:
+                    self._record_budget_skips(budget_skips)
+                    self._save_run_report(builder, bc_paths)
+                self._save_fast_resume_receipt(
+                    builder=builder,
+                    bc_paths=bc_paths,
+                    cache_fingerprint=cache_fingerprint,
+                    artifact_fingerprint=artifact_fingerprint,
+                    budget_skips=budget_skips,
+                    bitcode_complete=bitcode_complete,
+                )
                 return True
+            # Release transient BitcodeBuilder caches before launching wpa/saber
+            # so available host memory reflects the real headroom for SVF workers.
+            for attr in (
+                "_validation_receipts",
+                "_symbol_cache",
+                "_supplement_commands",
+                "_supplement_definitions",
+            ):
+                cache_obj = getattr(builder, attr, None)
+                if isinstance(cache_obj, dict):
+                    cache_obj.clear()
+            gc.collect()
+            if sys.platform.startswith("linux"):
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except OSError:
+                    pass
             had_timeout = self._run_split_svf(runner, bc_paths, project_root)
             self._record_budget_skips(budget_skips)
             self._save_run_report(builder, bc_paths)
 
-            if had_timeout or budget_skips:
+            if had_timeout:
                 logger.warning(
                     "SVF analysis or materialization failed; cache fingerprint will not be updated"
                 )
                 return False
 
             self._mark_materialization_complete(bc_paths)
+
+            if budget_skips:
+                self._partial_memory_budget = True
+                logger.warning(
+                    "SVF completed %d in-budget group(s); %d oversized cluster(s) skipped by "
+                    "memory budget (recorded in svf_run_report.json); proceeding with partial SVF coverage",
+                    len(bc_paths),
+                    len(budget_skips),
+                )
+                if artifact_fingerprint:
+                    self._db.set_metadata("svf_artifact_hash", artifact_fingerprint)
+                self._db.set_metadata("svf_budget_skips_digest", budget_skips_digest)
+                self._save_fast_resume_receipt(
+                    builder=builder,
+                    bc_paths=bc_paths,
+                    cache_fingerprint=cache_fingerprint,
+                    artifact_fingerprint=artifact_fingerprint,
+                    budget_skips=budget_skips,
+                    bitcode_complete=bitcode_complete,
+                )
+                return True
 
             if cache_fingerprint and bitcode_complete:
                 self._db.set_svf_hash(cache_fingerprint)
@@ -264,6 +336,15 @@ class SvfAnalyzer:
                 )
             if artifact_fingerprint:
                 self._db.set_metadata("svf_artifact_hash", artifact_fingerprint)
+            self._db.set_metadata("svf_budget_skips_digest", budget_skips_digest)
+            self._save_fast_resume_receipt(
+                builder=builder,
+                bc_paths=bc_paths,
+                cache_fingerprint=cache_fingerprint,
+                artifact_fingerprint=artifact_fingerprint,
+                budget_skips=budget_skips,
+                bitcode_complete=bitcode_complete,
+            )
             return True
         except Exception as exc:
             logger.error("SVF analysis failed: %s", exc)
@@ -287,6 +368,213 @@ class SvfAnalyzer:
             stats = json.loads(self._db.get_metadata(key) or "{}")
             stats.update(complete=False, prelink_skipped_memory_budget=count)
             self._db.set_metadata(key, json.dumps(stats, sort_keys=True))
+
+    @staticmethod
+    def _budget_skips_digest(budget_skips: Sequence[Dict[str, Any]]) -> str:
+        normalized = sorted(
+            (
+                {
+                    "group_name": str(item.get("group_name") or ""),
+                    "input_bc_bytes": int(item.get("input_bc_bytes") or 0),
+                    "max_cluster_bc_bytes": int(item.get("max_cluster_bc_bytes") or 0),
+                }
+                for item in budget_skips
+                if isinstance(item, dict)
+            ),
+            key=lambda row: str(row["group_name"]),
+        )
+        return digest_json(normalized)
+
+    def _cached_file_hash(self, path: Path) -> str:
+        resolved = Path(path)
+        try:
+            st = resolved.stat()
+            cache_key = (str(resolved), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return self._file_hash(resolved)
+        cached = self._run_file_hash_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        digest = self._file_hash(resolved)
+        self._run_file_hash_cache[cache_key] = digest
+        return digest
+
+    def _save_fast_resume_receipt(
+        self,
+        *,
+        builder: Any,
+        bc_paths: Dict[str, Path],
+        cache_fingerprint: str,
+        artifact_fingerprint: str,
+        budget_skips: Sequence[Dict[str, Any]],
+        bitcode_complete: bool,
+    ) -> None:
+        if (
+            not isinstance(builder, BitcodeBuilder)
+            or not bitcode_complete
+            or not cache_fingerprint
+            or not artifact_fingerprint
+        ):
+            return
+        output_dir = getattr(builder, "output_dir", None)
+        if output_dir is None:
+            return
+        manifest_path = Path(output_dir) / "bitcode_manifest.json"
+        report_path = Path(output_dir) / "svf_run_report.json"
+        if not manifest_path.is_file() or not report_path.is_file():
+            return
+        tu_bcs: Set[str] = set()
+        linked_inputs = getattr(builder, "_linked_inputs_by_path", {}) or {}
+        group_inputs = getattr(builder, "_group_inputs", {}) or {}
+        group_bcs: Dict[str, Dict[str, str]] = {}
+        for group, path in sorted(bc_paths.items()):
+            resolved = Path(path).resolve()
+            group_bcs[group] = {
+                "path": str(resolved),
+                "sha256": self._cached_file_hash(resolved),
+            }
+            for bc in linked_inputs.get(str(resolved), ()) or group_inputs.get(group, ()):
+                tu_bcs.add(str(Path(bc).resolve()))
+        receipt = {
+            "schema": self.FAST_RESUME_SCHEMA_VERSION,
+            "db_generation": self._db.get_svf_db_generation(),
+            "cache_fingerprint": cache_fingerprint,
+            "artifact_fingerprint": artifact_fingerprint,
+            "bitcode_complete": True,
+            "partial_memory_budget": bool(budget_skips),
+            "budget_skips_digest": self._budget_skips_digest(budget_skips),
+            "tool_identity": builder._tool_identity(),
+            "bitcode_manifest_path": str(manifest_path.resolve()),
+            "bitcode_manifest_sha256": self._cached_file_hash(manifest_path),
+            "svf_run_report_path": str(report_path.resolve()),
+            "svf_run_report_sha256": self._cached_file_hash(report_path),
+            "tu_bcs": sorted(tu_bcs),
+            "group_bcs": group_bcs,
+        }
+        self._db.set_metadata(self.FAST_RESUME_RECEIPT_KEY, json.dumps(receipt, sort_keys=True))
+
+    def _try_fast_resume_svf(
+        self,
+        *,
+        builder: Any,
+        project_root: Path,
+        cache_fingerprint: str,
+    ) -> bool:
+        """Fail-closed whole-run SVF reuse without re-running bitcode clustering/linking.
+
+        Verifies compile-database & config fingerprint, tool binaries, DB
+        materialization markers + replay artifacts, bitcode_manifest/report
+        digests, every participating .bc + merged .bc SHA-256, and live
+        source/header dependencies + include search directories for every
+        participating TU. Any single mismatch fails closed to the full SVF path.
+        """
+        if not isinstance(builder, BitcodeBuilder):
+            return False
+        raw = self._db.get_metadata(self.FAST_RESUME_RECEIPT_KEY)
+        if not raw:
+            return False
+        started = time.monotonic()
+
+        def _miss(reason: str) -> bool:
+            logger.info(
+                "[svf-fast-resume] missed (%s) after %.2fs; running standard SVF pipeline",
+                reason,
+                time.monotonic() - started,
+            )
+            return False
+
+        try:
+            receipt = json.loads(raw)
+        except (TypeError, ValueError):
+            return _miss("receipt_json_invalid")
+        if not isinstance(receipt, dict):
+            return _miss("receipt_not_dict")
+        if receipt.get("schema") != self.FAST_RESUME_SCHEMA_VERSION:
+            return _miss("schema_mismatch")
+        if receipt.get("bitcode_complete") is not True:
+            return _miss("bitcode_incomplete")
+        if receipt.get("cache_fingerprint") != cache_fingerprint:
+            return _miss("cache_fingerprint_changed")
+        if int(receipt.get("db_generation", -1)) != self._db.get_svf_db_generation():
+            return _miss("db_generation_changed")
+        if receipt.get("tool_identity") != builder._tool_identity():
+            return _miss("tool_identity_changed")
+        manifest_path = Path(str(receipt.get("bitcode_manifest_path") or ""))
+        report_path = Path(str(receipt.get("svf_run_report_path") or ""))
+        expected_out = builder.output_dir.resolve()
+        if (
+            manifest_path.parent != expected_out
+            or report_path.parent != expected_out
+            or not manifest_path.is_file()
+            or not report_path.is_file()
+            or self._cached_file_hash(manifest_path) != receipt.get("bitcode_manifest_sha256")
+            or self._cached_file_hash(report_path) != receipt.get("svf_run_report_sha256")
+        ):
+            return _miss("manifest_or_report_changed")
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return _miss("manifest_read_failed")
+        bitcode_entries = manifest.get("bitcode")
+        tu_bcs = receipt.get("tu_bcs")
+        group_bcs = receipt.get("group_bcs")
+        if (
+            not isinstance(bitcode_entries, dict)
+            or not isinstance(tu_bcs, list)
+            or not tu_bcs
+            or not isinstance(group_bcs, dict)
+            or not group_bcs
+        ):
+            return _miss("receipt_entries_malformed")
+        from .bitcode_compile import BitcodeInputValidator
+
+        validator = BitcodeInputValidator([builder.output_dir])
+        for bc_str in tu_bcs:
+            stub = bitcode_entries.get(bc_str)
+            if not isinstance(stub, dict) or stub.get("dependencies_complete") is not True:
+                return _miss("tu_manifest_incomplete")
+            bc_path = Path(bc_str)
+            cp_path = Path(str(stub.get("checkpoint") or ""))
+            if (
+                not bc_path.is_file()
+                or not cp_path.is_file()
+                or self._cached_file_hash(bc_path) != stub.get("bitcode_hash")
+                or self._cached_file_hash(cp_path) != stub.get("checkpoint_hash")
+            ):
+                return _miss("tu_bitcode_or_checkpoint_changed")
+            try:
+                cp_data = json.loads(cp_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return _miss("tu_checkpoint_read_failed")
+            entry = cp_data.get("entry") if isinstance(cp_data, dict) else None
+            if not isinstance(entry, dict) or entry.get("dependencies_complete") is not True:
+                return _miss("tu_checkpoint_incomplete")
+            deps = entry.get("dependencies")
+            search_dirs = entry.get("search_directories")
+            if not isinstance(deps, dict) or not deps or not validator.dependencies(deps):
+                return _miss("tu_source_or_header_changed")
+            if search_dirs is not None and not validator.searches(search_dirs):
+                return _miss("tu_search_dir_changed")
+        for _group, info in group_bcs.items():
+            if not isinstance(info, dict):
+                return _miss("group_bc_malformed")
+            merged_path = Path(str(info.get("path") or ""))
+            if (
+                not merged_path.is_file()
+                or self._cached_file_hash(merged_path) != info.get("sha256")
+            ):
+                return _miss("merged_bitcode_changed")
+        if not self._materialization_current(project_root):
+            return _miss("materialization_not_current")
+        self._partial_memory_budget = bool(receipt.get("partial_memory_budget"))
+        logger.info(
+            "[svf-fast-resume] verified %d TU(s) and %d group(s) in %.2fs; reusing materialized SVF data (partial_budget=%s)",
+            len(tu_bcs),
+            len(group_bcs),
+            time.monotonic() - started,
+            self._partial_memory_budget,
+        )
+        return True
 
     def _save_run_report(
         self, builder: Any, paths: Dict[str, Path], *, cache_hit: bool = False
@@ -325,7 +613,7 @@ class SvfAnalyzer:
                     {
                         "group": group,
                         "bitcode": str(path),
-                        "bitcode_sha256": self._file_hash(path),
+                        "bitcode_sha256": self._cached_file_hash(path),
                         "entries": group_entries.get(group, []),
                         **self._load_tool_status(tool, group),
                     }
@@ -344,7 +632,7 @@ class SvfAnalyzer:
             {
                 "schema": "zscope.svf-run.v1",
                 "scope": "selected bitcode analysis tasks",
-                "manifest_sha256": self._file_hash(Path(output) / "bitcode_manifest.json"),
+                "manifest_sha256": self._cached_file_hash(Path(output) / "bitcode_manifest.json"),
                 "stages": stages,
                 "full_cache_hit": cache_hit,
             },
@@ -458,6 +746,38 @@ class SvfAnalyzer:
         except OSError:
             return False
 
+    def _estimated_worker_reservation_mb(
+        self, pending: Dict[tuple[str, str], List[tuple[str, Path]]]
+    ) -> int:
+        """Estimate per-worker memory reservation from actual pending bitcode sizes.
+
+        ``self._heap_limit`` is a ceiling (e.g. 8 GiB), not the minimum RAM
+        required to run wpa/saber on a 100 KiB linked cluster. Bounding the
+        reservation by the largest pending bitcode's scaled estimate avoids
+        false ``insufficient_memory`` aborts on small clusters while keeping
+        full ceiling-scale reservations for large bitcode inputs.
+        """
+        if not pending:
+            return self._heap_limit
+        peak_bytes = 0
+        for (tool, _fingerprint), aliases in pending.items():
+            if not aliases:
+                continue
+            path = aliases[0][1]
+            factor = _memory_factor(tool)
+            if factor <= 0:
+                return self._heap_limit
+            try:
+                estimated = int(math.ceil(path.stat().st_size * factor))
+            except OSError:
+                return self._heap_limit
+            if estimated > peak_bytes:
+                peak_bytes = estimated
+        if peak_bytes <= 0:
+            return min(self._heap_limit, 256)
+        estimated_mb = max(256, int(math.ceil(peak_bytes / _MIB)))
+        return min(self._heap_limit, estimated_mb)
+
     def _saber_worker_count(self, group_count: int) -> int:
         return admitted_workers(self._parallel_workers, group_count, self._heap_limit)
 
@@ -541,7 +861,10 @@ class SvfAnalyzer:
                 modes[key] = [""]
         # Checker processes and WPA share a single reservation in the global
         # admission calculation. Only this coordinator publishes DB rows.
-        workers = admitted_workers(self._parallel_workers, sum(map(len, modes.values())), self._heap_limit)
+        reservation_mb = self._estimated_worker_reservation_mb(pending)
+        workers = admitted_workers(
+            self._parallel_workers, sum(map(len, modes.values())), reservation_mb
+        )
         if pending and not workers:
             for (tool, fingerprint), aliases in pending.items():
                 for group, _ in aliases:
@@ -929,7 +1252,7 @@ class SvfAnalyzer:
             artifact_path = Path(artifact_relpath)
             if not artifact_path.is_absolute():
                 artifact_path = project_root / artifact_path
-            if not artifact_path.is_file() or self._file_hash(artifact_path) != artifact_hash:
+            if not artifact_path.is_file() or self._cached_file_hash(artifact_path) != artifact_hash:
                 return False
         return True
 
@@ -1014,7 +1337,7 @@ class SvfAnalyzer:
                 if tool == "ander"
                 else ["separate-checkers-v2", "-leak", "-dfree", "-fileck-if-supported"]
             ),
-            "bc_hash": self._file_hash(Path(bc_path)),
+            "bc_hash": self._cached_file_hash(Path(bc_path)),
             "identity": self._analysis_identity(),
         }
         return digest_json(payload)
@@ -1181,7 +1504,7 @@ class SvfAnalyzer:
             agg.update(str(Path(path).resolve()).encode("utf-8"))
             try:
                 with open(path, "rb") as f:
-                    for chunk in iter(lambda: f.read(8192), b""):
+                    for chunk in iter(lambda: f.read(1024 * 1024), b""):
                         agg.update(chunk)
             except OSError:
                 agg.update(b"__missing__")

@@ -137,8 +137,8 @@ def test_exchange_records_provider_token_counts(recorder, monkeypatch, transport
         "stop",
         {"prompt_tokens": 1234, "completion_tokens": 567, "total_tokens": 1801},
     )
-    monkeypatch.setattr(client, "_curl_chat_completion", lambda *_args: result)
-    monkeypatch.setattr(client, "_assemble_chat_response_with_usage", lambda *_args: result)
+    monkeypatch.setattr(client, "_curl_chat_completion", lambda *_args, **_kwargs: result)
+    monkeypatch.setattr(client, "_assemble_chat_response_with_usage", lambda *_args, **_kwargs: result)
     monkeypatch.setattr(
         client, "_session_for_thread", lambda: _ScriptedSession([_CompletedResponse()])
     )
@@ -158,8 +158,8 @@ def test_usage_without_provider_counts_includes_tool_schema(monkeypatch, transpo
     )
     client._transport = transport
     result = ({"role": "assistant", "content": "ok"}, "stop", None)
-    monkeypatch.setattr(client, "_curl_chat_completion", lambda *_args: result)
-    monkeypatch.setattr(client, "_assemble_chat_response_with_usage", lambda *_args: result)
+    monkeypatch.setattr(client, "_curl_chat_completion", lambda *_args, **_kwargs: result)
+    monkeypatch.setattr(client, "_assemble_chat_response_with_usage", lambda *_args, **_kwargs: result)
     monkeypatch.setattr(
         client, "_session_for_thread", lambda: _ScriptedSession([_CompletedResponse()])
     )
@@ -187,8 +187,8 @@ def test_partial_provider_usage_does_not_zero_missing_completion(monkeypatch, tr
     client._transport = transport
     message = {"role": "assistant", "content": "completed analysis"}
     result = (message, "stop", {"prompt_tokens": 4321})
-    monkeypatch.setattr(client, "_curl_chat_completion", lambda *_args: result)
-    monkeypatch.setattr(client, "_assemble_chat_response_with_usage", lambda *_args: result)
+    monkeypatch.setattr(client, "_curl_chat_completion", lambda *_args, **_kwargs: result)
+    monkeypatch.setattr(client, "_assemble_chat_response_with_usage", lambda *_args, **_kwargs: result)
     monkeypatch.setattr(
         client, "_session_for_thread", lambda: _ScriptedSession([_CompletedResponse()])
     )

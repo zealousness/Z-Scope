@@ -21,6 +21,9 @@ sources:
   - zscope/semantics/business_assumptions.py
   - zscope/config/user_config_workbook.py
   - zscope/config/project_semantics.py
+  - zscope/config/api_directory.py
+  - zscope/config/api_directory_contracts.py
+  - zscope/config/catalog_reviews.py
   - zscope/config/semantics_workflow.py
   - zscope/config/semantics_migration.py
   - zscope/orchestration/user_config_inference.py
@@ -83,6 +86,9 @@ tests:
   - tests/test_concurrency_config.py
   - tests/test_user_config_workbook.py
   - tests/test_project_semantics.py
+  - tests/test_catalog_reviews.py
+  - tests/test_catalog_contract_promotion.py
+  - tests/test_ten_category_contract_integration.py
   - tests/test_user_config_workbook_readme.py
   - tests/test_risk_api_semantics.py
   - tests/test_user_config_overlay_new_kinds.py
@@ -115,6 +121,8 @@ tests:
 
 # 配置、语义与状态
 
+`config/api_directory.py` 定义十大类 C/C++ 接口目录分类（内存与存储、对象与引用、句柄与系统资源、锁与互斥、同步与等待、线程与任务、回调与异步、数据与输入输出、进程与系统操作、C++ 对象协议及 `custom`）、入口类型与跨端筛选。`api_directory` 全文保存在机器证据中，状态摘要只携带 `resource_summary.directory`。`catalog_entries` 为三端提供相同的精选和完整视图。`CatalogReviews` 对通用关系使用独立的 `api:` 键保存逐项目录登记事件（仍固定为 `catalog_only`，不改动 `zscope.semantics.yaml` 或就绪状态）；关系身份包含实际定义、角色和共同构建，不使用排序、调用量或模型解释，相同名称的不同构建不能继承登记。`config/api_directory_contracts.py` 另对所有十大类目录关系逐项、逐接口评估协议支持度（`support.level` 为 `executable|partial_executable|catalog_only`）与阻塞/受限缺失能力，仅允许具名 C/C++ 函数在已具备静态消费器的九大类可执行子能力上经显式人工转正操作编译写入 `zscope.semantics.yaml`（纯宏/复合宏、协作汇总、C++ 成员接收者与 RAII/智能指针、`custom` 业务类别及缺少静态消费器的协议子项保持 `catalog_only` 禁止转正）。`api_inventory.py` 保留 `canonical_signature` 与签名参数元数据以确保转正后的条目能与原生 Clang 事实精确重绑定。自定义项目级 `thread_create`/`thread_release` 契约已接入 `LocalPatternSemantics`、`ClangAstCfgCandidateGenerator` 与 `NativeMemoryFacts`（严格限定于非内置来源，不改变内置 `pthread_*` 异步规则行为），手动原语声明与 MCP schema 支持全部 26 个 `EXECUTABLE_ROLES`。
+
 LLM profile 的 `context_window`（默认 192000）与 `model_context_windows`（按精确请求模型名覆盖）在 唯一 v3 正式 parser，并进入客户端与模型配置身份。默认 `max_tokens` 为 8192。窗口声明 endpoint 的单次输入加输出容量，不是扫描预算；不自动根据模型名称猜测，应按实际 endpoint 配置。运行时使用实际请求输出上限与 schema 预留空间，具体证据保留和窗口不足行为见 [Agent 运行时](agent-runtime.md)。
 
 deep 的人工边界和进程常驻声明放在现有 `zscope.semantics.yaml` 的可选 `lifecycle` 中，公共扫描 YAML 不新增字段。`boundaries` 每项为 `id/level(feature|module)/members/confirmed`，members 使用本轮 `hierarchical_contracts.json` 导出的精确 `FN_...` ID；多 TU 成员仍须属于真实链接组。`lifetimes` 每项为 `id/build_context_id/object/lifetime(process)/reason/confirmed`。未经确认的声明仅作假设；常驻声明不豁免覆盖丢失、重复分配、无界增长或锁责任。保存、撤销及重新绑定保留该段，整个文档继续进入冻结输入与缓存身份。
@@ -125,7 +133,9 @@ ConfigLoader 只解析 v3，YAML 支持同一模型中的可选范围、Wiki、�
 
 C/C++ public v3 声明工程内相对路径 `project.semantics_file`；Java 禁止该字段。旧配置仅由显式迁移器处理； discovery 和 scan 缺少此文件时明确失败。CLI 与 Web 创建工程都同时创建主配置与空语义文件，任一目标已存在时拒绝覆盖，失败回滚本次创建的文件；`zscope-config migrate-semantics` 及 Web 的同源迁移入口提供 XLSX 单向迁移，保留工作簿。
 
-`config/semantics_workflow.py` 是首次就绪和输入当前性的共享边界。未声明、待发现、发现中、待审阅、需重新发现、可扫描由 YAML、内容寻址机器证据及当前 native 依赖计算。空文件不能就绪，零候选也必须显式完成审阅。发现收据的 workflow 摘要覆盖源码集合、编译配置、依赖、工具和原语规格；human_review 绑定决定摘要及 evidence_ref。候选确认/拒绝不要求重跑发现，但要重新完成审阅；根原语撤回或规格变化使依赖契约重新核对。旧收据无充分输入时明确要求重跑，不能仅凭时间或 confirmed 数量升级。
+`config/semantics_workflow.py` 为 CLI、Web 和 MCP 统一计算就绪状态。空文件仍需声明和发现。新版收据把 `review_policy` 和工作流、构建及原语规格一同绑定到机器证据。合并与逐项审阅后更新 `discovery_decisions_digest`。当前输入有效、条目决定匹配且没有待处理或阻塞项时自动就绪，不生成 `human_review`。旧收据及脱离逐项审阅的 YAML 修改仍需按状态显式完成。根原语撤回或规格变化需要重新发现。
+
+`config/catalog_reviews.py` 为资源目录推荐配对维护结构化协议描述（`protocol_spec`：资源归属域、获取/释放载体、结构化成立条件、句柄有效性及关闭出错语义、整池/单对象回收范围与释放语义），并逐对、逐接口计算确定性协议支持度（`support.level` 为 `executable|partial_executable|catalog_only`，显式列出 `supported_capabilities` 与区分阻塞/受限的 `missing_capabilities`）。目录登记仍固定为 `catalog_only`；仅支持静态消费的配对允许经显式人工转正操作编译为 `zscope.semantics.yaml` 中的 `primitive: true`、`catalog_promoted: true` 正式契约（支持共享端点合并、目录变更后的 `promoted_stale` 检测与干净撤销），当前轮转正条目不使本轮 `roots_digest` 失效；缺少静态消费器的整池批量回收（`bulk_reset`/`bulk_destroy`）、C++ `this` 成员接收者或未结构化自定义协议明确禁止转正。`project_semantics.py` 同时校验并编译 `effect.resource_domain` 到 `ContractRegistry`，`contracts.py` 与 `resource_lifecycle.py` 按 `protocol.handle_validity` 校验整数句柄释放参数及失败返回路径。
 
 发现的当前性检查同时核对 native 工具及共享库。完整普通 include lookup 收据可以绑定全部可能查找名称及不存在候选，避免扫描报告或队列新增导致无意义的重新发现；更高优先级头文件、无常规后缀的存在性查询和符号链接变化仍使证据失效。不完整或不支持的 lookup 保留完整目录检查，不能通过通用“输出目录白名单”放宽。扫描中重新冻结验证快照仍使用核对过 job/run/owner/input 的运行输出范围。
 
@@ -188,8 +198,8 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 - 根目录 `zscope.c_cpp.yaml` 与 `zscope.java.yaml` 是语言隔离的精简参考文件；Java 不接受 SVF/clang/compile database，C/C++ 不接受 Java provider 字段。
 - `Z_SCOPE_RUNTIME_SPEC` 只在 `Z_SCOPE_DEVELOPER_MODE=1` 时接受绝对覆盖路径。有效规格版本、来源和 SHA-256 进入配置哈希、缓存身份及报告 provenance。
 - `ProjectSemanticsStore` 是 C/C++ 项目接口的唯一人工权威；`UserConfigStore` 仅保留 suppression、baseline、业务回答等反馈状态，XLSX 只用于一次性迁移。
-- C/C++ 规则合并当前 native 验证的 packaged catalog 与 YAML 中当前证据支持的 confirmed project contract。`--discover-primitives` 扫描全部精确函数实例、宏、pointer slot 与 dispatcher，但只把效果跨边界可观察、ObjectPath 精确且由规则消费的高信号接口放入人工门禁；普通 standard-operation 薄封装和未完整映射操作数的 copy helper 保留为机器事实。当前 standard-operation 自动提升仅限路径协议规则能够重放的 `access/stat/lstat/faccessat/fstatat` 委托。宏发现对精确 native 定义收据求 wrapper 传递闭包，因此 `PROJECT_LOCK()` → `LOCK(&g_lock)` → 已知锁原语可在同一次 discovery 中全部列为待复核候选。无参数宏中的精确全局实参编译为 global ObjectPath，不能伪造 argument 0；无法映射的表达式保持未知。dispatcher 仅在精确 handler 已进入当前高信号接口闭包时生成审核行；普通业务 switch 不进入语义 YAML。confirmed dispatcher 通过兼容投影提供 `dispatcher_name/file_path/message_type`，保证 graph 规则实际消费审核结果。pointer binding 只有在当前证据闭合出 exact target set 时才写入人工 YAML，未闭合 callsite 只进入 discovery coverage gap 并使 formal qualification 保持失败。正常扫描只读，不运行接口发现或相关 LLM。名称线索只用于候选排序，不授权角色。
-- Discovery 的 wrapper 闭包以 BuildContext 为边界；只有当前、闭合的真实 link record 才允许把已确认根和候选沿跨 TU 精确 USR 传播。为重新核对人工 confirmed/rejected 行，冻结集合还必须包含这些接口的精确定义实例，不能只冻结每个构建的一条代表 scope。对象工厂只有在 native def-use 同时证明“可信申请结果绑定到返回局部变量”和“同一对象的直接成员由可信申请接口赋值”时才产生 pending 的 return/member ownership；底层 `calloc` 的参数 extent 属于被调函数，不能投影到高层工厂的无关参数，外层统一发布为 `may allocator` 并保留来源边等待人工确认。
+- C/C++ 规则合并当前 native 验证的 packaged catalog 与 YAML 中当前证据支持的 confirmed project contract。`--discover-primitives` 扫描全部精确函数实例、宏、pointer slot 与 dispatcher，新发现的未核验结果默认进入机器证据，只有具体冲突、手工声明和需要重核的历史决定进入审阅；普通 standard-operation 薄封装和未完整映射操作数的 copy helper 保留为机器事实。当前 standard-operation 自动提升仅限路径协议规则能够重放的 `access/stat/lstat/faccessat/fstatat` 委托。宏发现对精确 native 定义收据求 wrapper 传递闭包，因此 `PROJECT_LOCK()` → `LOCK(&g_lock)` → 已知锁原语可在同一次 discovery 中全部列为候选。无参数宏中的精确全局实参编译为 global ObjectPath，不能伪造 argument 0；无法映射的表达式保持未知。dispatcher 仅在精确 handler 已进入当前高信号接口闭包时生成候选；普通业务 switch 不进入语义 YAML。confirmed dispatcher 通过兼容投影提供 `dispatcher_name/file_path/message_type`，保证 graph 规则实际消费审核结果。pointer binding 只有在当前证据闭合出 exact target set 时才记录候选，未闭合 callsite 只进入 discovery coverage gap 并使 formal qualification 保持失败。正常扫描只读，不运行接口发现或相关 LLM。名称线索只用于候选排序，不授权角色。
+- Discovery 的 wrapper 闭包以 BuildContext 为边界；只有当前、闭合的真实 link record 才允许把已确认根和候选沿跨 TU 精确 USR 传播。为重新核对人工 confirmed/rejected 行，冻结集合还必须包含这些接口的精确定义实例，不能只冻结每个构建的一条代表 scope。对象工厂只有在 native def-use 同时证明“可信申请结果绑定到返回局部变量”和“同一对象的直接成员由可信申请接口赋值”时才产生候选的 return/member ownership；底层 `calloc` 的参数 extent 属于被调函数，不能投影到高层工厂的无关参数，外层统一发布为 `may allocator` 并保留来源边供查看。
 - C++ discovery 还可从当前 native AST 的精确 `CXXNewExpr` 提取直接返回的 pointer factory，并把该 factory 作为根识别“返回局部聚合的成员在空值 guard 下由它创建”的接口。两类候选都保存精确 USR、签名、文件和 BuildContext variant，初次只写 `pending`；人工确认后，普通扫描的 current rebind 会重放 `CXXNewExpr` 或 `project-cxx-new:<USR>` 根，不能退回按函数名授权。
 - 人工确认的 `primitive:true` 是项目级可信根；其 `derived_from` 记录审计来源，不要求公开原语继续直接调用某个内置 API。`derived_wrapper` 和宏仍重放其直接来源关系。重新绑定遇到未闭合跨 TU caller 时，只为定义 TU 与当前真实 link record 成员编译可执行 contract，组外 caller 不授权；`current_rebind.ready` 保持 false 并阻止 formal，但 fast 仍执行内置语义和可证明的本地单元。
 - snapshot policy 决定完整、轻量或语法快照，store 负责持久化与复用。
@@ -210,7 +220,9 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 
 ### 最小配置与自动 native 推导
 
-`semantics/automatic.py` 在实例语义工厂内计算当前精确 BuildContext 的确定性闭包。根仅来自该构建已授权的内置 API，不读取模型提案，也不以项目配置作为独立自动推导的种子。复用现有 native 资源包装器，并支持当前 C 源码中受限的单调用转发：参数对象保持、调用结果直接返回，允许可表达的提前返回。按真实 callee USR 调度依赖者，一个构建只计算一份，再由同构建的实例模板复用；模型调用为零。
+`semantics/automatic.py` 在实例语义工厂内计算当前精确 BuildContext 的确定性闭包。根来自该构建已授权的内置 API，以及通过独立协议核验的成对资源接口，不读取模型提案，也不以项目配置作为独立自动推导的种子。复用现有 native 资源包装器，并支持当前 C 源码中受限的单调用转发：参数对象保持、调用结果直接返回，允许可表达的提前返回。按真实 callee USR 调度依赖者，一个构建只计算一份，再由同构建的实例模板复用；模型调用为零。
+
+`semantics/resource_discovery.py` 从参数、赋值、返回及状态变化生成核验器输入。单槽池、侵入式空闲链表、有限整数句柄表分别交给已有核验器。双方要匹配同一构建、原生记录身份和协议字段。空闲链表还要匹配链头与链接字段的 USR。配对双方分别保留当前函数事实摘要，归还对象不等于销毁底层存储。独立协议只沿相同签名、相同实参顺序和直接返回结果的调用传播。已拒绝或待重核的精确实例不作为自动推导的起点。
 
 自动契约保存在工厂签发的 `automatic_derivation` / `automatic_contracts`，不写入用户 YAML。与已确认配置分别归因，配置仍按已有 Registry 覆盖规则生效。当前源码、编译输入、标准根和推导程序的变化使旧快照失效；磁盘上的推导 JSON、置信度或历史确认不能自行取得当前执行权限。直接 native 资源核验失败不回退到词法资源推导。
 
@@ -222,6 +234,8 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 
 `configuration_requirements` 区分完整效果命题相同、仅对象边界相同但条件/协议不同，以及未自动推导。只有完整命题等价才标记当前条款可由自动事实替代；不根据函数同名或有同一种 role 建议删除。它不宣称全工程最小配置。实际必要性还要比较规则消费和候选差异，使用 `scripts/audit_semantic_configuration.py --config <工程配置> --output <新文件.json>`；该命令执行内置、内置加自动推导、再加已确认配置三组 native 本地候选及 call-effect 对照，不执行 LLM，不改写 YAML，不属于正式 unified 评分。
 ## 必须保持的不变量
+
+- C/C++ 初始化时主配置和 `zscope.semantics.yaml` 必须指向不同文件。`zscope-init --force` 替换主配置，保留已有的人工语义文件。迁移命令拒绝将源文件的另一个硬链接用作输出。Java 初始化只提示适用的配置检查步骤。
 
 普通扫描读取已完成的语义审阅状态，随后按接口和编译单元重新绑定。新审阅记录保存函数声明和正文的 token 摘要。C++ 重载按 Clang 记录的定义范围取摘要，扫描时用精确 USR 核对当前定义。改注释或同文件的无关函数可沿用审阅，接口本身发生变化则单独记为待审。旧记录在下次审阅时补齐摘要。源码证明的分配、释放包装器可按当前构建中的精确 USR 传播。调用方保留定义构建的依赖，定义变化会使旧语义失效。
 
@@ -240,7 +254,7 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 - CLI/Web/MCP 加载的 YAML 所在目录就是工程目录；跨 CWD 调用不改变工程身份。公共 `project.root`、`project.source_root` 即使为 `.` 也拒绝，不能仅删除外置配置中的键来迁移。初始化器默认在 `--project-root` 目录创建 `zscope.yaml`，显式 `--output` 也必须直接位于该目录。
 - 编译数据库、入口列表、include/exclude、发现范围、KnowledgeDB、snapshot 和默认 user config 的相对路径统一基于 YAML 目录；运行时解析出的绝对路径不回写 YAML。
 - `zscope-config migrate --input OLD --output PROJECT/zscope.yaml` 显式迁移旧键并保留原文件；输出必须在旧配置的实际工程根。旧 v2/legacy 的相对 root 还需 `--legacy-working-directory ORIGINAL_CWD`，旧 v3 相对 root 按旧 YAML 目录解释。两个旧根不相同时拒绝自动迁移，要求先明确整理 include/exclude 与 discovery 路径，避免改变扫描范围。旧 preset 按实际深度 quick→fast、overnight→deep 转换。
-- YAML 只在 discovery/人工编辑时更新；正常扫描不得修改。相同证据下的人工 confirmed/rejected 决定不能被自动覆盖，证据变化或候选消失时标为 stale，不静默删除。
+- YAML 只在 discovery/人工编辑时更新；正常扫描不得修改。相同证据下的人工 confirmed/rejected 决定不能被自动覆盖，证据变化、工具链升级导致原构建上下文不再解析（`configured_primitive_not_resolved`）或候选消失时标为 stale，不静默删除；审阅服务在 `todo` 视图暴露未解析条目并允许在缺少本轮机器证据时按批以 `rejected` 退役陈旧条目，而 `confirmed` 仍严格要求当前机器证据（fail-closed）。
 - 用户可在首次 discovery 前把已知函数原语写成 `primitive:true,status:confirmed`，并提供 name/file/signature/USR 精确 selector；此时尚未知的 BuildContext variant 只由 discovery 的专用读取路径暂时接受。discovery 必须把它重绑定为当前 native exact variant，证据变化后转为 stale 供再次复核。普通 validate/prepare/scan 仍严格拒绝没有 variant 的 confirmed 行，不能把这条引导能力当成执行授权。
 - 项目接口必须经过 YAML readiness 和实例身份发布屏障进入统一 `ContractRegistry`。`derived_from` 的已复核来源边会编译为实例契约的 delegate，使规则能够沿精确 wrapper 追溯实际原语；来源边不能由名称或 LLM 建议补造。配对保存接口自身的有向边，并只沿已确认的 `derived_from` 层次补入同资源族的项目 release wrapper，不做无证据的共享释放端传递闭包；合法释放仍必须匹配对象、BuildContext、条件和资源域。契约编译器 v29 使缺少这些来源边的旧缓存失效。
 - 载体的 `address_of` 保留取地址关系，`p` 与 `&p` 不可互换。条件比较中的地址也必须有精确地址表达式的调用方事实；变量保存的空值或对象身份不能代替其存储地址，缺少事实保持 unknown。输出参数传入 `&p` 时解析到 `p`，传入 `pp` 时解析到 `*pp`；成员输出和函数局部参数分别处理。全局锁默认表示全局存储对象的地址，指针型全局载体可显式保留值语义。
@@ -295,6 +309,8 @@ python -m pytest -q tests/test_review_memory.py tests/test_issue_dedup.py
 `zscope.common.portable` 读取启动器提供的 bundle 根目录及资源清单，只为未显式填写的工具字段提供默认值。显式 public config v3 覆盖仍可用于实验，无需模式开关；解析不回写用户文件，错误覆盖不得改用其他工具。语言模板和 `zscope-init` 隐藏工具定位配置。源码安装不设置 bundle 根目录，保留原有 PATH 行为。
 
 ## 快照版本提交
+
+Web 回写人工复核结论时同时核对快照版本和原最终报告文件名。两者都未变化才发布新报告版本，已打开的读取实例会从新指针取得最新结论。旧版无索引的独立报告仍可原子写回。
 
 快照正文使用唯一临时文件写入不可变版本，SQLite 事务同时发布版本指针和指纹。读取先查询已提交版本，再访问按版本缓存的正文，避免独立 SnapshotStore 实例之间的旧缓存污染。保存返回版本标识，版本化读取同时返回正文与标识；最终报告只能绑定分析时观察到的版本，冲突报告保存在快照目录的 `conflicts/`，不会覆盖新快照的报告。
 
@@ -375,6 +391,16 @@ coverage 对 cond_wait 单独标识 `caller_matched_wait_predicate_recheck` 和�
 focus/reproduction/platform 暂未接实际消费者。配置 execution.stop_at 已接 CLI 共享令牌预算与新建持久作业窗口；显式作业 stop_at 优先，同 request_id 重放保留原窗口，resume 不重新套用配置窗口。Web `/api/jobs` 与 MCP `zscope.scan.run` 创建作业时解析配置窗口，已过期的窗口以 `stop_window_closed`（400）拒绝，不写作业行、不启动 owner。owner 启动的 CLI 核对当前 job/run/owner/input 与运行目录绑定后，以持久 SQL 窗口为唯一预算来源，包括合法空窗口；部分环境或失效绑定不回退配置。独立 CLI 继续使用配置窗口。prepare 仍仅核对配置、路径和工具存在，不表示扫描已完成或模型已连接。单 target 配置可使用保存的 preset 启动作业；初始化器、模板与 CLI 配置命令已迁移，其余执行消费端仍待逐项确认。
 
 C/C++ 的 `concurrency.hierarchical_workers` 可单独设置分层发现并发度，省略时取 `min(validator_workers, 8)`。执行入口、验证、证据准备、全局 LLM 和各模型端点的生效上限见启动日志与报告 `metadata.effective_concurrency`。
+
+C/C++ 的 `concurrency.fast_static_workers` 设置未链接单 TU 静态规则的进程数上限。省略时继承 `execution.max_workers`。两者均省略时自动上限为 16 个进程。`zscope.scan.plan` 的 `worker_caps` 记录上限，`workers` 是根据编译数据库规模和当前资源给出的估值。实际数量由未链接单元数、CPU 配额和可用内存决定。内存准入先预留 2 GiB，再按每个 worker 512 MiB 估算并发空间。设为 `1`、流式阶段的 TU 不足 8 个、使用 Python 规则 provider 或无法打开磁盘事实库时，由主进程执行。
+
+项目原语发现证据以工程配置 YAML 所在目录为根读写。将 `project.semantics_file` 放入子目录不会改变证据基准。再次发现时，只清理能核实为未编辑且本轮未重现的待审草稿，保留人工修改。
+
+`semantics_workflow` 对大文件按路径与完整内容摘要缓存最多两份已核验证据。每份缓存连续 120 秒未命中后由后台定时器释放，即使服务没有新请求也会清理。已取得的引用可继续读取，后续请求仍需核对文件内容。需要完整函数事实的调用不会命中省略这些事实的精简副本。
+
+推荐配对只写入机器证据，YAML 收据仅存汇总。目录排序或提案范围变化时，依据历史证据里的目标、所用定义、构建身份与原生事实重新绑定人工决定。可复核且未变化的确认和拒绝记录继续有效。无法重现的证据沿用既有失效处理。推荐配对、可选线索和模型置信度不参与授权或就绪判定。
+
+人工目录备注由 `config/catalog_reviews.py` 单独保存在工程的 `.zscope_snapshots/semantics/catalog-reviews-*.json`，按主配置文件隔离。每次登记、忽略和撤销都保存来源、时间、当时的证据版本与所选说明。配对键绑定双方定义、符号与构建实例、资源族和操作类型，独立于排名与模型解释。写入在工程活动锁内核对当前证据和条目版本，整批原子保存。目录登记不改动人工执行配置和发现收据。
 
 ## 工程环境和显式跳过原语发现
 

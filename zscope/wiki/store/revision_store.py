@@ -13,11 +13,17 @@ import os
 import re
 import sqlite3
 import tempfile
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cache
 from pathlib import PureWindowsPath, Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+from ...common.cancellation import CancellationError, current_cancellation_token
+from ..compiler.changeset import validate_changeset, validate_indexed_batch_changeset
+from ..compiler.compiler import compilation_budget
+from ..compiler.workset import WikiIngestPlan
 from ..identity import digest_json, slugify, stable_id
 from ..events import render_log_markdown, replay_audit_events
 from ..maintenance import merge_constraint_proposals, propagate_stale
@@ -326,6 +332,7 @@ class WikiStore:
     def __init__(self, state_root: Union[Path, str], *, read_only: bool = False, project_brief_enabled: bool = False) -> None:
         self.state_root = Path(state_root).resolve()
         self.brief_client: Any = None
+        self.brief_max_tokens: int | None = None
         self.project_brief_enabled = project_brief_enabled
         self.source_index: Optional[SourceIndex] = None
         self.read_only = bool(read_only)
@@ -630,6 +637,7 @@ class WikiStore:
             card = compile_brief(
                 revision["revision_id"], revision["source_manifest_digest"], refs, pins,
                 revision["created_at"], client=self.brief_client if allow_model else None,
+                max_tokens=self.brief_max_tokens,
             )
         else:
             card = {
@@ -667,29 +675,36 @@ class WikiStore:
             raise ValueError("project brief projection mismatch")
         return validate_brief(card, rid, revision["source_manifest_digest"], refs, allow_legacy_budget=True)
 
+    @contextmanager
+    def _open_source_index(
+        self, project_root: Optional[Union[Path, str]], manifest: SourceManifest
+    ) -> Iterator[SourceIndex]:
+        if self.source_index is not None:
+            if self.source_index.source_manifest_digest != manifest.source_manifest_digest:
+                raise ValueError("source index belongs to a different manifest")
+            yield self.source_index
+        else:
+            with SourceIndex() as index:
+                if project_root is not None:
+                    index.rebuild(Path(project_root).resolve(), manifest=manifest)
+                yield index
+
+    @staticmethod
+    def _indexed_sections(index: SourceIndex) -> Iterator[Dict[str, Any]]:
+        for row in index.section_rows():
+            yield {
+                **row,
+                "source_digest": row["content_digest"],
+                "source_metadata": index.source_metadata(
+                    stable_id("docref", row["source_id"], row["section_id"])
+                ),
+            }
+
     def _load_sections(
         self, project_root: Path, manifest: SourceManifest
     ) -> Tuple[Dict[str, Any], ...]:
-        owned = self.source_index is None
-        index = self.source_index or SourceIndex(":memory:")
-        try:
-            if owned:
-                index.rebuild(project_root, manifest=manifest)
-            elif index.source_manifest_digest != manifest.source_manifest_digest:
-                raise ValueError("source index belongs to a different manifest")
-            return tuple(
-                {
-                    **row,
-                    "source_digest": row["content_digest"],
-                    "source_metadata": index.source_metadata(
-                        stable_id("docref", row["source_id"], row["section_id"])
-                    ),
-                }
-                for row in index.section_rows()
-            )
-        finally:
-            if owned:
-                index.close()
+        with self._open_source_index(project_root, manifest) as index:
+            return tuple(self._indexed_sections(index))
 
     def _source_ref(self, row: Mapping[str, Any]) -> Dict[str, Any]:
         import hashlib
@@ -1069,6 +1084,8 @@ class WikiStore:
         manifest: SourceManifest,
         workset: Mapping[str, Any],
         revision_id: str,
+        *,
+        ref_catalog_by_id: Optional[Mapping[str, Mapping[str, Any]]] = None,
     ) -> Dict[str, Any]:
         subject_id = str(raw.get("subject_id", "")).strip()
         subject_kind = str(raw.get("subject_kind", "")).strip()
@@ -1076,14 +1093,15 @@ class WikiStore:
         normativity = str(raw.get("normativity", "unknown")).strip()
         statement = " ".join(str(raw.get("statement", "")).split())
         source_refs = sorted(set(str(ref) for ref in raw.get("source_refs", ())))
-        ref_sources = {
-            str(item.get("ref_id")): str(item.get("source_id"))
-            for item in workset.get("source_ref_catalog", ())
-            if isinstance(item, Mapping)
-        }
-        source_ids = {ref_sources.get(ref, "") for ref in source_refs}
-        paths = sorted({path for ref in workset.get("source_ref_catalog", ())
-                        if ref.get("ref_id") in source_refs for path in ref.get("scope_paths", ())})
+        if ref_catalog_by_id is None:
+            ref_catalog_by_id = {
+                str(item["ref_id"]): item
+                for item in workset.get("source_ref_catalog", ())
+                if isinstance(item, Mapping) and "ref_id" in item
+            }
+        cited_refs = [ref_catalog_by_id[ref] for ref in source_refs if ref in ref_catalog_by_id]
+        source_ids = {ref.get("source_id") for ref in cited_refs}
+        paths = sorted({path for ref in cited_refs for path in ref.get("scope_paths", ())})
         module_ids = sorted(
             {
                 str(module)
@@ -1128,7 +1146,7 @@ class WikiStore:
         self,
         project_root: Optional[Union[Path, str]],
         manifest: Union[SourceManifest, Mapping[str, Any]],
-        workset: Mapping[str, Any],
+        workset: Mapping[str, Any] | WikiIngestPlan,
         changeset: Mapping[str, Any],
         *,
         revision_id: Optional[str] = None,
@@ -1142,22 +1160,66 @@ class WikiStore:
         ``active.json``.
         """
 
-        from ..compiler.changeset import ChangeSetValidationError, validate_changeset
+        return self._apply_changeset(
+            project_root, self._manifest(manifest), workset, changeset,
+            revision_id=revision_id, dirty_modules=dirty_modules,
+        )
 
-        manifest_obj = self._manifest(manifest)
-        try:
-            validated = validate_changeset(changeset, workset)
-        except Exception as exc:
-            raise WikiChangeSetApplyError(str(exc)) from exc
-        active = self.active_revision() or {}
-        parent_id = active.get("revision_id")
-        base_id = workset.get("base_revision_id")
-        if base_id != parent_id:
-            raise WikiChangeSetApplyError(
-                "ChangeSet base_revision_id does not match active revision"
-            )
-        outcome = str(validated["outcome"])
-        if outcome in {"extraction_failed", "source_rejected"}:
+    def _apply_changeset(
+        self,
+        project_root: Optional[Union[Path, str]],
+        manifest_obj: SourceManifest,
+        ingest: Mapping[str, Any] | WikiIngestPlan,
+        changeset: Mapping[str, Any],
+        *,
+        revision_id: Optional[str],
+        dirty_modules: Sequence[str],
+        source_index: Optional[SourceIndex] = None,
+    ) -> WikiBuildResult:
+        token = current_cancellation_token()
+        if token is not None:
+            token.raise_if_cancelled()
+        plan = ingest if isinstance(ingest, WikiIngestPlan) else None
+        workset = ingest._metadata() if isinstance(ingest, WikiIngestPlan) else ingest
+        current_refs = {}
+        with ExitStack() as stack:
+            @cache
+            def get_index() -> SourceIndex:
+                if source_index is not None:
+                    return source_index
+                return stack.enter_context(self._open_source_index(project_root, manifest_obj))
+
+            try:
+                if plan is not None:
+                    if (
+                        plan.project_id != manifest_obj.project_id
+                        or plan.source_manifest_digest != manifest_obj.source_manifest_digest
+                    ):
+                        raise ValueError("ingest plan belongs to a different manifest")
+                    validated = validate_indexed_batch_changeset(changeset, plan, get_index)
+                else:
+                    validated = validate_changeset(changeset, workset)
+            except Exception as exc:
+                raise WikiChangeSetApplyError(str(exc)) from exc
+
+            active = self.active_revision() or {}
+            parent_id = active.get("revision_id")
+            if workset.get("base_revision_id") != parent_id:
+                raise WikiChangeSetApplyError(
+                    "ChangeSet base_revision_id does not match active revision"
+                )
+            outcome = str(validated["outcome"])
+            quarantined = outcome in {"extraction_failed", "source_rejected"}
+            if not quarantined:
+                if plan is None:
+                    current_refs = self._current_refs(project_root, manifest_obj)
+                else:
+                    current_refs = {
+                        ref["ref_id"]: ref
+                        for ref in map(self._source_ref, self._indexed_sections(get_index()))
+                    }
+
+        if quarantined:
             with self.connection:
                 self.connection.execute(
                     "INSERT INTO wiki_events(revision_id,event_type,status,payload_json,occurred_at) VALUES (?, ?, ?, ?, ?)",
@@ -1194,7 +1256,6 @@ class WikiStore:
             )
 
         _old_pages, old_refs, old_constraints, _old_edges = self._revision_rows(parent_id)
-        current_refs = self._current_refs(project_root, manifest_obj)
         refs = dict(old_refs)
         refs.update(current_refs)
         changed_sources = set(workset.get("changed_source_ids", ())) | set(
@@ -1233,7 +1294,10 @@ class WikiStore:
         )
         proposals: List[Dict[str, Any]] = []
         for raw in validated.get("constraint_proposals", ()):
-            item = self._materialize_constraint_proposal(raw, manifest_obj, workset, rid)
+            item = self._materialize_constraint_proposal(
+                raw, manifest_obj, workset, rid,
+                ref_catalog_by_id=current_refs if plan is not None else None,
+            )
             item["source_manifest_digest"] = manifest_obj.source_manifest_digest
             item["created_revision_id"] = rid
             item["source_refs"] = sorted(set(str(ref) for ref in item.get("source_refs", ())))
@@ -1350,6 +1414,22 @@ class WikiStore:
             and str(parent_compiler.get("kind", "")) in {"llm", "mixed"}
         ):
             revision["compiler"] = dict(parent_compiler)
+        # A plan can publish the first revision directly. Give candidate lint
+        # an audit chain to replay without publishing a bootstrap revision.
+        if (
+            plan is not None
+            and parent_id is None
+            and not self.audit_events_path.exists()
+            and not self.log_path.exists()
+            and not any(self.revisions_root.iterdir())
+        ):
+            self._append_audit_event(
+                event_type="ingest",
+                project_id=manifest_obj.project_id,
+                status="started",
+                payload={"outcome": outcome},
+                workset_id=plan.workset_id,
+            )
         revision_dir = self.staging_root / f"{rid}.tmp"
         if revision_dir.exists():
             import shutil
@@ -1389,10 +1469,20 @@ class WikiStore:
             revision_dir / "edges.json",
             json.dumps(edges_list, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         )
-        brief = self._stage_brief(
-            revision_dir, revision, list(current_refs.values()),
-            pins=pins, parent_card=parent_card, allow_model=has_new_text,
-        )
+        try:
+            if token is not None:
+                token.raise_if_cancelled()
+            brief = self._stage_brief(
+                revision_dir, revision, list(current_refs.values()),
+                pins=pins, parent_card=parent_card, allow_model=has_new_text,
+            )
+            if token is not None:
+                token.raise_if_cancelled()
+        except CancellationError:
+            import shutil
+
+            shutil.rmtree(revision_dir, ignore_errors=True)
+            raise
         _write_state_text(
             revision_dir / "revision.json",
             json.dumps(revision, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -1552,7 +1642,7 @@ class WikiStore:
         self,
         project_root: Optional[Union[Path, str]],
         manifest: Union[SourceManifest, Mapping[str, Any]],
-        workset: Mapping[str, Any],
+        workset: Mapping[str, Any] | WikiIngestPlan,
         compiler: Any,
         *,
         revision_id: Optional[str] = None,
@@ -1566,15 +1656,24 @@ class WikiStore:
         leaving the active revision unchanged.
         """
 
-        changeset = compiler.compile(workset)
-        return self.apply_changeset(
-            project_root,
-            manifest,
-            workset,
-            changeset,
-            revision_id=revision_id,
-            dirty_modules=dirty_modules,
-        )
+        with compilation_budget(workset):
+            if isinstance(workset, WikiIngestPlan):
+                manifest_obj = self._manifest(manifest)
+                with self._open_source_index(project_root, manifest_obj) as index:
+                    changeset = compiler.compile_plan(workset, source_index=index)
+                    return self._apply_changeset(
+                        project_root, manifest_obj, workset, changeset,
+                        revision_id=revision_id, dirty_modules=dirty_modules, source_index=index,
+                    )
+            changeset = compiler.compile(workset)
+            return self.apply_changeset(
+                project_root,
+                manifest,
+                workset,
+                changeset,
+                revision_id=revision_id,
+                dirty_modules=dirty_modules,
+            )
 
     def rebuild_log_from_events(self) -> Dict[str, Any]:
         replay = replay_audit_events(self.audit_events_path)

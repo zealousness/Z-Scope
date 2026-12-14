@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const source = fs.readFileSync('zscope/web/static/dashboard_reports.js', 'utf8');
 let fetchHandler;
-const context = vm.createContext({window: {}, encodeURIComponent,
+const context = vm.createContext({window: {}, encodeURIComponent, URLSearchParams,
   fetch: (...args) => fetchHandler(...args),
   ZScopeReport: {mount: () => ({toc: []})},
 });
@@ -28,6 +28,16 @@ async function load(id, review = envelope(id)) {
   await app.loadMarkdownReport(app.selectedFinding);
 }
 (async () => {
+  app.reportView = 'suppressed';
+  fetchHandler = async url => {
+    const params = new URL(url, 'http://localhost').searchParams;
+    assert.equal(params.get('view'), 'suppressed');
+    assert.equal(params.get('build_context_id'), 'a+b');
+    return response(page(null));
+  };
+  await app.loadMarkdownReport({issue_id: 'folded', build_context_id: 'a+b'});
+  assert.equal(app.reportError, '');
+  app.reportView = 'with_needs_review';
   await load('A');
   app.businessReview.questions[0].answer = 'yes';
   app.businessReview.questions[0].source_note = 'spec';

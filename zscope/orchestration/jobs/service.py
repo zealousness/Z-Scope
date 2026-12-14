@@ -30,6 +30,11 @@ from ..execution_profile import (
     persisted_window_closed,
     resolve_saved_config_stop_window,
 )
+from ..validation_store import (
+    UNIT as VALIDATION_PROGRESS_UNIT,
+    mark_validation_interrupted,
+    read_validation_snapshot,
+)
 from .fingerprint import compute_input_fingerprint, diff_components
 from .identity import probe_process, read_process_start_ticks, system_boot_id
 from .models import (
@@ -97,11 +102,23 @@ class ScanJobService:
 
     def require_semantics(self) -> None:
         from ...config.config import ConfigLoader
-        from ...config.semantics_workflow import require_workflow, project_activity
+        from ...config.semantics_workflow import (
+            ProjectActivityBusy,
+            project_activity,
+            require_workflow,
+        )
 
         try:
             with project_activity(self.config_path.parent, wait_seconds=0.5):
                 require_workflow(ConfigLoader.load(str(self.config_path), read_only=True))
+        except ProjectActivityBusy as exc:
+            # Preserve the public gate error while distinguishing retryable lock contention.
+            raise JobError(
+                "project_semantics_not_ready",
+                str(exc),
+                status_code=409,
+                details={"reason": "project_activity_busy"},
+            ) from exc
         except (ValueError, OSError) as exc:
             raise JobError("project_semantics_not_ready", str(exc), status_code=409) from exc
 
@@ -230,6 +247,13 @@ class ScanJobService:
         root = self.store_root_override or self.config_path.resolve().parent / STORE_DIR_NAME
         return JobStore(root / STORE_DB_NAME)
 
+    def validation_snapshot(
+        self, job: Dict[str, Any], *, include_issues: bool = False,
+    ) -> tuple[Dict[str, Any] | None, list[tuple[str, Dict[str, Any]]]]:
+        return read_validation_snapshot(
+            self._locate_store().db_path.parent, job, include_issues=include_issues,
+        )
+
     # ------------------------------------------------------------------ serialize
 
     @staticmethod
@@ -242,9 +266,37 @@ class ScanJobService:
         state = deduce_owner_state(probe_result=probe, job_status=str(job.get("status") or ""))
         return {"state": state, "process_id": pid if isinstance(pid, int) else None}
 
-    def _serialize_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _job_summary(job: Dict[str, Any]) -> Dict[str, Any]:
+        """Fields available from the job row alone, without per-run I/O."""
         options = job.get("scan_options_json") or {}
         report = dict(job.get("report_json") or {})
+        return {
+            "job_id": job["job_id"],
+            "run_id": job["run_id"],
+            "revision": int(job["revision"]),
+            "scan_mode": (
+                "diff"
+                if options.get("diff_base")
+                else "maintain" if options.get("maintain") else "full"
+            ),
+            **options,
+            "input_revision": job.get("input_revision"),
+            "status": job["status"],
+            "phase": job.get("phase"),
+            "created_at": job.get("created_at"),
+            "started_at": job.get("started_at"),
+            "updated_at": job.get("updated_at"),
+            "resolved_stop_time": job.get("resolved_stop_time"),
+            "report": {
+                "available": bool(report.get("available")),
+                "report_id": report.get("report_id"),
+                "path": report.get("path"),
+            },
+            "error": build_error_field(job.get("error_code"), job.get("error_message")),
+        }
+
+    def _serialize_job(self, job: Dict[str, Any]) -> Dict[str, Any]:
         artifacts: List[Dict[str, Any]] = []
         for artifact in job.get("artifacts_json") or []:
             if not isinstance(artifact, dict):
@@ -265,41 +317,24 @@ class ScanJobService:
         for key in progress:
             if key in stored_progress:
                 progress[key] = stored_progress[key]
+        validation_progress, _ = self.validation_snapshot(job)
+        if validation_progress is not None:
+            progress.update(validation_progress, unit=VALIDATION_PROGRESS_UNIT)
         coverage = dict(null_coverage())
         stored_coverage = job.get("coverage_json") or {}
         for key in coverage:
             if key in stored_coverage and stored_coverage[key] is not None:
                 coverage[key] = stored_coverage[key]
         return {
-            "job_id": job["job_id"],
-            "run_id": job["run_id"],
-            "revision": int(job["revision"]),
-            "scan_mode": (
-                "diff"
-                if options.get("diff_base")
-                else "maintain" if options.get("maintain") else "full"
-            ),
-            **options,
-            "input_revision": job.get("input_revision"),
-            "status": job["status"],
-            "phase": job.get("phase"),
-            "created_at": job.get("created_at"),
-            "started_at": job.get("started_at"),
-            "updated_at": job.get("updated_at"),
-            "resolved_stop_time": job.get("resolved_stop_time"),
+            **self._job_summary(job),
             "owner": self._owner_state(job),
             "progress": progress,
+            "validation_progress": validation_progress,
             "coverage": coverage,
             "pending_count": job.get("pending_count"),
             "questions": list(job.get("questions_json") or []),
-            "report": {
-                "available": bool(report.get("available")),
-                "report_id": report.get("report_id"),
-                "path": report.get("path"),
-            },
             "artifacts": artifacts,
             "capabilities": job_capabilities(str(job["status"])),
-            "error": build_error_field(job.get("error_code"), job.get("error_message")),
         }
 
     # ------------------------------------------------------------------ reconcile
@@ -338,6 +373,7 @@ class ScanJobService:
                 refreshed = store.get_job(job["job_id"])
                 return refreshed if refreshed is not None else job
             raise
+        mark_validation_interrupted(store.db_path.parent, updated)
         store.finish_attempt(
             job["job_id"],
             job["run_id"],
@@ -931,21 +967,22 @@ class ScanJobService:
         return self._serialize_job(self._reconcile(store, job))
 
     @_envelope_errors
-    def list(self) -> ServiceResponse:
-        """GET /api/jobs — jobs of the project owning the saved config."""
+    def list(self, *, compact: bool = False) -> ServiceResponse:
+        """GET /api/jobs uses full details. Assistant history only needs job rows."""
 
         store = self._locate_store()
         store.initialize()
         jobs: List[Dict[str, Any]] = []
         latest_job_id: Optional[str] = None
         create_blocked: Optional[Dict[str, Any]] = None
+        serialize = self._job_summary if compact else self._serialize_job
         for job in store.list_jobs():
             if job["status"] in ACTIVE_STATUSES:
                 job = self._reconcile(store, job)
             if job["status"] in ACTIVE_STATUSES and create_blocked is None:
                 create_blocked = {"job_id": job["job_id"], "status": job["status"]}
             latest_job_id = job["job_id"]
-            jobs.append(self._serialize_job(job))
+            jobs.append(serialize(job))
         reasons: List[Dict[str, str]] = []
         if create_blocked is not None:
             reasons.append(
@@ -970,11 +1007,22 @@ class ScanJobService:
     def detail(self, job_id: str) -> ServiceResponse:
         """GET /api/jobs/detail."""
 
+        from .prevalidation_plan import PREVALIDATION_SKIPPED_EVENT_KIND
+
         store = self._locate_store()
         store.initialize()
         job = self._load_job_or_404(store, job_id)
         job = self._reconcile(store, job)
-        return ServiceResponse(200, {"schema": SCHEMA_VERSION, "job": self._serialize_job(job)})
+        serialized = self._serialize_job(job)
+        skipped = store.latest_event(
+            job_id, run_id=job["run_id"], kind=PREVALIDATION_SKIPPED_EVENT_KIND
+        )
+        if skipped is not None:
+            serialized["prevalidation_plan"] = {**skipped["data"], "message": skipped["message"]}
+        return ServiceResponse(200, {
+            "schema": SCHEMA_VERSION, "job": serialized,
+            "validation_progress": serialized["validation_progress"],
+        })
 
     # ------------------------------------------------------------------ API: events
 
@@ -1042,6 +1090,16 @@ class ScanJobService:
 
     # ------------------------------------------------------------------ API: resume
 
+    def _cleanup_previous_attempt(self, job: Dict[str, Any]) -> None:
+        if self._reap_orphan_scanner(job) == "kill_failed":
+            raise JobError(
+                "scanner_still_running",
+                "a previous scanner process is still alive and could not be "
+                "stopped; refusing to start a duplicate attempt",
+                status_code=409,
+                details={"scanner_pid": job.get("scanner_pid")},
+            )
+
     @_envelope_errors
     def resume(
         self,
@@ -1078,7 +1136,8 @@ class ScanJobService:
                 202, {"schema": SCHEMA_VERSION, "job": self._serialize_job(fast)}
             )
         job = self._load_job_or_404(store, job_id)
-        job = self._reconcile(store, job)
+        # Reconciliation can reap a scanner. Only clean up the attempt accepted
+        # by the transactional revision, status and project occupancy checks.
         depth = job.get("scan_depth") or None
         self.require_semantics()
         fingerprint = self._fingerprint(scan_depth=depth)
@@ -1102,15 +1161,6 @@ class ScanJobService:
             if not isinstance(old_components, dict):
                 old_components = {}
             changed = diff_components(old_components, fingerprint["components"])
-        orphan = self._reap_orphan_scanner(job)
-        if orphan == "kill_failed":
-            raise JobError(
-                "scanner_still_running",
-                "a previous scanner process is still alive and could not be "
-                "stopped; refusing to start a duplicate attempt",
-                status_code=409,
-                details={"scanner_pid": job.get("scanner_pid")},
-            )
         run_id = f"run_{uuid.uuid4().hex}"
         owner_token = secrets.token_hex(16)
         updates = self._rearm_updates(
@@ -1139,6 +1189,7 @@ class ScanJobService:
             request_id=request_id,
             endpoint="resume",
             payload_hash=payload_hash,
+            before_rearm=self._cleanup_previous_attempt,
         )
         if not reservation.created:
             replayed = self._registered_replay(

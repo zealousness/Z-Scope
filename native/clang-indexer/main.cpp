@@ -302,6 +302,15 @@ struct State {
     const auto *found = &functions[position];
     return Object{{"name", found->name}, {"usr", found->usr}, {"file", found->file}, {"line", found->line}};
   }
+  Object ownerFor(const FunctionDecl *decl, const Location &loc) const {
+    if (!decl) return owner(loc);
+    const std::string id = usr(decl);
+    const std::string qname = decl->getQualifiedNameAsString();
+    if (id.empty() || qname.empty()) return owner(loc);
+    const auto begin = location(decl->getBeginLoc());
+    const unsigned line = (begin.file == loc.file && begin.line) ? begin.line : loc.line;
+    return Object{{"name", qname}, {"usr", id}, {"file", loc.file}, {"line", line}};
+  }
   void emit(Object object) { dictionary.emit(output, std::move(object)); }
   void emitProgramFunction(Object object) {
     zscope_facts::FactDictionary::encodeFunctionValues(object);
@@ -433,17 +442,34 @@ public:
 class TypeContexts : public RecursiveASTVisitor<TypeContexts> {
   State &state;
   std::string kind = "local";
+  const FunctionDecl *currentFunction = nullptr;
+  Location currentFunctionLoc;
 public:
   explicit TypeContexts(State &state) : state(state) {}
   bool shouldVisitTemplateInstantiations() const { return true; }
   bool TraverseDecl(Decl *decl) {
     auto previous = kind;
-    if (isa_and_nonnull<FunctionDecl>(decl)) kind = "return";
-    else if (const auto *value = dyn_cast_or_null<VarDecl>(decl))
+    const auto *previousFunction = currentFunction;
+    const auto previousLocation = currentFunctionLoc;
+    if (const auto *fn = dyn_cast_or_null<FunctionDecl>(decl)) {
+      kind = "return";
+      if (fn->doesThisDeclarationHaveABody() && !fn->isImplicit()) {
+        auto loc = state.location(fn->getLocation());
+        if (state.allowed(loc.file)) {
+          currentFunction = fn;
+          currentFunctionLoc = loc;
+        } else {
+          currentFunction = nullptr;
+          currentFunctionLoc = {};
+        }
+      }
+    } else if (const auto *value = dyn_cast_or_null<VarDecl>(decl))
       kind = value->getType()->isFunctionPointerType() ? "function_pointer" :
              isa<ParmVarDecl>(value) ? "parameter" : "local";
     bool result = RecursiveASTVisitor::TraverseDecl(decl);
     kind = previous;
+    currentFunction = previousFunction;
+    currentFunctionLoc = previousLocation;
     return result;
   }
   bool TraverseStmt(Stmt *stmt) {
@@ -468,7 +494,7 @@ public:
   }
   bool VisitMemberExpr(MemberExpr *expr) {
     auto loc = state.location(expr->getBase()->getBeginLoc());
-    auto owner = state.owner(loc);
+    auto owner = currentFunction ? state.ownerFor(currentFunction, currentFunctionLoc) : state.owner(loc);
     if (!state.allowed(loc.file) || owner.empty()) return true;
     QualType type = expr->getBase()->getType().getNonReferenceType();
     if (expr->isArrow()) type = type->getPointeeType();
@@ -484,7 +510,7 @@ public:
   bool VisitCallExpr(CallExpr *expr) {
     if (expr->getDirectCallee()) return true;
     auto loc = state.location(expr->getExprLoc());
-    auto owner = state.owner(loc);
+    auto owner = currentFunction ? state.ownerFor(currentFunction, currentFunctionLoc) : state.owner(loc);
     if (!state.allowed(loc.file) || owner.empty()) return true;
     std::string expression = state.text(expr->getCallee()->getSourceRange());
     state.emit(Object{{"kind", "call"}, {"owner", std::move(owner)}, {"location", loc.json()},
@@ -499,13 +525,34 @@ class Occurrences : public index::IndexDataConsumer {
 public:
   explicit Occurrences(State &state) : state(state) {}
   bool handleDeclOccurrence(const Decl *decl, index::SymbolRoleSet roles,
-                            llvm::ArrayRef<index::SymbolRelation>, SourceLocation loc,
+                            llvm::ArrayRef<index::SymbolRelation> relations, SourceLocation loc,
                             ASTNodeInfo node) override {
     if (!(roles & static_cast<unsigned>(index::SymbolRole::Reference))) return true;
     auto use = state.location(loc);
     if (!state.allowed(use.file)) return true;
-    auto owner = state.owner(use);
-    if (owner.empty()) return true;
+    auto fallbackOwner = state.owner(use);
+    if (fallbackOwner.empty()) return true;
+    const FunctionDecl *container = dyn_cast_or_null<FunctionDecl>(node.ContainerDC);
+    if (!container) {
+      for (const auto &relation : relations) {
+        if (relation.Roles & static_cast<unsigned>(index::SymbolRole::RelationContainedBy)) {
+          if (const auto *fn = dyn_cast_or_null<FunctionDecl>(relation.RelatedSymbol)) {
+            container = fn;
+            break;
+          }
+        }
+      }
+    }
+    if (container && !container->doesThisDeclarationHaveABody())
+      if (const auto *def = container->getDefinition())
+        container = def;
+    Object owner;
+    if (container && container->doesThisDeclarationHaveABody() && !container->isImplicit()) {
+      auto containerLoc = state.location(container->getLocation());
+      if (state.allowed(containerLoc.file))
+        owner = state.ownerFor(container, containerLoc);
+    }
+    if (owner.empty()) owner = std::move(fallbackOwner);
     const auto *named = dyn_cast<NamedDecl>(decl);
     if (!named) return true;
     std::string kind;

@@ -256,8 +256,11 @@ class EntryDiscovery:
         shared_memory_calls: Optional[Sequence[str]] = None,
         thread_calls: Optional[Sequence[str]] = None,
         input_calls: Optional[Sequence[str]] = None,
+        *,
+        publish_callbacks: bool = True,
     ):
         self.code_index = code_index
+        self._publish_callbacks = publish_callbacks
         self.max_functions = max_functions
         self.interface_files = interface_files
         self.project_root = Path(project_root).resolve() if project_root else None
@@ -603,7 +606,7 @@ class EntryDiscovery:
                 )
             )
         publish = getattr(self.code_index, "publish_callback_registrations", None)
-        if callable(publish):
+        if self._publish_callbacks and callable(publish):
             publish(published_edges, [str(impl.get("file") or "") for _, impl in implementations])
         return candidates
 

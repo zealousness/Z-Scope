@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.request import Request, urlopen
 
@@ -29,13 +30,180 @@ def test_same_listener_from_empty_workspace(tmp_path, monkeypatch):
                 base + "/assistant",
                 data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}).encode(),
             )
-            assert json.load(urlopen(request))["result"]["capabilities"]["tools"] == {}
+            hello = json.load(urlopen(request))["result"]
+            assert hello["capabilities"]["tools"] == {}
+            for tool in ("projects.overview", "onboard.inspect", "jobs.list", "scan.status"):
+                assert "zscope." + tool in hello["instructions"]
             assert provider._library is None
             assert b"<html" in urlopen(base + "/").read().lower()
             assert json.load(urlopen(base + "/api/projects"))["projects"] == []
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_assistant_discovery_guides_new_and_returning_clients():
+    provider = AssistantProvider()
+    tools = {item["name"]: item for item in provider.list_tools()}
+    for name, item in tools.items():
+        fallback = name.removeprefix("zscope.").replace(".", " ").replace("_", " ")
+        assert item["description"] and item["description"] != fallback, name
+    assert tools["zscope.projects.overview"]["inputSchema"]["required"] == ["path"]
+    assert "readiness" in tools["zscope.onboard.inspect"]["description"]
+    assert "job_id" in tools["zscope.jobs.list"]["description"]
+    assert "report_available" in tools["zscope.findings.list"]["description"]
+    assert "next_offset" in tools["zscope.wiki.search"]["description"]
+    assert "auto_promoted" in tools["zscope.semantics.review"]["description"]
+    assert "prevalidation_plan" in tools["zscope.scan.status"]["description"]
+    assert "snapshot_sync_pending" in tools["zscope.findings.feedback"]["description"]
+    assert "worker_caps" in tools["zscope.scan.plan"]["description"]
+    for key in ("include_schema", "include_reference"):
+        assert tools["zscope.config.get"]["inputSchema"]["properties"][key]["default"] is False
+    prompt = provider.get_prompt("zscope.guided_setup_and_scan")["messages"][0]["content"]["text"]
+    for cue in ("zscope.projects.overview", "zscope.jobs.list", "report_available", "include_schema",
+                "next_offset", "auto_promoted", "prevalidation_plan", "snapshot_sync_pending"):
+        assert cue in prompt
+    assert provider._library is None
+
+
+@contextmanager
+def _assistant_session(registry):
+    def call(tool, **args):
+        request = Request(
+            f"http://127.0.0.1:{server.server_port}/mcp",
+            data=json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "zscope." + tool, "arguments": args},
+                }
+            ).encode(),
+        )
+        with urlopen(request, timeout=10) as response:
+            body = json.load(response)
+        if "error" in body:
+            raise ValueError(body["error"]["message"])
+        result = body["result"]
+        assert not result["isError"], result
+        assert result["structuredContent"] == json.loads(result["content"][0]["text"])
+        return result["structuredContent"]
+
+    provider = AssistantProvider(ProjectLibrary(registry))
+    with AssistantServer(("127.0.0.1", 0), provider) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield call
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_http_assistant_opens_a_fresh_project_and_recovers_it_later(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for key in ("Z_SCOPE_API_KEY", "Z_SCOPE_LLM_MODEL", "Z_SCOPE_LLM_BASE_URL"):
+        monkeypatch.delenv(key, raising=False)
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "CMakeLists.txt").touch()
+    (root / "main.cpp").write_text("int main() {}\n", encoding="utf-8")
+    registry = tmp_path / "projects.json"
+
+    with _assistant_session(registry) as call:
+        with pytest.raises(ValueError, match="projects.overview"):
+            call("projects.open", path=str(root))
+        overview = call("projects.overview", path=str(root))
+        assert overview["build_files"] == ["CMakeLists.txt"]
+        created = call("projects.create", directory=str(root), language=overview["suggested_language"])
+        project_id = created["project"]["project_id"]
+        result = call("onboard.inspect", project_id=project_id)
+        assert {
+            "Z_SCOPE_LLM_MODEL",
+            "compile_commands_missing",
+            "project_semantics_not_ready",
+        } <= set(result["readiness"]["missing_required"])
+
+    with _assistant_session(registry) as call:
+        (saved,) = call("projects.list")["projects"]
+        assert saved["project_id"] == project_id
+        history = call("jobs.list", project_id=saved["project_id"])
+        assert history["data"]["jobs"] == []
+        page = call("findings.list", project_id=saved["project_id"])
+        assert not page["report_available"] and page["report_status"] == "missing"
+
+
+def test_http_assistant_finds_and_explains_failed_job_after_restart(tmp_path, monkeypatch):
+    from test_scan_schedules import real_service
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    registry = tmp_path / "registry.json"
+    _, engine, _ = real_service(tmp_path)
+    with _assistant_session(registry) as call:
+        call("projects.open", path=str(tmp_path))
+        job = engine.start(request_id="offline-job").payload["job"]
+        engine._locate_store().update_job(
+            job["job_id"],
+            expected_revision=job["revision"],
+            updates={"status": "failed", "error_code": "working_directory_missing"},
+        )
+
+    with _assistant_session(registry) as call:
+        (project,) = call("projects.list")["projects"]
+        project_id = project["project_id"]
+        page = call("jobs.list", project_id=project_id, status="failed")
+        (row,) = page["data"]["jobs"]
+        assert row["job_id"] == job["job_id"]
+        status = call("scan.status", project_id=project_id, job_id=row["job_id"])
+        assert status["diagnosis"]["summary"] == row["failure_reason"]
+        assert status["diagnosis"]["next_tool"] == "zscope.scan.events"
+        assert "工作目录" in status["diagnosis"]["next_step"]
+
+
+@pytest.mark.parametrize(
+    "default,override,expected", [(None, None, 16), (1, None, 1), (1, 3, 3), (4, 1, 1)]
+)
+def test_fast_static_limit_in_preparation_plan_and_runtime(tmp_path, monkeypatch, default, override, expected):
+    from zscope.config.v3_preparation import prepare_saved_config
+    from zscope.orchestration.adaptive_spec import AdaptiveSpecPlanner
+    from zscope.retrieval.indexing_runtime import admitted_fast_static_workers
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "project"
+    root.mkdir()
+    provider = AssistantProvider(ProjectLibrary(tmp_path / "projects.json"))
+    limits = {"available_memory_bytes": 32 * 1024**3, "memory_limit_bytes": 64 * 1024**3,
+              "cpu_count": 32, "task_memory_budget_bytes": 24 * 1024**3}
+    monkeypatch.setattr("zscope.orchestration.adaptive_spec.resource_limits", lambda: limits)
+    try:
+        project = provider.library.create({
+            "directory": str(root), "language": "c_cpp", "model": "offline",
+            "base_url": "http://127.0.0.1:1/v1", "api_key": "synthetic",
+        })["project"]
+        path = root / "zscope.yaml"
+        doc = yaml.safe_load(path.read_text())
+        doc["execution"] = {"max_workers": default} if default else {}
+        doc["concurrency"] = ({"fast_static_workers": override, "wiki_compiler_workers": override}
+                              if override else {})
+        path.write_text(yaml.safe_dump(doc))
+        policy = prepare_saved_config(str(path))["version3"]["fast_static"]
+        assert policy["max_workers"] == expected
+        assert policy["automatic"] == (default is None and override is None)
+        plan = provider.call_tool("scan.plan", {"project_id": project["project_id"]})
+        assert plan["worker_caps"]["fast_static_workers"] == expected
+        assert plan["workers"]["fast_static_workers"] == expected
+        assert plan["thresholds"]["fast_static_min_builds"] == policy["min_builds"] == 8
+        assert plan["prevalidation_plan_limits"] == {"raw_bytes": 4 * 1024**3, "compressed_bytes": 1024**3}
+        config = ConfigLoader.load(str(path), read_only=True)
+        assert config.concurrency.wiki_compiler_workers == (override or default or 4)
+        AdaptiveSpecPlanner().apply(config)
+        requested = config.concurrency.fast_static_workers
+        assert requested == (override or default)
+        assert [admitted_fast_static_workers(n, requested, limits=limits) for n in (7, 8, 64)] == [
+            1, min(expected, 8), expected,
+        ]
+    finally:
+        provider.close()
 
 
 def test_two_projects_configure_skip_and_detached_load(tmp_path, monkeypatch):
@@ -382,7 +550,9 @@ def test_config_get_resources_and_incremental_patch_apply(tmp_path, monkeypatch)
                 },
             },
         )
-        fetched = provider.call_tool("zscope.config.get", params)
+        fetched = provider.call_tool(
+            "zscope.config.get", {**params, "include_schema": True, "include_reference": True}
+        )
         assert fetched["config_version"] == 3 and fetched["language"] == "c_cpp"
         assert fetched["config"]["llms"]["default"]["api_key"].startswith("${")
         assert "secret-token" not in json.dumps(fetched)
@@ -395,6 +565,11 @@ def test_config_get_resources_and_incremental_patch_apply(tmp_path, monkeypatch)
             "zscope.config.get", {**params, "include_schema": False, "include_reference": False}
         )
         assert "schema" not in minimal and "reference_yaml" not in minimal
+        assert provider.call_tool("zscope.config.get", params) == minimal
+        assert minimal["config"] == fetched["config"]
+        for flag, field in (("include_schema", "schema"), ("include_reference", "reference_yaml")):
+            selected = provider.call_tool("zscope.config.get", {**params, flag: True})
+            assert selected == {**minimal, field: fetched[field]}
 
         patched = provider.call_tool(
             "zscope.config.apply",
@@ -435,7 +610,7 @@ def test_config_get_resources_and_incremental_patch_apply(tmp_path, monkeypatch)
         )
         assert bad["success"] is False
         assert "zscope.config.get" in bad["readiness"]["next_actions"]
-        assert "hint" in bad
+        assert "include_schema=true" in bad["hint"]
         # Failed patch must leave the saved document untouched.
         assert yaml.safe_load((tmp_path / "zscope.yaml").read_text())["project"]["entry_discovery"][
             "interface_files"

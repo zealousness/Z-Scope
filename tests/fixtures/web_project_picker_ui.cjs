@@ -63,7 +63,7 @@ const {chromium} = require(process.env.ZSCOPE_UI_PLAYWRIGHT_MODULE);
     assert.ok(project);assert.equal(project.root,process.env.ZSCOPE_PICKER_FIRST);
     await page.locator('#wb-v3-editor').waitFor();
     assert.equal(await page.getByLabel('项目语言',{exact:true}).inputValue(),'java');
-    const profile=page.locator('.wb-config-profile').filter({has:page.locator('summary').getByText('模型 profile：default',{exact:true})});
+    const profile=page.locator('.wb-config-profile').filter({has:page.locator('summary').getByText('模型配置：default',{exact:true})});
     await profile.locator('summary').first().click();
     await profile.getByLabel('服务地址',{exact:true}).fill('http://synthetic-model.invalid/v1');
     await profile.getByLabel('模型名称',{exact:true}).fill('synthetic-only-model');

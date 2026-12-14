@@ -1,7 +1,7 @@
 /* Public v3 document editing. Keep original values until a field is edited. */
 window.ZScopeConfigEditor = {
   configRequest: 0, configEditRevision: 0, configLoading: false, configSaving: false,
-  configError: '', configExecutionError: '', v3Form: null, v3InitialForm: null,
+  configError: '', configExecutionError: '', v3Form: null, v3InitialForm: null, cppPreset: 'fast',
   modelNumberFields: ['max_tokens', 'timeout', 'max_retries', 'base_url_rate_limit_per_minute', 'base_url_max_concurrent_requests'],
   modelBooleanFields: ['retry_until_available', 'supports_structured_output', 'supports_vision'],
   cloneConfig(value) { return JSON.parse(JSON.stringify(value)); },
@@ -66,6 +66,24 @@ window.ZScopeConfigEditor = {
     if (this.configDirty && !confirm('当前项目配置有未保存修改，确定重新载入并丢弃这些修改？')) return;
     return this.loadStructuredConfig({discard: true});
   },
+  async enableKnowledgeSection(section) {
+    if (this.configSaving || this.configLoading) return;
+    this.configSaving = true;
+    try {
+      const {changes} = await this.managementRequest(section + '/enable', 'POST', {});
+      if (this.configDirty) {
+        // Merge the server's write, including settings not exposed in the form.
+        Object.assign(this.structuredConfig.project[section] ||= {}, changes);
+        const draft = this.v3Form[section], initial = this.v3InitialForm[section];
+        if (draft.mode === initial.mode) draft.mode = changes.mode;
+        initial.mode = changes.mode;
+        if (draft.mode !== initial.mode) {
+          this.structuredConfigStatus = '已启用，保存时将使用草稿中另选的模式';
+        }
+      }
+    } finally { this.configSaving = false; }
+    if (!this.configDirty) await this.loadStructuredConfig();
+  },
   populateV3Form(cfg) {
     const project = cfg.project || {}, scan = cfg.scan || {}, execution = cfg.execution || {};
     this.v3Form = {
@@ -84,9 +102,15 @@ window.ZScopeConfigEditor = {
       }),
     };
     this.v3InitialForm = this.cloneConfig(this.v3Form);
+    this.cppPreset = this.v3Form.scan.preset;
   },
   changeV3Language() {
-    if (this.v3Form.project.language === 'java') this.v3Form.scan.preset = 'fast';
+    if (this.v3Form.project.language === 'java') {
+      this.cppPreset = this.v3Form.scan.preset;
+      this.v3Form.scan.preset = 'fast';
+    } else {
+      this.v3Form.scan.preset = this.cppPreset;
+    }
     this.markConfigDirty();
   },
   addV3Target() {
@@ -108,6 +132,13 @@ window.ZScopeConfigEditor = {
       else cfg[section][name] = convert(value);
     };
     for (const name of ['language', 'platform']) patch('project', name, form.project[name], initial.project[name]);
+    if (form.project.language !== initial.project.language) {
+      // All v3 indexing fields are language-specific. Let the parser pick the new defaults.
+      delete cfg.indexing;
+      if (form.project.language === 'java' && cfg.concurrency) {
+        for (const key of ['svf_workers', 'hierarchical_workers', 'fast_static_workers']) delete cfg.concurrency[key];
+      }
+    }
     if (form.project.language === 'java') delete cfg.project.semantics_file;
     else if (initial.project.language === 'java') cfg.project.semantics_file = form.project.semantics_file || 'zscope.semantics.yaml';
     else patch('project', 'semantics_file', form.project.semantics_file, initial.project.semantics_file, value => value || 'zscope.semantics.yaml');
@@ -135,7 +166,10 @@ window.ZScopeConfigEditor = {
       const output = cfg.llms[profile.name];
       for (const name of ['base_urls', 'models']) if (profile[name] !== before[name]) output[name] = this.parseConfigLines(profile[name]);
       // Blank passwords always mean keep the saved secret/reference.
-      if (profile.api_key.trim()) output.api_key = profile.api_key;
+      if (profile.api_key.trim()) {
+        output.api_key = profile.api_key;
+        delete output.api_keys;
+      }
       for (const name of this.modelNumberFields) if (profile[name] !== before[name]) {
         if (profile[name] === '') delete output[name]; else output[name] = this.configNumber(profile[name]);
       }

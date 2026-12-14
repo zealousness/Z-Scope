@@ -1399,16 +1399,9 @@ def test_fast_static_pass_analyzes_shared_functions_once_per_build(native_varian
             for scopes in parallel._instance_scopes_by_build.values()
             for scope in scopes
         } == expected_units
-        assert parallel._validation_semantics_snapshots
-        assert (
-            set(parallel._validation_semantics_snapshots)
-            == set(parallel._validation_semantics_receipts)
-            == set(parallel._validation_semantics_fact_receipts)
-        )
-        assert {
-            (snapshot.scope.build_context_id, snapshot.scope.usr)
-            for snapshot in parallel._validation_semantics_snapshots.values()
-        }.issubset(expected_units)
+        assert not parallel._validation_semantics_snapshots
+        assert not parallel._validation_semantics_receipts
+        assert not parallel._validation_semantics_fact_receipts
         assert state["local_engine_executions"] == {
             "cpp_clang_cfg": len(expected_units),
             "cpp_regex": len(expected_units),
@@ -1735,7 +1728,7 @@ class _ArtifactReuseTransport:
     def __init__(self):
         self.calls = []
 
-    def __call__(self, _url, payload):
+    def __call__(self, _url, payload, **_kwargs):
         # The request is the first user turn; later turns can carry budget reminders.
         prompt = next(msg["content"] for msg in payload["messages"] if msg["role"] == "user")
         tools = {tool["function"]["name"] for tool in payload.get("tools", [])}
