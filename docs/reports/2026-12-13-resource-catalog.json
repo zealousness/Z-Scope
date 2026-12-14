@@ -1,0 +1,748 @@
+{
+  "utc_date": "2026-12-13",
+  "model": "deepseek-v4.1-flash",
+  "max_concurrency": 5,
+  "sx_controls": [
+    "XXH_memcpy",
+    "XXH32_copyState",
+    "XXH64_copyState",
+    "getopt__str_format",
+    "sx_bheap_pop_max",
+    "sx_bheap_pop_min",
+    "sx_bheap_push_max",
+    "sx_bheap_push_min",
+    "sx_queue_spsc_consume",
+    "sx_queue_spsc_produce",
+    "sx_strcat",
+    "sx_strcpy",
+    "sx_strncat",
+    "sx_strncpy",
+    "sx_handle_at",
+    "sx_pool_full"
+  ],
+  "projects": {
+    "global": {
+      "translation_units": 1,
+      "core": [
+        [
+          "PoolAcquire",
+          "obj_put"
+        ],
+        [
+          "XXALLOC",
+          "XXFREE"
+        ]
+      ],
+      "v33_cold": {
+        "function_instances": 11,
+        "tasks": 0,
+        "requests": 0,
+        "seconds": 3.16,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "provider_cached_prompt_tokens": 0,
+        "cache_hits": 0,
+        "proposal_errors": 0,
+        "optional": 2,
+        "disputed": 0,
+        "adopted": 2,
+        "wrappers": 0,
+        "repeated_header_clues": 0,
+        "sx_control_requests": 0,
+        "requests_by_target": {},
+        "caller_coverage": 1,
+        "verified_pairs": [
+          [
+            "PoolAcquire",
+            "obj_put"
+          ]
+        ]
+      },
+      "v34_cold": {
+        "function_instances": 11,
+        "tasks": 1,
+        "requests": 1,
+        "seconds": 4.61,
+        "prompt_tokens": 741,
+        "completion_tokens": 155,
+        "total_tokens": 896,
+        "provider_cached_prompt_tokens": 0,
+        "cache_hits": 0,
+        "proposal_errors": 0,
+        "optional": 1,
+        "disputed": 0,
+        "adopted": 2,
+        "wrappers": 0,
+        "repeated_header_clues": 0,
+        "sx_control_requests": 0,
+        "requests_by_target": {
+          "XXALLOC,XXFREE": 1
+        },
+        "candidate_functions": 2,
+        "candidate_groups": 1,
+        "model_groups": 1,
+        "group_requests": 1,
+        "families": 2,
+        "recommended": 1,
+        "caller_coverage": 3,
+        "paired_caller_coverage": 3,
+        "file_coverage": 1
+      },
+      "v34_warm": {
+        "requests": 0,
+        "tasks": 1,
+        "seconds": 0.96,
+        "cache_hits": 1,
+        "total_tokens": 0,
+        "proposal_errors": 0
+      },
+      "directory": [
+        {
+          "acquire": "PoolAcquire",
+          "release": "obj_put",
+          "kind": "intrusive_freelist",
+          "status": "verified",
+          "primary": true,
+          "core": true,
+          "callers": 1,
+          "paired_callers": 1,
+          "files": 1,
+          "locations": [
+            "unit.c:29",
+            "unit.c:30"
+          ],
+          "location_note": "function definitions"
+        },
+        {
+          "acquire": "XXALLOC",
+          "release": "XXFREE",
+          "kind": "pool",
+          "status": "recommended",
+          "primary": true,
+          "core": true,
+          "callers": 2,
+          "paired_callers": 2,
+          "files": 1,
+          "locations": [
+            "unit.c:15",
+            "unit.c:18"
+          ]
+        }
+      ]
+    },
+    "sx": {
+      "translation_units": 20,
+      "core": [
+        [
+          "sx_malloc",
+          "sx_free"
+        ],
+        [
+          "sx_pool_new",
+          "sx_pool_del"
+        ],
+        [
+          "sx_handle_new",
+          "sx_handle_del"
+        ],
+        [
+          "sx__linalloc_malloc",
+          "sx_linalloc_reset"
+        ],
+        [
+          "sx__linalloc_growable_malloc",
+          "sx_linalloc_growable_reset"
+        ],
+        [
+          "XXH_malloc",
+          "XXH_free"
+        ]
+      ],
+      "v33_cold": {
+        "function_instances": 1330,
+        "tasks": 98,
+        "requests": 209,
+        "seconds": 395.44,
+        "prompt_tokens": 889811,
+        "completion_tokens": 277789,
+        "total_tokens": 1167600,
+        "provider_cached_prompt_tokens": 477312,
+        "cache_hits": 0,
+        "proposal_errors": 10,
+        "optional": 272,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 2,
+        "repeated_header_clues": 97,
+        "sx_control_requests": 30,
+        "requests_by_target": {
+          "XXH32_canonicalFromHash": 2,
+          "XXH32_copyState": 2,
+          "XXH32_createState": 2,
+          "XXH32_freeState": 2,
+          "XXH32_reset": 2,
+          "XXH32_update": 2,
+          "XXH32_update_endian": 2,
+          "XXH64_canonicalFromHash": 2,
+          "XXH64_copyState": 2,
+          "XXH64_createState": 2,
+          "XXH64_freeState": 2,
+          "XXH64_reset": 2,
+          "XXH64_update": 3,
+          "XXH64_update_endian": 2,
+          "XXH_memcpy": 2,
+          "getopt__str_format": 2,
+          "getopt_create_context": 3,
+          "getopt_next": 1,
+          "ini_property_add": 3,
+          "ini_property_name_set": 3,
+          "ini_property_value_set": 2,
+          "ini_section_add": 3,
+          "ini_section_name_set": 2,
+          "ini_section_remove": 2,
+          "stb_leakcheck_malloc": 2,
+          "stb_leakcheck_realloc": 2,
+          "strpool_discard": 3,
+          "strpool_init": 2,
+          "strpool_inject": 3,
+          "strpool_internal_add_block": 2,
+          "strpool_internal_expand_hash_table": 2,
+          "strpool_internal_get_data_storage": 1,
+          "sx__coro_invoke": 1,
+          "sx__coro_return": 3,
+          "sx__iff_read": 2,
+          "sx__iff_write": 3,
+          "sx__job_process_pending_single": 3,
+          "sx__linalloc_growable_malloc": 2,
+          "sx__linalloc_malloc": 3,
+          "sx__malloc_cb": 2,
+          "sx__malloc_leakd_cb": 3,
+          "sx__vsnprintf_callback": 2,
+          "sx_bheap_pop_max": 2,
+          "sx_bheap_pop_min": 1,
+          "sx_bheap_push_max": 3,
+          "sx_bheap_push_min": 2,
+          "sx_fiber_stack_init": 2,
+          "sx_file_read": 2,
+          "sx_file_write": 2,
+          "sx_handle_del": 2,
+          "sx_hashtbl_add": 2,
+          "sx_hashtbl_clear": 2,
+          "sx_hashtbl_init": 2,
+          "sx_hashtbltval_add": 3,
+          "sx_hashtbltval_clear": 2,
+          "sx_hashtbltval_init": 2,
+          "sx_iff_get_chunk": 1,
+          "sx_iff_init_from_file_writer": 3,
+          "sx_iff_init_from_mem_writer": 2,
+          "sx_iff_put_chunk": 2,
+          "sx_iff_read_chunk": 3,
+          "sx_ini_property_add": 2,
+          "sx_ini_property_name_set": 2,
+          "sx_ini_property_value_set": 2,
+          "sx_ini_section_add": 2,
+          "sx_ini_section_name_set": 3,
+          "sx_job_destroy_context": 1,
+          "sx_job_dispatch": 2,
+          "sx_job_set_current_thread_tags": 2,
+          "sx_mem_create_block": 2,
+          "sx_mem_read": 3,
+          "sx_mem_write": 2,
+          "sx_os_dlclose": 2,
+          "sx_os_dlopen": 2,
+          "sx_os_dlsym": 2,
+          "sx_os_exec": 2,
+          "sx_os_getpid": 1,
+          "sx_os_mkdir": 2,
+          "sx_os_path_exists": 2,
+          "sx_os_path_isdir": 2,
+          "sx_os_path_isfile": 2,
+          "sx_os_path_relpath": 2,
+          "sx_os_stat": 2,
+          "sx_queue_spsc_consume": 2,
+          "sx_queue_spsc_produce": 3,
+          "sx_replace": 2,
+          "sx_ringbuffer_read": 2,
+          "sx_ringbuffer_write": 2,
+          "sx_split": 2,
+          "sx_strcat": 2,
+          "sx_strcpy": 2,
+          "sx_strncat": 2,
+          "sx_strncpy": 3,
+          "sx_strpool_add": 2,
+          "sx_thread_destroy": 3,
+          "sx_vmem_commit_pages": 2,
+          "sx_vmem_free_pages": 1,
+          "sx_vmem_release": 2
+        },
+        "caller_coverage": 4,
+        "verified_pairs": [
+          [
+            "XXH_malloc",
+            "XXH_free"
+          ]
+        ]
+      },
+      "v34_cold": {
+        "function_instances": 1330,
+        "tasks": 23,
+        "requests": 34,
+        "seconds": 62.8,
+        "prompt_tokens": 128148,
+        "completion_tokens": 31357,
+        "total_tokens": 159505,
+        "provider_cached_prompt_tokens": 96000,
+        "cache_hits": 0,
+        "proposal_errors": 0,
+        "optional": 62,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 2,
+        "repeated_header_clues": 0,
+        "sx_control_requests": 0,
+        "requests_by_target": {
+          "XXH32_createState,XXH32_freeState": 1,
+          "XXH64_createState,XXH64_freeState": 1,
+          "stb_leakcheck_free,stb_leakcheck_malloc": 1,
+          "stb_leakcheck_realloc": 2,
+          "strpool_discard,strpool_inject": 1,
+          "strpool_internal_get_data_storage": 1,
+          "sx__calloc,sx__free,sx__malloc": 1,
+          "sx__job_create_tdata,sx__job_destroy_tdata": 1,
+          "sx__linalloc_growable_malloc,sx_linalloc_growable_reset": 1,
+          "sx__linalloc_malloc,sx_linalloc_reset": 1,
+          "sx__malloc_cb": 2,
+          "sx__malloc_leakd_cb": 2,
+          "sx_coro_destroy_context": 2,
+          "sx_fiber_stack_init": 2,
+          "sx_fiber_stack_release": 2,
+          "sx_file_close": 2,
+          "sx_handle_del,sx_handle_new": 1,
+          "sx_job_dispatch": 1,
+          "sx_os_dlclose": 2,
+          "sx_os_dlopen": 2,
+          "sx_pool_del,sx_pool_new": 1,
+          "sx_vmem_free_page": 2,
+          "sx_vmem_release": 2
+        },
+        "candidate_functions": 78,
+        "candidate_groups": 10,
+        "model_groups": 10,
+        "group_requests": 10,
+        "families": 11,
+        "recommended": 10,
+        "caller_coverage": 80,
+        "paired_caller_coverage": 3,
+        "file_coverage": 18
+      },
+      "v34_warm": {
+        "requests": 0,
+        "tasks": 23,
+        "seconds": 11.93,
+        "cache_hits": 23,
+        "total_tokens": 0,
+        "proposal_errors": 0
+      },
+      "directory": [
+        {
+          "acquire": "XXH_malloc",
+          "release": "XXH_free",
+          "kind": "malloc",
+          "status": "verified",
+          "primary": true,
+          "core": true,
+          "callers": 4,
+          "paired_callers": 0,
+          "files": 1,
+          "locations": [
+            "3rdparty/xxhash/xxhash.c:108",
+            "3rdparty/xxhash/xxhash.c:109"
+          ],
+          "location_note": "function definitions"
+        },
+        {
+          "acquire": "sx_malloc",
+          "release": "sx_free",
+          "kind": "allocation",
+          "status": "recommended",
+          "primary": true,
+          "core": true,
+          "callers": 61,
+          "paired_callers": 2,
+          "files": 16,
+          "locations": [
+            "include/sx/allocator.h:155",
+            "include/sx/allocator.h:161"
+          ]
+        },
+        {
+          "acquire": "sx_pool_new",
+          "release": "sx_pool_del",
+          "kind": "pool",
+          "status": "recommended",
+          "primary": true,
+          "core": true,
+          "callers": 8,
+          "paired_callers": 0,
+          "files": 2,
+          "locations": [
+            "include/sx/pool.h:141",
+            "include/sx/pool.h:218"
+          ]
+        },
+        {
+          "acquire": "sx__job_create_tdata",
+          "release": "sx__job_destroy_tdata",
+          "kind": "lifetime",
+          "status": "recommended",
+          "primary": true,
+          "core": false,
+          "callers": 3,
+          "paired_callers": 1,
+          "files": 1,
+          "locations": [
+            "src/jobs.c:519",
+            "src/jobs.c:525"
+          ]
+        },
+        {
+          "acquire": "strpool_inject",
+          "release": "strpool_discard",
+          "kind": "handle",
+          "status": "recommended",
+          "primary": true,
+          "core": false,
+          "callers": 2,
+          "paired_callers": 0,
+          "files": 1,
+          "locations": [
+            "3rdparty/mattias/strpool.h:933",
+            "3rdparty/mattias/strpool.h:1122"
+          ],
+          "location_note": "acquisition statement occurs more than once, so its function definition is listed"
+        },
+        {
+          "acquire": "sx__linalloc_growable_malloc",
+          "release": "sx_linalloc_growable_reset",
+          "kind": "bulk_reset",
+          "status": "recommended",
+          "primary": true,
+          "core": true,
+          "callers": 2,
+          "paired_callers": 0,
+          "files": 1,
+          "locations": [
+            "src/lin-alloc.c:124",
+            "src/lin-alloc.c:256"
+          ]
+        },
+        {
+          "acquire": "stb_leakcheck_malloc",
+          "release": "stb_leakcheck_free",
+          "kind": "allocation",
+          "status": "recommended",
+          "primary": true,
+          "core": false,
+          "callers": 2,
+          "paired_callers": 0,
+          "files": 1,
+          "locations": [
+            "src/allocator.c:134",
+            "src/allocator.c:151"
+          ]
+        },
+        {
+          "acquire": "sx__linalloc_malloc",
+          "release": "sx_linalloc_reset",
+          "kind": "bulk_reset",
+          "status": "recommended",
+          "primary": true,
+          "core": true,
+          "callers": 1,
+          "paired_callers": 0,
+          "files": 1,
+          "locations": [
+            "src/lin-alloc.c:32",
+            "src/lin-alloc.c:104"
+          ]
+        },
+        {
+          "acquire": "XXH32_createState",
+          "release": "XXH32_freeState",
+          "kind": "lifetime",
+          "status": "recommended",
+          "primary": true,
+          "core": false,
+          "callers": 0,
+          "paired_callers": 0,
+          "files": 0,
+          "locations": [
+            "3rdparty/xxhash/xxhash.c:424",
+            "3rdparty/xxhash/xxhash.c:428"
+          ]
+        },
+        {
+          "acquire": "sx_handle_new",
+          "release": "sx_handle_del",
+          "kind": "handle",
+          "status": "recommended",
+          "primary": true,
+          "core": true,
+          "callers": 0,
+          "paired_callers": 0,
+          "files": 0,
+          "locations": [
+            "include/sx/handle.h:128",
+            "include/sx/handle.h:142"
+          ]
+        },
+        {
+          "acquire": "XXH64_createState",
+          "release": "XXH64_freeState",
+          "kind": "lifetime",
+          "status": "recommended",
+          "primary": true,
+          "core": false,
+          "callers": 0,
+          "paired_callers": 0,
+          "files": 0,
+          "locations": [
+            "3rdparty/xxhash/xxhash.c:885",
+            "3rdparty/xxhash/xxhash.c:889"
+          ]
+        }
+      ]
+    },
+    "cJSON": {
+      "translation_units": 1,
+      "core": [
+        [
+          "cJSON_malloc",
+          "cJSON_free"
+        ]
+      ],
+      "v33_cold": {
+        "function_instances": 112,
+        "tasks": 3,
+        "requests": 5,
+        "seconds": 59.74,
+        "prompt_tokens": 14614,
+        "completion_tokens": 9548,
+        "total_tokens": 24162,
+        "provider_cached_prompt_tokens": 4096,
+        "cache_hits": 0,
+        "proposal_errors": 1,
+        "optional": 12,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 0,
+        "repeated_header_clues": 0,
+        "sx_control_requests": 0,
+        "requests_by_target": {
+          "cJSON_SetValuestring": 3,
+          "cJSON_free": 1,
+          "cJSON_malloc": 1
+        },
+        "caller_coverage": 0,
+        "verified_pairs": []
+      },
+      "v34_cold": {
+        "function_instances": 112,
+        "tasks": 1,
+        "requests": 1,
+        "seconds": 3.45,
+        "prompt_tokens": 604,
+        "completion_tokens": 125,
+        "total_tokens": 729,
+        "provider_cached_prompt_tokens": 0,
+        "cache_hits": 0,
+        "proposal_errors": 0,
+        "optional": 4,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 0,
+        "repeated_header_clues": 0,
+        "sx_control_requests": 0,
+        "requests_by_target": {
+          "cJSON_free,cJSON_malloc": 1
+        },
+        "candidate_functions": 2,
+        "candidate_groups": 1,
+        "model_groups": 1,
+        "group_requests": 1,
+        "families": 1,
+        "recommended": 1,
+        "caller_coverage": 2,
+        "paired_caller_coverage": 0,
+        "file_coverage": 1
+      },
+      "v34_warm": {
+        "requests": 0,
+        "tasks": 1,
+        "seconds": 1.67,
+        "cache_hits": 1,
+        "total_tokens": 0,
+        "proposal_errors": 0
+      },
+      "directory": [
+        {
+          "acquire": "cJSON_malloc",
+          "release": "cJSON_free",
+          "kind": "allocation",
+          "status": "recommended",
+          "primary": true,
+          "core": true,
+          "callers": 2,
+          "paired_callers": 0,
+          "files": 1,
+          "locations": [
+            "cJSON.c:3136",
+            "cJSON.c:3141"
+          ]
+        }
+      ]
+    },
+    "tlsf": {
+      "translation_units": 1,
+      "core": [
+        [
+          "tlsf_malloc",
+          "tlsf_free"
+        ],
+        [
+          "tlsf_memalign",
+          "tlsf_free"
+        ]
+      ],
+      "v33_cold": {
+        "function_instances": 64,
+        "tasks": 10,
+        "requests": 15,
+        "seconds": 28.22,
+        "prompt_tokens": 49340,
+        "completion_tokens": 11592,
+        "total_tokens": 60932,
+        "provider_cached_prompt_tokens": 3584,
+        "cache_hits": 0,
+        "proposal_errors": 1,
+        "optional": 25,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 0,
+        "repeated_header_clues": 0,
+        "sx_control_requests": 0,
+        "requests_by_target": {
+          "block_locate_free": 1,
+          "block_trim_free": 3,
+          "block_trim_free_leading": 1,
+          "insert_free_block": 2,
+          "remove_free_block": 2,
+          "search_suitable_block": 1,
+          "tlsf_free": 1,
+          "tlsf_malloc": 1,
+          "tlsf_memalign": 2,
+          "tlsf_remove_pool": 1
+        },
+        "caller_coverage": 0,
+        "verified_pairs": []
+      },
+      "v34_cold": {
+        "function_instances": 64,
+        "tasks": 1,
+        "requests": 1,
+        "seconds": 3.91,
+        "prompt_tokens": 1848,
+        "completion_tokens": 284,
+        "total_tokens": 2132,
+        "provider_cached_prompt_tokens": 0,
+        "cache_hits": 0,
+        "proposal_errors": 0,
+        "optional": 8,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 0,
+        "repeated_header_clues": 0,
+        "sx_control_requests": 0,
+        "requests_by_target": {
+          "tlsf_free,tlsf_malloc,tlsf_memalign": 1
+        },
+        "candidate_functions": 5,
+        "candidate_groups": 2,
+        "model_groups": 1,
+        "group_requests": 1,
+        "families": 1,
+        "recommended": 2,
+        "caller_coverage": 1,
+        "paired_caller_coverage": 0,
+        "file_coverage": 1
+      },
+      "v34_warm": {
+        "requests": 0,
+        "tasks": 1,
+        "seconds": 1.32,
+        "cache_hits": 1,
+        "total_tokens": 0,
+        "proposal_errors": 0
+      },
+      "directory": [
+        {
+          "acquire": "tlsf_malloc",
+          "release": "tlsf_free",
+          "kind": "allocation",
+          "status": "recommended",
+          "primary": true,
+          "core": true,
+          "callers": 1,
+          "paired_callers": 0,
+          "files": 1,
+          "locations": [
+            "tlsf.c:1159",
+            "tlsf.c:1227"
+          ]
+        },
+        {
+          "acquire": "tlsf_memalign",
+          "release": "tlsf_free",
+          "kind": "allocation",
+          "status": "recommended",
+          "primary": false,
+          "core": true,
+          "callers": 1,
+          "paired_callers": 0,
+          "files": 1,
+          "locations": [
+            "tlsf.c:1216",
+            "tlsf.c:1227"
+          ]
+        }
+      ]
+    }
+  },
+  "all_model_usage": {
+    "connection": {
+      "requests": 1,
+      "total_tokens": 8
+    },
+    "baseline": {
+      "requests": 229,
+      "total_tokens": 1252694
+    },
+    "development_1": {
+      "requests": 36,
+      "total_tokens": 167154
+    },
+    "development_2": {
+      "requests": 47,
+      "total_tokens": 239562
+    },
+    "development_3": {
+      "requests": 38,
+      "total_tokens": 177281
+    },
+    "final": {
+      "requests": 37,
+      "total_tokens": 163262
+    }
+  }
+}

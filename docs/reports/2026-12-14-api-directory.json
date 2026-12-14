@@ -1,0 +1,3747 @@
+{
+  "date": "2026-12-14",
+  "scope": "catalog_only",
+  "model": "deepseek-v4.1-flash",
+  "review_method": "助手逐项阅读本轮新增目录中每个精选组的首条关系及源码，疑义计未命中。未进行独立人工复审。旧资源配对另按原清单统计。",
+  "review_totals": {
+    "supported": 99,
+    "single": 24,
+    "single_supported": 24,
+    "pair": 72,
+    "pair_supported": 69,
+    "compound": 6,
+    "compound_supported": 6,
+    "uncertain": 3,
+    "pair_uncertain": 3,
+    "reviewed": 102,
+    "primary_percent": 97.06,
+    "pair_percent": 95.83,
+    "core": 11,
+    "core_primary": 10
+  },
+  "cost": {
+    "full_cold": {
+      "requests": 71,
+      "total_tokens": 207885,
+      "prompt_tokens": 170633,
+      "completion_tokens": 37252,
+      "cache_hits": 0
+    },
+    "full_warm": {
+      "requests": 0,
+      "total_tokens": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "cache_hits": 59
+    },
+    "additional_cold": {
+      "requests": 64,
+      "total_tokens": 54725,
+      "prompt_tokens": 48002,
+      "completion_tokens": 6723,
+      "cache_hits": 0
+    },
+    "additional_warm": {
+      "requests": 0,
+      "total_tokens": 0,
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "cache_hits": 64
+    },
+    "combined_cold": {
+      "requests": 135,
+      "total_tokens": 262610,
+      "prompt_tokens": 218635,
+      "completion_tokens": 43975,
+      "cache_hits": 0
+    },
+    "logged_development_including_final": {
+      "requests": 533,
+      "total_tokens": 898018
+    }
+  },
+  "projects": {
+    "global": {
+      "label": "mmap 全局池样例",
+      "mode": "full_discovery",
+      "translation_units": [
+        "unit.c"
+      ],
+      "cold": {
+        "prompt_tokens": 741,
+        "completion_tokens": 170,
+        "total_tokens": 911,
+        "requests": 1,
+        "cache_hits": 0,
+        "disputed": 0,
+        "adopted": 2,
+        "wrappers": 0,
+        "group_requests": 1,
+        "cached_prompt_tokens": 0,
+        "seconds": 4.95
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 1,
+        "disputed": 0,
+        "adopted": 2,
+        "wrappers": 0,
+        "group_requests": 0,
+        "cached_prompt_tokens": 0,
+        "seconds": 0.9
+      },
+      "directory_model_cold": {
+        "groups": 0,
+        "tasks": 0,
+        "requests": 0,
+        "cache_hits": 0,
+        "total_tokens": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "errors": 0,
+        "explained": 0
+      },
+      "directory": {
+        "category_counts": {
+          "memory": 3
+        },
+        "groups": 1,
+        "relations": 1,
+        "featured": 0,
+        "folded": 0,
+        "independent_macros": 0,
+        "macro_aliases": 0,
+        "compound_macros": 0,
+        "macro_forms": {}
+      },
+      "complete_functions": 11,
+      "previous_cost": {
+        "requests": 1,
+        "total_tokens": 896
+      },
+      "core": [
+        {
+          "interfaces": [
+            "PoolAcquire",
+            "obj_put"
+          ],
+          "position": "primary"
+        },
+        {
+          "interfaces": [
+            "XXALLOC",
+            "XXFREE"
+          ],
+          "position": "primary"
+        }
+      ],
+      "reviewed_primary_relations": [],
+      "source_sha256": {
+        "unit.c": "4e376a68c820df540fcd04e78d3b85f35732466a217d1fe1347c6c3478990f9f"
+      }
+    },
+    "sx": {
+      "label": "septag/sx",
+      "mode": "full_discovery",
+      "translation_units": [
+        "src/allocator.c",
+        "src/bheap.c",
+        "src/cmdline.c",
+        "src/fiber.c",
+        "src/handle.c",
+        "src/hash.c",
+        "src/ini.c",
+        "src/io.c",
+        "src/jobs.c",
+        "src/lin-alloc.c",
+        "src/lockless.c",
+        "src/math.c",
+        "src/os.c",
+        "src/ringbuffer.c",
+        "src/rng.c",
+        "src/string.c",
+        "src/sx.c",
+        "src/threads.c",
+        "src/timer.c",
+        "src/vmem.c"
+      ],
+      "cold": {
+        "prompt_tokens": 165245,
+        "completion_tokens": 36438,
+        "total_tokens": 201683,
+        "requests": 66,
+        "cache_hits": 0,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 2,
+        "group_requests": 10,
+        "cached_prompt_tokens": 107008,
+        "seconds": 93.97
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 54,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 2,
+        "group_requests": 0,
+        "cached_prompt_tokens": 0,
+        "seconds": 12.19
+      },
+      "directory_model_cold": {
+        "groups": 30,
+        "tasks": 31,
+        "requests": 31,
+        "cache_hits": 0,
+        "total_tokens": 33079,
+        "prompt_tokens": 30222,
+        "completion_tokens": 2857,
+        "errors": 0,
+        "explained": 101
+      },
+      "directory": {
+        "category_counts": {
+          "memory": 17,
+          "objects": 17,
+          "handles": 4,
+          "data": 14,
+          "callbacks": 28,
+          "threads": 3,
+          "sync": 2,
+          "locks": 3,
+          "custom": 7,
+          "system": 5
+        },
+        "groups": 89,
+        "relations": 207,
+        "featured": 31,
+        "folded": 28,
+        "independent_macros": 10,
+        "macro_aliases": 25,
+        "compound_macros": 4,
+        "macro_forms": {
+          "adapt": 18,
+          "forward": 6,
+          "compound": 4,
+          "nested": 7
+        }
+      },
+      "complete_functions": 1330,
+      "previous_cost": {
+        "requests": 34,
+        "total_tokens": 159505
+      },
+      "core": [
+        {
+          "interfaces": [
+            "sx_malloc",
+            "sx_free"
+          ],
+          "position": "primary"
+        },
+        {
+          "interfaces": [
+            "sx_pool_new",
+            "sx_pool_del"
+          ],
+          "position": "primary"
+        },
+        {
+          "interfaces": [
+            "sx_handle_new",
+            "sx_handle_del"
+          ],
+          "position": "primary"
+        },
+        {
+          "interfaces": [
+            "sx__linalloc_malloc",
+            "sx_linalloc_reset"
+          ],
+          "position": "primary"
+        },
+        {
+          "interfaces": [
+            "sx__linalloc_growable_malloc",
+            "sx_linalloc_growable_reset"
+          ],
+          "position": "primary"
+        },
+        {
+          "interfaces": [
+            "XXH_malloc",
+            "XXH_free"
+          ],
+          "position": "primary"
+        }
+      ],
+      "aliases": [
+        {
+          "name": "sx_malloc",
+          "file": "include/sx/allocator.h",
+          "line": 74,
+          "entry_kind": "macro",
+          "macro_form": "adapt",
+          "caller_count": 31,
+          "build_conditions": [
+            "#if SX_CONFIG_DEBUG_ALLOCATOR → #else"
+          ],
+          "target": "sx__malloc",
+          "build_count": 15,
+          "added_arguments": [
+            {
+              "position": 3,
+              "text": "0"
+            },
+            {
+              "position": 4,
+              "text": "NULL"
+            },
+            {
+              "position": 5,
+              "text": "NULL"
+            },
+            {
+              "position": 6,
+              "text": "0"
+            }
+          ]
+        },
+        {
+          "name": "sx_free",
+          "file": "include/sx/allocator.h",
+          "line": 78,
+          "entry_kind": "macro",
+          "macro_form": "adapt",
+          "caller_count": 35,
+          "build_conditions": [
+            "#if SX_CONFIG_DEBUG_ALLOCATOR → #else"
+          ],
+          "target": "sx__free",
+          "build_count": 15,
+          "added_arguments": [
+            {
+              "position": 3,
+              "text": "0"
+            },
+            {
+              "position": 4,
+              "text": "NULL"
+            },
+            {
+              "position": 5,
+              "text": "NULL"
+            },
+            {
+              "position": 6,
+              "text": "0"
+            }
+          ]
+        }
+      ],
+      "former_controls_in_explanation_requests": [
+        [
+          "sx_queue_spsc_consume",
+          "sx_queue_spsc_produce"
+        ]
+      ],
+      "reviewed_primary_relations": [
+        {
+          "category": "callbacks",
+          "title": "sx__mem_run_fail_callback",
+          "kind": "single",
+          "roles": [
+            "callback"
+          ],
+          "callers": 25,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx__mem_run_fail_callback",
+              "file": "src/allocator.c",
+              "line": 28,
+              "entry_kind": "function",
+              "caller_count": 25
+            }
+          ],
+          "review": "supported",
+          "reason": "分配失败时调用已安装的全局回调"
+        },
+        {
+          "category": "threads",
+          "title": "sx_tls_get",
+          "kind": "single",
+          "roles": [
+            "tls"
+          ],
+          "callers": 9,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_tls_get",
+              "file": "src/threads.c",
+              "line": 172,
+              "entry_kind": "function",
+              "caller_count": 9
+            }
+          ],
+          "review": "supported",
+          "reason": "使用当前线程的键取值"
+        },
+        {
+          "category": "sync",
+          "title": "sx_semaphore_wait ↔ sx_semaphore_post",
+          "kind": "pair",
+          "roles": [
+            "wait",
+            "notify"
+          ],
+          "callers": 8,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "sx_semaphore_wait",
+              "file": "src/threads.c",
+              "line": 443,
+              "entry_kind": "function",
+              "caller_count": 2
+            },
+            {
+              "name": "sx_semaphore_post",
+              "file": "src/threads.c",
+              "line": 425,
+              "entry_kind": "function",
+              "caller_count": 7
+            }
+          ],
+          "review": "supported",
+          "reason": "同一信号量上的等待与计数通知"
+        },
+        {
+          "category": "locks",
+          "title": "sx_lock_enter ↔ sx_lock_exit",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 8,
+          "common_callers": 8,
+          "source": [
+            {
+              "name": "sx_lock_enter",
+              "file": "include/sx/lockless.h",
+              "line": 59,
+              "entry_kind": "inline",
+              "caller_count": 8
+            },
+            {
+              "name": "sx_lock_exit",
+              "file": "include/sx/lockless.h",
+              "line": 73,
+              "entry_kind": "inline",
+              "caller_count": 8
+            }
+          ],
+          "review": "supported",
+          "reason": "自旋进入与原子清零退出"
+        },
+        {
+          "category": "callbacks",
+          "title": "sx_fiber_switch",
+          "kind": "single",
+          "roles": [
+            "resume"
+          ],
+          "callers": 8,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_fiber_switch",
+              "file": "src/fiber.c",
+              "line": 101,
+              "entry_kind": "function",
+              "caller_count": 8
+            }
+          ],
+          "review": "supported",
+          "reason": "调用 jump_fcontext 切换执行上下文"
+        },
+        {
+          "category": "objects",
+          "title": "sx_fiber_create",
+          "kind": "single",
+          "roles": [
+            "create"
+          ],
+          "callers": 6,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_fiber_create",
+              "file": "src/fiber.c",
+              "line": 96,
+              "entry_kind": "callback",
+              "caller_count": 6
+            }
+          ],
+          "review": "supported",
+          "reason": "由栈和回调创建执行上下文"
+        },
+        {
+          "category": "system",
+          "title": "sx_os_stat",
+          "kind": "single",
+          "roles": [
+            "query"
+          ],
+          "callers": 3,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_os_stat",
+              "file": "src/os.c",
+              "line": 381,
+              "entry_kind": "function",
+              "caller_count": 3
+            }
+          ],
+          "review": "supported",
+          "reason": "读取文件属性"
+        },
+        {
+          "category": "threads",
+          "title": "sx_thread_tid",
+          "kind": "single",
+          "roles": [
+            "identity"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_thread_tid",
+              "file": "src/threads.c",
+              "line": 711,
+              "entry_kind": "function",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "获取当前线程标识"
+        },
+        {
+          "category": "data",
+          "title": "sx_file_read",
+          "kind": "single",
+          "roles": [
+            "read"
+          ],
+          "callers": 3,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_file_read",
+              "file": "src/io.c",
+              "line": 471,
+              "entry_kind": "function",
+              "caller_count": 3
+            }
+          ],
+          "review": "supported",
+          "reason": "通过项目文件对象读取数据"
+        },
+        {
+          "category": "memory",
+          "title": "sx__aligned_alloc ↔ sx__aligned_free",
+          "kind": "pair",
+          "roles": [
+            "allocate",
+            "free"
+          ],
+          "callers": 3,
+          "common_callers": 2,
+          "source": [
+            {
+              "name": "sx__aligned_alloc",
+              "file": "include/sx/allocator.h",
+              "line": 170,
+              "entry_kind": "inline",
+              "caller_count": 3
+            },
+            {
+              "name": "sx__aligned_free",
+              "file": "include/sx/allocator.h",
+              "line": 183,
+              "entry_kind": "inline",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "按对齐头调整地址并通过对应入口归还"
+        },
+        {
+          "category": "memory",
+          "title": "sx__realloc",
+          "kind": "single",
+          "roles": [
+            "resize"
+          ],
+          "callers": 3,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx__realloc",
+              "file": "include/sx/allocator.h",
+              "line": 164,
+              "entry_kind": "inline",
+              "caller_count": 3
+            }
+          ],
+          "review": "supported",
+          "reason": "经 alloc_cb 调整已有块的大小"
+        },
+        {
+          "category": "objects",
+          "title": "strpool_incref ↔ strpool_decref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "strpool_incref",
+              "file": "3rdparty/mattias/strpool.h",
+              "line": 1145,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "strpool_decref",
+              "file": "3rdparty/mattias/strpool.h",
+              "line": 1157,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "同一字符串池的引用增减"
+        },
+        {
+          "category": "handles",
+          "title": "sx_file_open ↔ sx_file_close",
+          "kind": "pair",
+          "roles": [
+            "open",
+            "close"
+          ],
+          "callers": 2,
+          "common_callers": 2,
+          "source": [
+            {
+              "name": "sx_file_open",
+              "file": "src/io.c",
+              "line": 407,
+              "entry_kind": "function",
+              "caller_count": 2
+            },
+            {
+              "name": "sx_file_close",
+              "file": "src/io.c",
+              "line": 461,
+              "entry_kind": "function",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "打开和关闭项目文件对象"
+        },
+        {
+          "category": "objects",
+          "title": "ini_create ↔ ini_destroy",
+          "kind": "pair",
+          "roles": [
+            "create",
+            "destroy"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "ini_create",
+              "file": "3rdparty/mattias/ini.h",
+              "line": 477,
+              "entry_kind": "function",
+              "caller_count": 2
+            },
+            {
+              "name": "ini_destroy",
+              "file": "3rdparty/mattias/ini.h",
+              "line": 641,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "按相同内存上下文建立和销毁 INI 对象"
+        },
+        {
+          "category": "memory",
+          "title": "sx_array_free",
+          "kind": "compound",
+          "roles": [
+            "free"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_array_free",
+              "file": "include/sx/array.h",
+              "line": 65,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 2,
+              "build_conditions": []
+            }
+          ],
+          "review": "supported",
+          "reason": "带条件的数组清理宏"
+        },
+        {
+          "category": "memory",
+          "title": "sx_pool_grow",
+          "kind": "single",
+          "roles": [
+            "resize"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_pool_grow",
+              "file": "include/sx/pool.h",
+              "line": 148,
+              "entry_kind": "inline",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "创建并接入新的池页"
+        },
+        {
+          "category": "system",
+          "title": "stm_now",
+          "kind": "single",
+          "roles": [
+            "clock"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "stm_now",
+              "file": "3rdparty/sokol/sokol_time.h",
+              "line": 225,
+              "entry_kind": "inline",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "读取单调时钟"
+        },
+        {
+          "category": "objects",
+          "title": "sx_hashtbl_create ↔ sx_hashtbl_destroy",
+          "kind": "pair",
+          "roles": [
+            "create",
+            "destroy"
+          ],
+          "callers": 1,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "sx_hashtbl_create",
+              "file": "src/hash.c",
+              "line": 196,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "sx_hashtbl_destroy",
+              "file": "src/hash.c",
+              "line": 225,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "创建和销毁普通哈希表"
+        },
+        {
+          "category": "objects",
+          "title": "sx_hashtbltval_create ↔ sx_hashtbltval_destroy",
+          "kind": "pair",
+          "roles": [
+            "create",
+            "destroy"
+          ],
+          "callers": 1,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "sx_hashtbltval_create",
+              "file": "src/hash.c",
+              "line": 330,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "sx_hashtbltval_destroy",
+              "file": "src/hash.c",
+              "line": 360,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "创建和销毁定长值哈希表"
+        },
+        {
+          "category": "objects",
+          "title": "sx_mem_addref ↔ sx_mem_destroy_block",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 1,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_mem_addref",
+              "file": "src/io.c",
+              "line": 83,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_mem_destroy_block",
+              "file": "src/io.c",
+              "line": 71,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "增加引用与递减后按条件销毁，非每次归还都释放"
+        },
+        {
+          "category": "locks",
+          "title": "c89atomic_spinlock_lock ↔ c89atomic_spinlock_unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "c89atomic_spinlock_lock",
+              "file": "3rdparty/c89atomic/c89atomic.h",
+              "line": 2322,
+              "entry_kind": "inline",
+              "caller_count": 0
+            },
+            {
+              "name": "c89atomic_spinlock_unlock",
+              "file": "3rdparty/c89atomic/c89atomic.h",
+              "line": 2335,
+              "entry_kind": "inline",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "原子标志的加锁与清锁"
+        },
+        {
+          "category": "objects",
+          "title": "sx_bheap_create ↔ sx_bheap_destroy",
+          "kind": "pair",
+          "roles": [
+            "create",
+            "destroy"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_bheap_create",
+              "file": "src/bheap.c",
+              "line": 54,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_bheap_destroy",
+              "file": "src/bheap.c",
+              "line": 70,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "二叉堆的创建与销毁"
+        },
+        {
+          "category": "callbacks",
+          "title": "sx_coro_yield ↔ sx_coro_invoke",
+          "kind": "pair",
+          "roles": [
+            "yield",
+            "resume"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_coro_yield",
+              "file": "include/sx/fiber.h",
+              "line": 153,
+              "entry_kind": "macro",
+              "macro_form": "adapt",
+              "caller_count": 0,
+              "build_conditions": []
+            },
+            {
+              "name": "sx_coro_invoke",
+              "file": "include/sx/fiber.h",
+              "line": 155,
+              "entry_kind": "macro",
+              "macro_form": "adapt",
+              "caller_count": 0,
+              "build_conditions": []
+            }
+          ],
+          "review": "uncertain",
+          "reason": "invoke 创建并切换至协程，不能把它视为挂起后恢复同一协程的唯一入口"
+        },
+        {
+          "category": "threads",
+          "title": "sx_job_dispatch ↔ sx_job_test_and_del",
+          "kind": "pair",
+          "roles": [
+            "dispatch",
+            "test"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_job_dispatch",
+              "file": "src/jobs.c",
+              "line": 284,
+              "entry_kind": "callback",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_job_test_and_del",
+              "file": "src/jobs.c",
+              "line": 482,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "提交任务与非阻塞完成检查，另有等待完成入口"
+        },
+        {
+          "category": "locks",
+          "title": "sx_mutex_lock",
+          "kind": "compound",
+          "roles": [
+            "guard"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_mutex_lock",
+              "file": "include/sx/threads.h",
+              "line": 69,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 0,
+              "build_conditions": [
+                "#if SX_CONFIG_OBSOLETE_CODE → #else"
+              ]
+            }
+          ],
+          "review": "supported",
+          "reason": "一个作用域宏同时引用 enter 和 exit"
+        },
+        {
+          "category": "handles",
+          "title": "sx_os_dlopen ↔ sx_os_dlclose",
+          "kind": "pair",
+          "roles": [
+            "open",
+            "close"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_os_dlopen",
+              "file": "src/os.c",
+              "line": 160,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_os_dlclose",
+              "file": "src/os.c",
+              "line": 172,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "打开和关闭动态库"
+        },
+        {
+          "category": "callbacks",
+          "title": "sx_queue_spsc_produce ↔ sx_queue_spsc_consume",
+          "kind": "pair",
+          "roles": [
+            "produce",
+            "consume"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_queue_spsc_produce",
+              "file": "src/lockless.c",
+              "line": 124,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_queue_spsc_consume",
+              "file": "src/lockless.c",
+              "line": 178,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "单生产者队列的生产与消费"
+        },
+        {
+          "category": "objects",
+          "title": "sx_queue_spsc_create ↔ sx_queue_spsc_destroy",
+          "kind": "pair",
+          "roles": [
+            "create",
+            "destroy"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_queue_spsc_create",
+              "file": "src/lockless.c",
+              "line": 68,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_queue_spsc_destroy",
+              "file": "src/lockless.c",
+              "line": 107,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "同一队列的创建和销毁"
+        },
+        {
+          "category": "objects",
+          "title": "sx_ringbuffer_create ↔ sx_ringbuffer_destroy",
+          "kind": "pair",
+          "roles": [
+            "create",
+            "destroy"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_ringbuffer_create",
+              "file": "src/ringbuffer.c",
+              "line": 9,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_ringbuffer_destroy",
+              "file": "src/ringbuffer.c",
+              "line": 17,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "环形缓冲区的创建和销毁"
+        },
+        {
+          "category": "sync",
+          "title": "sx_signal_wait ↔ sx_signal_raise",
+          "kind": "pair",
+          "roles": [
+            "wait",
+            "notify"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_signal_wait",
+              "file": "src/threads.c",
+              "line": 379,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_signal_raise",
+              "file": "src/threads.c",
+              "line": 368,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "信号的等待和触发"
+        },
+        {
+          "category": "objects",
+          "title": "sx_strpool_incref ↔ sx_strpool_decref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_strpool_incref",
+              "file": "src/string.c",
+              "line": 799,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_strpool_decref",
+              "file": "src/string.c",
+              "line": 804,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "向底层字符串池转发引用增减"
+        }
+      ],
+      "source_sha256": {
+        "3rdparty/c89atomic/c89atomic.h": "a68fca51355f7eb8c0fa8343dac62f021af8abe2397235b4c7089bc2ff16cd6a",
+        "3rdparty/mattias/ini.h": "96aaf3c9dcdc04491cf2845660fb12d84e7fd66e5a7f77bff316dba763edb3f2",
+        "3rdparty/mattias/strpool.h": "3e2b0b28700c1510a960094a0e2c17d05120b91d2d9f1e4999815d32589410d5",
+        "3rdparty/sokol/sokol_time.h": "a3c9a8c433536d86a49e65b86971af19bdf4cfe1d615c82542215ceb2fa7074c",
+        "include/sx/allocator.h": "ef6336ee415762f30cfcd9f12ac092ee1c89fefd50055073bd54c5415abd2eb6",
+        "include/sx/array.h": "65914fe41875a7af84b25ceea183d4cbe38dff00906c558f1667ea6a3f2e1733",
+        "include/sx/fiber.h": "090337f673ba4bfdbd25e5ec7e8966a8d95252ce59d637bd6e5ee40c5b2bf9a2",
+        "include/sx/lockless.h": "eb33ae9363dcb87b9a9a82ad36b0d43a9cace8df832ccbed311df3fe7de92a27",
+        "include/sx/pool.h": "1f4de76959ebc0fd7dd5b44f71b6476ba2f60bcafbc4fa5b5eadd583d1c81dd8",
+        "include/sx/threads.h": "b027bfba2bb0b3251c8a13baeefb0f148f40c2695f17fc4395e17a855f682a54",
+        "src/allocator.c": "50ab0bc765955aa565e52fc61154310bca3f421cf7f45506fb1d71a7210edb06",
+        "src/bheap.c": "41e8feee58cedb91634a6723c9e383efee8a03e1665bd1bc03874d39b00a5610",
+        "src/cmdline.c": "7258b303d1f73724700677e560afba979d0a505d79b1876acc9f6dac20305d91",
+        "src/fiber.c": "7f4f50a9caa3debcb891752a5e873d5b74fe57270d4616324a57e3fac49c914d",
+        "src/handle.c": "7c82b008f42e9cb8911fa78b645ca719aea401f1516447fe71903e74e4687ce8",
+        "src/hash.c": "b9dc0e94a5cceebf9c80887c709ab39d10337f348912b24a5abb4ab31ea89420",
+        "src/ini.c": "b044761cd424b3f0bce9f097dbba260a6f768f5fd456b05955758bdff164489b",
+        "src/io.c": "4ed616c2cf81cf372120fbf5f640349d0357e9362382301b8fa79e86ad9d6f34",
+        "src/jobs.c": "803ca7c56bad57d3790b02b8498d23650cce2537ca0ab900ca7b9ce8307967ce",
+        "src/lin-alloc.c": "532a02e34d62192fc94cc677a8c6a0b8bb36e29f190de312cdb4b20a77ce3864",
+        "src/lockless.c": "a88478138a79054d40684fd8811ae9513998f343c8bec1c641282f8016c1e1dc",
+        "src/math.c": "6cc452e3966eae550774fd2cd0e54f9164d5347d0713b50eeaebe953b98ad692",
+        "src/os.c": "9d7b96151f7bbcaa06ea4b17e1fab14112e689e8395ac1a31a5f84e70c8f8da1",
+        "src/ringbuffer.c": "bd250f0facbb70cf7323782d45d055db451f841aca9486b764afc7d18c981690",
+        "src/rng.c": "7ab371c7ecd1812ac3fa11cc0a157cf77eaaf382d93d12a4b9c759c7a3635b43",
+        "src/string.c": "ca71d3957d24434cf0cc8fb750488abf179492f5913b315d849c88c07f28df27",
+        "src/sx.c": "9fd63dc66b7fc6641c0cecb13d9ca7033115cbb276c10e59357f8df52465d1a8",
+        "src/threads.c": "efcc504fa0cb76fd56cfd5b6dd384ca7004afc133d68a622bb2cb4f2f6a9329e",
+        "src/timer.c": "147e646ad7db9b4252614d04678095a931435cc29684ca695e0f5091f11e6477",
+        "src/vmem.c": "7e2146e64ee7e0e6c57b056bc362f8e75584475bdb774c6f58d3524f6bc8b663"
+      }
+    },
+    "cJSON": {
+      "label": "cJSON 1.7.18",
+      "mode": "full_discovery",
+      "translation_units": [
+        "cJSON.c"
+      ],
+      "cold": {
+        "prompt_tokens": 2217,
+        "completion_tokens": 318,
+        "total_tokens": 2535,
+        "requests": 2,
+        "cache_hits": 0,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 0,
+        "group_requests": 1,
+        "cached_prompt_tokens": 512,
+        "seconds": 5.53
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 2,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 0,
+        "group_requests": 0,
+        "cached_prompt_tokens": 0,
+        "seconds": 1.66
+      },
+      "directory_model_cold": {
+        "groups": 1,
+        "tasks": 1,
+        "requests": 1,
+        "cache_hits": 0,
+        "total_tokens": 1797,
+        "prompt_tokens": 1613,
+        "completion_tokens": 184,
+        "errors": 0,
+        "explained": 8
+      },
+      "directory": {
+        "category_counts": {
+          "memory": 1,
+          "objects": 1,
+          "data": 2,
+          "callbacks": 2
+        },
+        "groups": 5,
+        "relations": 16,
+        "featured": 2,
+        "folded": 0,
+        "independent_macros": 0,
+        "macro_aliases": 0,
+        "compound_macros": 0,
+        "macro_forms": {}
+      },
+      "complete_functions": 112,
+      "previous_cost": {
+        "requests": 1,
+        "total_tokens": 729
+      },
+      "core": [
+        {
+          "interfaces": [
+            "cJSON_malloc",
+            "cJSON_free"
+          ],
+          "position": "primary"
+        }
+      ],
+      "reviewed_primary_relations": [
+        {
+          "category": "objects",
+          "title": "cJSON_Delete",
+          "kind": "single",
+          "roles": [
+            "destroy"
+          ],
+          "callers": 23,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "cJSON_Delete",
+              "file": "cJSON.c",
+              "line": 253,
+              "entry_kind": "function",
+              "caller_count": 23
+            }
+          ],
+          "review": "supported",
+          "reason": "遍历并清理对象和关联成员"
+        },
+        {
+          "category": "data",
+          "title": "cJSON_strdup",
+          "kind": "single",
+          "roles": [
+            "string"
+          ],
+          "callers": 6,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "cJSON_strdup",
+              "file": "cJSON.c",
+              "line": 188,
+              "entry_kind": "function",
+              "caller_count": 6
+            }
+          ],
+          "review": "supported",
+          "reason": "借助 hooks 复制字符串，保留了项目内存约定"
+        }
+      ],
+      "source_sha256": {
+        "cJSON.c": "75c51de8fa40ac9d7a99319c6330719bd692eb81c0a869265f3d4c682533f9b9"
+      }
+    },
+    "tlsf": {
+      "label": "TLSF 3.1",
+      "mode": "full_discovery",
+      "translation_units": [
+        "tlsf.c"
+      ],
+      "cold": {
+        "prompt_tokens": 2430,
+        "completion_tokens": 326,
+        "total_tokens": 2756,
+        "requests": 2,
+        "cache_hits": 0,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 0,
+        "group_requests": 1,
+        "cached_prompt_tokens": 1792,
+        "seconds": 5.15
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 2,
+        "disputed": 0,
+        "adopted": 0,
+        "wrappers": 0,
+        "group_requests": 0,
+        "cached_prompt_tokens": 0,
+        "seconds": 1.31
+      },
+      "directory_model_cold": {
+        "groups": 1,
+        "tasks": 1,
+        "requests": 1,
+        "cache_hits": 0,
+        "total_tokens": 650,
+        "prompt_tokens": 582,
+        "completion_tokens": 68,
+        "errors": 0,
+        "explained": 2
+      },
+      "directory": {
+        "category_counts": {
+          "memory": 2,
+          "data": 1,
+          "objects": 2,
+          "callbacks": 1
+        },
+        "groups": 5,
+        "relations": 5,
+        "featured": 1,
+        "folded": 0,
+        "independent_macros": 0,
+        "macro_aliases": 0,
+        "compound_macros": 0,
+        "macro_forms": {}
+      },
+      "complete_functions": 64,
+      "previous_cost": {
+        "requests": 1,
+        "total_tokens": 2132
+      },
+      "core": [
+        {
+          "interfaces": [
+            "tlsf_malloc",
+            "tlsf_free"
+          ],
+          "position": "primary"
+        },
+        {
+          "interfaces": [
+            "tlsf_memalign",
+            "tlsf_free"
+          ],
+          "position": "expanded"
+        }
+      ],
+      "reviewed_primary_relations": [
+        {
+          "category": "objects",
+          "title": "tlsf_create ↔ tlsf_destroy",
+          "kind": "pair",
+          "roles": [
+            "create",
+            "destroy"
+          ],
+          "callers": 1,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "tlsf_create",
+              "file": "tlsf.c",
+              "line": 1096,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "tlsf_destroy",
+              "file": "tlsf.c",
+              "line": 1134,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "uncertain",
+          "reason": "创建及销毁接口名称对应，但当前构建的 destroy 为空，不能据此声称存在释放效果"
+        }
+      ],
+      "source_sha256": {
+        "tlsf.c": "0bee4a8861ead6c38108ffc8135f5d3c4ed1958f109f4132e2251c9259bdaa9d"
+      }
+    },
+    "legacy": {
+      "label": "sx 兼容宏",
+      "mode": "directory_only",
+      "translation_units": [
+        "src/threads.c"
+      ],
+      "cold": {
+        "prompt_tokens": 3631,
+        "completion_tokens": 401,
+        "total_tokens": 4032,
+        "requests": 4,
+        "cache_hits": 0,
+        "seconds": 1.43
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 4,
+        "seconds": 0.02
+      },
+      "directory_model_cold": {
+        "groups": 4,
+        "tasks": 4,
+        "requests": 4,
+        "cache_hits": 0,
+        "total_tokens": 4032,
+        "prompt_tokens": 3631,
+        "completion_tokens": 401,
+        "errors": 0,
+        "explained": 15
+      },
+      "directory": {
+        "category_counts": {
+          "memory": 4,
+          "sync": 2,
+          "data": 2,
+          "threads": 2,
+          "locks": 2,
+          "callbacks": 3,
+          "system": 2,
+          "handles": 1,
+          "objects": 1
+        },
+        "groups": 19,
+        "relations": 72,
+        "featured": 6,
+        "folded": 11,
+        "independent_macros": 3,
+        "macro_aliases": 11,
+        "compound_macros": 0,
+        "macro_forms": {
+          "forward": 6,
+          "adapt": 8
+        }
+      },
+      "reviewed_primary_relations": [
+        {
+          "category": "memory",
+          "title": "sx_malloc ↔ sx_free",
+          "kind": "pair",
+          "roles": [
+            "allocate",
+            "free"
+          ],
+          "callers": 4,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_malloc",
+              "file": "include/sx/allocator.h",
+              "line": 74,
+              "entry_kind": "macro",
+              "macro_form": "adapt",
+              "caller_count": 1,
+              "build_conditions": [
+                "#if SX_CONFIG_DEBUG_ALLOCATOR → #else"
+              ]
+            },
+            {
+              "name": "sx_free",
+              "file": "include/sx/allocator.h",
+              "line": 78,
+              "entry_kind": "macro",
+              "macro_form": "adapt",
+              "caller_count": 1,
+              "build_conditions": [
+                "#if SX_CONFIG_DEBUG_ALLOCATOR → #else"
+              ]
+            }
+          ],
+          "review": "supported",
+          "reason": "同组调试参数适配宏，分别转到内部申请与归还"
+        },
+        {
+          "category": "sync",
+          "title": "sx_semaphore_wait ↔ sx_semaphore_post",
+          "kind": "pair",
+          "roles": [
+            "wait",
+            "notify"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_semaphore_wait",
+              "file": "src/threads.c",
+              "line": 443,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "sx_semaphore_post",
+              "file": "src/threads.c",
+              "line": 425,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "与默认构建相同的信号量操作"
+        },
+        {
+          "category": "memory",
+          "title": "sx__aligned_alloc ↔ sx__aligned_free",
+          "kind": "pair",
+          "roles": [
+            "allocate",
+            "free"
+          ],
+          "callers": 1,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx__aligned_alloc",
+              "file": "include/sx/allocator.h",
+              "line": 170,
+              "entry_kind": "inline",
+              "caller_count": 1
+            },
+            {
+              "name": "sx__aligned_free",
+              "file": "include/sx/allocator.h",
+              "line": 183,
+              "entry_kind": "inline",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "成对管理带对齐头的内存块"
+        },
+        {
+          "category": "locks",
+          "title": "c89atomic_spinlock_lock ↔ c89atomic_spinlock_unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "c89atomic_spinlock_lock",
+              "file": "3rdparty/c89atomic/c89atomic.h",
+              "line": 2322,
+              "entry_kind": "inline",
+              "caller_count": 0
+            },
+            {
+              "name": "c89atomic_spinlock_unlock",
+              "file": "3rdparty/c89atomic/c89atomic.h",
+              "line": 2335,
+              "entry_kind": "inline",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "自旋锁依赖在此构建中仍然可见"
+        },
+        {
+          "category": "locks",
+          "title": "sx_mutex_lock ↔ sx_mutex_unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_mutex_lock",
+              "file": "include/sx/threads.h",
+              "line": 65,
+              "entry_kind": "macro",
+              "macro_form": "forward",
+              "caller_count": 0,
+              "build_conditions": [
+                "#if SX_CONFIG_OBSOLETE_CODE"
+              ]
+            },
+            {
+              "name": "sx_mutex_unlock",
+              "file": "include/sx/threads.h",
+              "line": 66,
+              "entry_kind": "macro",
+              "macro_form": "forward",
+              "caller_count": 0,
+              "build_conditions": [
+                "#if SX_CONFIG_OBSOLETE_CODE"
+              ]
+            }
+          ],
+          "review": "supported",
+          "reason": "两个独立宏分别转到 enter 和 exit"
+        },
+        {
+          "category": "sync",
+          "title": "sx_signal_wait ↔ sx_signal_raise",
+          "kind": "pair",
+          "roles": [
+            "wait",
+            "notify"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "sx_signal_wait",
+              "file": "src/threads.c",
+              "line": 379,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "sx_signal_raise",
+              "file": "src/threads.c",
+              "line": 368,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "信号等待和触发"
+        }
+      ],
+      "source_sha256": {
+        "3rdparty/c89atomic/c89atomic.h": "a68fca51355f7eb8c0fa8343dac62f021af8abe2397235b4c7089bc2ff16cd6a",
+        "include/sx/allocator.h": "ef6336ee415762f30cfcd9f12ac092ee1c89fefd50055073bd54c5415abd2eb6",
+        "include/sx/threads.h": "b027bfba2bb0b3251c8a13baeefb0f148f40c2695f17fc4395e17a855f682a54",
+        "src/threads.c": "efcc504fa0cb76fd56cfd5b6dd384ca7004afc133d68a622bb2cb4f2f6a9329e"
+      }
+    },
+    "macros": {
+      "label": "纯宏池样例",
+      "mode": "directory_only",
+      "translation_units": [
+        "unit.c"
+      ],
+      "cold": {
+        "prompt_tokens": 336,
+        "completion_tokens": 54,
+        "total_tokens": 390,
+        "requests": 1,
+        "cache_hits": 0,
+        "seconds": 1.0
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 1,
+        "seconds": 0.03
+      },
+      "directory_model_cold": {
+        "groups": 1,
+        "tasks": 1,
+        "requests": 1,
+        "cache_hits": 0,
+        "total_tokens": 390,
+        "prompt_tokens": 336,
+        "completion_tokens": 54,
+        "errors": 0,
+        "explained": 2
+      },
+      "directory": {
+        "category_counts": {
+          "memory": 1
+        },
+        "groups": 1,
+        "relations": 1,
+        "featured": 1,
+        "folded": 0,
+        "independent_macros": 2,
+        "macro_aliases": 0,
+        "compound_macros": 0,
+        "macro_forms": {
+          "pure": 2
+        }
+      },
+      "reviewed_primary_relations": [
+        {
+          "category": "memory",
+          "title": "XXALLOC ↔ XXFREE",
+          "kind": "pair",
+          "roles": [
+            "borrow",
+            "return"
+          ],
+          "callers": 1,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "XXALLOC",
+              "file": "unit.c",
+              "line": 3,
+              "entry_kind": "macro",
+              "macro_form": "pure",
+              "caller_count": 1,
+              "build_conditions": []
+            },
+            {
+              "name": "XXFREE",
+              "file": "unit.c",
+              "line": 4,
+              "entry_kind": "macro",
+              "macro_form": "pure",
+              "caller_count": 1,
+              "build_conditions": []
+            }
+          ],
+          "review": "supported",
+          "reason": "纯宏直接从 current.head 弹出节点和压回同一链表，不释放底层存储"
+        }
+      ],
+      "source_sha256": {
+        "unit.c": "bd68ddfc4ed8367f5b5e0eb3b0508ff9e078d8ce6be09fb32f0d65ea09b17555"
+      }
+    },
+    "libuv": {
+      "label": "libuv 1.50.0",
+      "mode": "directory_only",
+      "translation_units": [
+        "src/threadpool.c",
+        "src/unix/async.c",
+        "src/unix/fs.c",
+        "src/unix/process.c",
+        "src/unix/thread.c",
+        "src/uv-common.c"
+      ],
+      "cold": {
+        "prompt_tokens": 15228,
+        "completion_tokens": 2240,
+        "total_tokens": 17468,
+        "requests": 17,
+        "cache_hits": 0,
+        "seconds": 5.69
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 17,
+        "seconds": 0.05
+      },
+      "directory_model_cold": {
+        "groups": 15,
+        "tasks": 17,
+        "requests": 17,
+        "cache_hits": 0,
+        "total_tokens": 17468,
+        "prompt_tokens": 15228,
+        "completion_tokens": 2240,
+        "errors": 0,
+        "explained": 82
+      },
+      "directory": {
+        "category_counts": {
+          "callbacks": 94,
+          "threads": 5,
+          "memory": 1,
+          "data": 9,
+          "locks": 2,
+          "custom": 3,
+          "system": 20,
+          "sync": 9,
+          "handles": 21,
+          "objects": 4
+        },
+        "groups": 168,
+        "relations": 316,
+        "featured": 16,
+        "folded": 0,
+        "independent_macros": 6,
+        "macro_aliases": 0,
+        "compound_macros": 3,
+        "macro_forms": {
+          "pure": 2,
+          "nested": 1,
+          "compound": 3
+        }
+      },
+      "reviewed_primary_relations": [
+        {
+          "category": "callbacks",
+          "title": "uv__req_register ↔ uv__req_unregister",
+          "kind": "pair",
+          "roles": [
+            "register",
+            "unregister"
+          ],
+          "callers": 40,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv__req_register",
+              "file": "src/uv-common.h",
+              "line": 242,
+              "entry_kind": "macro",
+              "macro_form": "pure",
+              "caller_count": 38,
+              "build_conditions": []
+            },
+            {
+              "name": "uv__req_unregister",
+              "file": "src/uv-common.h",
+              "line": 248,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 2,
+              "build_conditions": []
+            }
+          ],
+          "review": "supported",
+          "reason": "异步请求活动数的登记与撤销，不等于设置回调地址"
+        },
+        {
+          "category": "threads",
+          "title": "uv__work_submit",
+          "kind": "single",
+          "roles": [
+            "dispatch"
+          ],
+          "callers": 38,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv__work_submit",
+              "file": "src/threadpool.c",
+              "line": 266,
+              "entry_kind": "callback",
+              "caller_count": 38
+            }
+          ],
+          "review": "supported",
+          "reason": "初始化线程池并递交工作"
+        },
+        {
+          "category": "memory",
+          "title": "uv__malloc ↔ uv__free",
+          "kind": "pair",
+          "roles": [
+            "allocate",
+            "free"
+          ],
+          "callers": 30,
+          "common_callers": 5,
+          "source": [
+            {
+              "name": "uv__malloc",
+              "file": "src/uv-common.c",
+              "line": 75,
+              "entry_kind": "function",
+              "caller_count": 15
+            },
+            {
+              "name": "uv__free",
+              "file": "src/uv-common.c",
+              "line": 81,
+              "entry_kind": "function",
+              "caller_count": 20
+            }
+          ],
+          "review": "supported",
+          "reason": "同一组内存分配器回调"
+        },
+        {
+          "category": "locks",
+          "title": "uv_mutex_lock ↔ uv_mutex_unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 10,
+          "common_callers": 9,
+          "source": [
+            {
+              "name": "uv_mutex_lock",
+              "file": "src/unix/thread.c",
+              "line": 364,
+              "entry_kind": "function",
+              "caller_count": 9
+            },
+            {
+              "name": "uv_mutex_unlock",
+              "file": "src/unix/thread.c",
+              "line": 384,
+              "entry_kind": "function",
+              "caller_count": 10
+            }
+          ],
+          "review": "supported",
+          "reason": "pthread 互斥操作的成对包装"
+        },
+        {
+          "category": "system",
+          "title": "uv_hrtime",
+          "kind": "single",
+          "roles": [
+            "clock"
+          ],
+          "callers": 3,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv_hrtime",
+              "file": "include/uv.h",
+              "line": 1822,
+              "entry_kind": "function",
+              "caller_count": 3
+            }
+          ],
+          "review": "supported",
+          "reason": "高精度时钟声明及调用"
+        },
+        {
+          "category": "sync",
+          "title": "uv_cond_wait ↔ uv_cond_signal",
+          "kind": "pair",
+          "roles": [
+            "wait",
+            "notify"
+          ],
+          "callers": 4,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "uv_cond_wait",
+              "file": "src/unix/thread.c",
+              "line": 834,
+              "entry_kind": "function",
+              "caller_count": 2
+            },
+            {
+              "name": "uv_cond_signal",
+              "file": "src/unix/thread.c",
+              "line": 803,
+              "entry_kind": "function",
+              "caller_count": 3
+            }
+          ],
+          "review": "supported",
+          "reason": "条件变量等待与单次唤醒"
+        },
+        {
+          "category": "sync",
+          "title": "uv__sem_trywait ↔ uv__sem_post",
+          "kind": "pair",
+          "roles": [
+            "try_wait",
+            "notify"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv__sem_trywait",
+              "file": "src/unix/thread.c",
+              "line": 668,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "uv__sem_post",
+              "file": "src/unix/thread.c",
+              "line": 650,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "信号量的非阻塞尝试与发布"
+        },
+        {
+          "category": "handles",
+          "title": "uv__accept ↔ uv__close",
+          "kind": "pair",
+          "roles": [
+            "open",
+            "close"
+          ],
+          "callers": 6,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv__accept",
+              "file": "src/unix/internal.h",
+              "line": 289,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "uv__close",
+              "file": "src/unix/internal.h",
+              "line": 250,
+              "entry_kind": "function",
+              "caller_count": 6
+            }
+          ],
+          "review": "supported",
+          "reason": "接收连接产生描述符，stream.c 519–552 行可见错误路径上的关闭"
+        },
+        {
+          "category": "sync",
+          "title": "uv__custom_sem_trywait ↔ uv__custom_sem_post",
+          "kind": "pair",
+          "roles": [
+            "try_wait",
+            "notify"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv__custom_sem_trywait",
+              "file": "src/unix/thread.c",
+              "line": 619,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "uv__custom_sem_post",
+              "file": "src/unix/thread.c",
+              "line": 595,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "自定义信号量的非阻塞尝试与发布"
+        },
+        {
+          "category": "callbacks",
+          "title": "uv_once",
+          "kind": "single",
+          "roles": [
+            "callback"
+          ],
+          "callers": 4,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv_once",
+              "file": "src/unix/thread.c",
+              "line": 453,
+              "entry_kind": "callback",
+              "caller_count": 4
+            }
+          ],
+          "review": "supported",
+          "reason": "通过 pthread_once 调用一次初始化回调"
+        },
+        {
+          "category": "objects",
+          "title": "uv__handle_ref ↔ uv__handle_unref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 3,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv__handle_ref",
+              "file": "src/uv-common.h",
+              "line": 300,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 1,
+              "build_conditions": []
+            },
+            {
+              "name": "uv__handle_unref",
+              "file": "src/uv-common.h",
+              "line": 309,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 2,
+              "build_conditions": []
+            }
+          ],
+          "review": "supported",
+          "reason": "按标志启用或取消事件循环引用，不代表对象引用计数"
+        },
+        {
+          "category": "threads",
+          "title": "uv_thread_create ↔ uv_thread_join",
+          "kind": "pair",
+          "roles": [
+            "start",
+            "join"
+          ],
+          "callers": 1,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv_thread_create",
+              "file": "src/unix/thread.c",
+              "line": 126,
+              "entry_kind": "callback",
+              "caller_count": 0
+            },
+            {
+              "name": "uv_thread_join",
+              "file": "src/unix/thread.c",
+              "line": 294,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "创建线程与等待结果"
+        },
+        {
+          "category": "locks",
+          "title": "uv_rwlock_rdlock ↔ uv_rwlock_rdunlock",
+          "kind": "pair",
+          "roles": [
+            "read_lock",
+            "read_unlock"
+          ],
+          "callers": 1,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "uv_rwlock_rdlock",
+              "file": "src/unix/thread.c",
+              "line": 401,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "uv_rwlock_rdunlock",
+              "file": "src/unix/thread.c",
+              "line": 421,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "共享读锁的进入与退出"
+        },
+        {
+          "category": "sync",
+          "title": "uv_async_send",
+          "kind": "single",
+          "roles": [
+            "notify"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv_async_send",
+              "file": "src/unix/async.c",
+              "line": 93,
+              "entry_kind": "function",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "异步唤醒循环，不按普通网络数据发送归类"
+        },
+        {
+          "category": "handles",
+          "title": "uv__iou_fs_open ↔ uv__iou_fs_close",
+          "kind": "pair",
+          "roles": [
+            "open",
+            "close"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv__iou_fs_open",
+              "file": "src/unix/internal.h",
+              "line": 355,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "uv__iou_fs_close",
+              "file": "src/unix/internal.h",
+              "line": 348,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "提交异步打开和关闭操作，linux.c 829、960 行可查操作码"
+        },
+        {
+          "category": "objects",
+          "title": "uv_ref ↔ uv_unref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "uv_ref",
+              "file": "src/uv-common.c",
+              "line": 618,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "uv_unref",
+              "file": "src/uv-common.c",
+              "line": 623,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "通过内部句柄宏管理事件循环引用"
+        }
+      ],
+      "source_sha256": {
+        "include/uv.h": "d9c02416df8bc08b26ef3ac932b4be7658c2280dc5e9e212c920e273781d7144",
+        "src/threadpool.c": "e0db34c1bf86f020cc49285a5c3fcc383e9bd2ed7b0b959b5462624705d5322e",
+        "src/unix/async.c": "25f5834d39bc58d25ba0a1214597522e4f811ab9be1bf8ee549f0a74a623e552",
+        "src/unix/fs.c": "f46d8298499034b1377ad235fda00986b71320b2dcbe2947b49ca23943ed3897",
+        "src/unix/internal.h": "947b9b94c526404861e635c1d83a6a1cb4132968ee0ab2588e10269869f30d75",
+        "src/unix/process.c": "1f1a1cebd4b902bfef47d91ffda32729e8f85376ec8fbdaf1d88cf56fcaaffdf",
+        "src/unix/thread.c": "00eb9de2161ff4c8435c691069416f0bf6faaddb8118a276704cd7dd07039c2c",
+        "src/uv-common.c": "c311e17ae0f891c9eba52626adf9ea33a91b7459654eb1c20e56c24d30d6b446",
+        "src/uv-common.h": "d6ea1b4758bf662dd4110bbc9be366cd292d782e9ffa7bc816896fe7afb8a54d"
+      }
+    },
+    "glib": {
+      "label": "GLib 2.82.4",
+      "mode": "directory_only",
+      "translation_units": [
+        "glib/gasyncqueue.c",
+        "glib/gmain.c",
+        "glib/grefcount.c",
+        "glib/gstdio.c",
+        "glib/gthread.c",
+        "glib/gthreadpool.c"
+      ],
+      "cold": {
+        "prompt_tokens": 21003,
+        "completion_tokens": 2742,
+        "total_tokens": 23745,
+        "requests": 29,
+        "cache_hits": 0,
+        "seconds": 7.85
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 29,
+        "seconds": 0.05
+      },
+      "directory_model_cold": {
+        "groups": 28,
+        "tasks": 29,
+        "requests": 29,
+        "cache_hits": 0,
+        "total_tokens": 23745,
+        "prompt_tokens": 21003,
+        "completion_tokens": 2742,
+        "errors": 0,
+        "explained": 98
+      },
+      "directory": {
+        "category_counts": {
+          "locks": 16,
+          "data": 37,
+          "memory": 59,
+          "sync": 3,
+          "objects": 50,
+          "system": 23,
+          "threads": 2,
+          "custom": 1,
+          "callbacks": 85,
+          "handles": 10
+        },
+        "groups": 286,
+        "relations": 482,
+        "featured": 32,
+        "folded": 15,
+        "independent_macros": 28,
+        "macro_aliases": 15,
+        "compound_macros": 20,
+        "macro_forms": {
+          "adapt": 17,
+          "forward": 2,
+          "compound": 20,
+          "nested": 2,
+          "pure": 2
+        }
+      },
+      "reviewed_primary_relations": [
+        {
+          "category": "locks",
+          "title": "LOCK_CONTEXT ↔ UNLOCK_CONTEXT",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 50,
+          "common_callers": 48,
+          "source": [
+            {
+              "name": "LOCK_CONTEXT",
+              "file": "glib/gmain.c",
+              "line": 302,
+              "entry_kind": "macro",
+              "macro_form": "adapt",
+              "caller_count": 40,
+              "build_conditions": []
+            },
+            {
+              "name": "UNLOCK_CONTEXT",
+              "file": "glib/gmain.c",
+              "line": 303,
+              "entry_kind": "macro",
+              "macro_form": "adapt",
+              "caller_count": 40,
+              "build_conditions": []
+            }
+          ],
+          "review": "supported",
+          "reason": "上下文宏适配到互斥量字段"
+        },
+        {
+          "category": "locks",
+          "title": "g_mutex_lock ↔ g_mutex_unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 24,
+          "common_callers": 19,
+          "source": [
+            {
+              "name": "g_mutex_lock",
+              "file": "glib/gthread.c",
+              "line": 1259,
+              "entry_kind": "function",
+              "caller_count": 21
+            },
+            {
+              "name": "g_mutex_unlock",
+              "file": "glib/gthread.c",
+              "line": 1275,
+              "entry_kind": "function",
+              "caller_count": 22
+            }
+          ],
+          "review": "supported",
+          "reason": "同一互斥量的锁定和解锁"
+        },
+        {
+          "category": "memory",
+          "title": "g_malloc ↔ g_free",
+          "kind": "pair",
+          "roles": [
+            "allocate",
+            "free"
+          ],
+          "callers": 19,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "g_malloc",
+              "file": "glib/gmem.h",
+              "line": 83,
+              "entry_kind": "function",
+              "caller_count": 6
+            },
+            {
+              "name": "g_free",
+              "file": "glib/gmem.h",
+              "line": 73,
+              "entry_kind": "function",
+              "caller_count": 14
+            }
+          ],
+          "review": "supported",
+          "reason": "分配和释放内存的公开声明和调用"
+        },
+        {
+          "category": "sync",
+          "title": "g_cond_wait ↔ g_cond_broadcast",
+          "kind": "pair",
+          "roles": [
+            "wait",
+            "notify"
+          ],
+          "callers": 12,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "g_cond_wait",
+              "file": "glib/gthread.c",
+              "line": 1661,
+              "entry_kind": "function",
+              "caller_count": 7
+            },
+            {
+              "name": "g_cond_broadcast",
+              "file": "glib/gthread.c",
+              "line": 1692,
+              "entry_kind": "function",
+              "caller_count": 6
+            }
+          ],
+          "review": "supported",
+          "reason": "条件变量上的等待和广播"
+        },
+        {
+          "category": "locks",
+          "title": "g_async_queue_lock ↔ g_async_queue_unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 13,
+          "common_callers": 13,
+          "source": [
+            {
+              "name": "g_async_queue_lock",
+              "file": "glib/gasyncqueue.c",
+              "line": 205,
+              "entry_kind": "function",
+              "caller_count": 13
+            },
+            {
+              "name": "g_async_queue_unlock",
+              "file": "glib/gasyncqueue.c",
+              "line": 223,
+              "entry_kind": "function",
+              "caller_count": 13
+            }
+          ],
+          "review": "supported",
+          "reason": "对异步队列内的互斥量成对操作"
+        },
+        {
+          "category": "objects",
+          "title": "g_source_ref ↔ g_source_unref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 9,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_source_ref",
+              "file": "glib/gmain.c",
+              "line": 2187,
+              "entry_kind": "function",
+              "caller_count": 5
+            },
+            {
+              "name": "g_source_unref",
+              "file": "glib/gmain.c",
+              "line": 2329,
+              "entry_kind": "function",
+              "caller_count": 4
+            }
+          ],
+          "review": "supported",
+          "reason": "事件源的引用增减"
+        },
+        {
+          "category": "memory",
+          "title": "g_slice_alloc ↔ g_slice_free",
+          "kind": "pair",
+          "roles": [
+            "allocate",
+            "free"
+          ],
+          "callers": 11,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "g_slice_alloc",
+              "file": "glib/gslice.h",
+              "line": 34,
+              "entry_kind": "function",
+              "caller_count": 5
+            },
+            {
+              "name": "g_slice_free",
+              "file": "glib/gslice.h",
+              "line": 81,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 7,
+              "build_conditions": []
+            }
+          ],
+          "review": "supported",
+          "reason": "按切片大小分配并按宏中的类型大小归还"
+        },
+        {
+          "category": "locks",
+          "title": "G_LOCK ↔ G_UNLOCK",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 9,
+          "common_callers": 9,
+          "source": [
+            {
+              "name": "G_LOCK",
+              "file": "glib/gthread.h",
+              "line": 137,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 9,
+              "build_conditions": [
+                "#ifdef G_DEBUG_LOCKS → #else"
+              ]
+            },
+            {
+              "name": "G_UNLOCK",
+              "file": "glib/gthread.h",
+              "line": 138,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 9,
+              "build_conditions": [
+                "#ifdef G_DEBUG_LOCKS → #else"
+              ]
+            }
+          ],
+          "review": "supported",
+          "reason": "固定名称构造的锁引用和对应解锁"
+        },
+        {
+          "category": "system",
+          "title": "g_get_monotonic_time",
+          "kind": "single",
+          "roles": [
+            "clock"
+          ],
+          "callers": 8,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_get_monotonic_time",
+              "file": "glib/gmain.c",
+              "line": 2965,
+              "entry_kind": "function",
+              "caller_count": 8
+            }
+          ],
+          "review": "supported",
+          "reason": "读取单调时间"
+        },
+        {
+          "category": "threads",
+          "title": "g_thread_self",
+          "kind": "single",
+          "roles": [
+            "identity"
+          ],
+          "callers": 8,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_thread_self",
+              "file": "glib/gthread.c",
+              "line": 1089,
+              "entry_kind": "function",
+              "caller_count": 8
+            }
+          ],
+          "review": "supported",
+          "reason": "获取当前线程的对象"
+        },
+        {
+          "category": "sync",
+          "title": "g_wakeup_signal",
+          "kind": "single",
+          "roles": [
+            "notify"
+          ],
+          "callers": 8,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_wakeup_signal",
+              "file": "glib/gwakeup.h",
+              "line": 34,
+              "entry_kind": "function",
+              "caller_count": 8
+            }
+          ],
+          "review": "supported",
+          "reason": "触发唤醒对象的声明及使用"
+        },
+        {
+          "category": "objects",
+          "title": "g_main_context_ref ↔ g_main_context_unref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 6,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_main_context_ref",
+              "file": "glib/gmain.c",
+              "line": 469,
+              "entry_kind": "function",
+              "caller_count": 3
+            },
+            {
+              "name": "g_main_context_unref",
+              "file": "glib/gmain.c",
+              "line": 497,
+              "entry_kind": "function",
+              "caller_count": 3
+            }
+          ],
+          "review": "supported",
+          "reason": "主上下文的引用增减"
+        },
+        {
+          "category": "locks",
+          "title": "g_rw_lock_reader_lock ↔ g_rw_lock_reader_unlock",
+          "kind": "pair",
+          "roles": [
+            "read_lock",
+            "read_unlock"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_rw_lock_reader_lock",
+              "file": "glib/gthread.c",
+              "line": 1554,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "g_rw_lock_reader_unlock",
+              "file": "glib/gthread.c",
+              "line": 1589,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "读写锁的读侧进入与退出"
+        },
+        {
+          "category": "callbacks",
+          "title": "g_source_set_callback",
+          "kind": "single",
+          "roles": [
+            "register"
+          ],
+          "callers": 4,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_source_set_callback",
+              "file": "glib/gmain.c",
+              "line": 1742,
+              "entry_kind": "function",
+              "caller_count": 4
+            }
+          ],
+          "review": "supported",
+          "reason": "构造回调数据并设置事件源回调"
+        },
+        {
+          "category": "system",
+          "title": "g_get_real_time",
+          "kind": "single",
+          "roles": [
+            "clock"
+          ],
+          "callers": 3,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_get_real_time",
+              "file": "glib/gmain.c",
+              "line": 2838,
+              "entry_kind": "function",
+              "caller_count": 3
+            }
+          ],
+          "review": "supported",
+          "reason": "读取实时时钟"
+        },
+        {
+          "category": "objects",
+          "title": "g_thread_ref ↔ g_thread_unref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 3,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_thread_ref",
+              "file": "glib/gthread.c",
+              "line": 831,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "g_thread_unref",
+              "file": "glib/gthread.c",
+              "line": 854,
+              "entry_kind": "function",
+              "caller_count": 3
+            }
+          ],
+          "review": "supported",
+          "reason": "线程对象引用增减"
+        },
+        {
+          "category": "objects",
+          "title": "g_async_queue_ref ↔ g_async_queue_unref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_async_queue_ref",
+              "file": "glib/gasyncqueue.c",
+              "line": 113,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "g_async_queue_unref",
+              "file": "glib/gasyncqueue.c",
+              "line": 174,
+              "entry_kind": "function",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "异步队列引用增减"
+        },
+        {
+          "category": "locks",
+          "title": "g_rec_mutex_lock ↔ g_rec_mutex_unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_rec_mutex_lock",
+              "file": "glib/gthread.c",
+              "line": 1375,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "g_rec_mutex_unlock",
+              "file": "glib/gthread.c",
+              "line": 1394,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "递归互斥量的加锁与解锁"
+        },
+        {
+          "category": "memory",
+          "title": "g_slist_alloc ↔ g_slist_free",
+          "kind": "pair",
+          "roles": [
+            "allocate",
+            "free"
+          ],
+          "callers": 2,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_slist_alloc",
+              "file": "glib/gslist.h",
+              "line": 49,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "g_slist_free",
+              "file": "glib/gslist.h",
+              "line": 51,
+              "entry_kind": "function",
+              "caller_count": 2
+            }
+          ],
+          "review": "uncertain",
+          "reason": "申请的是单个节点，free 释放整条链，不能直接解释为一对一的归还"
+        },
+        {
+          "category": "callbacks",
+          "title": "g_async_queue_push ↔ g_async_queue_pop",
+          "kind": "pair",
+          "roles": [
+            "produce",
+            "consume"
+          ],
+          "callers": 1,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "g_async_queue_push",
+              "file": "glib/gasyncqueue.c",
+              "line": 240,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "g_async_queue_pop",
+              "file": "glib/gasyncqueue.c",
+              "line": 401,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "异步队列入队和出队"
+        },
+        {
+          "category": "objects",
+          "title": "g_hash_table_destroy",
+          "kind": "single",
+          "roles": [
+            "destroy"
+          ],
+          "callers": 1,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_hash_table_destroy",
+              "file": "glib/ghash.h",
+              "line": 69,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "哈希表销毁声明及调用"
+        },
+        {
+          "category": "objects",
+          "title": "g_main_loop_ref ↔ g_main_loop_unref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 1,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_main_loop_ref",
+              "file": "glib/gmain.c",
+              "line": 4385,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "g_main_loop_unref",
+              "file": "glib/gmain.c",
+              "line": 4403,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "主循环引用增减"
+        },
+        {
+          "category": "memory",
+          "title": "g_string_free",
+          "kind": "compound",
+          "roles": [
+            "free"
+          ],
+          "callers": 1,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_string_free",
+              "file": "glib/gstring.h",
+              "line": 71,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 1,
+              "build_conditions": [
+                "#if G_GNUC_CHECK_VERSION (2, 0) && (GLIB_VERSION_MIN_REQUIRED >= GLIB_VERSION_2_76)",
+                "#if !defined(__cplusplus) || !G_GNUC_CHECK_VERSION (6, 1) || G_GNUC_CHECK_VERSION (7, 3)"
+              ]
+            }
+          ],
+          "review": "supported",
+          "reason": "字符串对象清理宏，字符区是否释放受参数影响"
+        },
+        {
+          "category": "handles",
+          "title": "g_unix_pipe_open ↔ g_unix_pipe_close",
+          "kind": "pair",
+          "roles": [
+            "open",
+            "close"
+          ],
+          "callers": 1,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_unix_pipe_open",
+              "file": "glib/glib-unix.h",
+              "line": 187,
+              "entry_kind": "inline",
+              "caller_count": 0
+            },
+            {
+              "name": "g_unix_pipe_close",
+              "file": "glib/glib-unix.h",
+              "line": 279,
+              "entry_kind": "inline",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "管道打开与按端关闭，单次关闭仅针对指定端"
+        },
+        {
+          "category": "objects",
+          "title": "g_atomic_ref_count_inc ↔ g_atomic_ref_count_dec",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_atomic_ref_count_inc",
+              "file": "glib/grefcount.c",
+              "line": 214,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "g_atomic_ref_count_dec",
+              "file": "glib/grefcount.c",
+              "line": 241,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "原子引用计数的增减"
+        },
+        {
+          "category": "objects",
+          "title": "g_mem_chunk_create ↔ g_mem_chunk_destroy",
+          "kind": "pair",
+          "roles": [
+            "create",
+            "destroy"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_mem_chunk_create",
+              "file": "glib/deprecated/gallocator.h",
+              "line": 39,
+              "entry_kind": "macro",
+              "macro_form": "adapt",
+              "caller_count": 0,
+              "build_conditions": []
+            },
+            {
+              "name": "g_mem_chunk_destroy",
+              "file": "glib/deprecated/gallocator.h",
+              "line": 47,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "旧内存块管理器的创建宏和销毁声明"
+        },
+        {
+          "category": "locks",
+          "title": "g_pointer_bit_lock",
+          "kind": "compound",
+          "roles": [
+            "lock"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_pointer_bit_lock",
+              "file": "glib/gbitlock.h",
+              "line": 75,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 0,
+              "build_conditions": [
+                "#ifdef __GNUC__"
+              ]
+            }
+          ],
+          "review": "supported",
+          "reason": "位锁宏含检查和实际锁操作"
+        },
+        {
+          "category": "objects",
+          "title": "g_ref_count_inc ↔ g_ref_count_dec",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_ref_count_inc",
+              "file": "glib/grefcount.c",
+              "line": 95,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "g_ref_count_dec",
+              "file": "glib/grefcount.c",
+              "line": 132,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "普通引用计数的增减"
+        },
+        {
+          "category": "locks",
+          "title": "G_RW_LOCK_READER_AUTO_LOCK",
+          "kind": "compound",
+          "roles": [
+            "guard"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "G_RW_LOCK_READER_AUTO_LOCK",
+              "file": "glib/gthread.h",
+              "line": 809,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 0,
+              "build_conditions": [
+                "#ifdef g_autoptr"
+              ]
+            }
+          ],
+          "review": "supported",
+          "reason": "作用域内自动管理读锁的宏"
+        },
+        {
+          "category": "locks",
+          "title": "G_RW_LOCK_WRITER_AUTO_LOCK",
+          "kind": "compound",
+          "roles": [
+            "guard"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "G_RW_LOCK_WRITER_AUTO_LOCK",
+              "file": "glib/gthread.h",
+              "line": 711,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 0,
+              "build_conditions": [
+                "#ifdef g_autoptr"
+              ]
+            }
+          ],
+          "review": "supported",
+          "reason": "作用域内自动管理写锁的宏"
+        },
+        {
+          "category": "objects",
+          "title": "g_source_callback_ref ↔ g_source_callback_unref",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_source_callback_ref",
+              "file": "glib/gmain.c",
+              "line": 1617,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "g_source_callback_unref",
+              "file": "glib/gmain.c",
+              "line": 1625,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "回调数据结构的引用增减"
+        },
+        {
+          "category": "locks",
+          "title": "g_static_mutex_lock ↔ g_static_mutex_unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "g_static_mutex_lock",
+              "file": "glib/deprecated/gthread.h",
+              "line": 146,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 0,
+              "build_conditions": []
+            },
+            {
+              "name": "g_static_mutex_unlock",
+              "file": "glib/deprecated/gthread.h",
+              "line": 150,
+              "entry_kind": "macro",
+              "macro_form": "compound",
+              "caller_count": 0,
+              "build_conditions": []
+            }
+          ],
+          "review": "supported",
+          "reason": "旧版静态互斥量向底层互斥量转发"
+        }
+      ],
+      "source_sha256": {
+        "glib/deprecated/gallocator.h": "5fcfeedce2b1c72df6a9840534a32a57d9e13fd311d9020f6f58c91be5f5fee4",
+        "glib/deprecated/gthread.h": "606c6e20791fce6054e22f8c2c55f90b9133b1ef327667560bb5224faae2d783",
+        "glib/gasyncqueue.c": "2984e6d28d68f371603eea85b48c306feeec8cc9ec17b00e1221edd21f4605d0",
+        "glib/gbitlock.h": "a82a7bf928f3a64e4b90f7ff5d95a1299348168f63af0bb4c377ed35d4a1a1c8",
+        "glib/ghash.h": "a42530b22c661438bdf1259b4d79453629bb4d5cc29f8ac7d0ef6784208eadcc",
+        "glib/glib-unix.h": "446b77e6f71cc27a76e5bf1558368d1afba53b797d0f55e7424eab62cdac0dfc",
+        "glib/gmain.c": "39dffe4163c48dd15462f3817418d66cb960cef42a78adc047e2547636109a39",
+        "glib/gmem.h": "03ed80329e113c8fa2122c33dff87a8f893ec02af46df5e217b1d05b7bb2654f",
+        "glib/grefcount.c": "adaed367fad20cf7283937e27f642a2cdc50625ea84f2a4849310fd934fd014a",
+        "glib/gslice.h": "ffec84451a050bf4eab5426525539a0c3cef0015503618c9170ffae138e5bfda",
+        "glib/gslist.h": "b0a77cf06286d8ed9b77d18e39e22615b8f587c6b7fa2bb45f9a2e324fef4f26",
+        "glib/gstdio.c": "78b12b1b3b42e1f4dab47ad9ef95b36df6eaf43c705e9f0a6045649e899a9957",
+        "glib/gstring.h": "1809d442c128f37ad56dfa151fc185d36c3bfe85c138b405ba2ed8a9921abe7b",
+        "glib/gthread.c": "f7951ec804cfbbac34b25d1599a10a54fb207b78332d3c19785a79557ce15a18",
+        "glib/gthread.h": "e0570e3dcff626da15e7f42bd9f6e63a6a1f886bf15289188ff135f6f095e95c",
+        "glib/gthreadpool.c": "8af91db5e8d6ed7ac6531c31d2af433dabf05d64f64dd314776740d8337a2ef6",
+        "glib/gwakeup.h": "9204fde7364ea4b4862d83c9c6663b0bfad41269a819081a2d8ec4940ad56b0b"
+      }
+    },
+    "llvm": {
+      "label": "LLVM 18 ADT",
+      "mode": "directory_only",
+      "translation_units": [
+        "usage.cpp"
+      ],
+      "cold": {
+        "prompt_tokens": 4568,
+        "completion_tokens": 783,
+        "total_tokens": 5351,
+        "requests": 9,
+        "cache_hits": 0,
+        "seconds": 2.8
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 9,
+        "seconds": 0.35
+      },
+      "directory_model_cold": {
+        "groups": 8,
+        "tasks": 9,
+        "requests": 9,
+        "cache_hits": 0,
+        "total_tokens": 5351,
+        "prompt_tokens": 4568,
+        "completion_tokens": 783,
+        "errors": 0,
+        "explained": 30
+      },
+      "directory": {
+        "category_counts": {
+          "cpp": 12,
+          "objects": 7
+        },
+        "groups": 19,
+        "relations": 48,
+        "featured": 8,
+        "folded": 0,
+        "independent_macros": 0,
+        "macro_aliases": 0,
+        "compound_macros": 0,
+        "macro_forms": {}
+      },
+      "reviewed_primary_relations": [
+        {
+          "category": "cpp",
+          "title": "llvm::IntrusiveRefCntPtr::get",
+          "kind": "single",
+          "roles": [
+            "smart"
+          ],
+          "callers": 9,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::IntrusiveRefCntPtr::get",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 205,
+              "entry_kind": "cpp",
+              "caller_count": 9
+            }
+          ],
+          "review": "supported",
+          "reason": "智能指针访问托管对象"
+        },
+        {
+          "category": "objects",
+          "title": "llvm::IntrusiveRefCntPtr::retain ↔ llvm::IntrusiveRefCntPtr::release",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 5,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::IntrusiveRefCntPtr::retain",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 226,
+              "entry_kind": "function",
+              "caller_count": 3
+            },
+            {
+              "name": "llvm::IntrusiveRefCntPtr::release",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 231,
+              "entry_kind": "function",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "向 IntrusiveRefCntPtrInfo 转发引用变更"
+        },
+        {
+          "category": "cpp",
+          "title": "llvm::detail::scope_exit::release",
+          "kind": "single",
+          "roles": [
+            "disarm"
+          ],
+          "callers": 1,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::detail::scope_exit::release",
+              "file": "llvm/ADT/ScopeExit.h",
+              "line": 42,
+              "entry_kind": "cpp",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "撤销作用域退出回调"
+        },
+        {
+          "category": "objects",
+          "title": "llvm::IntrusiveRefCntPtrInfo::retain ↔ llvm::IntrusiveRefCntPtrInfo::release",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::IntrusiveRefCntPtrInfo::retain",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 163,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "llvm::IntrusiveRefCntPtrInfo::release",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 164,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "将操作转交对象的 Retain 和 Release"
+        },
+        {
+          "category": "objects",
+          "title": "llvm::RefCountedBase::Retain ↔ llvm::RefCountedBase::Release",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::RefCountedBase::Retain",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 98,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "llvm::RefCountedBase::Release",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 100,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "非原子引用计数增减"
+        },
+        {
+          "category": "cpp",
+          "title": "llvm::RefCountedBase::RefCountedBase<Derived> ↔ llvm::RefCountedBase::~RefCountedBase<Derived>",
+          "kind": "pair",
+          "roles": [
+            "construct",
+            "destruct"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::RefCountedBase::RefCountedBase<Derived>",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 81,
+              "entry_kind": "cpp",
+              "caller_count": 0
+            },
+            {
+              "name": "llvm::RefCountedBase::~RefCountedBase<Derived>",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 85,
+              "entry_kind": "cpp",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "引用计数基类的构造与析构"
+        },
+        {
+          "category": "objects",
+          "title": "llvm::ThreadSafeRefCountedBase::Retain ↔ llvm::ThreadSafeRefCountedBase::Release",
+          "kind": "pair",
+          "roles": [
+            "retain",
+            "drop"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::ThreadSafeRefCountedBase::Retain",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 131,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "llvm::ThreadSafeRefCountedBase::Release",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 133,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "原子引用计数增减"
+        },
+        {
+          "category": "cpp",
+          "title": "llvm::ThreadSafeRefCountedBase::ThreadSafeRefCountedBase<Derived> ↔ llvm::ThreadSafeRefCountedBase::~ThreadSafeRefCountedBase<Derived>",
+          "kind": "pair",
+          "roles": [
+            "construct",
+            "destruct"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::ThreadSafeRefCountedBase::ThreadSafeRefCountedBase<Derived>",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 113,
+              "entry_kind": "cpp",
+              "caller_count": 0
+            },
+            {
+              "name": "llvm::ThreadSafeRefCountedBase::~ThreadSafeRefCountedBase<Derived>",
+              "file": "llvm/ADT/IntrusiveRefCntPtr.h",
+              "line": 118,
+              "entry_kind": "cpp",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "线程安全引用计数基类的构造和析构"
+        }
+      ],
+      "source_sha256": {
+        "llvm/ADT/IntrusiveRefCntPtr.h": "f722ed65e05a3c9d90eec56aadb09751be5e9fe0c0c2ec519498064db679840a",
+        "llvm/ADT/ScopeExit.h": "cfd85700aee0bfab210ff3c25e7a137d3b31b29ba89c957b3a10c6f25e6be053",
+        "usage.cpp": "de1a6034ca4f6919bf18c9923260609f334c7c9c5f6e9dfa0030e70f87cb8cef"
+      }
+    },
+    "llvm_support": {
+      "label": "LLVM 18 Support",
+      "mode": "directory_only",
+      "translation_units": [
+        "usage.cpp"
+      ],
+      "cold": {
+        "prompt_tokens": 3236,
+        "completion_tokens": 503,
+        "total_tokens": 3739,
+        "requests": 4,
+        "cache_hits": 0,
+        "seconds": 1.48
+      },
+      "warm": {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "requests": 0,
+        "cache_hits": 4,
+        "seconds": 0.02
+      },
+      "directory_model_cold": {
+        "groups": 4,
+        "tasks": 4,
+        "requests": 4,
+        "cache_hits": 0,
+        "total_tokens": 3739,
+        "prompt_tokens": 3236,
+        "completion_tokens": 503,
+        "errors": 0,
+        "explained": 16
+      },
+      "directory": {
+        "category_counts": {
+          "memory": 3,
+          "locks": 4,
+          "cpp": 3,
+          "objects": 1
+        },
+        "groups": 11,
+        "relations": 29,
+        "featured": 5,
+        "folded": 0,
+        "independent_macros": 0,
+        "macro_aliases": 0,
+        "compound_macros": 0,
+        "macro_forms": {}
+      },
+      "reviewed_primary_relations": [
+        {
+          "category": "memory",
+          "title": "llvm::BumpPtrAllocatorImpl::Allocate → llvm::BumpPtrAllocatorImpl::Reset",
+          "kind": "pair",
+          "roles": [
+            "allocate",
+            "reset"
+          ],
+          "callers": 3,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "llvm::BumpPtrAllocatorImpl::Allocate",
+              "file": "llvm/Support/Allocator.h",
+              "line": 148,
+              "entry_kind": "function",
+              "caller_count": 2
+            },
+            {
+              "name": "llvm::BumpPtrAllocatorImpl::Reset",
+              "file": "llvm/Support/Allocator.h",
+              "line": 123,
+              "entry_kind": "function",
+              "caller_count": 2
+            }
+          ],
+          "review": "supported",
+          "reason": "分配和整池重置，明确不按单块释放展示"
+        },
+        {
+          "category": "locks",
+          "title": "llvm::sys::SmartRWMutex::lock_shared ↔ llvm::sys::SmartRWMutex::unlock_shared",
+          "kind": "pair",
+          "roles": [
+            "read_lock",
+            "read_unlock"
+          ],
+          "callers": 1,
+          "common_callers": 1,
+          "source": [
+            {
+              "name": "llvm::sys::SmartRWMutex::lock_shared",
+              "file": "llvm/Support/RWMutex.h",
+              "line": 101,
+              "entry_kind": "function",
+              "caller_count": 1
+            },
+            {
+              "name": "llvm::sys::SmartRWMutex::unlock_shared",
+              "file": "llvm/Support/RWMutex.h",
+              "line": 113,
+              "entry_kind": "function",
+              "caller_count": 1
+            }
+          ],
+          "review": "supported",
+          "reason": "共享锁进入和退出"
+        },
+        {
+          "category": "cpp",
+          "title": "llvm::BumpPtrAllocatorImpl::BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay> ↔ llvm::BumpPtrAllocatorImpl::~BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay>",
+          "kind": "pair",
+          "roles": [
+            "construct",
+            "destruct"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::BumpPtrAllocatorImpl::BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay>",
+              "file": "llvm/Support/Allocator.h",
+              "line": 86,
+              "entry_kind": "cpp",
+              "caller_count": 0
+            },
+            {
+              "name": "llvm::BumpPtrAllocatorImpl::~BumpPtrAllocatorImpl<AllocatorT, SlabSize, SizeThreshold, GrowthDelay>",
+              "file": "llvm/Support/Allocator.h",
+              "line": 97,
+              "entry_kind": "cpp",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "分配器构造和析构，包含移动构造重载"
+        },
+        {
+          "category": "cpp",
+          "title": "llvm::SpecificBumpPtrAllocator::SpecificBumpPtrAllocator<T> ↔ llvm::SpecificBumpPtrAllocator::~SpecificBumpPtrAllocator<T>",
+          "kind": "pair",
+          "roles": [
+            "construct",
+            "destruct"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::SpecificBumpPtrAllocator::SpecificBumpPtrAllocator<T>",
+              "file": "llvm/Support/Allocator.h",
+              "line": 391,
+              "entry_kind": "cpp",
+              "caller_count": 0
+            },
+            {
+              "name": "llvm::SpecificBumpPtrAllocator::~SpecificBumpPtrAllocator<T>",
+              "file": "llvm/Support/Allocator.h",
+              "line": 393,
+              "entry_kind": "cpp",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "类型化分配器的构造和析构"
+        },
+        {
+          "category": "locks",
+          "title": "llvm::sys::SmartMutex::lock ↔ llvm::sys::SmartMutex::unlock",
+          "kind": "pair",
+          "roles": [
+            "lock",
+            "unlock"
+          ],
+          "callers": 0,
+          "common_callers": 0,
+          "source": [
+            {
+              "name": "llvm::sys::SmartMutex::lock",
+              "file": "llvm/Support/Mutex.h",
+              "line": 33,
+              "entry_kind": "function",
+              "caller_count": 0
+            },
+            {
+              "name": "llvm::sys::SmartMutex::unlock",
+              "file": "llvm/Support/Mutex.h",
+              "line": 45,
+              "entry_kind": "function",
+              "caller_count": 0
+            }
+          ],
+          "review": "supported",
+          "reason": "递归互斥量或单线程计数模式的进入与退出"
+        }
+      ],
+      "source_sha256": {
+        "llvm/Support/Allocator.h": "4825f2bbdc46f446df863d41ec03f314aa618e2f6eb69c11ac963cb8a168fc4c",
+        "llvm/Support/Mutex.h": "b4a37b73d7206281849f83f14a2fd19c60f5b493df7b83133fd1d9e909ff9ef5",
+        "llvm/Support/RWMutex.h": "7a0bb921f14f17479931ebf800efcd8892e23e2acf648093efa828afd9f1f0df",
+        "usage.cpp": "f63d506bd18f17c1a2b79bdfe406a8d4a49d7d246486d4129462d34656d42393"
+      }
+    }
+  }
+}

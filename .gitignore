@@ -99,6 +99,8 @@ Thumbs.db
 
 # Test outputs
 scan_output.log
+# Keep local browser recordings out of the WebUI documentation assets.
+/docs/design/webui/assets/primitives/*.webm
 test/*/build/
 test/*/codeql_runs/
 test/*/.zscope*

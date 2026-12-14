@@ -2,6 +2,10 @@
 
 本目录保存有明确日期或运行身份的评测、成本分析和源码审查资料。结果只对应当次输入、配置与方法，不代表当前版本的默认成绩。
 
+- [全类别接口与独立宏评测（2026-12-14）](2026-12-14-api-directory.md) · [覆盖矩阵](2026-12-14-api-directory-matrix.md) · [逐项核对和用量明细](2026-12-14-api-directory.json)
+- [项目原语资源目录与外部模型对照（2026-12-13）](2026-12-13-resource-catalog.md) · [配对、调用覆盖和用量明细](2026-12-13-resource-catalog.json)
+- [项目原语发现对照记录（2026-12-12）](2026-12-12-resource-discovery.md)
+- [12 项代码审查问题修复报告（2026-12-10）](2026-12-10-uncommitted-fixes.md)
 - [副驾驶与自适应静态扫描开发回执（2026-12-07）](2026-12-07-adaptive-scan-assistant-selftest.md)
 - [fast 精确率优化 v2 开发自测（2026-12-05）](fast_precision_optimization_selftest.md)
 - [balanced Batch 1–3A 开发自测（2026-12-06）](balanced_optimization_selftest.md)
