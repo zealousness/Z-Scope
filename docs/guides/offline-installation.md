@@ -4,12 +4,14 @@ Portable 包解压后就能用。每个包都带有 Python 3.13、Z-SCOPE 和对
 
 ## 1. 选对安装包
 
-在运行 Z-SCOPE 的机器上执行 `uname -m`，根据输出选择 `x86_64` 或 `aarch64`。再按工程语言选择 `cpp` 或 `java`。
+在运行 Z-SCOPE 的机器上执行 `uname -m`。从 [v1.3.8 下载页](https://github.com/zealousness/Z-Scope/releases/tag/v1.3.8) 下载对应的压缩包和 `SHA256SUMS`，放在同一目录。
 
-| 工程 | 文件名示例（x86_64） | 包内主要工具 |
-|---|---|---|
-| C/C++ | `zscope-1.3.7-linux-x86_64-cpp-portable.tar.gz` | 批量索引工具、clangd、LLVM/Clang 18、gllvm、SVF 3.2、GCC/G++、CMake、Make 和 Ninja |
-| Java | `zscope-1.3.7-linux-x86_64-java-portable.tar.gz` | JDK 21、Maven、JavaParser、Spoon、SootUp、WALA 和 Joern |
+| 机器架构 | C/C++ 免安装包 |
+|---|---|
+| x86_64 | `zscope-1.3.8-linux-x86_64-cpp-portable.tar.gz` |
+| aarch64（ARM64） | `zscope-1.3.8-linux-aarch64-cpp-portable.tar.gz` |
+
+包内已有批量索引工具、clangd、LLVM/Clang 18、gllvm、SVF 3.2、GCC/G++、CMake、Make 和 Ninja。Java 工程请参照[安装指南](../../README.md#安装指南)从源码安装。
 
 包里没有工程本身的依赖、Gradle、CodeQL 或模型服务。完全断网时，需要事先准备工程依赖和本地可访问的模型。运行时使用宿主机的 glibc，具体兼容范围请查看对应包的 `.abi.json` 和 `.smoke.json`。
 
@@ -17,20 +19,20 @@ Portable 包解压后就能用。每个包都带有 Python 3.13、Z-SCOPE 和对
 
 下面以 x86_64 的 C/C++ 包为例。请把 `package` 改成实际下载的文件名。在同一终端中依次操作，任何一步失败都先停止，核对文件后再继续。
 
-正式签名包需要同一版本的 `SHA256SUMS`、`SHA256SUMS.sig` 和可信的发布公钥 `public-key.pem`。先验证校验清单的签名。
+v1.3.8 的 C/C++ 包未签名，直接用下面的命令校验压缩包即可。校验值可用于检查下载的文件是否完整。
+
+```bash
+package=zscope-1.3.8-linux-x86_64-cpp-portable.tar.gz
+awk -v name="$package" '$2 == name' SHA256SUMS | sha256sum -c -
+```
+
+看到对应文件名和 `OK` 后再解压。
+
+如果使用其他版本的签名包，先用可信的发布公钥 `public-key.pem` 和配套的 `SHA256SUMS.sig` 验证校验清单。看到 `Verified OK` 后，再按上面的方法校验压缩包。
 
 ```bash
 openssl dgst -sha256 -verify public-key.pem -signature SHA256SUMS.sig SHA256SUMS
 ```
-
-看到 `Verified OK` 后，校验选中的压缩包。只下载一个包也可以单独检查。
-
-```bash
-package=zscope-1.3.7-linux-x86_64-cpp-portable.tar.gz
-awk -v name="$package" '$2 == name' SHA256SUMS | sha256sum -c -
-```
-
-本地自行构建的 `unsigned-local` 包没有签名，可用构建目录里的 `SHA256SUMS` 检查文件是否完整。
 
 ## 3. 解压并检查版本
 
