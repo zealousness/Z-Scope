@@ -357,6 +357,24 @@ def test_dashboard_reuses_only_verified_source_metadata(library, tmp_path, monke
         library.close()
 
 
+def test_wiki_badge_counts_only_current_top_level_conflicts_without_json_extension(tmp_path):
+    from zscope.web.wiki_service import _conflict_count
+
+    with WikiStore(tmp_path) as store:
+        store.connection.create_function("json_extract", 2, None)
+        store.connection.executemany(
+            "INSERT INTO constraints (revision_id, constraint_id, constraint_json) VALUES (?, ?, ?)",
+            [
+                ("old", "one", '{"status":"conflicted"}'),
+                ("current", "one", '{"status": "conflicted"}'),
+                ("current", "two", '{"status":"active","previous":{"status":"conflicted"}}'),
+                ("current", "three", '{"statement":"conflicted"}'),
+            ],
+        )
+        assert _conflict_count(store, "current") == 1
+        assert _conflict_count(store, "empty") == 0
+
+
 def test_wiki_conflicts_show_published_groups_and_sources_even_when_stale(
     http, library, tmp_path, monkeypatch
 ):

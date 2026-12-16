@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import sqlite3
 import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -40,19 +39,14 @@ def _conflict_rows(store: WikiStore, revision_id: str):
 
 
 def _conflict_count(store: WikiStore, revision_id: str) -> int:
-    # The sidebar is present even on pages that never open the knowledge base.
-    # Leave the full statements, provenance and conflict graph in SQLite.
-    try:
-        (count,) = store.connection.execute(
-            "SELECT COUNT(*) FROM constraints WHERE revision_id=? "
-            "AND json_extract(constraint_json, '$.status') = 'conflicted'",
-            (revision_id,),
-        ).fetchone()
-        return int(count)
-    except sqlite3.OperationalError as exc:
-        if "no such function: json_extract" not in str(exc):
-            raise
-        return sum(1 for _ in _conflict_rows(store, revision_id))
+    # SQLite 3.8 has no JSON functions. Only decode possible matches for the
+    # sidebar, and check the top-level status in case another field matches.
+    candidates = store.connection.execute(
+        "SELECT constraint_json FROM constraints WHERE revision_id=? "
+        "AND instr(constraint_json, ?) > 0",
+        (revision_id, '"conflicted"'),
+    )
+    return sum(json.loads(raw).get("status") == "conflicted" for (raw,) in candidates)
 
 
 def _conflict_groups(rows, sources):
