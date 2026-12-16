@@ -213,6 +213,39 @@ def test_partial_counterclaim_needs_a_current_site_local_contradiction(change, e
     assert issue["candidate_disposition"] == ("rejected_with_evidence" if expected else "needs_review")
 
 
+@pytest.mark.parametrize(
+    ("start", "end", "line", "expected"),
+    [
+        (1, 1, 1, True),
+        (None, 1, 1, False),
+        (1, None, 1, False),
+        (True, 1, 1, False),
+        (1, 1.0, 1, False),
+        (1, 1, True, False),
+        (0, 0, 0, False),
+        (-1, -1, -1, False),
+    ],
+)
+def test_site_line_numbers_require_positive_integers(start, end, line, expected):
+    from zscope.core.validation.claims import _site_local_refutation
+
+    location = {"file": "example.c", "start_line": start, "end_line": end}
+    issue = {
+        "file": location["file"],
+        "line": line,
+        "obligation_positive_conditions": ["example"],
+        "v3_tool_fact_catalog": {
+            "row": {
+                "tool_name": "read_code",
+                "dependency_code_hash": "digest",
+                "location": location,
+            }
+        },
+    }
+    fact = {"condition_ids": ["example"], "condition_outcome": "refuted", "evidence_refs": ["row"]}
+    assert _site_local_refutation(issue, fact) is expected
+
+
 def test_legacy_local_absence_is_not_projected_or_citable() -> None:
     from zscope.core.validation.evidence import build_validator_evidence_slice_v3
 

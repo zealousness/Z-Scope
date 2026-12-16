@@ -577,8 +577,15 @@ def _site_local_refutation(issue: Mapping, fact: Mapping) -> bool:
         source = str(loc.get("file") or "").replace("\\", "/")
         start, end = loc.get("start_line"), loc.get("end_line")
         exact_file = source == filename or (path_hash and loc.get("absolute_path_hash") == path_hash)
-        if (not source or not exact_file or (build and build not in (observation.get("build_context_ids") or ()))
-                or not all(type(n) is int and n > 0 for n in (start, end, line))):
+        if (
+            not source
+            or not exact_file
+            or (build and build not in (observation.get("build_context_ids") or ()))
+        ):
+            return False
+        if type(start) is not int or type(end) is not int or type(line) is not int:
+            return False
+        if start <= 0 or end <= 0 or line <= 0:
             return False
         within_function = (type(lower) is int and type(upper) is int
                            and lower <= line <= upper and lower <= start <= end <= upper)
