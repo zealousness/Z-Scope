@@ -13,6 +13,17 @@ from zscope.wiki.source_manifest import build_source_manifest, write_source_mani
 FIXTURE = Path(__file__).parent / "fixtures" / "wiki_project"
 
 
+def test_manifest_metadata_matches_all_sections():
+    text = "# A\nmodule:first\n\n## B\nmodule:last\n"
+    full = parse_markdown(text)
+    metadata = parse_markdown(text, metadata_only=True)
+    assert not metadata.sections
+    assert full.module_hints == metadata.module_hints == ("module:first", "module:last")
+    assert full.sections[-1].module_hints == ("module:last",)
+    assert full.frontmatter == metadata.frontmatter
+    assert full.input_language == metadata.input_language
+
+
 def test_discovery_prunes_wiki_state_and_is_sorted() -> None:
     result = discover_markdown(FIXTURE)
     paths = [item.relative_path for item in result.files]

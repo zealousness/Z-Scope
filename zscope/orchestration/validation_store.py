@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
+import hashlib
 import logging
 from pathlib import Path
 import sqlite3
+import threading
 import time
 from typing import Any, Callable, Iterator, NamedTuple
-import zlib
 
 from ..reporting.issue_markdown import issue_identity, parse_location
 from ..reporting.schema import REPORT_SCHEMA_VERSION
+from .validation_payloads import (
+    PayloadReader,
+    PayloadWindow,
+    pack_issue,
+    pack_json as _pack_json,
+    prune_parts,
+    save_parts,
+    unpack_json as _unpack_json,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -26,37 +37,11 @@ LIVE_JOB_STATUSES = frozenset(
     {"running", "stopping", "paused", "partial", "cancelled", "failed", "lost"}
 )
 
-# SQLite can mix legacy text and tagged BLOBs in these non-indexed TEXT
-# columns. Keep each row self-contained for WAL snapshots and recovery.
-_COMPRESSED_JSON = b"ZSJ1\0"
-_COMPRESS_MIN_BYTES = 4096
-
-
-def _pack_json(value: dict[str, Any]) -> str | bytes:
-    text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    if len(text) < _COMPRESS_MIN_BYTES // 4:
-        return text
-    raw = text.encode()
-    if len(raw) >= _COMPRESS_MIN_BYTES:
-        compressed = zlib.compress(raw, level=1)
-        if len(compressed) + len(_COMPRESSED_JSON) < len(raw):
-            return _COMPRESSED_JSON + compressed
-    return text
-
-
-def _unpack_json(value: str | bytes) -> Any:
-    if isinstance(value, bytes) and value.startswith(_COMPRESSED_JSON):
-        decoder = zlib.decompressobj()
-        try:
-            value = decoder.decompress(value[len(_COMPRESSED_JSON) :])
-        except zlib.error as exc:
-            raise ValueError("invalid compressed validation result") from exc
-        if not decoder.eof or decoder.unused_data:
-            raise ValueError("incomplete or trailing compressed validation data")
-    return json.loads(value)
-
-
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS validation_payloads (
+    digest BLOB PRIMARY KEY,
+    data BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS validation_results (
     obligation_uid TEXT NOT NULL,
     build_context_id TEXT NOT NULL,
@@ -239,10 +224,74 @@ def _read_connection(path: Path) -> sqlite3.Connection:
     return connection
 
 
+class ValidationProjectionCache:
+    """Bounded cache of display rows, scoped to one service, never raw evidence.
+
+    Each poll still reads the row and progress from one SQLite transaction.
+    Hash the stored bytes, including related results, so replacing a row under
+    the same key or timestamp cannot resurrect an earlier decision. Store JSON
+    to isolate per-request annotations and account for the retained size.
+    """
+
+    def __init__(self, max_bytes: int = 16 * 1024 * 1024) -> None:
+        self._max_bytes = max_bytes
+        self._size = 0
+        self._entries: OrderedDict[tuple[Any, ...], bytes] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def rows(
+        self,
+        namespace: tuple[str, ...],
+        item: sqlite3.Row,
+        project: Callable[[sqlite3.Row], list[tuple[str, dict[str, Any]]]],
+        reader: PayloadReader,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        def digest(raw: str | bytes) -> bytes:
+            return hashlib.sha256(raw if isinstance(raw, bytes) else raw.encode()).digest()
+
+        key = (
+            namespace,
+            item["report_bucket"],
+            digest(item["resolved_issue_json"]),
+            digest(item["stats_json"]),
+        )
+        with self._lock:
+            data = self._entries.get(key)
+            if data is not None:
+                self._entries.move_to_end(key)
+        if data is not None:
+            if item["report_bucket"]:
+                reader.resolve(item["resolved_issue_json"])
+            return [(bucket, row) for bucket, row in json.loads(data)]
+        rows = project(item)
+        data = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+        # Charge a fixed allowance for the key and OrderedDict entry as well.
+        charge = len(data) + 512
+        with self._lock:
+            if charge <= self._max_bytes and key not in self._entries:
+                while self._size + charge > self._max_bytes:
+                    _, evicted = self._entries.popitem(last=False)
+                    self._size -= len(evicted) + 512
+                self._entries[key] = data
+                self._size += charge
+        return rows
+
+
 def read_validation_snapshot(
-    root: Path, job: dict[str, Any], *, include_issues: bool = False
+    root: Path,
+    job: dict[str, Any],
+    *,
+    include_issues: bool = False,
+    project_issue: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+    cache: ValidationProjectionCache | None = None,
+    cache_key: tuple[str, ...] = (),
+    detail_keys: frozenset[str] | None = None,
 ) -> tuple[dict[str, Any] | None, list[tuple[str, dict[str, Any]]]]:
-    """Read progress and its visible rows in the same WAL snapshot."""
+    """Read progress and visible rows in the same WAL snapshot.
+
+    A read-only consumer may reduce each row before the next evidence pack
+    is decompressed. Related rows use the same projection and ordering.
+    """
     try:
         path = validation_path(root, job["job_id"])
         if not path.is_file():
@@ -284,26 +333,56 @@ def read_validation_snapshot(
             progress["other"] = _other_terminal_count(progress)
             if progress["state"] == "running" and job["status"] not in {"running", "stopping"}:
                 progress["state"] = "interrupted"
-            issues = []
+            issues: list[tuple[str, dict[str, Any]]] = []
+            reader = PayloadReader(connection)
+
+            def project(item: sqlite3.Row) -> list[tuple[str, dict[str, Any]]]:
+                values: list[tuple[str, dict[str, Any]]] = []
+
+                def append(bucket: str, issue: dict[str, Any]) -> None:
+                    values.append(
+                        (bucket, project_issue(bucket, issue) if project_issue else issue)
+                    )
+
+                bucket = item["report_bucket"]
+                if bucket and item["resolved_issue_json"] is not None:
+                    raw, parts = reader.resolve(item["resolved_issue_json"])
+                    assert raw is not None
+                    append(bucket, reader.restore(_unpack_json(raw), parts))
+                stats = _unpack_json(item["stats_json"])
+                if isinstance(stats, dict):
+                    for child in stats.get("_related_results", []):
+                        if isinstance(child, dict) and isinstance(child.get("issue"), dict):
+                            append(child["bucket"], child["issue"])
+                return values
+
             if include_issues:
+                # The main issue has an indexed identity stored alongside it.
+                # Related results can belong to another identity. Always read
+                # their stats and preserve first-occurrence suppression order.
+                payload = "resolved_issue_json"
+                params: list[str] = []
+                if detail_keys is not None:
+                    params = [key.removeprefix(PARTIAL_ID_PREFIX) for key in detail_keys]
+                    marks = ",".join("?" for _ in params) or "NULL"
+                    payload = (
+                        f"CASE WHEN issue_id IN ({marks}) OR report_bucket='suppressed' "
+                        "THEN resolved_issue_json END AS resolved_issue_json"
+                    )
                 for item in connection.execute(
-                    """SELECT report_bucket, resolved_issue_json, stats_json FROM validation_results
+                    f"""SELECT report_bucket, {payload}, stats_json FROM validation_results
                        WHERE visible_run_id = ? AND input_revision = ? ORDER BY rowid""",
-                    (job["run_id"], job["input_revision"]),
+                    (*params, job["run_id"], job["input_revision"]),
                 ):
-                    bucket = item["report_bucket"]
-                    if bucket:
-                        issue = _unpack_json(item["resolved_issue_json"])
-                        if not isinstance(issue, dict):
-                            return None, []
-                        issues.append((bucket, issue))
-                    stats = _unpack_json(item["stats_json"])
-                    if isinstance(stats, dict):
-                        issues.extend(
-                            (child["bucket"], child["issue"])
-                            for child in stats.get("_related_results", [])
-                            if isinstance(child, dict) and isinstance(child.get("issue"), dict)
-                        )
+                    if (
+                        cache is not None
+                        and cache_key
+                        and project_issue is not None
+                        and detail_keys is None
+                    ):
+                        issues.extend(cache.rows(cache_key, item, project, reader))
+                    else:
+                        issues.extend(project(item))
             return progress, issues
     except (sqlite3.Error, OSError, KeyError, ValueError):
         return None, []
@@ -355,12 +434,15 @@ class ValidationRun:
         self._started = time.monotonic()
         self.progress: dict[str, Any] | None = None
         self.streaming_limits: dict[str, Any] | None = None
+        self._recent_payloads: OrderedDict[bytes, None] = OrderedDict()
 
     def previous_results(self) -> dict[str, list[ValidationResult]]:
         if not self.path.is_file():
             return {}
         results: dict[str, list[ValidationResult]] = {}
         with closing(_read_connection(self.path)) as connection:
+            connection.execute("BEGIN")
+            reader = PayloadReader(connection)
             if (
                 connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'validation_results'"
@@ -376,7 +458,10 @@ class ValidationRun:
                 if not key.reusable:
                     continue
                 try:
-                    issue = _unpack_json(row["resolved_issue_json"])
+                    raw, parts = reader.resolve(row["resolved_issue_json"])
+                    if raw is None:
+                        continue
+                    issue = reader.restore(_unpack_json(raw), parts)
                     stats = _unpack_json(row["stats_json"])
                 except (TypeError, ValueError):
                     continue
@@ -455,6 +540,8 @@ class ValidationRun:
             progress["streaming_limits"] = dict(self.streaming_limits)
         if any(result.key.input_revision != self.input_revision for result in results):
             raise ValueError("validation_result_input_revision_mismatch")
+        window = PayloadWindow(self._recent_payloads)
+        field_keys = [window.observe(result.issue) for result in results]
         rows = [
             {
                 **result.key._asdict(),
@@ -476,16 +563,17 @@ class ValidationRun:
                 "suppressed": int(result.bucket == "suppressed"),
                 "run_id": self.run_id,
                 "updated_at": progress["updated_at"],
-                "resolved_issue_json": _pack_json(result.issue),
+                "resolved_issue_json": pack_issue(result.issue, keys, window.parts),
                 "stats_json": _pack_json(result.stats),
                 "report_bucket": result.bucket,
                 "resumed_run_id": self.run_id if initialize else "",
                 "diagnostics_json": json.dumps(_diagnostic_hashes(result.diagnostics), sort_keys=True),
                 "initialize": initialize,
             }
-            for result in results
+            for result, keys in zip(results, field_keys)
         ]
         with self._write(initialize=initialize) as connection:
+            save_parts(connection, window.parts)
             if initialize:
                 connection.execute(
                     "UPDATE validation_results SET visible_run_id = '' WHERE visible_run_id = ?",
@@ -533,6 +621,8 @@ class ValidationRun:
                            )""",
                         row,
                     )
+            if progress["state"] != "running":
+                prune_parts(connection)
             counts = connection.execute(
                 """SELECT COUNT(*),
                        COALESCE(SUM(resumed_run_id = ?), 0),

@@ -172,6 +172,7 @@ def _iter_entries(
     root: Path,
     *,
     prune_paths: Tuple[Tuple[str, ...], ...] = (),
+    include_unsupported: bool = True,
 ) -> Iterable[Tuple[Path, os.DirEntry[str]]]:
     """Yield regular entries in lexical order without following dir links."""
 
@@ -179,7 +180,13 @@ def _iter_entries(
     while stack:
         directory = stack.pop()
         try:
-            entries = sorted(os.scandir(directory), key=lambda item: item.name)
+            with os.scandir(directory) as scan:
+                # Live views only need Markdown and its parent directories.
+                # Avoid sorting and building Path objects for every build output.
+                entries = sorted(
+                    (item for item in scan if include_unsupported or _wiki_entry(item)),
+                    key=lambda item: item.name,
+                )
         except OSError:
             continue
         child_dirs: List[Path] = []
@@ -205,6 +212,15 @@ def _iter_entries(
         stack.extend(reversed(child_dirs))
 
 
+def _wiki_entry(entry: os.DirEntry[str]) -> bool:
+    if entry.name.lower().endswith((".md", ".markdown")):
+        return True
+    try:
+        return entry.is_dir(follow_symlinks=False)
+    except OSError:
+        return False
+
+
 def discover_markdown(
     project_root: Union[Path, str, object],
     *,
@@ -213,6 +229,7 @@ def discover_markdown(
     max_files: int = DEFAULT_MAX_FILES,
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
     prune_paths: Optional[Union[Path, str, Iterable[Union[Path, str]]]] = None,
+    include_unsupported: bool = True,
 ) -> DiscoveryResult:
     """Discover bounded Markdown files under ``project_root``.
 
@@ -243,7 +260,12 @@ def discover_markdown(
             path = registry.path(row["normalized_relpath"])
             managed[path] = row
 
-    ordinary = (path for path, _ in _iter_entries(root, prune_paths=normalized_prune_paths))
+    ordinary = (
+        path
+        for path, _ in _iter_entries(
+            root, prune_paths=normalized_prune_paths, include_unsupported=include_unsupported
+        )
+    )
     for path in chain(ordinary, sorted(managed)):
         try:
             relative = _posix_relative(path, root)

@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-
+from dataclasses import replace
 import re
 from pathlib import Path, PurePosixPath
+import threading
 from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Union
 
+from .classification import override_digest
+from .discovery import DiscoveryResult, discover_markdown
+from .models import SourceManifest
 from .service import ProjectKnowledgeService, validate_project_knowledge
 from .source_index import SourceIndex
 from .source_manifest import build_source_manifest
@@ -193,6 +197,67 @@ def wiki_query(
         return validate_project_knowledge(context)
 
 
+class ManifestCache:
+    """One project-local manifest, never the Markdown text or a live SQLite handle."""
+
+    def __init__(self) -> None:
+        self._last: tuple[object, SourceManifest] | None = None
+        self._lock = threading.Lock()
+
+    def manifest(self, root: Path, discovered: DiscoveryResult, **options: Any) -> SourceManifest:
+        # Discovery has already re-read every accepted file and checked managed
+        # import digests. Keep all metadata and exclusions in the comparison.
+        signature = (
+            root,
+            options["project_id"],
+            options["imports_dir"],
+            override_digest(options["overrides"]),
+            tuple(replace(item, text="") for item in discovered.files),
+            discovered.issues,
+            discovered.unsupported_paths,
+        )
+        with self._lock:
+            if self._last is None or self._last[0] != signature:
+                manifest = build_source_manifest(root, discovered=discovered, **options)
+                self._last = signature, manifest
+            return self._last[1]
+
+
+def read_knowledge_sources(
+    project_root,
+    *,
+    project_id,
+    state_dir,
+    imports_dir,
+    overrides,
+    max_file_bytes,
+    max_files,
+    max_total_bytes,
+    cache: ManifestCache | None = None,
+):
+    """Capture fresh bounded source bytes, sharing only equivalent manifest metadata."""
+    root = Path(project_root).resolve()
+    state = _state_root(root, state_dir)
+    discovered = discover_markdown(
+        root,
+        imports_dir=imports_dir,
+        max_file_bytes=max_file_bytes,
+        max_files=max_files,
+        max_total_bytes=max_total_bytes,
+        prune_paths=(state.relative_to(root),),
+        include_unsupported=False,
+    )
+    build = cache.manifest if cache is not None else build_source_manifest
+    manifest = build(
+        root,
+        project_id=project_id or root.name,
+        imports_dir=imports_dir,
+        overrides=overrides,
+        discovered=discovered,
+    )
+    return manifest, discovered
+
+
 @contextmanager
 def open_knowledge_service(
     project_root,
@@ -205,29 +270,30 @@ def open_knowledge_service(
     max_files=10_000,
     max_total_bytes=100 * 1024 * 1024,
     project_brief_enabled=True,
+    sources=None,
+    sections_only=False,
 ) -> Iterator[tuple[ProjectKnowledgeService, str]]:
     root = Path(project_root).resolve()
     state = _state_root(root, state_dir)
-    manifest = build_source_manifest(
+    manifest, discovered = sources or read_knowledge_sources(
         root,
+        project_id=project_id,
+        state_dir=state_dir,
         imports_dir=imports_dir,
-        project_id=project_id or root.name,
         overrides=overrides,
         max_file_bytes=max_file_bytes,
         max_files=max_files,
         max_total_bytes=max_total_bytes,
-        prune_paths=(state.relative_to(root),),
     )
     index = SourceIndex(":memory:")
-    index.rebuild(
-        root,
-        manifest=manifest,
-        max_file_bytes=max_file_bytes,
-        max_total_bytes=max_total_bytes,
-        max_files=max_files,
-        overrides=overrides,
-        prune_paths=(state.relative_to(root),),
-    )
+    try:
+        if sections_only:
+            index.pin_search_sections(manifest, discovered)
+        else:
+            index.rebuild(root, manifest=manifest, discovered=discovered, overrides=overrides)
+    except BaseException:
+        index.close()
+        raise
     store = None
     fallback_reason = "no_active_revision"
     try:

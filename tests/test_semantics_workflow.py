@@ -35,6 +35,67 @@ from zscope.web.projects import ProjectLibrary
 from zscope.web.semantics_service import SemanticsService
 
 
+def test_incremental_evidence_reader_preserves_json_and_both_digests(monkeypatch):
+    import hashlib
+    import io
+
+    from zscope.config import evidence_json
+    from zscope.config.project_semantics import discovery_digests
+
+    workflow = {"contexts": [{"path": "中文/😀.c", "args": ["a\nb", '"', "\\"]}] * 3}
+    payload = {"receipt": {"workflow": workflow}, "values": [True, None, {}, [], -1.5e-25, 100]}
+    for block in (1, 2, 7, 53, 256):
+        monkeypatch.setattr(evidence_json, "_BLOCK", block)
+        for indent in (None, 2):
+            raw = (json.dumps(payload, ensure_ascii=False, indent=indent) + "\n").encode()
+            parsed, digest = evidence_json.read_evidence_json(io.BytesIO(raw))
+            assert parsed == payload
+            assert digest == hashlib.sha256(raw).digest()
+            assert discovery_digests(parsed) == (
+                canonical_digest(payload),
+                canonical_digest(workflow),
+            )
+    for damaged in (b'{"x":[1,]}', b'{"x":true,}', b'{"x":[', b"{} {}", b"[1e]", b'{"x" []}'):
+        with pytest.raises(ValueError):
+            evidence_json.read_evidence_json(io.BytesIO(damaged))
+    for prefix in (b'[{"bad":!}', b"[1e?"):
+        damaged = io.BytesIO(prefix + b" " * 4096)
+        with pytest.raises(ValueError):
+            evidence_json.read_evidence_json(damaged)
+        assert damaged.tell() == 256
+
+
+def test_concurrent_evidence_readers_only_decode_once(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from zscope.config import evidence_json, semantics_workflow as workflow
+
+    monkeypatch.setattr(workflow, "_EVIDENCE_CACHE_MIN_BYTES", 1)
+    directory = tmp_path / ".zscope_snapshots" / "semantics"
+    directory.mkdir(parents=True)
+    path = directory / "inventory-cold.json"
+    path.write_text('{"snapshot":{"id":1}}')
+    read = evidence_json.read_evidence_json
+    start = threading.Barrier(4)
+    calls = []
+
+    def slow_read(stream, progress=None):
+        calls.append(1)
+        time.sleep(0.03)
+        return read(stream, progress)
+
+    def request(_):
+        start.wait(timeout=5)
+        return workflow.evidence_payload(tmp_path, str(path.relative_to(tmp_path)), copy=False)
+
+    monkeypatch.setattr(evidence_json, "read_evidence_json", slow_read)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rows = list(pool.map(request, range(4)))
+    assert rows == [{"snapshot": {"id": 1}}] * 4
+    assert len(calls) == 1
+
+
 def test_large_discovery_evidence_rechecks_same_size_restored_mtime(tmp_path, monkeypatch):
     from zscope.config.semantics_workflow import evidence_payload
     from zscope.config.project_semantics import ProjectSemanticsError
@@ -369,6 +430,85 @@ def synthetic_receipt(service, monkeypatch, rows=(), *, recommended_groups=None)
     for row in document["interfaces"]:
         row["evidence_ref"] = reference + "#" + row["id"]
     ProjectSemanticsStore(path).write(document)
+
+
+def test_large_symbol_and_semantic_pages_are_stable_across_equal_build_names(project, monkeypatch):
+    from zscope.config.semantics_workflow import COLLECTIONS, catalog_entries
+
+    symbols = [
+        {"name": name, "file": file, "build_context_id": str(index)}
+        for name, file in (
+            ("zzz", "item.c"),
+            ("xItem", "x.c"),
+            ("ItemMore", "x.c"),
+            ("Item", "x.h"),
+            ("Item", "x.c"),
+            ("miss", "x.c"),
+        )
+        for index in range(37)
+    ]
+    monkeypatch.setattr(project, "_inventory", lambda: {"symbols": symbols, "current": True})
+    expected = [row for i in reversed(range(5)) for row in symbols[37 * i : 37 * (i + 1)]]
+    pages = []
+    for i in range(1, 9):
+        code, result = project.get("/api/semantics/symbols", f"q=ITEM&page={i}")
+        assert code == 200 and result["total"] == len(expected)
+        pages.extend(result["symbols"])
+    assert pages == expected
+    assert project.get("/api/semantics/symbols", "page=2")[1]["symbols"] == symbols[30:60]
+    data = {key: [] for key in COLLECTIONS}
+    data["interfaces"] = [{"id": str(i), "status": "pending"} for i in range(4601)]
+    data["discovery_receipt"] = {}
+    monkeypatch.setattr(project, "snapshot", lambda **_: (None, data, "v", ""))
+    code, last = project.get("/api/semantics/entries", "state=todo&page=154")
+    assert code == 200 and last["total"] == 4601
+    assert [row["id"] for row in last["rows"]] == [str(i) for i in range(4590, 4601)]
+    receipt = {"resource_groups": [{"id": "saved"}]}
+    assert catalog_entries(receipt, "resources", reviews=object()) == receipt["resource_groups"]
+
+
+def test_web_saved_summary_and_checked_catalog_are_separate(project, monkeypatch):
+    from unittest.mock import Mock
+    from zscope.config import semantics_workflow as workflow
+    from zscope.config.v3_preparation import prepare_saved_config
+
+    synthetic_receipt(project, monkeypatch, [candidate(project.root)], recommended_groups=[])
+    read = Mock(wraps=workflow._load_evidence_cached)
+    monkeypatch.setattr(workflow, "_load_evidence_cached", read)
+    code, saved = project.get("/api/semantics", "view=summary")
+    assert code == 200 and saved["stage"] == "checking"
+    assert not saved["ready"] and not saved["discovery_current"] and not saved["can_complete"]
+    assert saved["counts"]["pending"] == 1 and "catalog" not in saved
+    queue = project.get("/api/semantics/entries", "view=queue")[1]
+    assert queue["total"] == 1
+    row = queue["rows"][0]
+    assert "variants" not in row and row["variant_count"] == 1
+    query = "id=" + row["id"]
+    entry = project.get("/api/semantics/entry", query + "&view=saved")[1]
+    assert entry["evidence_pending"] and not entry["evidence"]
+    assert entry["row_version"] == row["row_version"]
+    read.assert_not_called()
+    evidence = project.get("/api/semantics/entry", query + "&view=evidence")[1]
+    assert evidence["row_version"] == row["row_version"]
+    assert "row" not in evidence and evidence["version"] == entry["version"]
+    read.assert_called_once()
+    read.reset_mock()
+    code, checked = project.get("/api/semantics", "view=dashboard")
+    assert code == 200 and checked["discovery_current"]
+    assert checked["version"] == saved["version"] == checked["catalog"]["version"]
+    read.assert_called_once()
+    read.reset_mock()
+    assert project.get("/api/semantics/entries", "state=catalog")[1] == checked["catalog"]
+    read.assert_called_once()
+    read.reset_mock()
+    prepared = prepare_saved_config(str(project.config_path))
+    assert prepared["version3"]["project_semantics"]["workflow"]["discovery_current"]
+    read.assert_called_once()
+
+    (project.root / "extra.h").write_text("/* changed */")
+    code, stale = project.get("/api/semantics", "view=dashboard")
+    assert code == 200 and not stale["discovery_current"] and "catalog" not in stale
+    assert project.get("/api/semantics/entries", "state=catalog")[0] == 409
 
 
 def test_empty_project_requires_explicit_declaration_discovery_and_zero_result_review(
@@ -1864,6 +2004,9 @@ def test_discovery_evidence_and_human_receipt_stream_without_mutation(tmp_path: 
     assert evidence_path.exists()
     loaded = json.loads(evidence_path.read_text(encoding="utf-8"))
     assert evidence_path.stem == "discovery-" + canonical_digest(loaded)
+    assert evidence_path.read_bytes() == json.dumps(
+        loaded, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
 
     human = _human_discovery_receipt(receipt)
     assert human["native_discovery_diagnostic_count"] == 2
@@ -1879,6 +2022,21 @@ def test_discovery_evidence_and_human_receipt_stream_without_mutation(tmp_path: 
     # Input receipt must not be mutated in place.
     assert "function_fact_summaries" in receipt
     assert "workflow" in receipt
+
+
+def test_interrupted_evidence_write_never_publishes_partial_archive(tmp_path, monkeypatch):
+    def interrupted(payload, *, write):
+        write(b"{")
+        raise OSError("interrupted write")
+
+    monkeypatch.setattr(
+        "zscope.orchestration.primitive_discovery.streaming_canonical_digest", interrupted
+    )
+    with pytest.raises(OSError, match="interrupted write"):
+        _write_discovery_evidence(
+            tmp_path, receipt={}, interfaces=[], dispatchers=[], pointer_bindings=[]
+        )
+    assert not list((tmp_path / ".zscope_snapshots" / "semantics").iterdir())
 
 
 def test_evidence_payload_omits_fact_summaries_in_compact_cache_while_verifying_digest(tmp_path: Path) -> None:

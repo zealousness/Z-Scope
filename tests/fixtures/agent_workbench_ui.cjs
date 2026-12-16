@@ -235,7 +235,7 @@ if (!process.argv.some(value => value.startsWith('--browser'))) (async () => {
     return pending.promise;
   };
   const initial = [list.refreshData(), list.loadAcceptance(), list.refreshData()];
-  assert.deepEqual(reads.map(item => item.url), ['/api/findings?view=with_needs_review']);
+  assert.deepEqual(reads.map(item => item.url), ['/api/findings?view=with_needs_review&projection=queue']);
   const firstPayload = {report_id:'one', findings:[{issue_id:'first', validation_status:'pending'}]};
   reads[0].finish(firstPayload);
   await Promise.all(initial);

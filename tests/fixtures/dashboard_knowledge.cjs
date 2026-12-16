@@ -6,10 +6,9 @@ async function checkPublishedWikiConflicts(page, url) {
   const active = {revision_id:'wikirev_limits', updated_at:'2026-01-02T00:00:00Z'};
   const wiki = {
     badges:{attention:0, conflicts:2},
-    overview:{mode:'active', status:{available:true, active}, task:{status:'idle'},
-      sources_current:false, imports:[], documents:[], document_count:0},
-    brief:{project_brief:null, human_overrides:[]},
-    constraints:{constraints:[]},
+    dashboard:{mode:'active', status:{available:true, active}, task:{status:'idle'},
+      sources_current:false, imports:[], documents:[], document_count:0,
+      project_brief:null, human_overrides:[], constraints:[]},
     conflicts:{...active, count:2, groups:[{
       subject:{kind:'api', canonical_id:'api:parse_byte'}, kind:'input_range', items:[
         {constraint_id:'limit_a', statement:'输入上限为 127。', source_refs:['a']},
@@ -80,10 +79,18 @@ async function checkPublishedWikiConflicts(page, url) {
     await page.getByRole('textbox',{name:'检索词'}).fill('Quartz');
     await page.getByRole('button',{name:'检索',exact:true}).click();
     await page.locator('.wiki-hit').filter({hasText:'Quartz'}).first().waitFor();
+    let releaseCounts;
+    const delayed = new Promise(resolve=>{releaseCounts=resolve;});
+    await page.route('**/api/review_memory/report_counts', async route=>{
+      await delayed;
+      await route.continue();
+    }, {times:1});
     await nav.getByRole('button',{name:/误报记忆/}).click();
     await page.getByRole('heading',{name:'同点基线台账'}).waitFor();
     const pattern = page.locator('article.memory-record').filter({hasText:'shared_buffer is limited by the caller'});
     await pattern.getByText('已失效',{exact:true}).waitFor();
+    assert.ok((await page.locator('.memory-metrics').innerText()).includes('—'));
+    releaseCounts();
     await pattern.getByRole('button',{name:'启用',exact:true}).click();
     await pattern.getByText('已启用',{exact:true}).waitFor();
     await page.getByRole('button',{name:'转为 Wiki 约束文档',exact:true}).click();
@@ -127,7 +134,7 @@ async function checkPublishedWikiConflicts(page, url) {
     const save = page.getByRole('button',{name:'保存项目配置',exact:true});
     const [wikiBadges, memoryOverview] = await Promise.all([
       page.waitForResponse(res => new URL(res.url()).pathname === '/api/wiki/badges'),
-      page.waitForResponse(res => new URL(res.url()).pathname === '/api/review_memory/overview'),
+      page.waitForResponse(res => new URL(res.url()).pathname === '/api/review_memory/summary'),
       save.click(),
     ]);
     assert.equal(wikiBadges.status(),200);

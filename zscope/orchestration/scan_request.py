@@ -187,9 +187,9 @@ class ScanRequestService:
         if report_path is not None:
             try:
                 from ..reporting.json_io import read_report
-                parsed = read_report(report_path)
+                parsed = read_report(report_path, indexed=True, validate_nodes=True)
                 report = parsed if isinstance(parsed, dict) else {}
-            except (OSError, json.JSONDecodeError):
+            except (OSError, RuntimeError, ValueError):
                 report = {}
         run["report_path"] = str(report_path or "")
         usage = self._report_usage(report)
@@ -224,7 +224,8 @@ class ScanRequestService:
                 continue
             value = owner.get("llm_usage")
             if isinstance(value, dict):
-                return dict(value)
+                # Nested counters must not keep an entire report index alive.
+                return dict(json.loads(json.dumps(value, ensure_ascii=False)))
         return {}
 
     @staticmethod

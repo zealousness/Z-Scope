@@ -262,8 +262,8 @@ class ZScopeMcpProvider:
         if base_uri == "zscope://snapshots/list":
             limit = self._query_int(query, "limit", default=1000, min_value=1, max_value=10000)
             offset = self._query_int(query, "offset", default=0, min_value=0, max_value=100000)
-            snapshots = self.snapshot_store.list_snapshots()
-            page = snapshots[offset : offset + limit]
+            snapshots = self.snapshot_store.list_snapshots(limit=limit + 1, offset=offset)
+            page = snapshots[:limit]
             return self._resource(
                 uri,
                 {
@@ -272,7 +272,7 @@ class ZScopeMcpProvider:
                         "offset": offset,
                         "limit": limit,
                         "returned": len(page),
-                        "has_more": len(snapshots) > offset + limit,
+                        "has_more": len(snapshots) > limit,
                     },
                 },
             )
@@ -935,7 +935,7 @@ class ZScopeMcpProvider:
             location = str(path) if self.profile == "default" else name
             try:
                 if self.profile == "default":
-                    value = read_report(path, immutable=True)
+                    value = read_report(path, indexed=True, validate_nodes=True)
                 else:
                     value = decode_storage(json.loads(read_bytes(root, name)))
                 report = require_findings_report(value)
@@ -1084,42 +1084,46 @@ class ZScopeMcpProvider:
         return max(min_value, min(max_value, value))
 
     def _bounded_json_text(self, payload: Dict[str, Any]) -> str:
-        text = json.dumps(payload, ensure_ascii=False, indent=2)
-        if len(text) <= self.max_result_chars:
+        from ..reporting.json_stream import json_prefix
+
+        text, exceeded = json_prefix(payload, self.max_result_chars, indent=2)
+        if not exceeded:
             return text
-        preview_budget = max(0, self.max_result_chars - 800)
-        bounded_payload = {
-            "truncated": True,
-            "max_result_chars": self.max_result_chars,
-            "original_chars": len(text),
-            "message": "MCP result exceeded the configured hard limit; request a smaller page.",
-            "preview": text[:preview_budget],
-        }
-        return json.dumps(bounded_payload, ensure_ascii=False, indent=2)
+        return json.dumps(self._preview(text), ensure_ascii=False, indent=2)
 
     def _bounded_tool_result(self, name: str, result: Dict[str, Any]) -> Dict[str, Any]:
-        text = json.dumps(result, ensure_ascii=False)
-        if len(text) <= self.max_result_chars:
+        from ..reporting.json_stream import json_prefix
+
+        text, exceeded = json_prefix(result, self.max_result_chars)
+        if not exceeded:
             return result
-        # Keep a head preview (mirroring _bounded_json_text) so an oversized
-        # result still exposes its leading content instead of replacing the
-        # whole payload with a metadata-only stub the caller cannot act on.
-        preview_budget = max(0, self.max_result_chars - 800)
-        return {
-            "success": bool(result.get("success", True)),
-            "data": {
-                "truncated": True,
-                "tool": name,
-                "max_result_chars": self.max_result_chars,
-                "original_chars": len(text),
-                "message": (
-                    "MCP tool result exceeded the configured hard limit; request a "
-                    "smaller page or limit. The preview contains the leading "
-                    f"{preview_budget} characters of the original result."
-                ),
-                "preview": text[:preview_budget],
-            },
+        return self._preview(text, name, bool(result.get("success", True)))
+
+    def _preview(self, text: str, name: str | None = None, success: bool = True) -> Dict[str, Any]:
+        # Counting the exact logical size would expand every shared occurrence.
+        data: Dict[str, Any] = {
+            "truncated": True,
+            "max_result_chars": self.max_result_chars,
+            "original_chars_at_least": self.max_result_chars + 1,
+            "message": "MCP result exceeded the configured hard limit; request a smaller page.",
+            "preview": "",
         }
+        envelope = data
+        if name is not None:
+            data["tool"] = name[:100]
+            envelope = {"success": success, "data": data}
+        # The preview itself is escaped a second time inside the JSON response.
+        overhead = len(json.dumps(envelope, ensure_ascii=False, indent=2 if name is None else None))
+        budget = self.max_result_chars - overhead
+        low, high = 0, min(len(text), budget)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if len(json.dumps(text[:mid], ensure_ascii=False)) - 2 <= budget:
+                low = mid
+            else:
+                high = mid - 1
+        data["preview"] = text[:low]
+        return envelope
 
     def _post_tool_result(
         self,

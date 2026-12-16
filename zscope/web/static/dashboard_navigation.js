@@ -250,11 +250,12 @@ window.ZScopeNavigation = {
   activeTab: zscopeInitialTab(), mobileNavigationOpen: false, detailSection: 'report', routeError: '',
   reportView: 'with_needs_review',
   findingAcceptanceFilter: 'active', findingFileFilter: '', findingBuildFilter: '',
+  findingQueue: [], findingFacets: {}, findingIndex: -1, findingStart: 0, findingLimit: 50,
   navigationRestoring: false, navigationSequence: 0,
   showFindingFilters: false, showShortcutHelp: false, activeReportSection: '', inferredRootCache: null, _buildTagSource: null, _buildTagKeys: new Set(),
   pageTitle() { return ({wiki:'项目知识库',review_memory:'误报记忆',semantics:'项目原语',overview:'项目概览',prepare:'扫描任务',jobs:'扫描任务',findings:'问题工作台',acceptance:'问题工作台',coverage:'覆盖与诊断',project:'项目设置',rules:'项目设置',config:'项目设置',warnings:'覆盖与诊断',stats:'覆盖与诊断'})[this.activeTab] || '项目概览'; },
   pageSubtitle() { return ({prepare:'新建扫描',jobs:'运行与历史',acceptance:'验收视图',coverage:'扫描覆盖',warnings:'工具与配置告警',stats:'统计',project:'工程与模型',rules:'规则目录',config:'业务模型'})[this.activeTab] || ''; },
-  projectName() { const root = this.preparation?.project?.root || this.configForm?.project?.root || ''; return root.split(/[\\/]/).filter(Boolean).pop() || '当前工程'; },
+  projectName() { return this.savedProjectRoot().split(/[\\/]/).filter(Boolean).pop() || '当前工程'; },
   navigationGroup() { return ({prepare:'jobs',acceptance:'findings',config:'project',rules:'project',warnings:'coverage',stats:'coverage'})[this.activeTab] || this.activeTab; },
   severityLabel(value) { return ({critical:'严重',high:'高危',medium:'中危',low:'低危'})[String(value || '').toLowerCase()] || '严重度待定'; },
   validationLabel(value) { return ({validated:'已验证',rejected:'误报',needs_review:'需复核',pending:'待处理',uncertain:'不确定',unvalidated:'未验证'})[value] || '状态待核实'; },
@@ -270,26 +271,56 @@ window.ZScopeNavigation = {
   validationSourceTitle(finding) { return ({human:'由人工复核设置',ai:'由 AI 验证器给出',rule:'由确定性规则证明给出',repro:'由动态复现给出'})[this.validationSource(finding)] || ''; },
   validationBadgeText(finding) { const source = this.validationSourceLabel(finding); return this.validationLabel(finding?.validation_status || 'pending') + (source ? ' · ' + source : ''); },
   coverageGapCount() { return Array.isArray(this.acceptanceCoverage?.gaps) ? this.acceptanceCoverage.gaps.length : '未测量'; },
-  filteredFindings() { return (this.findings || []).filter(finding => this.findingMatchesFilters(finding)); },
-  // skip names one filter dimension so chips can show faceted counts.
-  findingMatchesFilters(finding, skip = '') {
+  // Count each facet with just its own filter lifted, in the same pass as the queue.
+  filteredFindings(facets = null) {
     const query = String(this.filterQuery || '').trim().toLowerCase();
-    const state = this.acceptanceState(finding);
-    return (skip === 'acceptance' || this.findingAcceptanceFilter === 'all' || (this.findingAcceptanceFilter === 'active' ? state !== 'ruled_out' : state === this.findingAcceptanceFilter))
-      && (!this.findingFileFilter || String(finding.location || finding.file_path || '').includes(this.findingFileFilter))
-      && (!this.findingBuildFilter || String(finding.build_context_id || finding.acceptance?.build_context_id || '').includes(this.findingBuildFilter))
-      && (this.findingFilters || []).every(rule => rule.field === skip || this.matchesFindingRule(finding, rule))
-      && (!query || this.findingSearchText(finding).includes(query));
+    const file = this.findingFileFilter, build = this.findingBuildFilter, acceptance = this.findingAcceptanceFilter;
+    const rules = this.findingFilters || [];
+    const statuses = rules.filter(rule => rule.field === 'validation_status');
+    const severities = rules.filter(rule => rule.field === 'impact_level');
+    const other = rules.filter(rule => rule.field !== 'validation_status' && rule.field !== 'impact_level');
+    const add = (field, value) => {
+      const counts = facets[field] ||= Object.create(null);
+      counts[value] = (counts[value] || 0) + 1;
+    };
+    return (this.findings || []).filter(finding => {
+      if (file && !String(finding.location || finding.file_path || '').includes(file)) return false;
+      if (build && !String(finding.build_context_id || finding.acceptance?.build_context_id || '').includes(build)) return false;
+      if (other.some(rule => !this.matchesFindingRule(finding, rule))) return false;
+      if (query && !this.findingSearchText(finding).includes(query)) return false;
+      const state = this.acceptanceState(finding);
+      const included = acceptance === 'all' || (acceptance === 'active' ? state !== 'ruled_out' : state === acceptance);
+      const status = statuses.every(rule => this.matchesFindingRule(finding, rule));
+      const severity = severities.every(rule => this.matchesFindingRule(finding, rule));
+      if (facets) {
+        if (status && severity) {
+          add('acceptance', 'all');
+          if (state !== 'ruled_out') add('acceptance', 'active');
+          add('acceptance', state);
+        }
+        if (included && severity) add('validation_status', finding.validation_status || 'pending');
+        if (included && status) add('impact_level', String(finding.impact_level || '').toLowerCase());
+      }
+      return included && status && severity;
+    });
+  },
+  refreshFindingQueue() {
+    const facets = {};
+    this.findingQueue = this.activeTab === 'findings' && !this.routeError ? this.sortedFindings(facets) : [];
+    this.findingFacets = facets;
+    this.findingStart = 0;
+    this.findingLimit = 50;
   },
   findingFacetCount(field, value) {
-    const items = (this.findings || []).filter(finding => this.findingMatchesFilters(finding, field));
-    if (field === 'acceptance') {
-      if (value === 'all') return items.length;
-      return items.filter(finding => value === 'active' ? this.acceptanceState(finding) !== 'ruled_out' : this.acceptanceState(finding) === value).length;
+    return this.findingFacets[field]?.[value] || 0;
+  },
+  locateSelectedFinding() {
+    const index = this.findingQueue.indexOf(this.selectedFinding);
+    this.findingIndex = index;
+    if (index >= 0 && (index < this.findingStart || index >= this.findingStart + this.findingLimit)) {
+      this.findingStart = Math.floor(index / 50) * 50;
+      this.findingLimit = 50;
     }
-    if (field === 'validation_status') return items.filter(finding => (finding.validation_status || 'pending') === value).length;
-    if (field === 'impact_level') return items.filter(finding => String(finding.impact_level || '').toLowerCase() === value).length;
-    return items.length;
   },
   activeFindingFilterChips() {
     const chips = [];
@@ -317,9 +348,14 @@ window.ZScopeNavigation = {
   },
   // Filters folded into the panel; acceptance and search stay visible above it.
   hiddenFindingFilterCount() { return this.activeFindingFilterChips().filter(chip => !['acceptance','query'].includes(chip.key)).length; },
-  projectRootPath() {
+  savedProjectRoot() {
     const dir = path => String(path || '').replace(/\\/g,'/').replace(/\/[^/]*$/,'');
-    const explicit = this.preparation?.project?.root || this.currentProject?.root || (this.preparation?.config_path && dir(this.preparation.config_path)) || (this.currentProject?.config_path && dir(this.currentProject.config_path)) || this.configForm?.project?.root;
+    return this.preparation?.project?.root || this.currentProject?.root ||
+      dir(this.preparation?.config_path || this.currentProject?.config_path || this.savedConfigPath) ||
+      this.structuredConfig?.project?.root || '';
+  },
+  projectRootPath() {
+    const explicit = this.savedProjectRoot();
     if (explicit) return String(explicit).replace(/\\/g,'/').replace(/\/+$/,'') || '/';
     // Reports usually pair a scan-machine absolute path with a project-relative
     // coordinate; their difference is the project root used for display only.
@@ -373,8 +409,10 @@ window.ZScopeNavigation = {
     if (this._buildTagSource !== findings) {
       const builds = new Map();
       for (const item of findings) {
-        const key = this.findingFullLocation(item); const build = this.findingBuildId(item);
-        if (!key || !build) continue;
+        const build = this.findingBuildId(item);
+        if (!build) continue;
+        const key = this.findingFullLocation(item);
+        if (!key) continue;
         if (!builds.has(key)) builds.set(key, new Set());
         builds.get(key).add(build);
       }
@@ -388,8 +426,7 @@ window.ZScopeNavigation = {
     return [this.findingFullLocation(finding), finding?.function ? '函数：' + finding.function : '', build ? '构建：' + build : ''].filter(Boolean).join('\n');
   },
   findingPosition() {
-    const index = this.currentFindingIndex?.() ?? -1;
-    const total = this.sortedFindings?.().length || 0;
+    const index = this.findingIndex, total = this.findingQueue.length;
     return index >= 0 ? `${index + 1} / ${total}` : `— / ${total}`;
   },
   async copyText(value, label = '已复制') {
@@ -443,11 +480,26 @@ window.ZScopeNavigation = {
     if (!findings.length) return '';
     return `已验证 ${validated.length} 条中，${confirmed} 条可从报告复算证明，系统结论为“已确认”；其余 ${validated.length - confirmed} 条缺少可复算证明，仍为“待确认”。另有 ${review} 条需复核。`;
   },
+  releaseFindingsRoute() {
+    if (!this.navigationRestoring || this.activeTab !== 'findings' || !this.findingsLoading) return;
+    // The abandoned route will discard its response. A later visit must be
+    // able to subscribe to the in-flight read with its own navigation state.
+    this.findingsRequestSeq++;
+    this.findingsLoading = false;
+    if (this.findingsJobId && !this.findingsRunId) this.resetFindingsSource('');
+  },
   async navigate(tab) {
     if (this.routeError && tab === 'findings' && this.findingsJobId && !this.dirtyValidationFindings?.().length) {
       this.resetFindingsSource('');
     }
-    if (this.navigationRestoring) { this.navigationSequence++; this.jobRequest++; this.acceptanceRequest++; this.navigationRestoring = false; }
+    if (this.navigationRestoring) {
+      this.releaseFindingsRoute();
+      this.navigationSequence++; this.jobRequest++;
+      this.navigationRestoring = false; this.jobsLoading = false;
+    }
+    if (this.acceptancePending==='job') {
+      this.acceptanceRequest++; this.acceptancePending = ''; this.acceptanceLoading = false;
+    }
     if (!ZSCOPE_ROUTE_TABS.includes(tab)) tab = 'overview';
     if (tab === 'config' && this.semStatus?.applicable) tab = 'semantics';
     this.activeTab = tab; this.mobileNavigationOpen = false; this.routeError = '';
@@ -462,7 +514,7 @@ window.ZScopeNavigation = {
     if (tab === 'wiki') this.loadWiki();
     if (tab === 'review_memory') this.loadMemory();
     if (tab === 'semantics') { if (!setup) this.loadSemantics(); this.semLoadQueue(); }
-    if (tab === 'jobs') this.loadJobs();
+    this.ensureJobs?.(tab);
     if (tab === 'rules') this.loadRules();
     if (tab === 'findings' && this.acceptanceSource !== 'current') {
       this.loadAcceptance();
@@ -515,6 +567,7 @@ window.ZScopeNavigation = {
     return matches[0];
   },
   async restoreNavigationRoute() {
+    this.releaseFindingsRoute();
     const sequence = ++this.navigationSequence;
     const params = new URLSearchParams(window.location.hash.replace(/^#/,''));
     const tab = params.get('tab') || 'overview';
@@ -527,12 +580,14 @@ window.ZScopeNavigation = {
         if (sequence !== this.navigationSequence) return;
       }
       if (!params.has('job')) this.ensureAcceptance(this.activeTab);
+      this.ensureJobs?.(this.activeTab, params.has('job'));
       if (['warnings','stats'].includes(tab) && !this.currentReportId) this.refreshData?.();
       if (tab === 'rules') this.loadRules();
       if (tab === 'wiki') await this.loadWiki();
       if (tab === 'review_memory') await this.loadMemory();
       if (tab === 'semantics') await this.semRestoreRoute(params);
       if (tab === 'config' && this.semStatus?.applicable) { this.activeTab='semantics'; await this.semRestoreRoute(params); }
+      if (sequence !== this.navigationSequence) return;
       this.filterQuery = params.get('q') || '';
       this.findingAcceptanceFilter = ['all','confirmed','pending','business_conditional','ruled_out'].includes(params.get('status')) ? params.get('status') : 'active';
       this.findingFileFilter = params.get('file') || ''; this.findingBuildFilter = params.get('build') || '';
@@ -547,8 +602,7 @@ window.ZScopeNavigation = {
           await this.openJobResult();
           if (sequence !== this.navigationSequence) return;
           if (this.acceptanceReportId !== params.get('report') || this.acceptanceSource !== params.get('job')) throw new Error(this.jobResultError || '未能恢复链接指定的报告，请重新选择结果。');
-          if (tab === 'config' && this.semStatus?.applicable) tab = 'semantics';
-    this.activeTab = tab;
+          this.activeTab = tab;
         }
       } else if (tab === 'acceptance' && params.has('report')) {
         throw new Error('历史报告链接缺少作业与运行身份，请重新选择报告。');

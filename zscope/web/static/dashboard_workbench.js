@@ -1,42 +1,93 @@
 /* Preparation, persisted jobs and acceptance. All authority stays on the server. */
 window.ZScopeWorkbench = {
-  jobs: [], job: null, jobsReady: false, jobsLoading: false, jobsError: '',
+  jobs: [], job: null, jobLimit: 30, jobsReady: false, jobsLoading: false, jobsError: '',
   jobCapabilities: {}, jobRequest: 0, jobListRequest: 0, jobBusy: false,
   jobEvents: [], jobEventSeq: 0, jobEventsError: '', jobResultError: '',
   jobActionError: '', jobCommand: null, jobTimer: null, jobDestroyed: false,
   workbenchDepth: '', workbenchStopAt: '',
   acceptanceReportId: '', acceptanceCoverage: null, acceptanceLoaded: false,
   acceptanceLoading: false, acceptanceError: '', acceptanceRequest: 0,
+  acceptanceView: '', acceptancePending: '', acceptanceCounts: null, acceptanceTotal: 0,
   acceptanceFilter: 'confirmed', acceptanceSearch: '', acceptanceLimit: 30,
   acceptanceIssues: [], acceptanceSource: 'current', acceptanceBinding: null,
-  reportViewRequests: null,
-  instancePlan: null, instanceJob: null, instanceSearch: '', instanceLimit: 12,
+  reportViewRequests: null, reportReads: 0, reportProgress: null, reportProgressTimer: null, reportProgressSeq: 0,
+  instancePlan: null, instanceJob: null, instanceSearch: '', instanceLimit: 12, instanceItems: [],
   disposition: null, dispositionDrafts: {}, dispositionLoading: false,
   dispositionError: '', dispositionRequest: 0, dispositionSaving: false,
   structuredConfigAvailable: false,
 
   initWorkbench() {
-    this.loadJobs();
+    this.restoreJobCommand();
     this.scheduleJobPoll();
   },
-  ensureAcceptance(tab) {
-    if (['overview', 'coverage', 'acceptance'].includes(tab) && !this.acceptanceLoaded && !this.acceptanceLoading) {
-      this.loadAcceptance();
+  usesJobs(tab) {
+    return ['overview','prepare','jobs','findings'].includes(tab)
+      || (['coverage','acceptance'].includes(tab) && !!this.acceptanceBinding);
+  },
+  ensureJobs(tab, linked=false) {
+    if (['jobs','prepare'].includes(tab) && !this.schedulesLoading) this.loadSchedules?.();
+    if (!this.usesJobs(tab) || this.jobsLoading) return;
+    if (!this.jobsReady || tab==='jobs' || tab==='prepare' || tab==='findings') {
+      this.loadJobs({selectLatest:tab==='jobs' && !linked});
     }
+  },
+  ensureAcceptance(tab) {
+    const view = ({overview:'overview', coverage:'coverage', acceptance:'queue'})[tab];
+    if (!view) return;
+    if (this.acceptanceLoading && (view==='overview' || this.acceptancePending===view)) return;
+    if (this.acceptanceLoaded && !this.acceptanceLoading &&
+        (view==='overview' || this.acceptanceView==='full' || this.acceptanceView===view)) return;
+    this.loadAcceptance(view);
   },
   destroy() {
     this.jobDestroyed = true;
     clearTimeout(this.jobTimer);
+    clearTimeout(this.reportProgressTimer); this.reportProgressSeq++;
     clearInterval(this.scheduleTimer);
     this.jobRequest++; this.jobListRequest++; this.acceptanceRequest++; this.dispositionRequest++;
+  },
+  async trackReportRead(request) {
+    // Fast reads never start a status request. Concurrent pages share one poll.
+    if (typeof window==='undefined' || !window.setTimeout) return request;
+    if (++this.reportReads===1) {
+      const seq=++this.reportProgressSeq;
+      const poll=async()=>{
+        if (seq!==this.reportProgressSeq) return;
+        if (!document.hidden) {
+          try {
+            const exportId=this.offlineExportId, importId=this.offlineImportId;
+            const query=exportId ? '?export_id='+encodeURIComponent(exportId) :
+              importId ? '?import_id='+encodeURIComponent(importId) : '';
+            const data=await this.workbenchFetch('/api/report_progress'+query, {}, 4000);
+            if (seq===this.reportProgressSeq) this.reportProgress={...data, exportId, importId};
+          } catch (_) { /* The actual report request owns errors and retries. */ }
+        }
+        if (seq===this.reportProgressSeq) this.reportProgressTimer=window.setTimeout(poll, 1000);
+      };
+      this.reportProgressTimer=window.setTimeout(poll, 900);
+    }
+    try { return await request; }
+    finally {
+      if (--this.reportReads===0) {
+        this.reportProgressSeq++; clearTimeout(this.reportProgressTimer); this.reportProgress=null;
+      }
+    }
+  },
+  reportReadLabel(snapshot, fallback) {
+    const progress = snapshot ? this.reportProgress?.snapshot : this.reportProgress?.current;
+    if (!progress?.total) return fallback;
+    const percent = Math.min(99,Math.floor(100*progress.processed/progress.total));
+    return '正在核对'+(snapshot?'任务快照':'报告')+' · '+percent+'%（'+Math.floor(progress.processed/1048576)+' / '+Math.ceil(progress.total/1048576)+' MiB）';
   },
   scheduleJobPoll() {
     clearTimeout(this.jobTimer);
     if (this.jobDestroyed) return;
     this.jobTimer = setTimeout(async () => {
-      if (!document.hidden && !this.jobBusy) {
-        if (this.jobsReady || this.job) await this.loadJobs({quiet: true});
-        if (this.job) await this.loadJob(this.job.job_id, {quiet: true});
+      if (!document.hidden && !this.jobBusy && !this.jobsLoading && this.usesJobs(this.activeTab)) {
+        await this.loadJobs({quiet: true});
+        if (this.activeTab==='jobs' && this.job && ['starting','running','stopping','queued'].includes(this.job.status)) {
+          await this.loadJob(this.job.job_id, {quiet: true});
+        }
         if (this.activeTab === 'findings' && this.findingsJobId && !this.routeError && !this.navigationRestoring) {
           const selected = this.jobs.find(item => item.job_id === this.findingsJobId);
           if (selected && this.findingsRunId && this.findingsRunId !== selected.run_id) {
@@ -87,12 +138,15 @@ window.ZScopeWorkbench = {
     const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
     return [hex.slice(0,8), hex.slice(8,12), hex.slice(12,16), hex.slice(16,20), hex.slice(20)].join('-');
   },
-  jobCommandStorageKey() { return this.preparation?.config_path ? `zscope.job-command:${this.preparation.config_path}` : null; },
+  jobCommandStorageKey() {
+    const path = this.preparation?.config_path || this.currentProject?.config_path;
+    return path ? `zscope.job-command:${path}` : null;
+  },
   persistJobCommand() {
     const key = this.jobCommandStorageKey();
     if (!key) return;
     try {
-      if (this.jobCommand) sessionStorage.setItem(key, JSON.stringify({root: this.preparation.project.root, command: this.jobCommand}));
+      if (this.jobCommand) sessionStorage.setItem(key, JSON.stringify({root: this.preparation?.project?.root || this.currentProject?.root, command: this.jobCommand}));
       else sessionStorage.removeItem(key);
     } catch (_) { /* Private/limited storage keeps the in-memory retry available. */ }
   },
@@ -102,7 +156,7 @@ window.ZScopeWorkbench = {
     if (!key) return;
     try {
       const saved = JSON.parse(sessionStorage.getItem(key) || 'null');
-      if (saved?.root !== this.preparation.project.root) return;
+      if (!saved?.root || saved.root !== (this.preparation?.project?.root || this.currentProject?.root)) return;
       const command = saved.command;
       if (!['/api/jobs', '/api/jobs/cancel', '/api/jobs/resume'].includes(command?.url) || !command.payload?.request_id) return;
       this.jobCommand = command;
@@ -131,20 +185,26 @@ window.ZScopeWorkbench = {
       || progress.completed < 0 || progress.completed > progress.total) return null;
     return Math.round(progress.completed * 100 / progress.total);
   },
-  async loadJobs({quiet = false} = {}) {
+  async loadJobs({quiet = false, selectLatest = this.activeTab==='jobs'} = {}) {
     if (quiet && this.jobBusy) return;
     const request = ++this.jobListRequest;
     if (!quiet) this.jobsLoading = true;
     try {
-      const data = await this.workbenchFetch('/api/jobs');
+      const data = await this.workbenchFetch('/api/jobs?view=summary');
       if (request !== this.jobListRequest) return;
       if (data.schema !== 'zscope.scan-jobs.v1' || !Array.isArray(data.jobs)) throw new Error('作业服务版本不匹配，请更新后端。');
-      this.jobs = data.jobs; this.jobCapabilities = data.capabilities || {}; this.jobsReady = true; this.jobsError = '';
+      this.jobs = [...data.jobs].reverse();
+      this.jobCapabilities = data.capabilities || {}; this.jobsReady = true; this.jobsError = '';
       if (this.job) {
         const latest = data.jobs.find(item => item.job_id === this.job.job_id);
-        if (latest) this.applyJob(latest);
+        if (latest?.capabilities) this.applyJob(latest);
+        else if (latest && (latest.run_id!==this.job.run_id || latest.revision>this.job.revision)) {
+          await this.loadJob(latest.job_id, {quiet:true});
+        }
       }
-      if (!this.job && data.latest_job_id) await this.loadJob(data.latest_job_id);
+      if ((selectLatest || (this.activeTab==='jobs' && !this.navigationRestoring)) && !this.job && data.latest_job_id) {
+        await this.loadJob(data.latest_job_id);
+      }
     } catch (error) {
       if (request !== this.jobListRequest) return;
       this.jobsReady = false; this.jobCapabilities = {}; this.jobsError = error.code === 'config_unavailable' ? '已保存配置暂不支持启动，请核对准备页的目标与诊断。' : error.message;
@@ -260,8 +320,9 @@ window.ZScopeWorkbench = {
   invalidateJobAcceptance() {
     this.acceptanceBinding = null; this.acceptanceSource = 'current';
     this.acceptanceLoaded = false; this.acceptanceIssues = []; this.acceptanceReportId = '';
+    this.acceptanceView = ''; this.acceptancePending = ''; this.acceptanceCounts = null; this.acceptanceTotal = 0;
     this.acceptanceCoverage = null; this.acceptanceLoading = false;
-    this.instancePlan = null; this.instanceJob = null; this.instanceSearch = ''; this.instanceLimit = 12;
+    this.instancePlan = null; this.instanceItems = []; this.instanceJob = null; this.instanceSearch = ''; this.instanceLimit = 12;
     this.acceptanceError = '所选作业的运行或输入范围已变化，旧报告已移出当前验收。请刷新作业并查看本轮结果。';
   },
   async openJobResult() {
@@ -271,9 +332,10 @@ window.ZScopeWorkbench = {
     const input = this.job.input_revision;
     const report = this.job.report.report_id;
     const request = ++this.acceptanceRequest;
+    this.acceptanceLoading = true; this.acceptancePending = 'job';
     this.jobResultError = '';
     try {
-      const data = await this.workbenchFetch(`/api/jobs/result?job_id=${encodeURIComponent(id)}`);
+      const data = await this.trackReportRead(this.workbenchFetch(`/api/jobs/result?job_id=${encodeURIComponent(id)}&projection=snapshot`, {}, 120000));
       if (this.job?.job_id !== id || this.job?.run_id !== run || this.job?.input_revision !== input
         || this.job?.report?.report_id !== report || request !== this.acceptanceRequest) return;
       if (data.job_id !== id || !data.report_available || !data.findings) throw new Error(data.reason || '本轮报告尚未可用，已完成范围仍保留在作业状态。');
@@ -286,6 +348,7 @@ window.ZScopeWorkbench = {
       this.acceptanceBinding = {...data.binding}; this.activeTab = 'acceptance';
     } catch (error) { if (this.job?.job_id === id && this.job?.run_id === run && this.job?.input_revision === input
       && this.job?.report?.report_id === report && request === this.acceptanceRequest) this.jobResultError = error.message; }
+    finally { if (request===this.acceptanceRequest) {this.acceptanceLoading=false; this.acceptancePending='';} }
   },
   activeValidationJob() {
     return this.jobs.find(item => ['running', 'stopping'].includes(item.status) &&
@@ -301,14 +364,21 @@ window.ZScopeWorkbench = {
     return `每完成 ${limits.commit_every_scopes} 组或每隔 ${limits.commit_interval_seconds} 秒保存一次，先到为准。最近一次进度更新时${pressure}，最多同时处理 ${limits.max_active_scopes} 组，排队和执行中的任务合计上限为 ${limits.max_active_obligations} 项。`;
   },
   applyAcceptance(data) {
-    if (!Array.isArray(data.findings) || !data.report_id) throw new Error('报告尚未生成，或缺少可核对的报告身份。');
+    const aggregate = ['overview','coverage'].includes(data.projection);
+    if (!data.report_id || (aggregate ? !data.acceptance_counts : !Array.isArray(data.findings))) {
+      throw new Error('报告尚未生成，或缺少可核对的报告身份。');
+    }
     this.acceptanceReportId = data.report_id;
     this.acceptanceBinding = null;
-    this.acceptanceIssues = data.findings;
+    this.acceptanceView = data.projection || 'full';
+    this.acceptanceCounts = aggregate ? data.acceptance_counts : null;
+    this.acceptanceIssues = aggregate ? [] : data.findings;
+    this.acceptanceTotal = aggregate ? data.issue_count : data.findings.length;
     this.acceptanceCoverage = data.coverage || null;
     const plan = data.report?.metadata?.entry_instances;
     this.instancePlan = plan?.schema === 'zscope.entry-instances.v1' ? {...plan,
       instance_analysis: plan.instance_analysis?.schema === 'zscope.instance-analysis.v1' ? plan.instance_analysis : null} : null;
+    this.instanceItems = this.buildInstanceRows(this.instancePlan ? plan : null);
     const job = data.report?.metadata?.job;
     this.instanceJob = job?.schema === 'zscope.scan-session-job.v1' ? job : null;
     this.instanceSearch = ''; this.instanceLimit = 12;
@@ -316,26 +386,26 @@ window.ZScopeWorkbench = {
   },
   // Share only in-flight reads. The editable list normalizes its own copies,
   // leaving the overview and coverage projections independent of local drafts.
-  requestReportView(view = 'with_needs_review', jobId = '', force = false) {
+  requestReportView(view = 'with_needs_review', jobId = '', force = false, projection = 'queue') {
     this.reportViewRequests ??= {};
     const jobQuery = jobId ? `&job_id=${encodeURIComponent(jobId)}` : '';
-    const url = `/api/findings?view=${encodeURIComponent(view)}${jobQuery}`;
+    const url = `/api/findings?view=${encodeURIComponent(view)}${jobQuery}&projection=${projection}`;
     if (!force && this.reportViewRequests[url]) return this.reportViewRequests[url];
-    const request = this.workbenchFetch(url, {}, 30000).finally(() => {
+    const request = this.trackReportRead(this.workbenchFetch(url, {}, 120000)).finally(() => {
       if (this.reportViewRequests[url] === request) delete this.reportViewRequests[url];
     });
     this.reportViewRequests[url] = request;
     return request;
   },
-  async loadAcceptance() {
+  async loadAcceptance(projection = 'queue') {
     const request = ++this.acceptanceRequest;
-    this.acceptanceLoading = true; this.acceptanceError = '';
+    this.acceptanceLoading = true; this.acceptanceError = ''; this.acceptancePending = projection;
     try {
-      const data = await this.requestReportView();
+      const data = await this.requestReportView('with_needs_review', '', false, projection);
       if (request !== this.acceptanceRequest) return;
       this.applyAcceptance(data); this.acceptanceSource = 'current';
     } catch (error) { if (request === this.acceptanceRequest) this.acceptanceError = error.message; }
-    finally { if (request === this.acceptanceRequest) this.acceptanceLoading = false; }
+    finally { if (request === this.acceptanceRequest) {this.acceptanceLoading = false; this.acceptancePending = '';} }
   },
   acceptanceState(issue) {
     const state = issue?.acceptance?.state;
@@ -345,6 +415,7 @@ window.ZScopeWorkbench = {
   acceptanceCount(state) {
     if (!this.acceptanceLoaded) return '—';
     if (state === 'gaps') return Array.isArray(this.acceptanceCoverage?.gaps) ? this.acceptanceCoverage.gaps.length : '未测';
+    if (this.acceptanceCounts) return this.acceptanceCounts[state] || 0;
     return this.acceptanceIssues.filter(issue => this.acceptanceState(issue) === state).length;
   },
   acceptanceFiltered() {
@@ -356,9 +427,11 @@ window.ZScopeWorkbench = {
   coverageGaps(coverage) { return Array.isArray(coverage?.gaps) ? coverage.gaps : []; },
   instanceCount(value) { return Number.isSafeInteger(value) && value >= 0 ? String(value) : '未测量'; },
   instanceCompleteness(value) { return value === true ? '已完成' : value === false ? '不完整' : '未测量'; },
-  instanceRows() {
-    const planned = Array.isArray(this.instancePlan?.instances) ? this.instancePlan.instances : [];
-    const outcomes = Array.isArray(this.instancePlan?.instance_analysis?.instances) ? this.instancePlan.instance_analysis.instances : [];
+  instanceRows() { return this.instanceItems; },
+  buildInstanceRows(plan) {
+    const planned = Array.isArray(plan?.instances) ? plan.instances : [];
+    const outcomes = plan?.instance_analysis?.schema === 'zscope.instance-analysis.v1'
+      && Array.isArray(plan.instance_analysis.instances) ? plan.instance_analysis.instances : [];
     // Only the exact build and native symbol can associate a plan with an outcome.
     // Missing identity is never a wildcard, and same-name variants stay separate.
     const identity = item => typeof item?.build_context_id === 'string' && item.build_context_id
@@ -375,7 +448,8 @@ window.ZScopeWorkbench = {
   },
   instanceFiltered() {
     const search = this.instanceSearch.trim().toLocaleLowerCase();
-    return this.instanceRows().filter(item => !search || [item.displayName, item.source, item.build_context_id, item.usr]
+    if (!search) return this.instanceRows();
+    return this.instanceRows().filter(item => [item.displayName, item.source, item.build_context_id, item.usr]
       .join(' ').toLocaleLowerCase().includes(search));
   },
   instanceStatus(item) {
@@ -418,7 +492,8 @@ window.ZScopeWorkbench = {
       const current = data.findings.find(item => item.issue_id === issue.issue_id);
       if (!current) throw new Error('此问题不在当前报告中，请刷新验收列表。');
       const drafts = new Map((this.dirtyValidationFindings?.() || []).map(item => [item.issue_id, item]));
-      if (drafts.size && (this.currentReportId !== expectedReport || [...drafts.keys()].some(id => !data.findings.some(item => item.issue_id === id)))) {
+      const available = drafts.size ? new Set(data.findings.map(item => item.issue_id)) : null;
+      if (drafts.size && (this.currentReportId !== expectedReport || [...drafts.keys()].some(id => !available.has(id)))) {
         throw new Error('有复核草稿尚未保存，且报告范围已变化。请先回到问题详情处理草稿；当前输入已保留。');
       }
       this.ingestFindingsPayload(data, 'with_needs_review');

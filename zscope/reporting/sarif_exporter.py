@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -11,7 +10,9 @@ from urllib.parse import quote
 
 from ..common.defect_cwe_map import cwe_tokens
 from ..common.issue_identity import canonical_issue_key, stable_issue_fingerprint
-
+from .indexed_report import ReportRowReader, iter_report_rows
+from .json_io import write_json_atomic
+from .json_stream import streaming_array
 
 _LEVEL_BY_IMPACT = {
     "critical": "error",
@@ -30,9 +31,9 @@ def save_sarif_report(
 ) -> Path:
     """Write a SARIF file for a report dict or JSON report path."""
     report = _load_report(report_or_path)
-    sarif = report_to_sarif(report, source_root=source_root)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(sarif, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    rules = _build_rules(_report_issues(report))
+    results = streaming_array(_results(report, source_root))
+    write_json_atomic(output_path, _document(rules, results))
     return output_path
 
 
@@ -41,10 +42,19 @@ def report_to_sarif(
     *,
     source_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    issues = _report_issues(report)
-    rules = _build_rules(issues)
-    results = [_issue_to_result(issue, source_root=source_root) for issue in issues]
-    results = [item for item in results if item]
+    rules = _build_rules(_report_issues(report))
+    return _document(rules, list(_results(report, source_root)))
+
+
+def _results(report: Dict[str, Any], source_root: Optional[Path]) -> Iterable[Dict[str, Any]]:
+    reader = ReportRowReader(read_ahead=True)
+    for issue in _report_issues(report):
+        result = _issue_to_result(reader.read(issue), source_root=source_root)
+        if result:
+            yield result
+
+
+def _document(rules: Dict[str, Dict[str, Any]], results: list[Any]) -> Dict[str, Any]:
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -67,7 +77,7 @@ def _load_report(report_or_path: Any) -> Dict[str, Any]:
     if isinstance(report_or_path, (str, Path)):
         from .json_io import read_report
 
-        loaded = read_report(Path(report_or_path))
+        loaded = read_report(Path(report_or_path), indexed=True, validate_nodes=True)
         if isinstance(loaded, dict):
             return loaded
         raise TypeError("SARIF report JSON root must be an object")
@@ -76,7 +86,7 @@ def _load_report(report_or_path: Any) -> Dict[str, Any]:
     raise TypeError("report_or_path must be a report dict or JSON path")
 
 
-def _report_issues(report: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _report_issues(report: Dict[str, Any]) -> Iterable[Dict[str, Any]]:
     def security_finding(item: Any) -> bool:
         return bool(
             isinstance(item, dict)
@@ -86,17 +96,20 @@ def _report_issues(report: Dict[str, Any]) -> List[Dict[str, Any]]:
         )
 
     if isinstance(report.get("issues"), list):
-        return [item for item in report["issues"] if security_finding(item)]
-    issues: List[Dict[str, Any]] = []
-    for result in report.get("function_results") or []:
+        yield from (item for item in iter_report_rows(report["issues"]) if security_finding(item))
+        return
+    for result in iter_report_rows(report.get("function_results") or []):
         if isinstance(result, dict) and isinstance(result.get("issues"), list):
-            issues.extend(item for item in result["issues"] if security_finding(item))
+            yield from (
+                item for item in iter_report_rows(result["issues"]) if security_finding(item)
+            )
     results = report.get("results")
     if isinstance(results, dict):
         for result in results.values():
             if isinstance(result, dict) and isinstance(result.get("issues"), list):
-                issues.extend(item for item in result["issues"] if security_finding(item))
-    return issues
+                yield from (
+                    item for item in iter_report_rows(result["issues"]) if security_finding(item)
+                )
 
 
 def _build_rules(issues: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:

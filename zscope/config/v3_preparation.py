@@ -11,10 +11,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from .preparation import prepare_project
+from .preparation import _prepare_semantics, prepare_project
 from .support import _resolve_config_path
 from .v3 import DECLARED_ONLY, WIRED, UserConfigV3, compose_effective_config, parse_user_config_v3
-from .project_semantics import load_project_semantics, semantics_readiness
+from .project_semantics import semantics_readiness
 
 V3_PREPARATION_SCHEMA = "zscope.config-v3-preparation.v1"
 MULTI_TARGET_REASON = "multi_target_execution_unwired"
@@ -58,6 +58,13 @@ def prepare_saved_config(
 def prepare_parsed_config(model: UserConfigV3) -> Dict[str, Any]:
     """Project a parsed document, without reloading it or expanding variables."""
     path = model.config_path
+    # A document has one project root and one semantics file for all targets.
+    # Keep this check local to the request, including when a target is invalid.
+    document = workflow = None
+    if model.project.language == "c_cpp":
+        document, workflow = _prepare_semantics(
+            model.project.root, path, model.project.semantics_file
+        )
     # Compose one single-target execution chain per target so every target
     # gets its own read-only diagnostics; no target is dropped and the first
     # one is never presented as the whole project.
@@ -67,6 +74,7 @@ def prepare_parsed_config(model: UserConfigV3) -> Dict[str, Any]:
                 replace(model, project=replace(model.project, targets=(target,)))
             ),
             path,
+            workflow=workflow,
         )
         for target in model.project.targets
     ]
@@ -77,7 +85,7 @@ def prepare_parsed_config(model: UserConfigV3) -> Dict[str, Any]:
     if multi:
         envelope["build"] = {"status": "multi_target", "link_targets": "unverified"}
         envelope["messages"] = _document_messages(outputs)
-    envelope["version3"] = _version3_block(model, outputs, multi=multi)
+    envelope["version3"] = _version3_block(model, outputs, multi=multi, document=document)
     return envelope
 
 
@@ -107,7 +115,13 @@ def _document_messages(outputs: List[Dict[str, Any]]) -> List[Dict[str, str]]:
     return messages
 
 
-def _version3_block(model: Any, outputs: List[Dict[str, Any]], *, multi: bool) -> Dict[str, Any]:
+def _version3_block(
+    model: Any,
+    outputs: List[Dict[str, Any]],
+    *,
+    multi: bool,
+    document: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
     from ..retrieval.indexing_runtime import fast_static_policy
     from ..orchestration.jobs.prevalidation_plan import prevalidation_plan_limits
 
@@ -152,10 +166,12 @@ def _version3_block(model: Any, outputs: List[Dict[str, Any]], *, multi: bool) -
             "reasons": list(semantics_reasons),
         }
     else:
+        workflow = dict(outputs[0]["project_semantics"])
+        workflow.pop("applicable")
         try:
-            readiness = semantics_readiness(
-                load_project_semantics(semantics_path), project_root=model.project.root
-            )
+            if document is None:
+                raise ValueError(workflow["reasons"][0])
+            readiness = semantics_readiness(document, project_root=model.project.root)
         except (OSError, ValueError) as exc:
             semantics_reasons.append(
                 {"code": "project_semantics_invalid", "message": str(exc)}
@@ -167,11 +183,6 @@ def _version3_block(model: Any, outputs: List[Dict[str, Any]], *, multi: bool) -
                 "reasons": list(semantics_reasons),
             }
         else:
-            from .semantics_workflow import workflow_status
-
-            workflow = workflow_status(
-                load_project_semantics(semantics_path), model.project.root, model.config_path
-            )
             semantics_payload = {
                 "applicable": True,
                 "path": str(semantics_path),

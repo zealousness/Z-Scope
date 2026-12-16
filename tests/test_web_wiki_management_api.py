@@ -328,7 +328,38 @@ def test_rebuild_publishes_large_wiki_corpus(http, library, tmp_path):
         library.close()
 
 
-def test_wiki_conflicts_show_published_groups_and_sources_even_when_stale(http, library, tmp_path):
+def test_dashboard_reuses_only_verified_source_metadata(library, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from zscope.wiki import control
+
+    root = tmp_path / "large"
+    project = create(library, root)["project_id"]
+    wiki = library.context(project).wiki
+    path = root / "README.md"
+    path.write_text("# Docs\nA first example.\n")
+    build = Mock(wraps=control.build_source_manifest)
+    monkeypatch.setattr(control, "build_source_manifest", build)
+    try:
+        original = wiki._sources()[0]
+        assert wiki.handle("GET", ["dashboard"], {})["document_count"] == 1
+        assert wiki.handle("POST", ["search"], {"query": "first"})["total"] == 1
+        build.assert_called_once()
+        stamp = path.stat()
+        path.write_text("# Docs\nA later example.\n")
+        os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert wiki.handle("POST", ["search"], {"query": "later"})["total"] == 1
+        assert wiki._sources()[0].source_manifest_digest != original.source_manifest_digest
+        assert build.call_count == 2
+        wiki.wiki.document_exclude = ["README.md"]
+        assert not wiki._sources()[0].accepted
+        assert build.call_count == 3
+    finally:
+        library.close()
+
+
+def test_wiki_conflicts_show_published_groups_and_sources_even_when_stale(
+    http, library, tmp_path, monkeypatch
+):
     root = tmp_path / "conflicts"
     project = create(library, root)["project_id"]
     (root / "docs").mkdir()
@@ -367,9 +398,28 @@ def test_wiki_conflicts_show_published_groups_and_sources_even_when_stale(http, 
                 root, manifest, build_ingest_plan(manifest), WikiCompiler(provider)
             )
         assert get("overview")["sources_current"] is True
+        from unittest.mock import Mock
+        from zscope.wiki import control
+
+        discover = Mock(wraps=control.discover_markdown)
+        monkeypatch.setattr(control, "discover_markdown", discover)
+        monkeypatch.setattr(
+            control.SourceIndex, "rebuild", lambda *a, **kw: pytest.fail("full index")
+        )
+        dashboard = get("dashboard")
+        assert dashboard["sources_current"] is True
+        assert len(dashboard["constraints"]) == 6
+        assert dashboard["document_count"] == 6
+        discover.assert_called_once()
+        assert discover.call_args.kwargs["include_unsupported"] is False
         data = get("conflicts")
         assert data["revision_id"] == published.revision_id and data["updated_at"]
-        assert data["count"] == get("badges")["conflicts"] == 5
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "zscope.web.wiki_service._conflict_rows",
+                lambda *args: pytest.fail("sidebar loaded individual constraints"),
+            )
+            assert data["count"] == get("badges")["conflicts"] == 5
         assert len(data["groups"]) == 2
         groups = []
         ids = set()
@@ -392,6 +442,12 @@ def test_wiki_conflicts_show_published_groups_and_sources_even_when_stale(http, 
         assert {"docs/40.md", "docs/50.md"} in groups
 
         (root / "docs/10.md").write_text("# Revised contract\n")
+        monkeypatch.setattr(
+            control.SourceIndex, "pin_search_sections", lambda *a, **kw: pytest.fail("stale index")
+        )
+        stale_dashboard = get("dashboard")
+        assert stale_dashboard["sources_current"] is False
+        assert stale_dashboard["constraints"] == [] and stale_dashboard["project_brief"] is None
         assert get("overview")["sources_current"] is False
         assert get("constraints")["constraints"] == []
         stale = get("conflicts")

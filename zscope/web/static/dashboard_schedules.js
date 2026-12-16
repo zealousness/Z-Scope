@@ -3,20 +3,28 @@ window.ZScopeSchedules = {
   scheduleKind:'once', scheduleStart:'now', scheduleStartAt:'', scheduleEnd:'complete',
   scheduleTimezone:Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   scheduleDailyStart:'23:00', scheduleDailyEnd:'07:00', schedules:[], schedulesError:'',
-  schedulesBusy:false, scheduleCommand:null, schedulesReady:false,
+  schedulesBusy:false, scheduleCommand:null, schedulesReady:false, schedulesLoading:false, scheduleRequest:0,
   initSchedules() {
     try { this.scheduleCommand = JSON.parse(sessionStorage.getItem(this.scheduleStorageKey()) || 'null'); } catch {}
-    this.loadSchedules();
-    this.scheduleTimer = setInterval(() => { if (this.activeTab === 'jobs' || this.activeTab === 'prepare') this.loadSchedules(); }, 5000);
+    if (['jobs','prepare'].includes(this.activeTab) && !this.schedulesLoading) this.loadSchedules();
+    this.scheduleTimer = setInterval(() => {
+      if (!document.hidden && !this.schedulesBusy && !this.schedulesLoading
+          && (this.activeTab === 'jobs' || this.activeTab === 'prepare')) this.loadSchedules();
+    }, 5000);
   },
   scheduleStorageKey() { return 'zscope.schedule-command.' + (new URLSearchParams(window.location.search).get('project') || 'legacy'); },
   saveScheduleCommand() { try { if (this.scheduleCommand) sessionStorage.setItem(this.scheduleStorageKey(),JSON.stringify(this.scheduleCommand)); else sessionStorage.removeItem(this.scheduleStorageKey()); } catch {} },
   async loadSchedules() {
+    const request=++this.scheduleRequest;
+    this.schedulesLoading=true;
     try {
       const data = await this.workbenchFetch('/api/schedules');
+      if (request!==this.scheduleRequest) return;
       if (data.schema !== 'zscope.scan-schedules.v1') throw new Error('扫描计划服务响应无效');
       this.schedules = data.schedules || []; this.schedulesReady = true; this.schedulesError = '';
-    } catch (error) { this.schedulesReady = false; this.schedulesError = error.message; }
+    } catch (error) {
+      if (request===this.scheduleRequest) {this.schedulesReady = false; this.schedulesError = error.message;}
+    } finally { if (request===this.scheduleRequest) this.schedulesLoading=false; }
   },
   scheduleStatus(value) { return ({waiting:'等待开始',running:'扫描中',completed:'已完成',cancelled:'已取消计划',blocked:'需要处理',failed:'执行失败',expired:'截止已到'})[value] || '状态未知'; },
   canCreateSchedule() { return this.canStartJob() && this.schedulesReady && !this.schedulesBusy && !this.scheduleCommand; },
@@ -49,13 +57,13 @@ window.ZScopeSchedules = {
   },
   async cancelSchedule(schedule) {
     if (this.schedulesBusy || this.scheduleCommand) return;
-    this.scheduleCommand = {url:'/api/schedules/cancel',payload:{schedule_id:schedule.schedule_id,base_revision:schedule.revision,request_id:this.workbenchId(),stop_running:true},configPath:this.preparation?.config_path};
+    this.scheduleCommand = {url:'/api/schedules/cancel',payload:{schedule_id:schedule.schedule_id,base_revision:schedule.revision,request_id:this.workbenchId(),stop_running:true},configPath:this.preparation?.config_path || this.currentProject?.config_path};
     this.saveScheduleCommand(); await this.sendScheduleCommand();
   },
   async sendScheduleCommand() {
     if (!this.scheduleCommand || this.schedulesBusy) return;
     const command = this.scheduleCommand;
-    if (command.configPath !== this.preparation?.config_path || (command.url === '/api/schedules' && (this.configDirty || this.configSaving || !this.preparationStartAllowed()))) { this.jobActionError = '请先读取原项目已保存配置，再核对原请求。'; return; }
+    if (command.configPath !== (this.preparation?.config_path || this.currentProject?.config_path) || (command.url === '/api/schedules' && (this.configDirty || this.configSaving || !this.preparation || !this.preparationStartAllowed()))) { this.jobActionError = '请先读取原项目已保存配置，再核对原请求。'; return; }
     this.schedulesBusy = true; this.jobActionError = '';
     try {
       const data = await this.workbenchFetch(command.url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(command.payload)});

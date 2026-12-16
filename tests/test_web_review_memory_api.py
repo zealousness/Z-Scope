@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import time
 from types import SimpleNamespace
@@ -24,9 +25,55 @@ def test_sidebar_counts_do_not_open_project_report(http, library, tmp_path, monk
         pytest.fail("sidebar badge loaded the report")
 
     monkeypatch.setattr(context._report_feedback_service, "load_report", unexpected_read)
+    monkeypatch.setattr(context.review_memory.store, "list_records", unexpected_read)
+    monkeypatch.setattr(context.review_memory.store, "list_proposals", unexpected_read)
     status, counts = http("/api/review_memory/badges", project=project)
     assert status == 200
     assert counts == {"pending_count": 0, "conflict_count": 0}
+    assert http("/api/review_memory/summary", project=project)[1]["pending_count"] == 0
+    assert http("/api/review_memory/dashboard/pending/0", project=project)[1] == {
+        "rows": [],
+        "more": False,
+    }
+    assert http("/api/review_memory/dashboard/patterns/0", project=project)[1] == {
+        "rows": [],
+        "more": False,
+        "total": 0,
+    }
+
+
+def test_dashboard_paginates_suggestions_before_loading_receipts(http, library, tmp_path, monkeypatch):
+    project = create(library, tmp_path / "pages")["project_id"]
+    store = library.context(project).review_memory.store
+    with sqlite3.connect(store.db_path) as conn:
+        for index in range(64):
+            key = f"pattern-{index:02}"
+            pattern = dict(pattern_id=key, status="proposed", candidate_snapshot={"file": "file.c"})
+            if index % 2:
+                target = "project_semantics" if index % 4 == 1 else "wiki_constraint"
+                pattern["promotion_suggestion"] = {"target": target}
+            conn.execute(
+                "INSERT INTO pattern_proposals VALUES (?, ?, ?, ?, ?)",
+                (key, project, "proposed", json.dumps(pattern), "2026-01-01"),
+            )
+    store.record_promotion("pattern-61", "project_semantics", {"interface_id": "item"})
+    monkeypatch.setattr(store, "list_proposals", lambda: pytest.fail("read every candidate"))
+    overview = http("/api/review_memory/overview", project=project)[1]
+    assert overview["pattern_count"] == 64 and overview["promotion_count"] == 32
+    url = "/api/review_memory/dashboard/"
+    patterns = http(url + "patterns/0", project=project)[1]
+    assert patterns["total"] == 64 and patterns["more"] and len(patterns["rows"]) == 30
+    assert "candidate_snapshot" not in patterns["rows"][0]
+    first = http(url + "suggestions/0", project=project)[1]
+    last = http(url + "suggestions/30", project=project)[1]
+    assert first["total"] == 32 and first["more"] and not last["more"]
+    assert [p["pattern_id"] for p in first["rows"] + last["rows"]] == [
+        f"pattern-{index:02}" for index in range(1, 64, 2)
+    ]
+    row = last["rows"][0]
+    assert row["suggestion_version"] and "candidate_snapshot" not in row
+    assert row["promotions"] == {"project_semantics": {"interface_id": "item"}}
+    assert http(url + "suggestions/-1", project=project)[0] == 400
 
 
 def test_soft_save_clarification_worker_and_overturn(http, library, tmp_path, monkeypatch):
@@ -73,6 +120,10 @@ def test_soft_save_clarification_worker_and_overturn(http, library, tmp_path, mo
     assert records[0]["status"] == "local_only"
     assert http("/api/review_memory/overview", project=a)[1]["pending_count"] == 1
     assert http("/api/review_memory/badges", project=a)[1]["pending_count"] == 1
+    page = http("/api/review_memory/dashboard/pending/0", project=a)[1]
+    assert not page["more"] and page["rows"][0]["review_id"] == rid
+    assert "evidence_pack" not in page["rows"][0]["finding"]
+    assert ctx.review_memory.store.rebuttals([rid, rid, "absent"]) == {rid: "误报"}
     assert http("/api/review_memory/records", project=b)[1]["records"] == []
     url = "/api/review_memory/records/" + rid + "/clarify"
     body = {"rebuttal": "copy_checked() 在拷贝前验证 len 小于缓冲区上限。"}
@@ -101,6 +152,7 @@ def test_soft_save_clarification_worker_and_overturn(http, library, tmp_path, mo
     assert ctx.review_memory.store.get_proposal(pattern["pattern_id"])["status"] == "advisory"
     assert http(pattern_url, project=b, method="POST", payload={"state": "disable"})[0] == 404
     baseline = http("/api/review_memory/baselines", project=a)[1]["baselines"][0]
+    assert http("/api/review_memory/dashboard/baselines/0", project=a)[1]["rows"] == [baseline]
     assert baseline["user_rebuttal"] == body["rebuttal"]
     assert http("/api/findings", project=a)[1]["findings"][0]["user_rebuttal"] == body["rebuttal"]
     assert http("/api/review_memory/baselines", project=b)[1]["baselines"] == []

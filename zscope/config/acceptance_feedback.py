@@ -37,6 +37,7 @@ from ..common.issue_identity import (
     issue_build_context_id,
     issue_resource_signature,
 )
+from ..reporting.indexed_report import ReportRowReader
 from ..reporting.issue_markdown import (
     context_revision,
     digest,
@@ -211,7 +212,7 @@ def resolver_from_report(report: Mapping[str, Any], *, report_id: str) -> Resolv
         with scope_lock:
             scope = scopes.get(requested_issue_id)
         if scope is None:
-            issue = catalog[requested_issue_id]
+            issue = ReportRowReader().read(catalog[requested_issue_id])
             computed = IssueScope(
                 report_id=report_id,
                 issue_id=requested_issue_id,

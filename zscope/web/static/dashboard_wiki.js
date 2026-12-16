@@ -4,6 +4,7 @@ window.ZScopeWiki = {
   wikiQuery: '', wikiPage: null, wikiPreview: null, wikiReceipts: [], wikiBusy: false, wikiError: '',
   wikiKind: 'general', wikiDrop: false, wikiPoll: null,
   wikiBadges: {attention:0, conflicts:0}, wikiConflicts: null, wikiLoadId: 0,
+  wikiRows: [], wikiLimit: 50, wikiConstraintLimit: 50, wikiConflictLimit: 20, wikiLoading: false,
   async loadWikiBadges() {
     const id = this.wikiLoadId;
     const badges = await this.managementRequest('wiki/badges');
@@ -55,36 +56,30 @@ window.ZScopeWiki = {
   },
   async loadWiki() {
     const id = ++this.wikiLoadId;
-    this.wikiError = '';
+    this.wikiError = ''; this.wikiLoading = true;
     try {
-      const overview = await this.managementRequest('wiki/overview');
+      const {project_brief, human_overrides, constraints, ...overview} = await this.managementRequest('wiki/dashboard');
       if (id !== this.wikiLoadId) return;
       this.wikiOverview = overview;
       this.wikiConflicts = null;
-      this.wikiConstraints = [];
+      this.wikiRows = overview.imports.concat(overview.documents);
+      this.wikiBrief = project_brief;
+      this.wikiConstraints = constraints || [];
       if (overview.mode === 'off') {
         this.wikiBadges = {attention:0, conflicts:0};
         return;
       }
+      if (this.wikiPins === this.wikiSavedPins) this.wikiPins = human_overrides.join('\n');
+      this.wikiSavedPins = human_overrides.join('\n');
       if (overview.task.status === 'running') this.pollWiki();
-      // Show the published conflicts independently of slower live knowledge lookups.
-      await Promise.all([
-        this.managementRequest('wiki/conflicts').then(result => {
-          if (id !== this.wikiLoadId) return;
-          this.wikiConflicts = result;
-          this.wikiBadges = {attention:overview.imports.filter(row => row.warnings?.length).length, conflicts:result.count};
-        }),
-        this.managementRequest('wiki/brief').then(brief => {
-          if (id !== this.wikiLoadId) return;
-          this.wikiBrief = brief.project_brief;
-          if (this.wikiPins === this.wikiSavedPins) this.wikiPins = brief.human_overrides.join('\n');
-          this.wikiSavedPins = brief.human_overrides.join('\n');
-        }),
-        overview.sources_current !== false && this.managementRequest('wiki/constraints').then(result => {
-          if (id === this.wikiLoadId) this.wikiConstraints = result.constraints;
-        }),
-      ]);
+      const result = overview.status.available ? await this.managementRequest('wiki/conflicts') : {count:0};
+      if (id !== this.wikiLoadId) return;
+      if (overview.status.active?.revision_id !== result.revision_id) throw new Error('编译版本已变化，请刷新知识库。');
+      this.wikiConflicts = result;
+      if (result.count) this.wikiConstraints = constraints.filter(c => c.status !== 'conflicted');
+      this.wikiBadges = {attention:overview.imports.filter(row => row.warnings?.length).length, conflicts:result.count};
     } catch (error) { if (id === this.wikiLoadId) this.wikiError = error.message; }
+    finally { if (id === this.wikiLoadId) this.wikiLoading = false; }
   },
   async wikiAction(fn) {
     if (this.wikiBusy) return;
@@ -114,8 +109,7 @@ window.ZScopeWiki = {
       }
       const result = await this.managementRequest('wiki/imports/upload','POST',{files:uploads});
       this.wikiReceipts = result.receipts; this.$refs.wikiUpload.value = '';
-      this.wikiOverview = await this.managementRequest('wiki/overview');
-      await this.loadWikiBadges();
+      await this.loadWiki();
     });
   },
   async wikiDocument(row, action) {
@@ -129,8 +123,7 @@ window.ZScopeWiki = {
       if (action === 'remove' && !window.confirm('移除托管文档「' + row.original_filename + '」？')) return;
       await this.managementRequest(path, action === 'remove' ? 'DELETE' : 'PATCH',
         action === 'remove' ? {} : {enabled:!row.enabled});
-      this.wikiOverview = await this.managementRequest('wiki/overview');
-      await this.loadWikiBadges();
+      await this.loadWiki();
     });
   },
   async compileWiki(savePins = false) {

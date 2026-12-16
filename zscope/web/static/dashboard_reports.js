@@ -2,15 +2,19 @@
 window.ZScopeDashboardReports = {
   reportLoading: false, reportError: '', reportToc: [], reportRequest: 0,
   reportMarkdown: '', reviewPreview: false, importingReviews: false, exportingReport: false,
-  businessReview: null, businessDrafts: {}, savingBusinessReview: false,
+  offlineExportId: '', offlineDownload: '', offlineExportError: '', offlineImportId: '', importProgress: '',
+  businessReview: null, businessDrafts: {}, savingBusinessReview: false, releaseDetails: null,
   async loadMarkdownReport(finding) {
     const request = ++this.reportRequest;
+    this.releaseDetails?.(); this.releaseDetails = null;
+    if (this.businessReview && !this.businessAnswersChanged()) delete this.businessDrafts[this.businessReview.draft_key];
     this.reportLoading = true; this.reportError = ''; this.reportToc = []; this.reportMarkdown = ''; this.reviewPreview = false; this.businessReview = null;
     try {
       if (!finding?.issue_id) throw new Error('报告身份缺失，请刷新页面后重试');
       const query = new URLSearchParams({
         issue_id:finding.issue_id,
         build_context_id:finding.build_context_id || finding.acceptance?.build_context_id || '',
+        details:'1',
       });
       if (this.reportView) query.set('view', this.reportView);
       if (this.findingsJobId) query.set('job_id', this.findingsJobId);
@@ -18,8 +22,29 @@ window.ZScopeDashboardReports = {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
       if (request !== this.reportRequest) return;
-      if (this.findingsJobId && data.report_id !== finding.report_id) {
+      if ((this.findingsJobId || data.details) && data.report_id !== finding.report_id) {
         throw new Error('本轮结果已更新，请刷新列表后查看。');
+      }
+      if (data.details) {
+        if (data.issue_id !== finding.issue_id) throw new Error('问题已变化，请刷新列表后查看。');
+        // Retain detail fields only for the selection. Restore the queue's
+        // compact values on navigation without touching any editable fields.
+        const previous = [];
+        for (const key of ['wiki_excerpts','evidence_pack','related_needs_review_observations','related_needs_review_omitted',
+                           'code_snippet','positive_evidence','negative_evidence','evidence_refs','call_path','path_constraints','call_paths']) {
+          if (!(key in data.details)) continue;
+          previous.push([key, key in finding, finding[key]]);
+          finding[key] = data.details[key];
+        }
+        this.releaseDetails = () => {
+          for (const [key, present, value] of previous) {
+            if (present) finding[key] = value;
+            else delete finding[key];
+          }
+        };
+        if ('code_snippet' in data.details && this.activeCodeSnippet?.source === 'report') {
+          this.activeCodeSnippet = this.defaultCodeSnippet(finding);
+        }
       }
       this.reportMarkdown = data.markdown;
       if (data.business_review?.questions?.length) {
@@ -37,7 +62,7 @@ window.ZScopeDashboardReports = {
         }
       }
       // Full text is authoritative. Keep an existing local review draft across issue switches.
-      if (!finding._validation_dirty) {
+      if (!finding._validation_dirty && data.review?.validation_status) {
         finding.validation_status = data.review.validation_status;
         if (finding.validation_status === 'rejected' && !this.findingReviewReadOnly?.()) {
           this.$nextTick(() => this.checkRebuttal?.(finding));
@@ -89,16 +114,50 @@ window.ZScopeDashboardReports = {
     if (this.dirtyValidationFindings().length) { this.showToast('请先回写当前验证改动，再导入或导出；草稿已保留', 'warning'); return false; }
     return true;
   },
+  offlineExportLabel() {
+    if (this.offlineDownload) return this.offlineDownload;
+    const progress = this.reportProgress?.exportId === this.offlineExportId && this.reportProgress?.export;
+    if (!progress?.total) return this.reportReadLabel(false, '正在准备离线报告…');
+    if (progress.processed === progress.total) return '正在打包离线阅读器…';
+    const part = progress.parts > 1 ? ' · 第 ' + progress.parts + ' 册' : '';
+    return '正在生成离线报告 · ' + progress.processed + ' / ' + progress.total + ' 条' + part;
+  },
   async exportOfflinePage() {
     if (!this.reportExchangeReady()) return;
-    this.exportingReport = true;
+    this.exportingReport = true; this.offlineExportError = '';
     try {
-      const response = await fetch('/api/offline_report');
-      if (!response.ok) { const error = await response.json(); throw new Error(error.error || '导出失败'); }
-      ZScopeReport.download(await response.arrayBuffer(), 'zscope-report.zip', 'application/zip');
-      this.showToast('已导出 Markdown 报告包，解压后打开 index.html', 'success');
-    } catch (error) { this.showToast(error.message, 'error'); }
-    finally { this.exportingReport = false; }
+      this.offlineExportId = this.workbenchId();
+      const query = new URLSearchParams({split: '1', export_id: this.offlineExportId, delivery: 'browser'});
+      const downloadURL = new URL(this.projectDownloadURL('/api/offline_report'), window.location.origin);
+      const response = await this.trackReportRead(fetch('/api/offline_report?' + query));
+      if (!response.ok) {
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.error || '离线导出失败（HTTP ' + response.status + '）');
+      }
+      if (response.headers.get('Content-Type')?.includes('application/json')) {
+        const ready = await response.json();
+        if (!ready.download_id) throw new Error('无法取得下载文件，请重新导出。');
+        downloadURL.searchParams.set('download_id', ready.download_id);
+        const link = document.createElement('a');
+        link.href = downloadURL.href; link.download = 'zscope-report.zip'; link.click();
+        const size = (ready.bytes / 1048576).toFixed(1);
+        const parts = ready.parts > 1 ? ' · 共 ' + ready.parts + ' 册，解压后按册复核' : '';
+        this.showToast('已请求浏览器下载 ' + size + ' MiB 的报告包' + parts + '。请在下载列表查看进度。', 'success');
+        return;
+      }
+      const parts = Number(response.headers.get('X-ZScope-Report-Parts')) || 1;
+      const size = Number(response.headers.get('Content-Length'));
+      this.offlineDownload = '正在接收离线报告' + (size ? ' · ' + (size / 1048576).toFixed(1) + ' MiB' : '…');
+      ZScopeReport.download(await response.blob(), 'zscope-report.zip', 'application/zip');
+      this.showToast(parts > 1
+        ? '已导出 ' + parts + ' 册，解压后分别打开各目录的 index.html，按册导入复核结果'
+        : '已导出 Markdown 报告包，解压后打开 index.html', 'success');
+    } catch (error) {
+      this.offlineExportError = error instanceof TypeError ? '下载中断，请检查连接后重新导出。' : error.message;
+      this.showToast(this.offlineExportError, 'error');
+    } finally {
+      this.exportingReport = false; this.offlineExportId = ''; this.offlineDownload = '';
+    }
   },
   triggerOfflineImport() {
     if (!this.reportExchangeReady()) return;
@@ -108,17 +167,38 @@ window.ZScopeDashboardReports = {
     if (!this.reportExchangeReady()) return;
     this.$refs.reviewDirectoryInput.value = ''; this.$refs.reviewDirectoryInput.click();
   },
+  offlineImportLabel() {
+    const progress = this.offlineImportId && this.reportProgress?.importId === this.offlineImportId && this.reportProgress.import;
+    if (!progress) return this.importProgress;
+    if (progress.stage === 'load') return this.reportReadLabel(false, '正在读取当前报告…');
+    const labels = {
+      parse: '正在检查复核文件', compare: '正在核对线上版本', merge: '正在合并复核结果',
+      snapshots: '正在同步快照', feedback: '正在保存复核记录', report: '正在写入报告'
+    };
+    const label = labels[progress.stage] || this.importProgress;
+    if (!progress.total) return label + '…';
+    return label + ' · ' + progress.processed + ' / ' + progress.total + (progress.stage === 'snapshots' ? ' 份' : ' 条');
+  },
   async importOfflinePage(event) {
     if (!event.target.files?.length || !this.reportExchangeReady()) return;
-    this.importingReviews = true;
+    this.importingReviews = true; this.importProgress = '正在读取复核文件…';
     try {
-      const documents = await ZScopeReport.readFiles(event.target.files);
-      const response = await fetch('/api/import_reviews', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({documents})});
+      const progress = label => { this.importProgress = label; };
+      const files = await ZScopeReport.readFiles(event.target.files, progress);
+      const documents = await ZScopeReport.prepareImport(files, progress);
+      if (this.dirtyValidationFindings().length) throw new Error('读取期间修改了草稿，请先回写后再导入。');
+      this.importProgress = `正在核对 ${documents.length} 条复核记录并保存修改…`;
+      this.offlineImportId = this.workbenchId();
+      const response = await this.trackReportRead(fetch('/api/import_reviews', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({documents, import_id: this.offlineImportId})
+      }));
       const result = await response.json(); if (!response.ok || !result.success) throw new Error(result.error || '导入失败');
+      this.offlineImportId = ''; this.importProgress = '正在刷新复核结果…';
       this.showImportResults(result, documents);
       if (result.counts.updated) await this.refreshImportedReviews();
     } catch (error) { this.showToast(error.message, 'error'); }
-    finally { this.importingReviews = false; }
+    finally { this.importingReviews = false; this.offlineImportId = ''; this.importProgress = ''; }
   },
   async refreshImportedReviews() {
     const previousFinding = this.selectedFinding; this.reportViewCache = {}; this.reportViewRequests = {};
@@ -136,14 +216,22 @@ window.ZScopeDashboardReports = {
       warning.textContent = '报告已更新，部分快照同步失败或版本冲突。请刷新后核对并重新保存相关复核。';
       dialog.append(warning);
     }
-    for (const item of result.results) {
-      if (!['conflict','invalid','unmatched'].includes(item.status)) continue;
-      const row = document.createElement('article'); const name = document.createElement('strong');
-      name.textContent = `${documents[item.index].path}：${item.message}`; row.append(name);
-      if (item.status === 'conflict') this.appendReviewConflict(row, item, documents[item.index]);
-      dialog.append(row);
-    }
+    const problems = result.results.filter(item => ['conflict','invalid','unmatched'].includes(item.status));
+    let shown = 0;
+    const more = document.createElement('button'); more.className = 'wb-button wb-button-sm'; dialog.append(more);
+    const showNext = () => {
+      for (const item of problems.slice(shown, shown + 50)) {
+        const row = document.createElement('article'); const name = document.createElement('strong');
+        name.textContent = `${documents[item.index].path}：${item.message}`; row.append(name);
+        if (item.status === 'conflict') this.appendReviewConflict(row, item, documents[item.index]);
+        more.before(row); shown++;
+      }
+      more.hidden = shown >= problems.length;
+      more.textContent = '继续查看（剩余 ' + (problems.length - shown) + ' 条）';
+    };
+    more.onclick = showNext; showNext();
     const close = document.createElement('button'); close.className = 'wb-button wb-button-sm'; close.textContent = '关闭'; close.onclick = () => dialog.close(); dialog.append(close);
+    dialog.onclose = () => dialog.remove();
     document.body.append(dialog); dialog.showModal();
   },
   appendReviewConflict(row, item, documentValue) {

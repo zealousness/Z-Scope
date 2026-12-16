@@ -1,7 +1,10 @@
 """The dashboard index must preserve report identity, values, and independent edits."""
 
 from copy import deepcopy
+import hashlib
 import json
+import os
+from unittest.mock import Mock
 
 import pytest
 
@@ -29,6 +32,47 @@ def test_boundaries_escaped_markers_and_lazy_edits(path, monkeypatch, block):
     assert copied["b"] == indexed["b"] == evidence
     json_io.write_report_atomic(path, indexed)
     assert json_io.read_report(path, strict=True) == copied
+
+
+def test_bulk_read_coalesces_small_nodes_and_still_checks_each_digest(path, monkeypatch):
+    values = [{"key": i, "label": "sentinel"} for i in range(400)]
+    row = {"points": values, "large": "x" * (300 * 1024)}
+    json_io.write_report_atomic(path, {"issues": [row]})
+    source = json_io.read_report(path, indexed=True)["issues"][0]
+    original = os.pread
+    reads = Mock(wraps=original)
+    monkeypatch.setattr(os, "pread", reads)
+    view = indexed_report.ReportRowReader(read_ahead=True).read(source)
+    assert view["points"] == values
+    assert reads.call_count < 10
+    assert view["large"] == row["large"]
+
+    def corrupted(*args):
+        return original(*args).replace(b"sentinel", b"modified")
+
+    monkeypatch.setattr(os, "pread", corrupted)
+    with pytest.raises(ValueError, match="integrity"):
+        indexed_report.ReportRowReader(read_ahead=True).read(source)["points"]
+
+
+def test_shared_view_revision_matches_canonical_json_and_nested_edits(path):
+    from zscope.reporting.issue_markdown import same_issue_revision
+
+    rows = [
+        {"id": "a", "evidence_pack": {"a": 1, "b": [True]}, "reasoning": True},
+        {"id": "a", "evidence_pack": {"b": [True], "a": 1}, "reasoning": True},
+        {"id": "a", "evidence_pack": {"a": 1, "b": [True]}, "reasoning": 1},
+        {"id": "a", "evidence_pack": {"a": 1, "b": [False]}, "reasoning": True},
+    ]
+    json_io.write_report_atomic(path, {"issues": rows})
+    first, reordered, changed_type, changed_value = json_io.read_report(path, indexed=True)[
+        "issues"
+    ]
+    assert same_issue_revision(first, reordered)
+    assert not same_issue_revision(first, changed_type)
+    assert not same_issue_revision(first, changed_value)
+    reordered["evidence_pack"]["b"].append(2)
+    assert not same_issue_revision(first, reordered)
 
 
 def test_forward_references_and_replacement_keep_unread_values_bound(path):
@@ -68,3 +112,61 @@ def test_pretty_shared_and_plain_json_still_use_standard_reader(path):
     for value in [payload, ObjectEncoder().envelope(payload)]:
         path.write_text(json.dumps(value, indent=2), encoding="utf-8")
         assert json_io.read_report(path, indexed=True) == payload
+
+
+def test_bound_snapshots_reuse_only_offsets_and_recheck_all_bytes(path, monkeypatch):
+    original = {"issues": [{"id": "first"}], "other": ["unopened" * 200]}
+    json_io.write_report_atomic(path, original)
+    raw = path.read_bytes()
+    expected = hashlib.sha256(raw).hexdigest()
+    reader = indexed_report.SnapshotReader()
+    index = Mock(wraps=indexed_report._index)
+    monkeypatch.setattr(indexed_report, "_index", index)
+    monkeypatch.setattr(
+        type(path), "read_bytes", Mock(side_effect=AssertionError("whole file read"))
+    )
+    monkeypatch.setattr(
+        json_io, "read_json_streaming", Mock(side_effect=AssertionError("expanded graph"))
+    )
+    first = reader.read(path, expected)
+    first["issues"][0]["id"] = "draft"
+    assert reader.read(path, expected) == original
+    index.assert_called_once()
+    stamp = path.stat()
+    path.write_bytes(raw.replace(b"unopened", b"modified"))
+    os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    with pytest.raises(indexed_report.SnapshotMismatch):
+        reader.read(path, expected)
+    index.assert_called_once()
+
+
+def test_bound_snapshots_validate_unread_shapes_and_legacy_json(path):
+    malformed = ["map", [["repeated", ["value", 0]], ["repeated", ["value", 1]]]]
+    storage = ObjectEncoder().envelope({"issues": []})
+    storage["objects"][node_digest(malformed)] = malformed
+    raw = json.dumps(storage, separators=(",", ":")).encode()
+    path.write_bytes(raw)
+    reader = indexed_report.SnapshotReader()
+    with pytest.raises(ValueError, match="duplicate shared JSON map key"):
+        reader.read(path, hashlib.sha256(raw).hexdigest())
+    pytest.importorskip("ijson")
+    raw = b'{"issues":[{"value":1.5}]}'
+    path.write_bytes(raw)
+    assert reader.read(path, hashlib.sha256(raw).hexdigest()) == json.loads(raw)
+
+
+def test_scope_comparison_skips_shared_branches_and_detects_nested_changes(path):
+    data = {"trace": [{"content": "x" * 8192}], "issues": [{"a": 1, "b": "ok"}]}
+    json_io.write_report_atomic(path, data)
+    first = json_io.read_report(path, indexed=True)
+    json_io.write_report_atomic(path, {**data, "issues": [{"b": "ok", "a": 1}]})
+    reordered = json_io.read_report(path, indexed=True)
+    assert indexed_report.same_report_content(first, reordered)
+    json_io.write_report_atomic(path, {**data, "issues": [{"a": 2, "b": "ok"}]})
+    changed = json_io.read_report(path, indexed=True)
+    assert not indexed_report.same_report_content(first, changed)
+    for item in (first, reordered, changed):
+        assert "trace" not in item._loaded
+    reordered["issues"][0]["a"] = 2
+    assert not indexed_report.same_report_content(first, reordered)
+    assert indexed_report.same_report_content(changed, reordered)

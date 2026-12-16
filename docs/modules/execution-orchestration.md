@@ -30,6 +30,7 @@ sources:
   - zscope/orchestration/jobs/scan_work.py
   - zscope/orchestration/jobs/prevalidation_plan.py
   - zscope/orchestration/validation_store.py
+  - zscope/orchestration/validation_payloads.py
   - zscope/orchestration/validation_diagnostics.py
   - zscope/orchestration/validation_memory.py
   - zscope/orchestration/jobs/schedules.py
@@ -63,6 +64,7 @@ tests:
   - tests/test_scan_checkpoint_resume.py
   - tests/test_validation_resume_and_live_results.py
   - tests/test_validation_progress_accounting.py
+  - tests/test_validation_payloads.py
   - tests/test_validation_diagnostics.py
   - tests/test_validation_memory.py
   - tests/test_validation_batch2_memory_streaming.py
@@ -295,7 +297,13 @@ owner 按当前 job/run 的 `session_scheduler_started` SQL 事件选择实际�
 
 走精确编译实例队列的 C/C++ 持久作业，把已通过当前性检查的验证窗口及同一时点的进度一起写入 `.zscope_jobs/<job_id>/validation-state.sqlite3`。取消、时窗截止或异常发生时，已提交的窗口可继续读取。中断窗口中的未提交结果在续跑时重新处理。
 
-`resolved_issue_json` 和 `stats_json` 逐行保存完整数据。新写入的 JSON 达到 4 KiB 且压缩有效时，按带 `ZSJ1` 标记的 zlib BLOB 存储。实时报告和恢复都通过 `validation_store` 读取，兼容同库的旧 JSON 文本。损坏的压缩记录不能用于恢复或发布实时结果。现有库不会在打开时整库重写。
+`validation_store` 通过 `validation_payloads` 读写完整的 `resolved_issue_json` 和 `stats_json`。普通字段保持行内存储，JSON 达到 4 KiB 且压缩有效时使用带 `ZSJ1` 标记的 zlib BLOB。兼容同库的旧 JSON 文本，打开旧库不会重写历史结果。
+
+对于 `resolved_issue_json`，顶层 `semantic_contracts`、`evidence_pack.semantic_contracts` 和 `evidence_pack.ast_cfg` 分别按原顺序编码。单字段达到 16 KiB 且在本窗口或近期窗口重复时，按内容摘要把数据写入同库的 `validation_payloads` 表。`ZSJ2` 记录包含字段引用、校验和与剩余正文。跨窗口首次写入的行内副本保持不变。字段、记录和进度在同一事务提交，完成或正常中断时仅清理所有输入版本均未引用的字段。备份应保留整库，单独复制结果行可能缺少共享数据。读取新记录需要支持 `ZSJ2` 的版本。
+
+读取时先核对行与引用内容，再使用展示缓存。缺少字段、摘要错误和损坏的压缩数据均不能用于恢复或发布实时结果。单次读取按 32 MiB 预算缓存已核验的字段模板，单个原始字段和首次解码的估算各限 8 MiB。超过预算的字段逐条解码。多次复用的嵌套结构按需展开，行间编辑相互独立。原样重新绑定时可保留已核验的字段字节，修改过的字段和移到其他位置的子节点重新编码。预算不含已返回的结果。存储复用不改变构建身份、恢复键或原有判定。
+
+实时列表从同一 SQLite 读事务取得进度和当前可见结果，逐行生成显示字段。按运行身份、输入版本、视图、投影和行内容摘要复用最多 16 MiB 的投影数据。该缓存只服务展示，恢复和正式报告仍读取完整结果。单条详情按问题键读取，保留关联项和折叠项的处理，再按构建身份确认目标。活动作业查询与历史列表摘要不展开历史作业的大字段。
 
 写入结果后，协调器在同一事务内按本轮 `visible_run_id` 和 `input_revision` 聚合唯一结果行。重复提交相同八字段键不会叠加完成数，复用来源按本轮首次采用记录。作业库的进度副本可以滞后，读取时以验证库的一致快照为准。旧库保留只读兼容，在下一轮初始化时追加列。
 

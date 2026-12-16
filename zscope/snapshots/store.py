@@ -504,12 +504,13 @@ class SnapshotStore:
     ) -> None:
         if self._cache_max_bytes <= 0:
             return
-        encoded = json.dumps(
-            value,
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-        if len(encoded) > self._cache_max_bytes:
+        from ..reporting.json_io import LARGE_REPORT_BYTES
+        from ..reporting.json_stream import bounded_json_bytes
+
+        # A small on-disk shared graph can expand to GiB of logical JSON.
+        # Leave large entries on disk and reserve the LRU for reusable small ones.
+        encoded = bounded_json_bytes(value, min(self._cache_max_bytes, LARGE_REPORT_BYTES))
+        if encoded is None:
             self._invalidate_cache_key(key)
             return
         with self._cache_lock:
@@ -537,6 +538,12 @@ class SnapshotStore:
                 "bytes": self._cache_bytes,
                 "max_bytes": self._cache_max_bytes,
             }
+
+    def clear_read_cache(self) -> None:
+        """Release decoded snapshot copies. On-disk generations stay unchanged."""
+        with self._cache_lock:
+            self._cache.clear()
+            self._cache_bytes = 0
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
@@ -597,19 +604,24 @@ class SnapshotStore:
             ).fetchone()
             if not table_exists:
                 self._create_schema(conn)
-                conn.commit()
-                return
-
-            columns = {row[1]: row for row in conn.execute("PRAGMA table_info(snapshots)")}
-            if "index_name" in columns and int(columns["index_name"][5] or 0) == 1:
-                self._ensure_symbol_context_column(conn, columns)
-                self._ensure_callee_summary_column(conn, columns)
-                self._ensure_type_context_column(conn, columns)
-                self._ensure_effective_rules_column(conn, columns)
+            else:
+                columns = {row[1]: row for row in conn.execute("PRAGMA table_info(snapshots)")}
+                if "index_name" in columns and int(columns["index_name"][5] or 0) == 1:
+                    self._ensure_symbol_context_column(conn, columns)
+                    self._ensure_callee_summary_column(conn, columns)
+                    self._ensure_type_context_column(conn, columns)
+                    self._ensure_effective_rules_column(conn, columns)
+                else:
+                    self._migrate_to_index_schema(conn)
+            # Ownership checks run for every load and retirement. Keep both
+            # lookups indexed, including databases created by older releases.
+            conn.execute("CREATE INDEX IF NOT EXISTS snapshots_files ON snapshots(snapshot_file)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS snapshots_finals ON snapshots(final_report_file)"
+            )
+            conn.commit()
+            if table_exists:
                 self._audit_storage_filename_collisions(conn)
-                return
-            self._migrate_to_index_schema(conn)
-            self._audit_storage_filename_collisions(conn)
         finally:
             conn.close()
 
@@ -1403,7 +1415,13 @@ class SnapshotStore:
                     )
                     if not isinstance(owner, dict) or owner.get("index_name") != index_name:
                         return None
-                value = cached if cached is not None else read_report(self.snapshot_dir / filename)
+                value = (
+                    cached
+                    if cached is not None
+                    else read_report(
+                        self.snapshot_dir / filename, indexed=report, validate_nodes=report
+                    )
+                )
             except FileNotFoundError:
                 continue  # A concurrent commit may already have retired this version.
             except (OSError, ValueError):
@@ -1415,8 +1433,9 @@ class SnapshotStore:
                 if value.get("index_name") != index_name:
                     return None
                 _ensure_snapshot_symbol_context(value)
-                self._cache_snapshot(filename, value)
-            else:
+                if cached is None:
+                    self._cache_snapshot(filename, value)
+            elif cached is None:
                 self._cache_final_report(filename, value)
             self._observe_generation(index_name, str(row[0]))
             return value
@@ -1665,13 +1684,16 @@ class SnapshotStore:
             return False, None
         return False, "cosmetic_change_only"
 
-    def list_snapshots(self) -> list[str]:
+    def list_snapshots(self, *, limit: int | None = None, offset: int = 0) -> list[str]:
         conn = self._connect()
         try:
-            rows = conn.execute("SELECT index_name FROM snapshots ORDER BY index_name").fetchall()
+            rows = conn.execute(
+                "SELECT index_name FROM snapshots ORDER BY index_name LIMIT ? OFFSET ?",
+                (-1 if limit is None else limit, offset),
+            )
+            return [str(row[0]) for row in rows]
         finally:
             conn.close()
-        return [str(row[0]) for row in rows]
 
     def delete_snapshot(self, index_name: str) -> None:
         files_to_delete: list[str] = []

@@ -47,6 +47,14 @@ class ScanJobsHttpService:
             self._engine = module.ScanJobService(self.config_path)
         return self._engine
 
+    def index_progress(self) -> dict[str, int] | None:
+        reader = getattr(self._engine, "snapshot_reader", None)
+        return reader.progress.current if reader else None
+
+    def release_report_caches(self) -> None:
+        if self._engine is not None:
+            self._engine.release_report_caches()
+
     @staticmethod
     def _query(query: str, keys: set[str]) -> dict[str, str] | None:
         values = parse_qs(query, keep_blank_values=True)
@@ -54,23 +62,38 @@ class ScanJobsHttpService:
             return None
         return {key: items[0] for key, items in values.items()}
 
-    def _result(self, engine: Any, job_id: str) -> tuple[int, dict[str, Any]]:
+    def _result(self, engine: Any, job_id: str, projection: str = "") -> tuple[int, dict[str, Any]]:
         return project_job_result(
             engine,
             job_id,
             config_path=self.config_path,
             current_report_path=self.feedback.report_filename,
+            load_current=self.feedback.load_report,
+            projection=projection,
         )
 
     def findings(
-        self, job_id: str, *, view: str, full_report: bool = False,
+        self,
+        job_id: str,
+        *,
+        view: str,
+        full_report: bool = False,
+        projection: str = "",
+        detail_keys: frozenset[str] | None = None,
     ) -> tuple[int, dict[str, Any]]:
         if not job_id or len(job_id) > 128:
             return self._error("invalid_request", "作业身份无效", 400)
         try:
             status, envelope = project_job_result(
-                self._service(), job_id, config_path=self.config_path,
-                current_report_path=self.feedback.report_filename, view=view, full_report=full_report,
+                self._service(),
+                job_id,
+                config_path=self.config_path,
+                current_report_path=self.feedback.report_filename,
+                view=view,
+                full_report=full_report,
+                projection=projection,
+                detail_keys=detail_keys,
+                load_current=self.feedback.load_report,
             )
         except (ImportError, OSError, ValueError, RuntimeError):
             return self._error("unavailable", "持久作业服务不可用", 503)
@@ -79,7 +102,7 @@ class ScanJobsHttpService:
         projected = envelope.get("findings")
         if projected is None:
             return self._error("findings_unavailable", "本轮作业尚无可读取的验证结果", 404)
-        if view == "suppressed":
+        if view == "suppressed" and "findings" in projected:
             self.feedback.add_origin_rebuttals(projected["findings"])
         return 200, {
             **projected,
@@ -91,8 +114,16 @@ class ScanJobsHttpService:
         }
 
     def get(self, path: str, query: str) -> tuple[int, dict[str, Any]]:
-        if path in {"/api/jobs", "/api/schedules"}:
+        params: dict[str, str] | None
+        dashboard = path == "/api/jobs" and self._query(query, {"view"}) == {"view": "summary"}
+        if dashboard:
+            params = {}
+        elif path in {"/api/jobs", "/api/schedules"}:
             params = self._query(query, set())
+        elif path == "/api/jobs/result" and "projection" in parse_qs(query, keep_blank_values=True):
+            params = self._query(query, {"job_id", "projection"})
+            if params is not None and params["projection"] != "snapshot":
+                params = None
         elif path in {"/api/jobs/detail", "/api/jobs/result"}:
             params = self._query(query, {"job_id"})
         elif path == "/api/jobs/events":
@@ -113,9 +144,9 @@ class ScanJobsHttpService:
                 return response.status_code, response.payload
             engine = self._service()
             if path == "/api/jobs/result":
-                return self._result(engine, params["job_id"])
+                return self._result(engine, params["job_id"], params.get("projection", ""))
             if path == "/api/jobs":
-                response = engine.list()
+                response = engine.list(dashboard=True) if dashboard else engine.list()
             elif path == "/api/jobs/detail":
                 response = engine.detail(params["job_id"])
             else:

@@ -102,6 +102,8 @@ class StreamingObjectEncoder(ObjectEncoder):
         self._stream = stream
         self._seen: set[bytes] = set()
         self._buffer = bytearray()
+        self._source: Any = None
+        self._read_bytes: Any = None
         self.serialization_seconds = 0.0
         self.write_seconds = 0.0
 
@@ -139,8 +141,22 @@ class StreamingObjectEncoder(ObjectEncoder):
     def _import_object(self, uid: str, decoder: Any) -> None:
         digest = bytes.fromhex(uid)
         if digest not in self._seen:
-            original = decoder.objects[uid]
-            self._emit(digest, uid, self._serialize(original))
+            objects = decoder.objects
+            if self._source is not objects:
+                self._source = objects
+                bulk = getattr(objects, "bulk_bytes", None)
+                self._read_bytes = bulk() if callable(bulk) else None
+            data = self._read_bytes(uid) if self._read_bytes else None
+            if data is not None and hashlib.sha256(data).digest() == digest:
+                # Preserve verified compact bytes. Parse only to follow child
+                # references, without re-encoding each unchanged subtree.
+                original = json.loads(data)
+                decoder._validate(original)
+            else:
+                # Includes noncanonical encodings with a canonical address.
+                original = objects[uid]
+                data = self._serialize(original)
+            self._emit(digest, uid, data)
             self._import_refs(original, decoder)
 
     def write(self, value: Any) -> None:

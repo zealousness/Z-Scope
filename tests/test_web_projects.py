@@ -314,6 +314,43 @@ def test_multiple_targets_remain_editable_without_first_target_execution(
     assert context._report_feedback_service.project_config.project_root == root
 
 
+def test_project_switch_releases_only_inactive_report_data(library, tmp_path, monkeypatch):
+    from zscope.reporting import json_io
+
+    monkeypatch.setattr(json_io, "LARGE_REPORT_BYTES", 64)
+    projects = []
+    for index in range(3):
+        root = tmp_path / str(index)
+        projects.append(create(library, root)["project_id"])
+        write_report_atomic(root / "zscope_batch_report.json", {"issues": [{"id": str(index)}]})
+    first, second, third = projects
+    a = library.context(first)
+    a_report = a._report_feedback_service.load_report()
+    b = library.context(second)
+    feedback = b._report_feedback_service
+    held = feedback.load_report()
+    feedback.cached_report_value("counts", lambda r: len(r["issues"]))
+    snapshots = feedback.snapshot_store
+    if snapshots is not None:
+        snapshots._cache_snapshot("test", {"id": 1})
+        assert snapshots.cache_stats()["entries"] == 1
+    engine = b._scan_jobs_http_service._service()
+    old_reader = engine.snapshot_reader
+    assert library.context(first) is a
+    library.context(third)
+    assert feedback._report_cache is None and not feedback._derived_caches
+    if snapshots is not None:
+        assert snapshots.cache_stats()["bytes"] == 0
+    assert engine.snapshot_reader is not old_reader
+    assert a._report_feedback_service.load_report() is a_report
+    assert held["issues"][0]["id"] == "1"
+    assert library.context(second) is b
+    assert feedback.load_report() == held and feedback.load_report() is not held
+    with feedback._report_cache_lock, ThreadPoolExecutor(max_workers=1) as pool:
+        assert not pool.submit(feedback.release_idle_report_cache).result(timeout=2)
+    library.close()
+
+
 def test_real_http_tabs_keep_config_and_report_read_write_isolated(http, library, tmp_path):
     a = create(library, tmp_path / "a", "A")
     b = create(library, tmp_path / "b", "B")

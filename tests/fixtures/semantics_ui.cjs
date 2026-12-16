@@ -34,8 +34,18 @@ const {chromium}=require(process.env.ZSCOPE_UI_PLAYWRIGHT_MODULE);
   await page.goto(base+'/?project='+process.env.ZSCOPE_SEM_PROJECT+'#tab=semantics',{waitUntil:'networkidle'});
   await page.locator('.sem-row').first().waitFor();
   assert.equal(await page.locator('.sem-row').count(),30);
+  let allowEvidence;
+  const delayedEvidence = new Promise(resolve=>{allowEvidence=resolve;});
+  await page.route('**/api/semantics/entry?*', async route=>{
+    if(new URL(route.request().url()).searchParams.get('view')==='evidence') await delayedEvidence;
+    await route.continue();
+  });
   await page.locator('.sem-row button').first().focus();await page.keyboard.press('Enter');
   await page.getByRole('heading',{name:'buffer_allocate_000',exact:true}).waitFor();
+  await page.getByText(/正在核对机器证据/).waitFor();
+  assert.ok(await page.getByRole('button',{name:'预检确认',exact:true}).isDisabled());
+  allowEvidence();
+  await page.getByText(/正在核对机器证据/).waitFor({state:'hidden'});
   await page.evaluate(()=>window.scrollTo(0,0));await capture('discover-review');
   await page.reload({waitUntil:'networkidle'});
   await page.getByRole('heading',{name:'buffer_allocate_000',exact:true}).waitFor();
@@ -52,7 +62,8 @@ const {chromium}=require(process.env.ZSCOPE_UI_PLAYWRIGHT_MODULE);
   await page.getByRole('button',{name:'预检确认',exact:true}).click();
   await page.getByRole('button',{name:'提交本批审阅决定',exact:true}).waitFor();
   await page.getByRole('button',{name:'提交本批审阅决定',exact:true}).click();
-  await page.getByText('审阅决定已保存。完成全部条目后，请确认本轮审阅摘要。',{exact:true}).waitFor();
+  await page.getByText('审阅决定已保存。',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>Alpine.$data(document.body).semStatus.counts.pending),94);
   // Select one legal and one unknown-condition candidate: whole batch must fail.
   await page.getByRole('checkbox',{name:'选择 project:allocate_001',exact:true}).check();
   await page.getByRole('checkbox',{name:'选择 project:allocate_002',exact:true}).check();

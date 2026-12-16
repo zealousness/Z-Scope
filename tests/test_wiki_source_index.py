@@ -4,10 +4,30 @@ from pathlib import Path
 
 from zscope.wiki.context.direct_documents import DirectDocumentResolver
 from zscope.wiki.context.obligation import ConstraintObligation
+from zscope.wiki.discovery import discover_markdown
 from zscope.wiki.source_index import SourceIndex
 from zscope.wiki.source_manifest import build_source_manifest
 
 FIXTURE = Path(__file__).parent / "fixtures" / "wiki_project"
+
+
+def test_web_section_projection_matches_full_index_without_writing_search_tables(tmp_path):
+    (tmp_path / "README.md").write_text(
+        "# Guide\nmodule:one must call `start`.\n\n## 范围\n" + "记录 boundary. " * 1000
+    )
+    (tmp_path / "NOTES.md").write_text("# Notes\nmodule:two calls stop after start.")
+    discovered = discover_markdown(tmp_path)
+    manifest = build_source_manifest(tmp_path, discovered=discovered)
+    with SourceIndex() as full, SourceIndex() as slim:
+        full.rebuild(tmp_path, manifest=manifest, discovered=discovered)
+        slim.pin_search_sections(manifest, discovered)
+        slim.pin_sections()
+        assert slim.connection.execute("SELECT COUNT(*) FROM sections").fetchone()[0] == 0
+        assert slim.source_manifest_digest == full.source_manifest_digest
+        for query in ("Guide", "start", "stop start", "范围", "boundary"):
+            expected = full.search_sections(query)
+            assert expected
+            assert slim.search_sections(query) == expected
 
 
 def _index(tmp_path: Path) -> SourceIndex:

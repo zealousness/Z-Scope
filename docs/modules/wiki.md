@@ -108,6 +108,8 @@ Web 重编和扫描共用 `concurrency.wiki_compiler_workers`，还会继承 `ex
 
 `zscope/wiki/control.py` 是 Web 与 MCP 共用的只读控制面，只暴露 active revision status 和候选相关 query。调用方不能传入任意 project root、state root 或写操作；Web 使用 `GET /api/wiki/status`、`GET /api/wiki/query`，MCP 使用 `zscope.wiki.status`、`zscope.wiki.query`。
 
+项目知识库首页通过 `GET /api/wiki/dashboard` 在一次请求中复用来源清单，先展示资料、人工固定内容和当前可用的背景与约束。每次发现都重新读取正文并核对摘要，只有来源、文档元数据和人工覆盖内容一致时才复用本项目上次解析的清单。来源过期或尚未发布时，首页不构建回退检索索引。Web 原文检索直接在内存中按章节分页，沿用完整索引的匹配和排序规则。已发布版本的冲突通过 `/api/wiki/conflicts` 独立加载。文档、约束和冲突组分批显示。
+
 模型分块先查首选模型的 `model_context_windows`，再查 `context_window`，两者都未知时按 32,768 token 规划。输出预算遵守 Wiki 与模型上限中的较小值，允许低于 256。背景卡片还受原有 1,000 token 上限约束。Web 和 MCP 重编任务在 `compiler_limits` 中列出生效值。分块放不下时，`stage=chunk_planning` 的失败信息包括文档、行号、预估 token 和可用预算。模型抽取失败单独标记为 `extraction`。
 
 Web 检索与副驾驶 `zscope.wiki.search` 共用分页。正文处理 1 至 500 字查询中的全部去重词。默认每页 25 条，`limit` 范围为 1 至 100。检查 `total`、`returned`、`has_more`、`truncated` 和 `next_offset`，翻页时保留原查询及筛选。单条摘要最多 420 字符，`snippet_truncated` 标出节选。

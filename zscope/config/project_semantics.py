@@ -16,7 +16,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
-from typing import Any, Iterable, Mapping, MutableMapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, MutableMapping, Sequence
 
 import yaml
 
@@ -215,12 +215,59 @@ def canonical_digest(value: Any) -> str:
     ).hexdigest()
 
 
-def streaming_canonical_digest(value: Any) -> str:
-    """Compute canonical_digest without materializing a gigabyte JSON string."""
+def _canonical_chunks(
+    value: Any, capture: tuple[dict[str, Any], Callable[[bytes], None]] | None = None
+) -> Iterable[bytes]:
+    # Evidence is a tree of maps containing large arrays of records. Use the
+    # accelerated JSON encoder per record, without joining the entire archive
+    # or calling hashlib once for every token in every record.
+    encode = _CANONICAL_JSON_ENCODER.encode
+    if capture is not None and value is capture[0]:
+        for chunk in _canonical_chunks(value):
+            capture[1](chunk)
+            yield chunk
+    elif isinstance(value, (list, tuple)):
+        yield b"["
+        for index, item in enumerate(value):
+            if index:
+                yield b","
+            yield encode(item).encode("utf-8")
+        yield b"]"
+    elif isinstance(value, dict) and all(type(key) is str for key in value):
+        yield b"{"
+        for index, key in enumerate(sorted(value)):
+            if index:
+                yield b","
+            yield encode(key).encode("utf-8") + b":"
+            yield from _canonical_chunks(value[key], capture)
+        yield b"}"
+    else:
+        yield encode(value).encode("utf-8")
+
+
+def streaming_canonical_digest(
+    value: Any, *, write: Callable[[bytes], object] | None = None
+) -> str:
+    """Hash canonical JSON and optionally write the same bytes in one pass."""
     hasher = hashlib.sha256()
-    for chunk in _CANONICAL_JSON_ENCODER.iterencode(value):
-        hasher.update(chunk.encode("utf-8"))
+    for chunk in _canonical_chunks(value):
+        hasher.update(chunk)
+        if write is not None:
+            write(chunk)
     return hasher.hexdigest()
+
+
+def discovery_digests(payload: dict[str, Any]) -> tuple[str, str | None]:
+    """Hash the archive and its nested workflow in one canonical traversal."""
+    receipt = payload.get("receipt")
+    workflow = receipt.get("workflow") if isinstance(receipt, dict) else None
+    if not isinstance(workflow, dict):
+        return streaming_canonical_digest(payload), None
+    archive = hashlib.sha256()
+    nested = hashlib.sha256()
+    for chunk in _canonical_chunks(payload, (workflow, nested.update)):
+        archive.update(chunk)
+    return archive.hexdigest(), nested.hexdigest()
 
 
 def file_sha256(path: Path) -> str:

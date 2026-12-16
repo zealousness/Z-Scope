@@ -5,13 +5,19 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 import yaml
 
 from ..common.issue_identity import issue_build_context_id
 
 SCHEMA = "zscope.issue-markdown.v1"
+_METADATA_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+if TYPE_CHECKING:
+    from yaml import SafeLoader as _MetadataLoader
+else:
+    _MetadataLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
 REVIEW_START = "<!-- zscope-review:start -->"
 REVIEW_END = "<!-- zscope-review:end -->"
 MAX_DOCUMENT_BYTES = 16 * 1024 * 1024
@@ -105,7 +111,11 @@ def context_revision(issue: dict[str, Any]) -> str:
 
 
 def review_revision(issue: dict[str, Any]) -> str:
-    return digest({**review_state(issue), "context": context_revision(issue)})
+    return _review_revision(review_state(issue), context_revision(issue))
+
+
+def _review_revision(state: dict[str, str], context: str) -> str:
+    return digest({**state, "context": context})
 
 
 def same_issue_revision(left: Any, right: Any) -> bool:
@@ -120,20 +130,27 @@ def same_issue_revision(left: Any, right: Any) -> bool:
         and not left._dirty
         and not right._dirty
         and left._decoder is right._decoder
-        and left._body is right._body
     ):
-        return True
+        if left._body is right._body:
+            return True
+        if review_state(left) != review_state(right):
+            return False
+        # View-only fields often differ even when all evidence references match.
+        # Compare encoded JSON (Python equality conflates true, 1 and 1.0).
+        a, b = dict(left._body), dict(right._body)
+        if digest([a.get(k) for k in CONTEXT_FIELDS]) == digest([b.get(k) for k in CONTEXT_FIELDS]):
+            return True
+        # Different addresses can still represent the same sorted JSON.
+        from .indexed_report import ReportRowReader
+
+        reader = ReportRowReader()
+        return context_revision(reader.read(left)) == context_revision(reader.read(right))
     left_dict = left if isinstance(left, dict) else dict(left)
     right_dict = right if isinstance(right, dict) else dict(right)
     return review_revision(left_dict) == review_revision(right_dict)
 
 
-class _ReviewLoader(yaml.SafeLoader):
-    def compose_node(self, parent: Any, index: Any) -> Any:
-        if self.check_event(yaml.AliasEvent):
-            raise ValueError("Markdown metadata does not support YAML aliases")
-        return super().compose_node(parent, index)
-
+class _ReviewLoader(_MetadataLoader):
     def construct_mapping(self, node: Any, deep: bool = False) -> Any:
         result = {}
         for key_node, value_node in node.value:
@@ -168,7 +185,7 @@ def review_region(body: str) -> tuple[int, int] | None:
     return markers[0][2], markers[1][1]
 
 
-def parse_document(content: str) -> dict[str, Any]:
+def parse_document(content: str, *, include_body: bool = True) -> dict[str, Any]:
     if not isinstance(content, str) or len(content.encode("utf-8")) > MAX_DOCUMENT_BYTES:
         raise ValueError("Markdown 文件超过 16 MiB 或内容无效")
     content = content.removeprefix("\ufeff").replace("\r\n", "\n")
@@ -176,6 +193,13 @@ def parse_document(content: str) -> dict[str, Any]:
     if not match or len(match[1]) > 256 * 1024:
         raise ValueError("缺少有效的 Markdown 报告元数据；旧 HTML 请重新导出")
     try:
+        # LibYAML composes nodes in C, bypassing Python compose_node overrides.
+        # Inspect actual alias tokens, including aliases in nested metadata.
+        if "*" in match[1] and any(
+            isinstance(token, yaml.AliasToken)
+            for token in yaml.scan(match[1], Loader=_ReviewLoader)
+        ):
+            raise ValueError("Markdown metadata does not support YAML aliases")
         meta = yaml.load(match[1], Loader=_ReviewLoader)
     except yaml.YAMLError as exc:
         raise ValueError("Markdown 报告元数据格式错误") from exc
@@ -200,12 +224,12 @@ def parse_document(content: str) -> dict[str, Any]:
     for key in ("report_id", "issue_id", "base_revision", "base_context"):
         if not re.fullmatch(r"[a-f0-9]{64}", meta[key]):
             raise ValueError(f"无效的 {key}")
-    expected = digest(
+    expected = _review_revision(
         {
             "validation_status": meta["base_status"],
             "user_rebuttal": meta["base_user_rebuttal"],
-            "context": meta["base_context"],
-        }
+        },
+        meta["base_context"],
     )
     if expected != meta["base_revision"]:
         raise ValueError("导出基线不一致，请重新导出")
@@ -213,7 +237,7 @@ def parse_document(content: str) -> dict[str, Any]:
     region = review_region(body)
     return {
         "metadata": meta,
-        "body": body,
+        **({"body": body} if include_body else {}),
         "user_rebuttal": body[region[0] : region[1]].strip() if region else "",
     }
 
@@ -348,6 +372,8 @@ def _text(value: Any, fallback: str = "未提供") -> str:
         .replace(REVIEW_END, "\\" + REVIEW_END)
     )
     # A model's unfinished fence must not consume later report sections or review markers.
+    if "```" not in text and "~~~" not in text:
+        return text
     fence = ""
     for line in text.splitlines():
         match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
@@ -361,7 +387,9 @@ def _text(value: Any, fallback: str = "未提供") -> str:
 
 
 def _fenced(text: str, info: str) -> str:
-    longest = max((len(m[0]) for m in re.finditer(r"`+", text)), default=0)
+    longest = 0
+    if "```" in text:
+        longest = max(len(m[0]) for m in re.finditer(r"`{3,}", text))
     fence = "`" * max(3, longest + 1)
     return f"{fence}{info}\n{text.rstrip(chr(10))}\n{fence}\n"
 
@@ -463,19 +491,34 @@ def build_document(
     bound_issue_id: str | None = None,
     snippet_reader: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> str:
+    return build_document_with_revision(
+        issue, report_id, bound_issue_id=bound_issue_id, snippet_reader=snippet_reader
+    )[0]
+
+
+def build_document_with_revision(
+    issue: dict[str, Any],
+    report_id: str,
+    *,
+    bound_issue_id: str | None = None,
+    snippet_reader: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+) -> tuple[str, str]:
+    """Return the exact revision embedded in the document without hashing evidence twice."""
     state = review_state(issue)
+    context = context_revision(issue)
     meta = {
         "schema_version": SCHEMA,
         "report_id": report_id,
         "issue_id": bound_issue_id or issue_identity(issue),
-        "base_revision": review_revision(issue),
-        "base_context": context_revision(issue),
+        "base_revision": _review_revision(state, context),
+        "base_context": context,
         "base_status": state["validation_status"],
         "base_user_rebuttal": state["user_rebuttal"],
         "validation_status": state["validation_status"],
     }
+    header = yaml.dump(meta, Dumper=_METADATA_DUMPER, allow_unicode=True, sort_keys=False)
     parts = [
-        "---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n",
+        "---\n" + header + "---\n",
         "# " + _text(issue.get("function"), "Issue").replace("\n", " ") + "\n",
         "## 问题概述\n",
         _text(issue.get("description")),
@@ -717,4 +760,4 @@ def build_document(
             REVIEW_START + "\n\n" + REVIEW_END + "\n",
         ]
     )
-    return "\n\n".join(parts).rstrip() + "\n"
+    return "\n\n".join(parts).rstrip() + "\n", meta["base_revision"]

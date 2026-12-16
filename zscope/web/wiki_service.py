@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import sqlite3
 import threading
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -14,7 +15,12 @@ from uuid import uuid4
 from ..framework.llm_client import LLMClient
 from ..tools.contracts import page_result
 from ..wiki.compiler import CompilerChunkTimeout, LLMWikiCompilerProvider, WikiCompiler, build_ingest_plan
-from ..wiki.control import open_knowledge_service, wiki_status
+from ..wiki.control import (
+    ManifestCache,
+    open_knowledge_service,
+    read_knowledge_sources,
+    wiki_status,
+)
 from ..wiki.ingestion.registry import DOC_KINDS, ImportRegistry
 from ..wiki.maintenance import SourceDelta, WikiWriterLock, compare_manifests
 from ..wiki.source_index import SourceIndex
@@ -31,6 +37,22 @@ def _conflict_rows(store: WikiStore, revision_id: str):
         row = json.loads(raw)
         if row.get("status") == "conflicted":
             yield row
+
+
+def _conflict_count(store: WikiStore, revision_id: str) -> int:
+    # The sidebar is present even on pages that never open the knowledge base.
+    # Leave the full statements, provenance and conflict graph in SQLite.
+    try:
+        (count,) = store.connection.execute(
+            "SELECT COUNT(*) FROM constraints WHERE revision_id=? "
+            "AND json_extract(constraint_json, '$.status') = 'conflicted'",
+            (revision_id,),
+        ).fetchone()
+        return int(count)
+    except sqlite3.OperationalError as exc:
+        if "no such function: json_extract" not in str(exc):
+            raise
+        return sum(1 for _ in _conflict_rows(store, revision_id))
 
 
 def _conflict_groups(rows, sources):
@@ -79,6 +101,7 @@ class WikiService(WikiControlService):
             max_total_bytes=self.wiki.max_total_bytes,
         )
         self.lock = threading.Lock()
+        self._source_cache = ManifestCache()
         self.task = {"status": "idle"}
 
     @property
@@ -106,14 +129,51 @@ class WikiService(WikiControlService):
             **self._options(),
         )
 
-    def overview(self):
+    def _sources(self):
+        return read_knowledge_sources(
+            self.root,
+            project_id=self.project.project_id or self.root.name,
+            state_dir=self.wiki.state_dir,
+            cache=self._source_cache,
+            **self._options(),
+        )
+
+    def _review(self, sources, *, brief=True, constraints=True):
+        result: dict[str, Any] = {}
+        if brief:
+            result.update(project_brief=None, human_overrides=[])
+            if resolve_state_child(self.state, "wiki.db").is_file():
+                with WikiStore(self.state, read_only=True) as store:
+                    result["human_overrides"] = store.human_overrides()
+        if constraints:
+            result["constraints"] = []
+        # Pins belong to the project even when there is no current revision.
+        # Only search needs a fallback source index in that case.
+        if sources is None:
+            return result
+        with open_knowledge_service(
+            self.root,
+            sources=sources,
+            sections_only=True,
+            state_dir=self.wiki.state_dir,
+            project_brief_enabled=self.wiki.compiler_enabled and self.wiki.project_brief_enabled,
+            **self._options(),
+        ) as (knowledge, _):
+            if brief:
+                result["project_brief"] = knowledge.get_project_brief()
+            if constraints:
+                result["constraints"] = knowledge.constraints_for_review()
+        return result
+
+    def overview(self, *, dashboard=False):
         active = self.wiki.mode != "off"
         status = wiki_status(self.root, state_dir=self.wiki.state_dir)
         sources_current = None
         records = list(self.registry.records().values()) if active else []
         documents = []
         if active:
-            manifest = self._manifest()
+            sources = self._sources()
+            manifest = sources[0]
             if status["available"]:
                 sources_current = status["active"]["source_manifest_digest"] == manifest.source_manifest_digest
             managed = {
@@ -131,7 +191,7 @@ class WikiService(WikiControlService):
             ]
         with self.lock:
             task = dict(self.task)
-        return {
+        overview = {
             "mode": self.wiki.mode,
             "status": status,
             "sources_current": sources_current,
@@ -141,6 +201,14 @@ class WikiService(WikiControlService):
             "document_count": len(documents) + len(records),
             "task": task,
         }
+        if dashboard and active:
+            review = self._review(sources if sources_current else None)
+            review["constraints"] = [
+                {key: row.get(key) for key in ("constraint_id", "status", "statement")}
+                for row in review["constraints"]
+            ]
+            overview.update(review)
+        return overview
 
     def badges(self):
         if self.wiki.mode == "off":
@@ -150,7 +218,7 @@ class WikiService(WikiControlService):
         conflicts = 0
         if status["available"]:
             with WikiStore(self.state, read_only=True) as store:
-                conflicts = sum(1 for _ in _conflict_rows(store, status["active"]["revision_id"]))
+                conflicts = _conflict_count(store, status["active"]["revision_id"])
         return {"attention": attention, "conflicts": conflicts}
 
     def conflicts(self):
@@ -164,13 +232,15 @@ class WikiService(WikiControlService):
         sources = {}
         with WikiStore(self.state, read_only=True) as store:
             rows = {row["constraint_id"]: row for row in _conflict_rows(store, revision_id)}
-            for ref_id in sorted({ref for row in rows.values() for ref in row["source_refs"]}):
-                record = store.connection.execute(
-                    "SELECT ref_json FROM document_refs WHERE revision_id=? AND ref_id=?",
-                    (revision_id, ref_id),
-                ).fetchone()
-                if record:
-                    ref = json.loads(record[0])
+            ids = sorted({ref for row in rows.values() for ref in row["source_refs"]})
+            for start in range(0, len(ids), 500):
+                batch = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                for ref_id, raw in store.connection.execute(
+                    f"SELECT ref_id, ref_json FROM document_refs WHERE revision_id=? AND ref_id IN ({placeholders})",
+                    (revision_id, *batch),
+                ):
+                    ref = json.loads(raw)
                     sources[ref_id] = {
                         key: ref[key]
                         for key in (
@@ -497,6 +567,8 @@ class WikiService(WikiControlService):
             return self.badges()
         if method == "GET" and route == ["overview"]:
             return self.overview()
+        if method == "GET" and route == ["dashboard"]:
+            return self.overview(dashboard=True)
         self._require_enabled()
         if method == "GET" and route == ["conflicts"]:
             return self.conflicts()
@@ -522,7 +594,7 @@ class WikiService(WikiControlService):
             and route[0] == "documents"
             and route[2] == "preview"
         ):
-            item = next((s for s in self._manifest().accepted if s.source_id == route[1]), None)
+            item = next((s for s in self._sources()[0].accepted if s.source_id == route[1]), None)
             if not item:
                 raise KeyError("文档不存在")
             with resolve_project_state_root(self.root, item.relative_path).open("rb") as f:
@@ -535,22 +607,28 @@ class WikiService(WikiControlService):
             if not isinstance(pins, list):
                 raise ValueError("human_overrides 必须是列表")
             return {"human_overrides": pins, "task": self.rebuild(pins=pins)}
-        if (method, route) in [("GET", ["brief"]), ("GET", ["constraints"]), ("POST", ["search"])]:
+        if method == "GET" and route in (["brief"], ["constraints"]):
+            status = wiki_status(self.root, state_dir=self.wiki.state_dir)
+            sources = self._sources() if status["available"] else None
+            if (
+                sources
+                and sources[0].source_manifest_digest != status["active"]["source_manifest_digest"]
+            ):
+                sources = None
+            return self._review(
+                sources, brief=route == ["brief"], constraints=route == ["constraints"]
+            )
+        if method == "POST" and route == ["search"]:
             with open_knowledge_service(
                 self.root,
+                sources=self._sources(),
+                sections_only=True,
                 project_id=self.project.project_id or self.root.name,
                 state_dir=self.wiki.state_dir,
-                project_brief_enabled=self.wiki.compiler_enabled and self.wiki.project_brief_enabled,
+                project_brief_enabled=self.wiki.compiler_enabled
+                and self.wiki.project_brief_enabled,
                 **self._options(),
             ) as (knowledge, reason):
-                if route == ["brief"]:
-                    pins = []
-                    if resolve_state_child(self.state, "wiki.db").is_file():
-                        with WikiStore(self.state, read_only=True) as store:
-                            pins = store.human_overrides()
-                    return {"project_brief": knowledge.get_project_brief(), "human_overrides": pins}
-                if route == ["constraints"]:
-                    return {"constraints": knowledge.constraints_for_review()}
                 query = data.get("query")
                 if not isinstance(query, str) or not 1 <= len(query.strip()) <= 500:
                     raise ValueError("检索词长度应为 1 至 500 字")

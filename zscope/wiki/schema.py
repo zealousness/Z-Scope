@@ -10,16 +10,28 @@ enums/const, patterns, bounds, arrays and local refs).
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from functools import cache
 import json
 import re
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
-
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 # Schemas are shipped as package data beside the Wiki runtime.  Keeping the
 # resolver relative to this module also makes installed wheels independent of
 # the source checkout layout.
 DEFAULT_SCHEMA_DIR = Path(__file__).resolve().parent / "schemas"
+
+
+@cache
+def _optional_jsonschema() -> Any:
+    # A failed import searches every sys.path directory. A revision may
+    # contain thousands of refs, all validated by the same implementation.
+    try:
+        import jsonschema  # type: ignore
+    except ImportError:
+        return None
+    return jsonschema
 
 
 class SchemaValidationError(ValueError):
@@ -64,9 +76,8 @@ class SchemaRegistry:
     def validate(self, instance: Any, schema_id: str) -> Any:
         schema = self.get(schema_id)
         errors: List[str] = []
-        try:
-            import jsonschema  # type: ignore
-        except ImportError:
+        jsonschema = _optional_jsonschema()
+        if jsonschema is None:
             _validate_subset(instance, schema, self.schemas, "$", errors)
         else:
             resolver = jsonschema.RefResolver.from_schema(schema, store=self.schemas)

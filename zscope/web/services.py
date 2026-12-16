@@ -7,8 +7,12 @@ import hashlib
 import os
 import sqlite3
 import threading
+from collections import Counter, OrderedDict
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+from itertools import islice
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, Optional, TextIO
 from urllib.parse import parse_qs
 
 from ..common.issue_identity import issue_build_context_id
@@ -27,11 +31,15 @@ from ..reporting.views import (
     DEFAULT_REPORT_VIEW,
     WITH_NEEDS_REVIEW_REPORT_VIEW,
     SUPPRESSED_REPORT_VIEW,
+    SUPPRESSED_DISPOSITIONS,
     findings_for_view,
+    iter_findings_for_view,
     group_by_severity,
     report_view_summary,
 )
 from ..reporting.issue_markdown import issue_identity, same_issue_revision, scoped_issue_id
+from ..reporting.indexed_report import IndexProgress, iter_report_rows, verified_edit_copy
+from ..reporting.shared_objects import SharedDict, SharedList
 from ..reporting.acceptance import acceptance_coverage, acceptance_for_issue, report_context_for
 from ..rules.query import query_effective_rules, validate_rule_filters
 from ..wiki.control import wiki_query, wiki_status
@@ -151,6 +159,47 @@ DASHBOARD_ARRAY_FIELDS = (
     "call_paths",
 )
 
+# The queue filters and sorts on descriptions, coordinates, labels and scores.
+# The selected Markdown document supplies the long narrative sections.
+_QUEUE_FIELDS = tuple(
+    key
+    for key in DASHBOARD_ISSUE_FIELDS
+    if key
+    not in {
+        "suggested_fix",
+        "reasoning",
+        "reasoning_process",
+        "code_snippet",
+        "llm_explanation",
+        "guard_analysis",
+        "exploit_scenario",
+        "promotion_review_reason",
+    }
+)
+
+# Keep location fallbacks and the fields used by MCP search/facets. Evidence
+# and Wiki text are requested separately when the user opens a detail.
+_CARD_FIELDS = (
+    "title",
+    "severity",
+    "impact_level",
+    "function",
+    "location",
+    "file",
+    "line",
+    "start_line",
+    "end_line",
+    "sink_loc",
+    "category",
+    "description",
+    "root_cause",
+    "validation_status",
+    "validation_source",
+    "cwe",
+    "candidate_disposition",
+    "suppression_metadata",
+)
+
 DASHBOARD_EVIDENCE_PACK_FIELDS = (
     "checker",
     "build_context_id",
@@ -217,6 +266,7 @@ class ConfigService:
         if self.path.exists() and self.path.read_text(encoding="utf-8").strip():
             validate_document_file(self.path, expand_environment=False)
         payload = read_structured_document(self.path)
+        payload["config_path"] = str(self.path.resolve())
         document = payload["config"]
         multi_target = (
             document.get("config_version") == 3
@@ -656,12 +706,15 @@ class SourceSnippetService:
                 seen.add(key)
         return unique
 
-    def resolve_source_file(self, raw_path: str) -> Optional[Path]:
+    def resolve_source_file(
+        self, raw_path: str, *, roots: list[Path] | None = None
+    ) -> Optional[Path]:
         if not raw_path:
             return None
         normalized = raw_path.replace("\\", "/").strip()
         requested = Path(normalized)
-        roots = self.search_roots()
+        if roots is None:
+            roots = self.search_roots()
         candidates = [requested] if requested.is_absolute() else [root / requested for root in roots]
         if normalized.endswith(".ph"):
             candidates += [path.with_suffix(".h") for path in candidates]
@@ -675,6 +728,68 @@ class SourceSnippetService:
                 return resolved
         return None
 
+    @staticmethod
+    def _read_range(
+        stream: TextIO, first: int, last: int, offsets: list[int] | None = None
+    ) -> tuple[int, list[dict[str, Any]]]:
+        # TextIO seek cookies preserve UTF-8 decoder state and universal newlines.
+        # A sparse index avoids reading from line one for each new location.
+        stride = 128
+        number = 0
+        if offsets is not None:
+            block = min((first - 1) // stride, len(offsets) - 1)
+            stream.seek(offsets[block])
+            number = block * stride
+        lines = []
+        while number < last:
+            line = stream.readline()
+            if not line:
+                break
+            number += 1
+            if offsets is not None and number == len(offsets) * stride:
+                offsets.append(stream.tell())
+            if number >= first:
+                lines.append({"no": number, "text": line.removesuffix("\n")})
+        return number, lines
+
+    @contextmanager
+    def export_reader(
+        self, *, context: int, max_lines: int
+    ) -> Iterator[Callable[[dict[str, Any]], dict[str, Any] | None]]:
+        """Keep only a bounded number of open sources and their sparse line indexes."""
+        roots = self.search_roots()
+        files: OrderedDict[str, tuple[TextIO, list[int]] | None] = OrderedDict()
+
+        def read(location: dict[str, Any]) -> dict[str, Any] | None:
+            raw = location["path"]
+            try:
+                if raw not in files:
+                    if len(files) >= 32:
+                        _, oldest = files.popitem(last=False)
+                        if oldest:
+                            oldest[0].close()
+                    path = self.resolve_source_file(raw, roots=roots)
+                    files[raw] = (
+                        (path.open(encoding="utf-8", errors="ignore"), [0]) if path else None
+                    )
+                files.move_to_end(raw)
+                source = files[raw]
+                if source is None:
+                    return None
+                stream, offsets = source
+                first = max(1, location["start"] - context)
+                last = min(location["end"], location["start"] + max_lines - 1) + context
+                return {"lines": self._read_range(stream, first, last, offsets)[1]}
+            except OSError:
+                return None
+
+        try:
+            yield read
+        finally:
+            for source in files.values():
+                if source:
+                    source[0].close()
+
     def snippet_payload(self, query: str) -> tuple[int, Dict[str, Any]]:
         parsed_query = parse_qs(query)
         raw_path = str((parsed_query.get("path") or [""])[0] or "")
@@ -687,25 +802,22 @@ class SourceSnippetService:
             context = int((parsed_query.get("context") or ["6"])[0] or "6")
         except ValueError:
             return 400, {"success": False, "error": "invalid line range"}
+        start = max(1, start)
+        end = max(start, end)
+        snippet_start = max(1, start - max(context, 0))
+        limit = end + max(context, 0)
         try:
-            raw_lines = source_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            with source_path.open(encoding="utf-8", errors="ignore") as stream:
+                snippet_end, lines = self._read_range(stream, snippet_start, limit)
         except OSError as exc:
             return 500, {"success": False, "error": str(exc)}
-        if not raw_lines:
+        if not snippet_end:
             return 200, {
                 "success": True,
                 "path": raw_path,
                 "resolved_path": str(source_path),
                 "lines": [],
             }
-        start = max(1, start)
-        end = max(start, end)
-        snippet_start = max(1, start - max(context, 0))
-        snippet_end = min(len(raw_lines), end + max(context, 0))
-        lines = [
-            {"no": number, "text": raw_lines[number - 1]}
-            for number in range(snippet_start, snippet_end + 1)
-        ]
         return 200, {
             "success": True,
             "path": raw_path,
@@ -743,6 +855,12 @@ class ReportFeedbackService:
             except Exception:
                 self.review_memory_store = None
         self.report_filename = report_filename
+        self.index_progress = IndexProgress()
+        from .review_reports import PreparedDownloads
+
+        self.prepared_downloads = PreparedDownloads()
+        self.export_progress: dict[str, dict[str, int]] = {}
+        self.import_progress: dict[str, dict[str, Any]] = {}
         self._report_cache_lock = threading.RLock()
         self._report_cache_key: Optional[tuple[Any, ...]] = None
         self._report_cache: Optional[Dict[str, Any]] = None
@@ -778,6 +896,18 @@ class ReportFeedbackService:
             self._derived_cache_key = None
             self._derived_caches.clear()
 
+    def release_idle_report_cache(self) -> bool:
+        """Discard reusable data without waiting for another tab's read or edit."""
+        if not self._report_cache_lock.acquire(blocking=False):
+            return False
+        try:
+            self.invalidate_report_cache()
+            if self.snapshot_store is not None:
+                self.snapshot_store.clear_read_cache()
+            return True
+        finally:
+            self._report_cache_lock.release()
+
     def load_report(self, *, require_report: bool = False) -> Dict[str, Any]:
         """Only a missing report may use the optional empty fallback."""
         with self._report_cache_lock:
@@ -796,7 +926,7 @@ class ReportFeedbackService:
             try:
                 from ..reporting.json_io import LARGE_REPORT_BYTES, read_report, require_findings_report
 
-                raw_report = read_report(report_path, indexed=True)
+                raw_report = read_report(report_path, indexed=True, progress=self.index_progress)
             except json.JSONDecodeError:
                 if report_path.stat().st_size >= LARGE_REPORT_BYTES:
                     raise
@@ -833,8 +963,20 @@ class ReportFeedbackService:
             write_report_atomic(Path(self.report_filename), report)
             self.invalidate_report_cache()
 
+    def report_for_edit(self) -> Dict[str, Any]:
+        """Read an isolated working copy while the caller holds the report lock."""
+        path = Path(self.report_filename)
+        if self._report_cache is not None and path.is_file():
+            isolated = verified_edit_copy(path, self._report_cache)
+            if isolated is not None:
+                return isolated
+        self.invalidate_report_cache()
+        report = self.load_report()
+        self.invalidate_report_cache()
+        return report
+
     @staticmethod
-    def _lightweight_report(report: Dict[str, Any]) -> Dict[str, Any]:
+    def _lightweight_report(report: Dict[str, Any], *, instances: bool = True) -> Dict[str, Any]:
         def summary_fields(value: Any) -> Any:
             # Both sections also contain the full scan trace and per-call logs.
             if isinstance(value, dict):
@@ -852,8 +994,8 @@ class ReportFeedbackService:
                 if not isinstance(view, dict):
                     continue
                 compact_views[name] = {
-                    key: value
-                    for key, value in view.items()
+                    key: view[key]
+                    for key in dict.keys(view)
                     if key not in {"issues", "issues_by_severity"}
                 }
 
@@ -871,8 +1013,11 @@ class ReportFeedbackService:
             "needs_review_governance": report.get("needs_review_governance"),
             "metadata": {
                 "report_view_summary": metadata.get("report_view_summary"),
-                "entry_instances": metadata.get("entry_instances"),
-                "job": metadata.get("job"),
+                **(
+                    {key: metadata.get(key) for key in ("entry_instances", "job")}
+                    if instances
+                    else {}
+                ),
             },
         }
 
@@ -881,6 +1026,9 @@ class ReportFeedbackService:
 
         view = selected_report_view(path)
         query = parse_qs(urlparse(path).query)
+        projection = (query.get("projection") or [""])[0]
+        if projection not in {"overview", "coverage", "queue"}:
+            projection = ""
         full_report = str((query.get("full_report") or [""])[0]).lower() in {
             "1",
             "true",
@@ -892,7 +1040,7 @@ class ReportFeedbackService:
             # count requires a pass over the whole terminal-state collection.
             coverage = self._derived_caches.get("coverage")
             payload = self.project_report(
-                report, self.report_filename, view=view, coverage=coverage
+                report, self.report_filename, view=view, coverage=coverage, projection=projection
             )
             if report is self._report_cache:
                 self._derived_caches["coverage"] = payload["coverage"]
@@ -904,7 +1052,9 @@ class ReportFeedbackService:
                     self.load_report(require_report=True), self.report_filename, view=view, full_report=True
                 )
             else:
-                result = self.cached_report_value("findings:" + view, project, require_report=True)
+                result = self.cached_report_value(
+                    f"findings:{view}:{projection}", project, require_report=True
+                )
         except FileNotFoundError:
             return {
                 **self.project_report(empty_report(), self.report_filename, view=view),
@@ -922,7 +1072,7 @@ class ReportFeedbackService:
             "report_status": "partial" if partial else "available",
             "partial": partial,
         }
-        if view == SUPPRESSED_REPORT_VIEW:
+        if view == SUPPRESSED_REPORT_VIEW and "findings" in result:
             # Origin reviews can change without replacing the report.
             result = {**result, "findings": [dict(item) for item in result["findings"]]}
             self.add_origin_rebuttals(result["findings"])
@@ -930,14 +1080,15 @@ class ReportFeedbackService:
 
     def add_origin_rebuttals(self, findings: list[Dict[str, Any]]) -> None:
         if self.review_memory_store is not None:
+            requests = []
             for item in findings:
                 metadata = item.get("suppression_metadata") or {}
                 origins = metadata.get("origin_review_ids") or []
                 if isinstance(origins, list):
-                    item["origin_rebuttals"] = [
-                        str(record["user_rebuttal"])[:1600] for rid in origins[:4]
-                        if (record := self.review_memory_store.get_record(rid)) and record.get("user_rebuttal")
-                    ]
+                    requests.append((item, [rid for rid in origins[:4] if isinstance(rid, str)]))
+            texts = self.review_memory_store.rebuttals(rid for _, ids in requests for rid in ids)
+            for item, ids in requests:
+                item["origin_rebuttals"] = [texts[rid] for rid in ids if rid in texts]
 
     @classmethod
     def project_report(
@@ -948,54 +1099,234 @@ class ReportFeedbackService:
         view: str = "with_needs_review",
         full_report: bool = False,
         coverage: Optional[Dict[str, Any]] = None,
+        projection: str = "",
     ) -> Dict[str, Any]:
         """Project an already bound report without consulting the live file."""
-        from .review_reports import report_identity, report_issue_identity
+        from .review_reports import report_identity
 
-        findings = findings_for_view(report, view)
+        if full_report and projection == "detail":
+            # Internal input for one issue report, never sent as a list.
+            return {"report": report}
+        findings = iter_findings_for_view(report, view)
         context = report_context_for(report)
-        acceptances = [acceptance_for_issue(original, context) for original in findings]
-        projected = findings if full_report else cls._compact_findings(findings)
         report_id = report_identity(report, report_filename)
-        projected = [
-            dict(
-                item, issue_id=report_issue_identity(report, original), report_id=report_id,
-                build_context_id=issue_build_context_id(original),
-                acceptance=acceptance,
+        projected = (
+            cls.project_finding(
+                original,
+                report,
+                report_id,
+                context,
+                projection=projection,
+                full_report=full_report,
+                suppressed=view == SUPPRESSED_REPORT_VIEW,
             )
-            for original, item, acceptance in zip(findings, projected, acceptances)
-        ]
+            for original in findings
+        )
+        return cls.findings_payload(
+            report,
+            report_id,
+            view,
+            projected,
+            projection=projection,
+            full_report=full_report,
+            coverage=coverage,
+        )
+
+    @classmethod
+    def project_finding(
+        cls,
+        original: Dict[str, Any],
+        report: Dict[str, Any],
+        report_id: str,
+        context: Dict[str, Any],
+        *,
+        projection: str,
+        full_report: bool = False,
+        suppressed: bool = False,
+    ) -> Dict[str, Any]:
+        from .review_reports import report_issue_identity
+
+        acceptance = acceptance_for_issue(original, context)
+        if not full_report and projection in {"overview", "coverage"}:
+            return {"acceptance": acceptance}
+        item = (
+            original
+            if full_report
+            else cls._compact_issue(
+                original,
+                queue=projection in {"queue", "snapshot"},
+                card=projection == "cards",
+                suppressed=suppressed,
+            )
+        )
+        return dict(
+            item,
+            issue_id=report_issue_identity(report, original),
+            report_id=report_id,
+            build_context_id=issue_build_context_id(original),
+            acceptance=acceptance,
+        )
+
+    @classmethod
+    def findings_payload(
+        cls,
+        report: Dict[str, Any],
+        report_id: str,
+        view: str,
+        projected: Iterable[Dict[str, Any]],
+        *,
+        projection: str,
+        full_report: bool = False,
+        coverage: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        if not full_report and projection in {"overview", "coverage"}:
+            counts = Counter(item["acceptance"]["state"] for item in projected)
+            result = {
+                "projection": projection,
+                "report_id": report_id,
+                "view": view,
+                "acceptance_counts": dict(counts),
+                "issue_count": sum(counts.values()),
+                "coverage": coverage if coverage is not None else acceptance_coverage(report),
+            }
+            if projection == "coverage":
+                result["report"] = {"metadata": cls._instance_metadata(report)}
+            return result
+        queue = not full_report and projection in {"queue", "snapshot", "cards"}
+        summary = report if full_report else cls._lightweight_report(report, instances=not queue)
+        if not full_report and projection == "snapshot":
+            summary["metadata"].update(cls._instance_metadata(report))
         return {
-            "report": report if full_report else cls._lightweight_report(report),
-            "findings": projected,
+            **({"projection": "queue"} if not full_report and projection == "queue" else {}),
+            "report": summary,
+            "findings": list(projected),
             "report_id": report_id,
             "coverage": coverage if coverage is not None else acceptance_coverage(report),
             "view": view,
             "views": report_view_summary(report),
         }
 
-    @classmethod
-    def _compact_findings(cls, findings: list[Any]) -> list[Dict[str, Any]]:
-        return [cls._compact_issue(issue) for issue in findings if isinstance(issue, dict)]
+    @staticmethod
+    def _instance_metadata(report: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep identities and gaps intact. Omit per-candidate evidence from coverage."""
+
+        def fields(row: Any, *names: str) -> Dict[str, Any]:
+            if not isinstance(row, dict):
+                return {}
+            return {name: row[name] for name in names if name in row}
+
+        def instances(source: Dict[str, Any]) -> list[Dict[str, Any]]:
+            rows = source.get("instances")
+            if not isinstance(rows, list):
+                return []
+            items = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                item = fields(
+                    row,
+                    "identity",
+                    "source",
+                    "function_name",
+                    "function_names",
+                    "usr",
+                    "build_context_id",
+                    "status",
+                    "error",
+                    "scope_gaps",
+                    "blocked_consumers",
+                    "candidate_count",
+                )
+                if isinstance(row.get("candidates"), list):
+                    item["candidates"] = [
+                        fields(c, "category", "defect_class") for c in row["candidates"]
+                    ]
+                items.append(item)
+            return items
+
+        metadata = fields(report.get("metadata"), "job", "entry_instances")
+        plan = metadata.get("entry_instances")
+        result = {
+            "job": fields(
+                metadata.get("job"),
+                "schema",
+                "job_id",
+                "run_id",
+                "executed_instances",
+                "cached_instances",
+            )
+        }
+        if isinstance(plan, dict):
+            compact = fields(
+                plan,
+                "schema",
+                "planned_instances",
+                "scheduled_instances",
+                "scan_coverage_complete",
+                "gaps",
+                "scan_coverage_reasons",
+            )
+            compact["instances"] = instances(plan)
+            analysis = plan.get("instance_analysis")
+            if isinstance(analysis, dict):
+                compact["instance_analysis"] = {
+                    **fields(
+                        analysis,
+                        "schema",
+                        "scheduled_instances",
+                        "analyzed_instances",
+                        "instance_scope_complete",
+                    ),
+                    "instances": instances(analysis),
+                }
+            result["entry_instances"] = compact
+        return result
 
     @classmethod
-    def _compact_issue(cls, issue: Dict[str, Any], depth: int = 0) -> Dict[str, Any]:
+    def _compact_issue(
+        cls,
+        issue: Dict[str, Any],
+        depth: int = 0,
+        *,
+        queue: bool = False,
+        card: bool = False,
+        suppressed: bool = False,
+    ) -> Dict[str, Any]:
         compact: Dict[str, Any] = {}
         truncated_fields: list[str] = []
 
-        for key in DASHBOARD_ISSUE_FIELDS:
+        fields = _CARD_FIELDS if card else _QUEUE_FIELDS if queue else DASHBOARD_ISSUE_FIELDS
+        for key in fields:
             if key not in issue:
+                continue
+            if (
+                queue
+                and key == "validation_reasoning"
+                and not suppressed
+                and issue.get("candidate_disposition") not in SUPPRESSED_DISPOSITIONS
+            ):
                 continue
             value = issue[key]
             if isinstance(value, str):
-                compact_value = cls._compact_issue_text(key, value, issue)
+                # Root cause is also the card title when no trigger summary
+                # exists. Keep that fallback without shipping the whole section.
+                if queue and key == "root_cause" and len(value) > 320:
+                    compact_value = value[:320].rstrip() + "…"
+                else:
+                    compact_value = cls._compact_issue_text(key, value, issue)
                 if compact_value != value:
                     truncated_fields.append(key)
                 compact[key] = compact_value
             else:
                 compact[key] = cls._compact_value(value, depth=1)
 
-        for key in DASHBOARD_ARRAY_FIELDS:
+        if card:
+            pack = issue.get("evidence_pack")
+            if isinstance(pack, dict) and "path" in pack:
+                compact["evidence_pack"] = {"path": cls._compact_value(pack["path"], depth=1)}
+            return compact
+
+        for key in () if queue else DASHBOARD_ARRAY_FIELDS:
             value = issue.get(key)
             if isinstance(value, list):
                 compact[key] = cls._compact_value(value, depth=1)
@@ -1004,13 +1335,15 @@ class ReportFeedbackService:
         if isinstance(evidence_pack, dict):
             compact_pack = {
                 key: cls._compact_value(evidence_pack[key], depth=1)
-                for key in DASHBOARD_EVIDENCE_PACK_FIELDS
+                for key in (
+                    ("final_score", "build_context_id") if queue else DASHBOARD_EVIDENCE_PACK_FIELDS
+                )
                 if key in evidence_pack
             }
             if compact_pack:
                 compact["evidence_pack"] = compact_pack
 
-        related = issue.get("related_needs_review_observations")
+        related = None if queue else issue.get("related_needs_review_observations")
         if isinstance(related, list) and depth < 1:
             compact["related_needs_review_observations"] = [
                 cls._compact_issue(item, depth=depth + 1)
@@ -1042,20 +1375,44 @@ class ReportFeedbackService:
             return value
         if isinstance(value, list):
             max_items = 8 if depth > 0 else 16
-            list_result = [cls._compact_value(item, depth + 1) for item in value[:max_items]]
+            list_result = [
+                cls._compact_value(item, depth + 1)
+                for item in islice(iter_report_rows(value), max_items)
+            ]
             if len(value) > max_items:
                 list_result.append(f"... [truncated {len(value) - max_items} items]")
             return list_result
         if isinstance(value, dict):
             if depth >= 3:
-                return cls._compact_text(json.dumps(value, ensure_ascii=False, default=str), 1200)
-            entries = list(value.items())[:40]
-            dict_result = {str(key): cls._compact_value(item, depth + 1) for key, item in entries}
-            omitted = len(value) - len(entries)
+                return cls._compact_json(value, 1200)
+            dict_result = {
+                str(key): cls._compact_value(value[key], depth + 1)
+                for key in islice(dict.keys(value), 40)
+            }
+            omitted = len(value) - len(dict_result)
             if omitted > 0:
                 dict_result["_truncated_keys"] = omitted
             return dict_result
         return cls._compact_text(str(value), 1200)
+
+    @staticmethod
+    def _compact_json(value: dict[str, Any], limit: int) -> str:
+        """Match the existing prefix, count and digest without a full JSON string."""
+        from ..reporting.json_stream import iter_json
+
+        encoder = json.JSONEncoder(ensure_ascii=False, default=str)
+        digest = hashlib.sha256()
+        prefix = []
+        length = 0
+        for chunk in iter_json(encoder, value, transient=True):
+            if length < limit:
+                prefix.append(chunk[: limit - length])
+            length += len(chunk)
+            digest.update(chunk.encode())
+        text = "".join(prefix)
+        if length <= limit:
+            return text
+        return f"{text.rstrip()}... [truncated {length - limit} chars, sha256:{digest.hexdigest()[:12]}]"
 
     @staticmethod
     def _compact_text(value: str, limit: int) -> str:
@@ -1066,7 +1423,29 @@ class ReportFeedbackService:
             f"{value[:limit].rstrip()}... [truncated {len(value) - limit} chars, sha256:{digest}]"
         )
 
-    def persist_validation_feedback(self, updates: list[Any]) -> Dict[str, Any]:
+    def persist_validation_feedback(
+        self, updates: list[Any], *, progress: Callable[[str, int, int], None] | None = None
+    ) -> Dict[str, Any]:
+        from ..config.user_config_store import UserConfigStore
+
+        with ExitStack() as stack:
+            supersede = None
+            writer = None
+            if len(updates) > 1:
+                if isinstance(self.review_memory_store, ReviewMemoryStore):
+                    supersede = stack.enter_context(self.review_memory_store.validation_batch())
+                if isinstance(self.user_config_store, UserConfigStore):
+                    writer = stack.enter_context(self.user_config_store.baseline_writer())
+            return self._persist_feedback(updates, supersede, writer=writer, progress=progress)
+
+    def _persist_feedback(
+        self,
+        updates: list[Any],
+        supersede: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        *,
+        writer: Callable[[str, str, dict[str, Any]], None] | None = None,
+        progress: Callable[[str, int, int], None] | None = None,
+    ) -> Dict[str, Any]:
         from ..review_memory.quality import evaluate_rebuttal_quality
 
         store = self.user_config_store
@@ -1086,9 +1465,19 @@ class ReportFeedbackService:
             "review_memory_errors": [],
             "review_memory_items": [],
         }
-        for issue in updates:
+        for index, issue in enumerate(updates):
+            if progress:
+                progress("feedback", index, len(updates))
             if not isinstance(issue, dict):
                 continue
+            if len(updates) > 1:
+                # Baseline and review archives serialize every field. A shared
+                # child's deepcopy starts cold and retains any local edits.
+                # Expand it for this write only, not on all pending updates.
+                issue = {
+                    key: deepcopy(value) if isinstance(value, (SharedDict, SharedList)) else value
+                    for key, value in issue.items()
+                }
             status, reasoning, rebuttal = normalize_validation(issue)
             quality = evaluate_rebuttal_quality(str(rebuttal or ""), issue) if status == "rejected" else None
             local_only = quality is not None and quality["tier"] == "low_quality"
@@ -1118,7 +1507,8 @@ class ReportFeedbackService:
                     "rejected": "false_positive",
                 }.get(status)
                 if baseline_status:
-                    store.upsert_finding_baseline(
+                    write = writer or store.upsert_finding_baseline
+                    write(
                         dedup_key, baseline_status,
                         {**issue, **quality_fields, "user_rebuttal": rebuttal, "validation_source": "human"},
                     )
@@ -1198,7 +1588,10 @@ class ReportFeedbackService:
                         result["review_memory_errors"].append(str(exc))
             elif status == "validated" and not overturn and self.review_memory_store is not None:
                 try:
-                    self.review_memory_store.supersede_for_finding(issue, reason="validated")
+                    if supersede is not None:
+                        supersede(issue)
+                    else:
+                        self.review_memory_store.supersede_for_finding(issue, reason="validated")
                 except Exception as exc:
                     # Validation feedback is already persisted above; memory
                     # reconciliation must not roll back the user action.
@@ -1274,7 +1667,11 @@ class ReportFeedbackService:
             report.setdefault("metadata", {})["report_view_summary"] = report_view_summary(report)
 
     def apply_validation_to_snapshots(
-        self, updates: list[Any], *, strict_identity: bool = False
+        self,
+        updates: list[Any],
+        *,
+        strict_identity: bool = False,
+        progress: Callable[[str, int, int], None] | None = None,
     ) -> Dict[str, Any]:
         snapshot_store = self.snapshot_store
         result: Dict[str, Any] = {
@@ -1378,7 +1775,10 @@ class ReportFeedbackService:
         except errors:
             pending("snapshot_index", "failed")
             return result
-        for name in sorted(versions.keys() | standalone):
+        names = sorted(versions.keys() | standalone)
+        for index, name in enumerate(names):
+            if progress:
+                progress("snapshots", index, len(names))
             final_path = Path(snapshot_dir) / name
             version = versions.get(name)
             result["final_reports_scanned"] += 1
@@ -1386,7 +1786,7 @@ class ReportFeedbackService:
                 report = (
                     snapshot_store.load_final_report(version[0])
                     if version
-                    else read_report(final_path)
+                    else read_report(final_path, indexed=True, validate_nodes=True)
                 )
                 if not isinstance(report, dict):
                     pending(name, "failed")
@@ -1462,12 +1862,13 @@ class ReportFeedbackService:
         *,
         persist_snapshots: bool = True,
         save_scope: str = "full",
+        _prepared_report: Dict[str, Any] | None = None,
+        progress: Callable[[str, int, int], None] | None = None,
     ) -> Dict[str, Any]:
         with self._report_cache_lock:
-            # Load an isolated mutable report copy so concurrent readers never observe
-            # in-place mutations before the atomic write completes.
-            self.invalidate_report_cache()
-            report = self.load_report()
+            # An offline import has already checked revisions on its working
+            # copy under this same lock. Use exactly that generation.
+            report = _prepared_report if _prepared_report is not None else self.report_for_edit()
             # New dashboard clients send a server-issued identity. Never persist compacted
             # display fields (especially Validator text) back over the complete finding.
             identified = any(isinstance(item, dict) and item.get("issue_id") for item in updates)
@@ -1518,10 +1919,12 @@ class ReportFeedbackService:
                     )
                     resolved.append(merged)
                 updates = resolved
+            if progress:
+                progress("merge", 0, 0)
             self.apply_validation_updates(report, updates, strict_identity=strict_identity)
             if persist_snapshots:
                 snapshot_result = self.apply_validation_to_snapshots(
-                    updates, strict_identity=strict_identity
+                    updates, strict_identity=strict_identity, progress=progress
                 )
             else:
                 snapshot_result = {
@@ -1537,7 +1940,9 @@ class ReportFeedbackService:
                     "skipped": True,
                     "skip_reason": "persist_snapshots=false",
                 }
-            feedback_result = self.persist_validation_feedback(updates)
+            feedback_result = self.persist_validation_feedback(updates, progress=progress)
+            if progress:
+                progress("report", 0, 0)
             self.save_report(report)
         review_items = feedback_result.get("review_memory_items", [])
         review_memory_result = {

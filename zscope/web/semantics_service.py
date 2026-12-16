@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import hashlib
+import heapq
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import yaml
 from ruamel.yaml.error import YAMLError
 
 from ..config.catalog_reviews import CatalogReviews
+from ..config.evidence_json import EvidenceProgress
 from ..config.project_semantics import (
     ProjectSemanticsStore,
     ProjectSemanticsError,
@@ -53,6 +55,7 @@ class SemanticsService:
         self.config_path = Path(config_path).resolve()
         self.root = self.config_path.parent
         self.tasks = PrimitiveTasks(self.config_path)
+        self.progress = EvidenceProgress()
 
     def location(self):
         raw = load_yaml_unique(self.config_path)
@@ -107,7 +110,7 @@ class SemanticsService:
             _SNAPSHOT_CACHE[cache_key] = (deepcopy(document) if copy else document, content)
         return path, document, version, content
 
-    def status(self):
+    def status(self, *, summary=False, catalog=False, progress=None):
         path = self.location()
         if path is None:
             return {"applicable": False, "ready": True, "stage": "not_applicable", "reasons": []}
@@ -122,7 +125,37 @@ class SemanticsService:
                 **self.tasks.history(),
             }
         path, document, version, _ = self.snapshot(copy=False)
-        status = workflow_status(document, self.root, self.config_path)
+        receipt = document["discovery_receipt"]
+        verified: list[dict[str, Any]] = []
+        if summary and receipt.get("evidence_ref"):
+            # The saved rows and task history are immediately browsable, but
+            # only the full check can publish readiness or a current catalog.
+            status = {
+                "stage": "checking",
+                "ready": False,
+                "discovery_current": False,
+                "review_complete": False,
+                "can_complete": False,
+                "reasons": [],
+                "declaration": receipt.get("declaration"),
+                "coverage_gap_count": receipt.get("coverage_gap_count"),
+            }
+        else:
+            status = workflow_status(
+                document,
+                self.root,
+                self.config_path,
+                on_current=verified.append if catalog else None,
+                progress=progress,
+            )
+        if verified and status.get("resource_summary", {}).get("functions") is not None:
+            try:
+                status["catalog"] = self._catalog_page(
+                    document, version, verified[0]["receipt"], {"state": "catalog"}
+                )
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                # A broken catalog must not hide the status or review queue.
+                status["catalog_error"] = str(exc)
         from ..config.config import ConfigLoader
 
         configuration_ready = True
@@ -146,6 +179,22 @@ class SemanticsService:
             ),
             None,
         )
+        if summary or progress is not None:
+            # Large receipts repeat every build id. The workbench only
+            # displays these totals and diagnostics, not the full manifest.
+            receipt = {
+                key: receipt[key]
+                for key in (
+                    "evidence_ref",
+                    "analyzed_function_instances",
+                    "skipped_function_instances",
+                    "interface_candidates",
+                    "blocking_coverage_gaps",
+                    "coverage_gaps",
+                    "llm",
+                )
+                if key in receipt
+            }
         return {
             **status,
             "applicable": True,
@@ -153,7 +202,7 @@ class SemanticsService:
             "version": version,
             "path": str(path.relative_to(self.root)),
             "evidence_version": document["discovery_receipt"].get("evidence_ref", ""),
-            "receipt": document["discovery_receipt"],
+            "receipt": receipt,
             **history,
             "active_task": active,
             "counts": {
@@ -174,15 +223,39 @@ class SemanticsService:
         return row
 
     def _current_evidence(self, document):
-        current, reason = discovery_current(document, self.root, self.config_path)
+        verified: list[dict[str, Any]] = []
+        current, reason = discovery_current(
+            document, self.root, self.config_path, on_current=verified.append
+        )
         if not current:
             raise SemanticsConflict(reason)
-        return evidence_payload(
-            self.root,
-            document["discovery_receipt"]["evidence_ref"],
-            copy=False,
-            include_fact_summaries=False,
+        return verified[0]
+
+    def _catalog_page(self, document, version, receipt, params):
+        state = params["state"]
+        reviews = CatalogReviews(self.config_path, receipt, document=document)
+        entries = catalog_entries(
+            receipt,
+            state,
+            kind=params.get("kind", ""),
+            category=params.get("category", ""),
+            query=params.get("q", "").casefold(),
+            reviews=reviews,
         )
+        if params.get("decision"):
+            if state not in {"recommended", "interfaces"}:
+                raise ValueError("请在推荐配对或接口目录中筛选登记状态。")
+            entries = reviews.filter_groups(entries, params["decision"])
+        page = max(1, int(params.get("page", "1")))
+        cards = entries[(page - 1) * 30 : page * 30]
+        return {
+            "version": version,
+            "evidence_version": document["discovery_receipt"]["evidence_ref"],
+            "rows": deepcopy(cards),
+            **deepcopy(reviews.page(cards)),
+            "total": len(entries),
+            "page": page,
+        }
 
     def _inventory(self):
         from ..config.semantics_workflow import (
@@ -206,38 +279,92 @@ class SemanticsService:
         tool = snapshot.get("native_tool") or {}
         path_state_cache: dict[Path, Any] = {}
         lookup_path_caches: dict[str, dict[Any, Any]] = {}
-        with input_validation_pass():
-            contexts_ok = bool(snapshot.get("contexts")) and all(
-                _discovery_context_current(
-                    context,
-                    snapshot.get("lookup_inputs") or {},
-                    path_state_cache=path_state_cache,
-                    path_caches=lookup_path_caches,
-                )
-                for context in snapshot["contexts"]
-            )
-        current = (
-            _inputs_match(snapshot.get("inputs"), project_inputs(self.root, self.config_path))
-            and contexts_ok
-            and (not tool.get("path") or revision(Path(tool["path"])) == tool["sha256"])
+        inputs_ok = _inputs_match(
+            snapshot.get("inputs"), project_inputs(self.root, self.config_path)
         )
-        raw_gaps = [str(item) for item in (payload.get("coverage_gaps") or []) if str(item)]
-        skipped_count = int(payload.get("skipped_symbol_count") or len(raw_gaps))
+        with input_validation_pass():
+            contexts_ok = (
+                inputs_ok
+                and bool(snapshot.get("contexts"))
+                and all(
+                    _discovery_context_current(
+                        context,
+                        snapshot.get("lookup_inputs") or {},
+                        path_state_cache=path_state_cache,
+                        path_caches=lookup_path_caches,
+                    )
+                    for context in snapshot["contexts"]
+                )
+            )
+        current = contexts_ok and (
+            not tool.get("path") or revision(Path(tool["path"])) == tool["sha256"]
+        )
+        gaps = []
+        gap_count = 0
+        for item in payload.get("coverage_gaps") or []:
+            text = str(item)
+            if text:
+                gap_count += 1
+                if current and len(gaps) < 50:
+                    gaps.append(text)
+        skipped_count = int(payload.get("skipped_symbol_count") or gap_count)
         return {
             "current": current,
             "version": snapshot_digest or canonical_digest(snapshot),
             "symbols": payload["symbols"] if current else [],
             "reason": "" if current else "接口目录已失效，请重新准备。",
-            "coverage_gaps": raw_gaps[:50] if current else [],
+            "coverage_gaps": gaps,
             "skipped_symbol_count": skipped_count if current else 0,
-            "coverage_gaps_truncated": (len(raw_gaps) > 50) if current else False,
+            "coverage_gaps_truncated": current and gap_count > 50,
         }
+
+    @staticmethod
+    def _symbol_page(symbols, search, page):
+        first, end = (page - 1) * 30, page * 30
+        if not search:
+            return symbols[first:end], len(symbols)
+        total = 0
+
+        def matches():
+            nonlocal total
+            for row in symbols:
+                name = str(row.get("name", "")).casefold()
+                file = str(row.get("file", "")).casefold()
+                if name == search:
+                    rank = 0
+                elif name.startswith(search):
+                    rank = 1
+                elif search in name:
+                    rank = 2
+                elif (
+                    search in file
+                    or search in str(row.get("signature", "")).casefold()
+                    or search in str(row.get("build_context_id", "")).casefold()
+                ):
+                    rank = 3
+                else:
+                    continue
+                total += 1
+                header = file.endswith((".h", ".hpp", ".hh", ".hxx", ".inc"))
+                yield (rank, header, name, file), row
+
+        # nsmallest is stable on ties, including symbols from different builds.
+        top = heapq.nsmallest(min(end, len(symbols)), matches(), key=lambda item: item[0])
+        return [row for _, row in top[first:]], total
 
     def get(self, endpoint: str, query: str = ""):
         try:
             params = {key: values[0] for key, values in parse_qs(query).items()}
             if endpoint == "/api/semantics":
-                return 200, self.status()
+                view = params.get("view")
+                if view not in {"dashboard", "checked"}:
+                    return 200, self.status(summary=view == "summary")
+                # One reader finishing must not clear a concurrent reader's counters.
+                self.progress = progress = EvidenceProgress()
+                try:
+                    return 200, self.status(catalog=view == "dashboard", progress=progress)
+                finally:
+                    progress.current = None
             if endpoint == "/api/semantics/task":
                 return 200, self.tasks.get(
                     params.get("id", ""), max(0, int(params.get("cursor", "0")))
@@ -245,38 +372,13 @@ class SemanticsService:
             if endpoint == "/api/semantics/symbols":
                 inventory = self._inventory()
                 search = params.get("q", "").casefold()
-                all_symbols = inventory["symbols"]
-                if not search:
-                    rows = all_symbols
-                else:
-                    matched_rows = []
-                    for row in all_symbols:
-                        name_cf = str(row.get("name", "")).casefold()
-                        file_cf = str(row.get("file", "")).casefold()
-                        if name_cf == search:
-                            rank = 0
-                        elif name_cf.startswith(search):
-                            rank = 1
-                        elif search in name_cf:
-                            rank = 2
-                        elif (
-                            search in file_cf
-                            or search in str(row.get("signature", "")).casefold()
-                            or search in str(row.get("build_context_id", "")).casefold()
-                        ):
-                            rank = 3
-                        else:
-                            continue
-                        is_header = 1 if file_cf.endswith((".h", ".hpp", ".hh", ".hxx", ".inc")) else 0
-                        matched_rows.append((rank, is_header, name_cf, file_cf, row))
-                    matched_rows.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-                    rows = [item[4] for item in matched_rows]
                 page = max(1, int(params.get("page", "1")))
+                rows, total = self._symbol_page(inventory["symbols"], search, page)
                 return 200, {
                     **inventory,
-                    "total": len(rows),
+                    "total": total,
                     "page": page,
-                    "symbols": [dict(row) for row in rows[(page - 1) * 30 : page * 30]],
+                    "symbols": [dict(row) for row in rows],
                 }
             path, document, version, content = self.snapshot(copy=False)
             if endpoint == "/api/semantics/document":
@@ -289,31 +391,16 @@ class SemanticsService:
                 state, search = params.get("state", "todo"), params.get("q", "").casefold()
                 if state in {"catalog", "interfaces", "resources", "recommended", "optional"}:
                     receipt = self._current_evidence(document)["receipt"]
-                    reviews = CatalogReviews(self.config_path, receipt, document=document)
-                    entries = catalog_entries(
-                        receipt, state, kind=params.get("kind", ""), category=params.get("category", ""),
-                        query=search, reviews=reviews,
-                    )
-                    if params.get("decision"):
-                        if state not in {"recommended", "interfaces"}:
-                            raise ValueError("请在推荐配对或接口目录中筛选登记状态。")
-                        entries = reviews.filter_groups(entries, params["decision"])
-                    page = max(1, int(params.get("page", "1")))
-                    cards = entries[(page - 1) * 30 : page * 30]
-                    return 200, {
-                        "version": version,
-                        "evidence_version": document["discovery_receipt"]["evidence_ref"],
-                        "rows": deepcopy(cards),
-                        **deepcopy(reviews.page(cards)),
-                        "total": len(entries),
-                        "page": page,
-                    }
+                    return 200, self._catalog_page(document, version, receipt, params)
                 unresolved_primitives = {
                     gap.split("configured_primitive_not_resolved:", 1)[1]
                     for gap in (document.get("discovery_receipt", {}).get("blocking_coverage_gaps") or [])
                     if isinstance(gap, str) and gap.startswith("configured_primitive_not_resolved:")
                 }
                 matched_items: list[tuple[str, dict[str, Any]]] = []
+                page = max(1, int(params.get("page", "1")))
+                first = (page - 1) * 30
+                total = 0
                 for collection in COLLECTIONS:
                     for row in document[collection]:
                         is_unresolved_primitive = (
@@ -338,10 +425,11 @@ class SemanticsService:
                             )
                             if not quick_hit and search not in json.dumps(row, ensure_ascii=False).casefold():
                                 continue
-                        matched_items.append((collection, row))
-                page = max(1, int(params.get("page", "1")))
+                        if first <= total < first + 30:
+                            matched_items.append((collection, row))
+                        total += 1
                 page_rows = []
-                for collection, row in matched_items[(page - 1) * 30 : page * 30]:
+                for collection, row in matched_items:
                     effects = row.get("effects") or []
                     cases = row.get("cases") or []
                     page_rows.append(
@@ -360,11 +448,14 @@ class SemanticsService:
                                 }
                             ),
                             "has_applies_case": any(
-                                isinstance(c, dict) and c.get("effect") == "applies"
-                                for c in cases
+                                isinstance(c, dict) and c.get("effect") == "applies" for c in cases
                             ),
                             "pairs_count": len(row.get("pairs") or []),
-                            "variants": row.get("variants", []),
+                            **(
+                                {"variant_count": len(row.get("variants") or [])}
+                                if params.get("view") == "queue"
+                                else {"variants": row.get("variants", [])}
+                            ),
                             "row_version": canonical_digest(row),
                             "evidence_digest": row.get("evidence_digest", ""),
                             "stale_reason": (
@@ -381,7 +472,7 @@ class SemanticsService:
                     )
                 return 200, {
                     "rows": page_rows,
-                    "total": len(matched_items),
+                    "total": total,
                     "page": page,
                     "version": version,
                     "evidence_version": document["discovery_receipt"].get("evidence_ref", ""),
@@ -396,7 +487,8 @@ class SemanticsService:
                 )
                 evidence: dict[str, Any] = {}
                 source, diagnostics = "", []
-                if reference:
+                saved_only = params.get("view") == "saved"
+                if reference and not saved_only:
                     try:
                         payload = evidence_payload(
                             self.root, reference, copy=False, include_fact_summaries=False
@@ -415,6 +507,14 @@ class SemanticsService:
                                 evidence["contrary_evidence"] = deepcopy(dispute["other"])
                     except (ValueError, OSError) as exc:
                         diagnostics.append(str(exc))
+                if params.get("view") == "evidence":
+                    return 200, {
+                        "version": version,
+                        "row_version": canonical_digest(row),
+                        "evidence_version": document["discovery_receipt"].get("evidence_ref", ""),
+                        "evidence": evidence,
+                        "diagnostics": diagnostics,
+                    }
                 relative = row.get("selector", {}).get("file") or row.get("file")
                 if relative:
                     target = (self.root / relative).resolve()
@@ -437,6 +537,7 @@ class SemanticsService:
                     "evidence_version": document["discovery_receipt"].get("evidence_ref", ""),
                     "source": source,
                     "evidence": evidence,
+                    **({"evidence_pending": bool(reference)} if saved_only else {}),
                     "diagnostics": diagnostics,
                 }
             if endpoint == "/api/semantics/evidence":

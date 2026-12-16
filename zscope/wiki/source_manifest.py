@@ -85,6 +85,7 @@ def build_source_manifest(
     max_total_bytes: int = 100 * 1024 * 1024,
     prune_paths: Optional[Iterable[Union[Path, str]]] = None,
     created_at: Optional[str] = None,
+    discovered: Optional[DiscoveryResult] = None,
 ) -> SourceManifest:
     root = _root(project_root)
     pid = str(project_id or root.name or "project").strip()
@@ -92,14 +93,15 @@ def build_source_manifest(
         raise ValueError("project_id must be 1-160 characters without control text")
     normalized_overrides = validate_overrides(overrides)
     exclude_patterns = tuple(pattern for _, pattern in normalized_overrides["exclude"])
-    discovered = discover_markdown(
-        root,
-        imports_dir=imports_dir,
-        max_file_bytes=max_file_bytes,
-        max_files=max_files,
-        max_total_bytes=max_total_bytes,
-        prune_paths=prune_paths,
-    )
+    if discovered is None:
+        discovered = discover_markdown(
+            root,
+            imports_dir=imports_dir,
+            max_file_bytes=max_file_bytes,
+            max_files=max_files,
+            max_total_bytes=max_total_bytes,
+            prune_paths=prune_paths,
+        )
     accepted = []
     excluded = []
     digest_excluded_paths = {
@@ -134,7 +136,7 @@ def build_source_manifest(
             )
             continue
         sid = _source_id(pid, document.relative_path)
-        parsed = parse_markdown(document, source_id=sid)
+        parsed = parse_markdown(document, source_id=sid, metadata_only=True)
         accepted.append(
             SourceRecord(
                 source_id=sid,

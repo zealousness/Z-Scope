@@ -1,6 +1,6 @@
 /* Public v3 document editing. Keep original values until a field is edited. */
 window.ZScopeConfigEditor = {
-  configRequest: 0, configEditRevision: 0, configLoading: false, configSaving: false,
+  configRequest: 0, configEditRevision: 0, configLoading: false, configSaving: false, savedConfigPath: '',
   configError: '', configExecutionError: '', v3Form: null, v3InitialForm: null, cppPreset: 'fast',
   modelNumberFields: ['max_tokens', 'timeout', 'max_retries', 'base_url_rate_limit_per_minute', 'base_url_max_concurrent_requests'],
   modelBooleanFields: ['retry_until_available', 'supports_structured_output', 'supports_vision'],
@@ -20,7 +20,7 @@ window.ZScopeConfigEditor = {
     const request = ++this.preparationRequest;
     this.preparationLoading = true; this.preparationError = ''; this.preparation = null;
     try {
-      const data = await this.workbenchFetch('/api/scan/prepare');
+      const data = await this.workbenchFetch('/api/scan/prepare', {}, 120000);
       if (request === this.preparationRequest && !this.configDirty) {
         this.preparation = data; this.restoreJobCommand();
       }
@@ -37,6 +37,7 @@ window.ZScopeConfigEditor = {
     try {
       const data = await this.workbenchFetch('/api/config/structured');
       if (request !== this.configRequest || revision !== this.configEditRevision) return;
+      this.savedConfigPath = data.config_path || '';
       const cfg = data.config;
       if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg) || !Object.keys(cfg).length) {
         if (this.configDirty) throw new Error('未找到配置文件，当前草稿已保留。请检查配置文件后重新载入。');
@@ -57,7 +58,8 @@ window.ZScopeConfigEditor = {
     } finally {
       if (request === this.configRequest) {
         this.configLoading = false;
-        if (revision === this.configEditRevision && !this.configDirty) await this.loadPreparation();
+        if (revision === this.configEditRevision && !this.configDirty
+          && (!this.activeTab || ['project','prepare'].includes(this.activeTab))) await this.loadPreparation();
       }
     }
   },
@@ -217,7 +219,7 @@ window.ZScopeConfigEditor = {
         this.configDirty = true; this.structuredConfigStatus = '已保存提交版本，后续修改仍未保存';
       }
       if (this.projectPickerEnabled) {
-        void Promise.allSettled([this.loadWikiBadges?.(), this.loadMemoryOverview?.()]);
+        void Promise.allSettled([this.loadWikiBadges?.(), this.loadMemorySummary?.()]);
       }
     } catch (error) {
       if (request === this.configRequest) {

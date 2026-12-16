@@ -510,6 +510,64 @@ class SourceIndex:
             ),
         )
 
+    def _add_knowledge_section(
+        self,
+        ref,
+        path,
+        managed,
+        metadata,
+        headings,
+        page_start,
+        page_end,
+        start_line,
+        end_line,
+        text,
+    ) -> None:
+        self._knowledge[ref] = {
+            "managed": bool(managed),
+            "ref_id": ref,
+            "relative_path": path,
+            "source_name": metadata.get("original_filename", Path(path).name),
+            "doc_kind": metadata.get("doc_kind", "general"),
+            "scope_paths": metadata.get("scope_paths", []),
+            "heading_path": [heading[:160] for heading in headings],
+            "page_range": [page_start, page_end] if page_start else [],
+            "line_range": [start_line, end_line],
+            "text": text,
+        }
+
+    def pin_search_sections(self, manifest: SourceManifest, discovered: DiscoveryResult) -> None:
+        """Pin only the read-only section search projection for an ephemeral UI request.
+
+        Search builds its own BM25 corpus over these rows. It does not need the
+        persistent index, link graph or the Validator's ranking features.
+        """
+        if self.path != ":memory:" or self._memory_rows_loaded:
+            raise ValueError("section search requires a fresh in-memory index")
+        documents = {item.relative_path: item for item in discovered.files}
+        for source in manifest.accepted:
+            document = documents.get(source.relative_path)
+            if document is None or document.content_digest != source.content_digest:
+                raise ValueError(f"source digest mismatch while indexing: {source.relative_path}")
+            parsed = parse_markdown(document, source_id=source.source_id, section_features=False)
+            managed = document.original_filename is not None
+            for section in parsed.sections:
+                self._add_knowledge_section(
+                    _ref_id(source.source_id, section.section_id),
+                    source.relative_path,
+                    managed,
+                    parsed.frontmatter if managed else {},
+                    section.heading_path,
+                    section.page_start,
+                    section.page_end,
+                    section.start_line,
+                    section.end_line,
+                    section.excerpt,
+                )
+        self.project_id = manifest.project_id
+        self.source_manifest_digest = manifest.source_manifest_digest
+        self._memory_rows_loaded = True
+
     def _load_memory_rows(self) -> None:
         self._memory_rows = []
         query = """
@@ -530,18 +588,18 @@ class SourceIndex:
         for row in self._memory_rows:
             ref = _ref_id(row["source_id"], row["section_id"])
             metadata = _loads(row["frontmatter_json"], {}) if row["managed"] else {}
-            self._knowledge[ref] = {
-                "managed": bool(row["managed"]),
-                "ref_id": ref,
-                "relative_path": row["relative_path"],
-                "source_name": metadata.get("original_filename", Path(row["relative_path"]).name),
-                "doc_kind": metadata.get("doc_kind", "general"),
-                "scope_paths": metadata.get("scope_paths", []),
-                "heading_path": [heading[:160] for heading in _loads(row["heading_path_json"], [])],
-                "page_range": [row["page_start"], row["page_end"]] if row["page_start"] else [],
-                "line_range": [row["start_line"], row["end_line"]],
-                "text": row["excerpt"],
-            }
+            self._add_knowledge_section(
+                ref,
+                row["relative_path"],
+                row["managed"],
+                metadata,
+                _loads(row["heading_path_json"], []),
+                row["page_start"],
+                row["page_end"],
+                row["start_line"],
+                row["end_line"],
+                row["excerpt"],
+            )
         if self._search_db is not None:
             self._search_db.close()
             self._search_db = None

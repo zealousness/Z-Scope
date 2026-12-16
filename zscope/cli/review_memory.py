@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -61,8 +62,7 @@ def main(ctx: click.Context, config_path: Path) -> None:
 @main.command("list")
 @click.pass_context
 def list_records(ctx: click.Context) -> None:
-    store = ctx.obj["store"]
-    click.echo(json.dumps({"records": store.list_records(), "proposals": store.list_proposals(), "jobs": store.list_extraction_jobs()}, ensure_ascii=False, indent=2))
+    ctx.obj["store"].write_listing(sys.stdout)
 
 
 @main.command("extract")
@@ -217,7 +217,7 @@ def refresh_stale(ctx: click.Context, fingerprints: tuple[str, ...]) -> None:
 @click.option("--output", type=click.Path(dir_okay=False, path_type=Path), required=True)
 @click.pass_context
 def export_memory(ctx: click.Context, output: Path) -> None:
-    output.write_text(json.dumps(ctx.obj["store"].export_json(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    ctx.obj["store"].write_export(output)
     click.echo(json.dumps({"output": str(output), "status": "exported"}, ensure_ascii=False))
 
 

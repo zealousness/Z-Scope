@@ -4,15 +4,18 @@ Manages external function descriptions, paired functions, function pointer targe
 function design intent, false positives, and config warnings.
 """
 
+from contextlib import closing, contextmanager
+from functools import partial
 import json
 import logging
 import sqlite3
 import threading
 from types import SimpleNamespace
 from pathlib import Path
-from typing import Optional, Dict, Any, List, cast
+from typing import Any, Callable, Dict, Iterator, List, Optional, cast
 
 from ..common.issue_identity import (
+    baseline_storage_key,
     ensure_source_context_fingerprint,
     issue_build_context_id,
     same_build_context,
@@ -390,35 +393,71 @@ class UserConfigStore:
     def upsert_finding_baseline(
         self, dedup_key: str, status: str, issue: Optional[Dict[str, Any]] = None
     ) -> None:
+        with self.baseline_writer() as write:
+            write(dedup_key, status, issue)
+
+    @contextmanager
+    def baseline_writer(
+        self,
+    ) -> Iterator[Callable[[str, str, Optional[Dict[str, Any]]], None]]:
+        """Reuse a connection for imports, without holding a lock between reviews."""
+        with closing(self._connect()) as conn:
+            yield partial(self._write_baseline, conn)
+
+    def _write_baseline(
+        self,
+        conn: sqlite3.Connection,
+        dedup_key: str,
+        status: str,
+        issue: Optional[Dict[str, Any]],
+    ) -> None:
         issue_payload = dict(issue or {})
         fingerprint = stable_issue_fingerprint(issue_payload)
         if fingerprint:
             issue_payload.setdefault("stable_fingerprint", fingerprint)
         ensure_source_context_fingerprint(issue_payload)
-        conn = self._connect()
-        try:
+        original = self._normalize_key(dedup_key)
+        key = baseline_storage_key(issue_payload, original)
+        payload = json.dumps(issue_payload, ensure_ascii=False)
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if key != original or not issue_build_context_id(issue_payload):
+                # Older clients could save a named build under the bare key.
+                # Move only that legacy row, in the same transaction as the
+                # new write. Never replace another build's review.
+                old = conn.execute(
+                    "SELECT id, issue_json FROM finding_baselines WHERE dedup_key = ?",
+                    (original,),
+                ).fetchone()
+                if old:
+                    previous = self._parse_json_value(old["issue_json"], {})
+                    if isinstance(previous, dict):
+                        scoped = baseline_storage_key(previous, original)
+                        if scoped != original:
+                            conn.execute(
+                                "UPDATE OR IGNORE finding_baselines SET dedup_key=? WHERE id=?",
+                                (scoped, old["id"]),
+                            )
             conn.execute(
                 """INSERT OR REPLACE INTO finding_baselines
                    (dedup_key, stable_fingerprint, status, issue_json, updated_at)
                    VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)""",
-                (
-                    self._normalize_key(dedup_key),
-                    fingerprint,
-                    status,
-                    json.dumps(issue_payload, ensure_ascii=False),
-                ),
+                (key, fingerprint, status, payload),
             )
-            conn.commit()
-        finally:
-            conn.close()
 
-    def list_false_positive_baselines(self) -> List[Dict[str, Any]]:
+    def list_false_positive_baselines(
+        self, *, limit: int | None = None, offset: int = 0
+    ) -> List[Dict[str, Any]]:
         conn = self._connect()
         try:
-            return [self._row_to_dict(row) for row in conn.execute(
-                "SELECT * FROM finding_baselines WHERE status IN ('false_positive','suppressed') "
-                "ORDER BY updated_at DESC, id DESC"
-            )]
+            return [
+                self._row_to_dict(row)
+                for row in conn.execute(
+                    "SELECT * FROM finding_baselines WHERE status IN ('false_positive','suppressed') "
+                    "ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                    (-1 if limit is None else limit, offset),
+                )
+            ]
         finally:
             conn.close()
 
@@ -432,6 +471,28 @@ class UserConfigStore:
             return self._row_to_dict(row) if row else None
         finally:
             conn.close()
+
+    def get_baseline_for_edit(self, dedup_key: str, build: str) -> Optional[Dict[str, Any]]:
+        """Resolve a dashboard key, including links saved before build scoping."""
+        original = self._normalize_key(dedup_key)
+        scoped = baseline_storage_key({"build_context_id": build}, original)
+        with closing(self._connect()) as conn:
+            for key in dict.fromkeys((scoped, original)):
+                row = conn.execute(
+                    "SELECT * FROM finding_baselines WHERE dedup_key = ?", (key,)
+                ).fetchone()
+                if row:
+                    return self._row_to_dict(row)
+            # Keep a stale build distinct from a missing record without
+            # loading the other builds' payloads or matching wildcard keys.
+            prefix = original + "|build="
+            if conn.execute(
+                "SELECT 1 FROM finding_baselines WHERE dedup_key >= ? AND dedup_key < ? "
+                "AND length(dedup_key) = ? LIMIT 1",
+                (prefix, prefix + "g", len(prefix) + 64),
+            ).fetchone():
+                raise ValueError("基线构建身份已变化")
+        return None
 
     def get_finding_baseline_for_issue(
         self,
@@ -456,9 +517,11 @@ class UserConfigStore:
 
         exact_key = dedup_key or str((issue or {}).get("dedup_key") or "")
         if exact_key:
-            exact = self.get_finding_baseline(exact_key)
-            if exact and (matched := classify(exact, "dedup_key")):
-                return matched
+            original = self._normalize_key(exact_key)
+            for key in dict.fromkeys((baseline_storage_key(issue, original), original)):
+                exact = self.get_finding_baseline(key)
+                if exact and (matched := classify(exact, "dedup_key")):
+                    return matched
 
         fingerprint = stable_issue_fingerprint(issue or {})
         if not fingerprint:
@@ -501,14 +564,15 @@ class UserConfigStore:
 
     def clear_false_positive_baseline(self, issue: Dict[str, Any]) -> bool:
         exact = self._normalize_key(str(issue.get("dedup_key") or ""))
+        scoped = baseline_storage_key(issue, exact)
         fingerprint = stable_issue_fingerprint(issue)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
                 "SELECT id, dedup_key, stable_fingerprint, issue_json FROM finding_baselines "
                 "WHERE status IN ('false_positive', 'suppressed') "
-                "AND (dedup_key=? OR stable_fingerprint=? OR stable_fingerprint='')",
-                (exact, fingerprint),
+                "AND (dedup_key IN (?, ?) OR stable_fingerprint=? OR stable_fingerprint='')",
+                (scoped, exact, fingerprint),
             ).fetchall()
             matches: List[int] = []
             for row in rows:
@@ -516,7 +580,10 @@ class UserConfigStore:
                 if not isinstance(previous, dict) or not same_build_context(issue, previous):
                     continue
                 old_fingerprint = row["stable_fingerprint"] or stable_issue_fingerprint(previous)
-                if not ((exact and row["dedup_key"] == exact) or (fingerprint and old_fingerprint == fingerprint)):
+                if not (
+                    (exact and row["dedup_key"] in (scoped, exact))
+                    or (fingerprint and old_fingerprint == fingerprint)
+                ):
                     continue
                 matches.append(row["id"])
                 if not issue_build_context_id(issue) and previous.get("location") and previous.get("function"):

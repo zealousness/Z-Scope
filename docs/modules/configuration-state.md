@@ -135,6 +135,12 @@ C/C++ public v3 声明工程内相对路径 `project.semantics_file`；Java 禁�
 
 `config/semantics_workflow.py` 为 CLI、Web 和 MCP 统一计算就绪状态。空文件仍需声明和发现。新版收据把 `review_policy` 和工作流、构建及原语规格一同绑定到机器证据。合并与逐项审阅后更新 `discovery_decisions_digest`。当前输入有效、条目决定匹配且没有待处理或阻塞项时自动就绪，不生成 `human_review`。旧收据及脱离逐项审阅的 YAML 修改仍需按状态显式完成。根原语撤回或规格变化需要重新发现。
 
+Web 用 `/api/semantics?view=summary` 先读取保存的 YAML 和任务记录。存在待核验证据时，`checking` 只允许展示已保存内容，`ready` 和 `can_complete` 保持为假。后台用 `view=dashboard` 核对当前性并返回有效目录的首页，随后可用 `view=checked` 单独刷新状态。队列省去逐个构建变体，选中条目时再读完整行和机器证据。证据响应须与当前文档、条目和证据版本同时匹配。
+
+新生成的发现证据按规范 JSON 分块写入，并在同一次遍历中计算内容摘要。旧的缩进 JSON 仍可读取。文件名、工作流和审阅关联沿用原来的规范摘要，读取旧工程无需迁移。
+
+`config/evidence_json.py` 分块读取大归档，按记录解码。归档和内嵌工作流共用一次规范化遍历，完整摘要通过后才保留精简缓存。同一路径的并发请求串行填充缓存，每次命中都重新核对文件内容。v3 准备检查在一次请求内复用同一份已检查的语义文档和工作流结果，后续请求重新验证。
+
 `config/catalog_reviews.py` 为资源目录推荐配对维护结构化协议描述（`protocol_spec`：资源归属域、获取/释放载体、结构化成立条件、句柄有效性及关闭出错语义、整池/单对象回收范围与释放语义），并逐对、逐接口计算确定性协议支持度（`support.level` 为 `executable|partial_executable|catalog_only`，显式列出 `supported_capabilities` 与区分阻塞/受限的 `missing_capabilities`）。目录登记仍固定为 `catalog_only`；仅支持静态消费的配对允许经显式人工转正操作编译为 `zscope.semantics.yaml` 中的 `primitive: true`、`catalog_promoted: true` 正式契约（支持共享端点合并、目录变更后的 `promoted_stale` 检测与干净撤销），当前轮转正条目不使本轮 `roots_digest` 失效；缺少静态消费器的整池批量回收（`bulk_reset`/`bulk_destroy`）、C++ `this` 成员接收者或未结构化自定义协议明确禁止转正。`project_semantics.py` 同时校验并编译 `effect.resource_domain` 到 `ContractRegistry`，`contracts.py` 与 `resource_lifecycle.py` 按 `protocol.handle_validity` 校验整数句柄释放参数及失败返回路径。
 
 发现的当前性检查同时核对 native 工具及共享库。完整普通 include lookup 收据可以绑定全部可能查找名称及不存在候选，避免扫描报告或队列新增导致无意义的重新发现；更高优先级头文件、无常规后缀的存在性查询和符号链接变化仍使证据失效。不完整或不支持的 lookup 保留完整目录检查，不能通过通用“输出目录白名单”放宽。扫描中重新冻结验证快照仍使用核对过 job/run/owner/input 的运行输出范围。
@@ -235,6 +241,8 @@ v3 schema 由模型字段表和条件表生成，包含时窗依赖、语言与 
 `configuration_requirements` 区分完整效果命题相同、仅对象边界相同但条件/协议不同，以及未自动推导。只有完整命题等价才标记当前条款可由自动事实替代；不根据函数同名或有同一种 role 建议删除。它不宣称全工程最小配置。实际必要性还要比较规则消费和候选差异，使用 `scripts/audit_semantic_configuration.py --config <工程配置> --output <新文件.json>`；该命令执行内置、内置加自动推导、再加已确认配置三组 native 本地候选及 call-effect 对照，不执行 LLM，不改写 YAML，不属于正式 unified 评分。
 ## 必须保持的不变量
 
+`finding_baselines` 的存储键按构建区分同一位置的人工复核。已有正确构建后缀的键保持原样。读取时兼容旧键，并核对记录内的构建身份。写入旧键时，在同一事务中把旧版记录移到它所属构建的键下，避免其他构建或未知构建覆盖它。历史上已经被覆盖的内容无法从现有单行还原。
+
 - C/C++ 初始化时主配置和 `zscope.semantics.yaml` 必须指向不同文件。`zscope-init --force` 替换主配置，保留已有的人工语义文件。迁移命令拒绝将源文件的另一个硬链接用作输出。Java 初始化只提示适用的配置检查步骤。
 
 普通扫描读取已完成的语义审阅状态，随后按接口和编译单元重新绑定。新审阅记录保存函数声明和正文的 token 摘要。C++ 重载按 Clang 记录的定义范围取摘要，扫描时用精确 USR 核对当前定义。改注释或同文件的无关函数可沿用审阅，接口本身发生变化则单独记为待审。旧记录在下次审阅时补齐摘要。源码证明的分配、释放包装器可按当前构建中的精确 USR 传播。调用方保留定义构建的依赖，定义变化会使旧语义失效。
@@ -315,6 +323,8 @@ Web 回写人工复核结论时同时核对快照版本和原最终报告文件�
 快照正文使用唯一临时文件写入不可变版本，SQLite 事务同时发布版本指针和指纹。读取先查询已提交版本，再访问按版本缓存的正文，避免独立 SnapshotStore 实例之间的旧缓存污染。保存返回版本标识，版本化读取同时返回正文与标识；最终报告只能绑定分析时观察到的版本，冲突报告保存在快照目录的 `conflicts/`，不会覆盖新快照的报告。
 
 旧固定文件名继续可读。保存、重协调和删除回收无引用旧版本，普通失败路径清理本次临时文件；读者遇到并发回收时重新查询指针。`get_fingerprints` 附带 `snapshot_generation`，快照与指纹版本不一致时要求刷新。
+
+快照和最终报告按文件名建立 SQLite 索引，`list_snapshots` 支持 `limit` 和 `offset`。读缓存按逻辑 JSON 的 UTF-8 字节数计量，单项上限取总预算与 16 MiB 的较小值。超限即停止缓存编码，原文件仍可读取。共享对象的磁盘大小不能用作逻辑 JSON 大小的上界。
 
 内置资源家族定义位于 `semantics/defaults.yaml` 的 `resource_families`，不把 FILE/DIR 句柄混入整数 fd 集合。该内部语义表不增加 public config v3 必填项。
 

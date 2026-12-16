@@ -15,9 +15,12 @@ ISSUE_KEY_HASH_LENGTH = 12
 
 def issue_build_context_id(issue: Mapping[str, Any]) -> str:
     """Return the explicit compilation scope; absence is never a wildcard."""
+    explicit = issue.get("build_context_id")
+    if explicit:
+        return str(explicit)
     pack = issue.get("evidence_pack")
     pack = pack if isinstance(pack, Mapping) else {}
-    return str(issue.get("build_context_id") or pack.get("build_context_id") or "")
+    return str(pack.get("build_context_id") or "")
 
 
 def same_build_context(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
@@ -28,7 +31,22 @@ def _build_scoped_key(issue: Mapping[str, Any], key: str) -> str:
     scope = issue_build_context_id(issue)
     if not key or not scope:
         return key
-    return key + "|build=" + hashlib.sha256(scope.encode("utf-8")).hexdigest()
+    return key + _build_key_suffix(scope)
+
+
+def _build_key_suffix(scope: str) -> str:
+    return "|build=" + hashlib.sha256(scope.encode("utf-8")).hexdigest()
+
+
+def baseline_storage_key(issue: Mapping[str, Any], key: str) -> str:
+    """Scope legacy/manual keys once, preserving already scoped canonical IDs."""
+    scope = issue_build_context_id(issue)
+    # A legacy row may retain a scoped key after losing its build metadata.
+    # Never infer that missing identity from the key or overwrite the named build.
+    if not key or (not scope and not re.search(r"\|build=[0-9a-f]{64}\Z", key)):
+        return key
+    suffix = _build_key_suffix(scope)
+    return key if key.endswith(suffix) else key + suffix
 
 
 def _as_dict(value: Any) -> Dict[str, Any]:

@@ -1056,6 +1056,55 @@ def test_start_mutex_blocks_second_active_job(tmp_path):
     assert listing["latest_job_id"] == first["job_id"]
 
 
+def test_dashboard_summary_skips_historical_payloads_and_keeps_live_job(tmp_path, monkeypatch):
+    project = make_project(tmp_path)
+    service = make_service(project)
+    store = store_for(project)
+    store.initialize()
+    old = create_row(store, job_id="job_a", run_id="run_a", status="completed")
+    live = create_row(store, job_id="job_b", run_id="run_b")
+    for job in (old, live):
+        store.update_job(
+            job["job_id"],
+            expected_revision=1,
+            updates={"coverage_json": {"files": ["source.c"]}, "report_json": {"available": False}},
+        )
+    history, active = store.list_jobs(summarize_history=True)
+    assert store.list_jobs(active_only=True) == [active]
+    assert history["coverage_json"] == {}
+    assert (
+        active["coverage_json"] == store.list_jobs()[0]["coverage_json"] == {"files": ["source.c"]}
+    )
+    detailed = []
+    monkeypatch.setattr(service, "_reconcile", lambda store, row: row)
+    original = service._serialize_job
+
+    def serialize(row):
+        detailed.append(row["job_id"])
+        return original(row)
+
+    monkeypatch.setattr(service, "_serialize_job", serialize)
+    response = service.list(dashboard=True)
+    assert response.status_code == 200
+    assert detailed == ["job_b"]
+    assert response.payload["latest_job_id"] == "job_b"
+    assert not response.payload["capabilities"]["create"]
+    assert [item["job_id"] for item in response.payload["jobs"]] == ["job_a", "job_b"]
+    original_list = JobStore.list_jobs
+
+    def read_summary(store, **options):
+        rows = original_list(store, **options)
+        assert rows[0]["coverage_json"] == {}
+        assert rows[1]["coverage_json"] == {"files": ["source.c"]}
+        return rows
+
+    monkeypatch.setattr(JobStore, "list_jobs", read_summary)
+    compact = service.list(compact=True)
+    assert compact.status_code == 200
+    assert compact.payload["jobs"][0] == response.payload["jobs"][0]
+    assert detailed == ["job_b"]
+
+
 def test_detail_unknown_and_malformed_ids(tmp_path):
     project = make_project(tmp_path)
     service = make_service(project)

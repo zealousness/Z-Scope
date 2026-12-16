@@ -45,7 +45,7 @@ class FakeCodeIndex:
 class FakeSnapshotStore:
     snapshot_dir = Path(".")
 
-    def list_snapshots(self):
+    def list_snapshots(self, *, limit=None, offset=0):
         return []
 
 
@@ -330,6 +330,20 @@ def test_mcp_resource_read_supports_pagination(tmp_path: Path) -> None:
     assert '"func_6"' in text
     assert '"returned": 3' in text
     assert '"has_more": true' in text
+
+
+def test_snapshot_resource_requests_only_the_page_and_one_extra_row(tmp_path, monkeypatch):
+    provider = _provider(tmp_path, ToolPolicy(allowed_resources={"zscope://snapshots/list"}))
+
+    def read_page(*, limit, offset):
+        assert (offset, limit) == (4000, 4)
+        return ["a", "b", "c", "d"]
+
+    monkeypatch.setattr(provider.snapshot_store, "list_snapshots", read_page)
+    result = provider.read_resource("zscope://snapshots/list?limit=3&offset=4000")
+    value = json.loads(result["contents"][0]["text"])
+    assert value["snapshots"] == ["a", "b", "c"]
+    assert value["pagination"] == {"offset": 4000, "limit": 3, "returned": 3, "has_more": True}
 
 
 def test_mcp_resource_read_truncates_oversized_payload(tmp_path: Path) -> None:

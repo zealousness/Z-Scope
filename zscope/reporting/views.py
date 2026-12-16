@@ -22,6 +22,7 @@ from ..common.issue_identity import (
     root_cause_token,
 )
 from ..core.validation.evidence import compact_validation_evidence_pack
+from .indexed_report import iter_report_rows
 
 DEFAULT_REPORT_VIEW = "default"
 WITH_NEEDS_REVIEW_REPORT_VIEW = "with_needs_review"
@@ -706,6 +707,41 @@ def annotate_needs_review_sub_state(issue: Dict[str, Any]) -> Dict[str, Any]:
     return presentation
 
 
+def canonical_view_fields(issue: Dict[str, Any]) -> Dict[str, Any]:
+    """Input to view ordering, suppression identity and governance counters.
+
+    Live lists compute identity, acceptance and presentation from the original
+    row first. Only these fields need to survive until the views are assembled.
+    """
+    fields = {
+        key: issue[key]
+        for key in (
+            "validation_status",
+            "record_role",
+            "candidate_disposition",
+            "status",
+            "reason",
+            "deferred_reason",
+            "operational_uid",
+            "engine",
+            "engine_status",
+            "occurrence_uids",
+            "occurrence_uid",
+            "candidate_uid",
+            "validation_cluster_uid",
+            "evidence_hash",
+            "context_signature",
+            "analysis_scope",
+            "review_priority_signal",
+            "impact_level",
+            "review_disposition_reason",
+        )
+        if key in issue
+    }
+    fields["build_context_id"] = issue_build_context_id(issue)
+    return fields
+
+
 def build_report_views(
     issues: Iterable[Any],
     audit_observations: Iterable[Any],
@@ -827,6 +863,22 @@ def build_suppressed_view(items: Iterable[Any]) -> Dict[str, Any]:
     }
 
 
+def iter_findings_for_view(
+    report: Dict[str, Any], view: str = DEFAULT_REPORT_VIEW
+) -> Iterable[Dict[str, Any]]:
+    """Read-only traversal. Avoid retaining every loaded field in the report cache."""
+    views = report.get("report_views")
+    if isinstance(views, dict) and view in {
+        DEFAULT_REPORT_VIEW,
+        WITH_NEEDS_REVIEW_REPORT_VIEW,
+        SUPPRESSED_REPORT_VIEW,
+    }:
+        selected = views.get(view)
+        if isinstance(selected, dict) and isinstance(selected.get("issues"), list):
+            return (row for row in iter_report_rows(selected["issues"]) if isinstance(row, dict))
+    return findings_for_view(report, view)
+
+
 def findings_for_view(
     report: Dict[str, Any], view: str = DEFAULT_REPORT_VIEW
 ) -> List[Dict[str, Any]]:
@@ -911,7 +963,7 @@ def report_view_summary(report: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
         elif isinstance(issues, list):
             needs_review_count = sum(
                 1
-                for issue in issues
+                for issue in iter_report_rows(issues)
                 if isinstance(issue, dict)
                 and (
                     str(issue.get("validation_status") or "").lower() in NEEDS_REVIEW_STATUSES

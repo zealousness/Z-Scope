@@ -1,6 +1,6 @@
 /* Project semantics is server-authoritative. Drafts never grant scan readiness. */
 window.ZScopeSemantics = {
-  semStatus: null, semError: '', semNotice: '', semBusy: false, semLoading: false,
+  semStatus: null, semError: '', semNotice: '', semBusy: false, semLoading: false, semStatusSequence: 0,
   semRows: [], semTotal: 0, semPage: 1, semQuery: '', semFilter: 'todo', semSelected: {},
   semCatalogue: null, semCatalogueQuery: '', semCatalogueKind: 'catalog', semCatalogueSequence: 0, semCatalogueLoading: false,
   semDecisionFilter:'', semPairDraft:null, semPairMessage:null,
@@ -190,7 +190,7 @@ window.ZScopeSemantics = {
       if(edits && action==='promote')Object.assign(item,{protocol:edits.protocol,condition:edits.condition,note:edits.note,protocol_spec:this.semCleanProtocolSpec(edits.protocol_spec)});
       const result=await this.semFetch('/recommendations/promote',{version:catalog.version,evidence_version:catalog.evidence_version,items:[item]});
       if(!result.saved || catalog!==this.semCatalogue)return;
-      if(result.status)this.semStatus=result.status;
+      if(result.status) {this.semStatus=result.status;this.clearPreparation?.();}
       this.semPairDraft=null;
       const message=result.unchanged?.length?'正式契约未发生变化。':action==='demote'?'已撤销正式契约，保留目录登记。':row.support?.promoted?'已更新正式可执行契约。':'已转为正式可执行契约，写入 zscope.semantics.yaml。';
       this.semPairMessage={key:row.key,message};
@@ -209,7 +209,7 @@ window.ZScopeSemantics = {
       if(action==='promote')Object.assign(item,{condition:draft.condition||'',note:draft.note||''});
       const result=await this.semFetch('/recommendations/promote',{version:catalog.version,evidence_version:catalog.evidence_version,items:[item]});
       if(!result.saved || catalog!==this.semCatalogue)return;
-      if(result.status)this.semStatus=result.status;
+      if(result.status) {this.semStatus=result.status;this.clearPreparation?.();}
       const message=result.unchanged?.length?'正式契约未发生变化。':action==='demote'?'已撤销正式契约，保留目录登记。':draft.support?.promoted?'已更新正式可执行契约。':'已转为正式可执行契约，写入 zscope.semantics.yaml。';
       this.semPairMessage={key:draft.key,message};
       await this.semLoadQueue(true);
@@ -237,6 +237,7 @@ window.ZScopeSemantics = {
       if(current!==this.semConfirmation)return;
       this.semConfirmation=receipt;this.semChoices={};
       if(receipt.saved){
+        this.clearPreparation?.();
         await this.loadSemantics();await this.semLoadQueue(true);
         if(receipt.scope==='catalog_only' || receipt.scope==='executable_contract')await this.semBrowse(this.semCatalogueKind||'recommended');
       }
@@ -301,24 +302,29 @@ window.ZScopeSemantics = {
       if(this.semCategoryFilter)params.set('category',this.semCategoryFilter);
       if(this.semKindFilter)params.set('kind',this.semKindFilter);
       if(this.semDecisionFilter)params.set('decision',this.semDecisionFilter);
-      const data=await this.semFetch('/entries?'+params);
+      const data=await this.semLatestRead('semCatalogueSequence',seq,'/entries?'+params);
       if(seq!==this.semCatalogueSequence)return;
       if(data.evidence_version!==this.semStatus?.evidence_version)throw new Error('发现证据已变化，请刷新状态。');
       if(page>1 && page>Math.ceil(data.total/30))return this.semBrowse(kind,Math.max(1,Math.ceil(data.total/30)));
-      const reviews={};
-      for(const record of data.pair_reviews||[])(reviews[record.group_id]??={})[record.pair_id]=record;
-      const drafts={};
-      for(const r of data.relation_reviews||[]) {
-        const group=data.rows.find(g=>g.id===r.group_id);
-        drafts[r.relation_id]={...r,checked:false,next:'registered',custom_label:r.custom_label||group?.custom_label||group?.suggested_category||''};
-      }
-      this.semRelationDrafts=drafts;
-      this.semCatalogue={...data,reviews,kind};this.semPairDraft=null;
+      this.semApplyCatalogue(data,kind);
     } catch(error) {if(seq===this.semCatalogueSequence)this.semError=error.message;}
     finally {if(seq===this.semCatalogueSequence)this.semCatalogueLoading=false;}
   },
+  semApplyCatalogue(data,kind) {
+    const reviews={};
+    for(const record of data.pair_reviews||[])(reviews[record.group_id]??={})[record.pair_id]=record;
+    const drafts={};
+    const groups=new Map(data.rows.map(group=>[group.id,group]));
+    for(const r of data.relation_reviews||[]) {
+      const group=groups.get(r.group_id);
+      drafts[r.relation_id]={...r,checked:false,next:'registered',custom_label:r.custom_label||group?.custom_label||group?.suggested_category||''};
+    }
+    this.semRelationDrafts=drafts;
+    this.semCatalogueKind=kind;
+    this.semCatalogue={...data,reviews,kind};this.semPairDraft=null;
+  },
   semRefreshCatalogue(force=false) {
-    if(!this.semStatus?.discovery_current || this.semStatus?.resource_summary?.functions==null)return;
+    if(this.activeTab!=='semantics' || !this.semStatus?.discovery_current || this.semStatus?.resource_summary?.functions==null)return;
     if(this.semCatalogue?.evidence_version!==this.semStatus.evidence_version) {
       this.semCatalogueQuery='';this.semCategoryFilter='';this.semKindFilter='';this.semBrowse('catalog');
     } else if(force) {
@@ -326,13 +332,15 @@ window.ZScopeSemantics = {
     }
   },
   semEntry: null, semEntryContent: '', semEntryDirty: false, semEntrySequence: 0, semQueueSequence: 0,
+  semEntryLoading: false, semEvidenceLoading: false, semQueueLoading: false, semChecking: null, semOpening: null,
+  semSymbolSequence: 0, semSymbolsLoading: false,
   semId: '', semCollection: 'interfaces', semMobileDetail: false, semReason: '', semCondition: 'always',
   semAdvanced: false, semAdvancedContent: '', semAdvancedBase: null, semAdvancedDirty: false, semAdvancedLoading: false, semAdvancedRequest: 0,
   semDrafts: {}, semTask: null, semEvents: [], semCursor: 0, semTimer: null, semBatch: null,
   semAdding: false, semSymbols: [], semSymbolQuery: '', semSymbolPage: 1, semSymbolTotal: 0, semInventory: null,
   semPrimitive: {symbol_id:'', role:'allocator', lock_mode:'exclusive', carrier:'return', argument:0, dereference:0, members:'', resource_family:'malloc', pairs:'', condition:'always'},
   semWorkbook: 'user_config.xlsx', semMigrationReport: null,
-  semStageLabel(stage) { return ({missing:'创建语义文档',undeclared:'声明项目原语',needs_discovery:'需要自动发现',needs_rediscovery:'输入已变化 · 需要重新发现',discovering:'原语准备正在执行',needs_review:'等待人工审阅',ready:'扫描就绪',not_applicable:'Java · 不适用'})[stage] || '读取状态'; },
+  semStageLabel(stage) { return ({checking:'正在核对发现结果',missing:'创建语义文档',undeclared:'声明项目原语',needs_discovery:'需要自动发现',needs_rediscovery:'输入已变化 · 需要重新发现',discovering:'原语准备正在执行',needs_review:'等待人工审阅',ready:'扫描就绪',not_applicable:'Java · 不适用'})[stage] || '读取状态'; },
   semTaskLabel(stage) { return ({queued:'等待执行',running:'执行中',preparing_index:'准备 native 索引',native_inventory:'整理接口目录',api_directory:'编写接口与宏说明',binding_primitives:'绑定项目原语',discovering_wrappers:'发现包装接口',macros_pointers_dispatchers:'核对宏、指针和 dispatcher',model_contract_proposals:'LLM 契约提取',model_review:'模型初审（仅建议）',model_unavailable:'模型不可用，保留确定性候选',merging:'校验并合并结果',completed:'已完成',failed:'执行失败',cancelled:'已取消',cancelling:'正在取消',publishing:'发布结果'})[stage] || stage; },
   semProposalProgress(task) {
     if (!task.proposal_progress) return '';
@@ -368,7 +376,10 @@ window.ZScopeSemantics = {
   semStepDone(index) { const s=this.semStatus; return index===0 ? !!s?.configuration_ready : index===1 ? !!s?.declaration || ['needs_review','ready'].includes(s?.stage) : index===2 ? !!s?.discovery_current : index===3 ? !!s?.review_complete : !!s?.ready && !!s?.configuration_ready; },
   semDraftKey() { return 'zscope:semantics:drafts:' + window.location.origin + window.location.search; },
   semPersistDraft() {
-    if (this.semEntry && this.semEntryDirty) this.semDrafts[this.semEntry.collection+':'+this.semEntry.row.id] = {base:this.semEntry,content:this.semEntryContent};
+    if (this.semEntry && this.semEntryDirty) {
+      const {source,evidence,...base}=this.semEntry;
+      this.semDrafts[base.collection+':'+base.row.id] = {base,content:this.semEntryContent};
+    }
     try { sessionStorage.setItem(this.semDraftKey(), JSON.stringify({entries:this.semDrafts,advanced:this.semAdvancedDirty ? {content:this.semAdvancedContent,base:this.semAdvancedBase} : null})); }
     catch { this.semNotice='浏览器未能保存本地草稿，请导出后再关闭页面。'; }
   },
@@ -380,47 +391,128 @@ window.ZScopeSemantics = {
     const response=await fetch('/api/semantics'+path, payload === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const data=await response.json(); if(!response.ok) throw new Error(data.error || `HTTP ${response.status}`); return data;
   },
-  async initSemantics() {
+  // These reads verify the evidence file. Keep only the latest query waiting
+  // behind each in-flight request. Saved YAML and edits stay independent.
+  semPendingReads: {},
+  async semLatestRead(slot, sequence, path) {
+    const prior=this.semPendingReads[slot];
+    if(prior) {
+      try { await prior; } catch { /* The original caller handles its error. */ }
+    }
+    if(this[slot]!==sequence)return;
+    const pending=this.semFetch(path);
+    this.semPendingReads[slot]=pending;
+    try { return await pending; }
+    finally { if(this.semPendingReads[slot]===pending)delete this.semPendingReads[slot]; }
+  },
+  initSemantics() {
     try { const saved=JSON.parse(sessionStorage.getItem(this.semDraftKey()) || '{}'); this.semDrafts=saved.entries || {}; if(saved.advanced) {this.semAdvancedContent=saved.advanced.content;this.semAdvancedBase=saved.advanced.base;this.semAdvancedDirty=true;} } catch {}
     window.addEventListener('beforeunload', event=>{ if(this.semEntryDirty || this.semAdvancedDirty || Object.keys(this.semDrafts).length) { this.semPersistDraft(); event.preventDefault(); event.returnValue=''; } });
-    await this.loadSemantics();
+  },
+  semProgressLabel() {
+    const p=this.reportProgress?.semantics;
+    if(p?.stage==='decode' && p.total) return '读取发现证据 '+Math.floor(p.processed/1048576)+' / '+Math.ceil(p.total/1048576)+' MiB';
+    if(p?.stage==='contexts') return '核对编译实例 '+p.processed+' / '+p.total;
+    return ({digest:'核对证据摘要',inputs:'核对源码和构建配置',review:'核对审阅状态与接口目录'})[p?.stage] || '核对源码和发现证据';
+  },
+  openSemantics() {
+    if(this.semOpening)return this.semOpening;
+    if(this.semLoading && this.semStatus?.stage==='checking')return Promise.resolve();
+    this.semOpening=this.semReadSummary().finally(()=>{this.semOpening=null;});
+    return this.semOpening;
+  },
+  async semReadSummary() {
+    const seq=++this.semStatusSequence;
+    this.semLoading=true; this.semError='';
+    try {
+      const saved=await this.semFetch('?view=summary');
+      if(seq!==this.semStatusSequence)return;
+      this.semStatus=saved;
+      if(saved.stage==='checking') {
+        // Route restoration and the review list only require the saved YAML.
+        this.semChecking=this.loadSemantics();
+      } else if(saved.active_task) this.semWatchTask(saved.active_task.id);
+    } catch(error) { if(seq===this.semStatusSequence)this.semError=error.message; }
+    finally { if(seq===this.semStatusSequence)this.semLoading=false; }
   },
   async loadSemantics(force=false) {
+    const seq=++this.semStatusSequence;
+    const catalogSeq=this.semCatalogueSequence;
+    const initial=!this.semCatalogue || this.semCatalogue.evidence_version!==this.semStatus?.evidence_version;
     this.semLoading=true;
-    try { this.semStatus=await this.semFetch(''); this.semRefreshCatalogue(force); if(this.semStatus.active_task) this.semWatchTask(this.semStatus.active_task.id); }
-    catch(error) { this.semError=error.message; }
-    finally {this.semLoading=false;}
+    try {
+      const request=this.semFetch(initial?'?view=dashboard':'?view=checked');
+      const {catalog,catalog_error,...status}=await (this.trackReportRead?.(request) || request);
+      if(seq!==this.semStatusSequence)return;
+      const changed=this.semStatus?.version!==status.version;
+      this.semStatus=status;
+      if(changed)this.clearPreparation?.();
+      if(catalog_error)this.semError=catalog_error;
+      else if(catalog && catalogSeq===this.semCatalogueSequence) {
+        this.semCatalogueQuery='';this.semCategoryFilter='';this.semKindFilter='';this.semDecisionFilter='';
+        this.semApplyCatalogue(catalog,'catalog');
+      } else if(catalogSeq===this.semCatalogueSequence)this.semRefreshCatalogue(force);
+      if(changed && this.activeTab==='semantics')void this.semLoadQueue(true);
+      if(status.active_task)this.semWatchTask(status.active_task.id);
+    } catch(error) { if(seq===this.semStatusSequence)this.semError=error.message; }
+    finally { if(seq===this.semStatusSequence)this.semLoading=false; }
   },
   async semAction(path, extra={}) {
     this.semBusy=true; this.semError=''; this.semNotice='';
     try { const data=await this.semFetch('/'+path,{version:this.semStatus?.version,evidence_version:this.semStatus?.evidence_version || '',...extra});
-      if(data.applicable !== undefined) this.semStatus=data;
+      if(data.applicable !== undefined) {
+        this.semStatusSequence++;this.semLoading=false;this.semStatus=data;
+        this.clearPreparation?.();
+      }
       if(data.migration_report) this.semMigrationReport=data.migration_report;
       if(data.task) this.semWatchTask(data.task.id);
-      await this.semLoadQueue(); this.loadPreparation?.(); return data;
+      await this.semLoadQueue(); return data;
     } catch(error) {this.semError=error.message;return null;}
     finally {this.semBusy=false;}
   },
   async semLoadQueue(restore=false) {
     if(!this.semStatus?.applicable || this.semStatus.stage==='missing') return;
     const sequence=++this.semQueueSequence;
-    try { const data=await this.semFetch('/entries?'+new URLSearchParams({page:this.semPage,state:this.semFilter,q:this.semQuery}));
+    this.semQueueLoading=true;
+    try { const data=await this.semFetch('/entries?'+new URLSearchParams({view:'queue',page:this.semPage,state:this.semFilter,q:this.semQuery}));
       if(sequence!==this.semQueueSequence) return;
       this.semRows=data.rows;this.semTotal=data.total;this.semSelected={};this.semBatch=null;
       if(!restore) this.writeNavigationRoute?.();
-    } catch(error){this.semError=error.message;}
+    } catch(error){if(sequence===this.semQueueSequence)this.semError=error.message;}
+    finally {if(sequence===this.semQueueSequence)this.semQueueLoading=false;}
   },
   async semOpenEntry(row, restore=false) {
     this.semPersistDraft(); const sequence=++this.semEntrySequence; this.semError='';
     this.semId=row.id;this.semCollection=row.collection;this.semMobileDetail=true;
-    try { const data=await this.semFetch('/entry?'+new URLSearchParams({id:row.id,collection:row.collection}));
+    this.semEntry=null; this.semEntryLoading=true;this.semEvidenceLoading=false;
+    const identity={id:row.id,collection:row.collection};
+    try { const data=await this.semFetch('/entry?'+new URLSearchParams({...identity,view:'saved'}));
       if(sequence!==this.semEntrySequence) return;
       const draft=this.semDrafts[row.collection+':'+row.id];
-      this.semEntry=draft?.base || data;this.semEntryContent=draft?.content || data.content;this.semEntryDirty=!!draft;
+      const stale=draft && draft.base.version!==data.version;
+      this.semEntry=stale ? draft.base : data;this.semEntryContent=draft?.content ?? data.content;this.semEntryDirty=!!draft;
       this.semReason='';
-      if(draft && draft.base.version!==data.version) this.semError='本地草稿基于旧版本。请导出草稿，载入当前条目后比较；不会自动覆盖。';
+      if(stale) this.semError='本地草稿基于旧版本。请导出草稿，载入当前条目后比较；不会自动覆盖。';
+      else if(data.evidence_pending) void this.semLoadEntryEvidence(sequence, identity, data);
       if(!restore) this.writeNavigationRoute?.();
-    }catch(error){this.semError=error.message;}
+    }catch(error){if(sequence===this.semEntrySequence)this.semError=error.message;}
+    finally {if(sequence===this.semEntrySequence)this.semEntryLoading=false;}
+  },
+  async semLoadEntryEvidence(sequence, identity, base) {
+    this.semEvidenceLoading=true;
+    try {
+      // Rapid selection during a cold check should only read the final row.
+      if(this.semStatus?.stage==='checking') await this.semChecking;
+      if(sequence!==this.semEntrySequence)return;
+      const data=await this.semLatestRead('semEntrySequence',sequence,'/entry?'+new URLSearchParams({...identity,view:'evidence'}));
+      if(sequence!==this.semEntrySequence)return;
+      if(data.version!==base.version || data.row_version!==base.row_version || data.evidence_version!==base.evidence_version) {
+        throw new Error('原语或发现证据已更新，请重新载入当前条目。');
+      }
+      this.semEntry.evidence=data.evidence;
+      this.semEntry.diagnostics=data.diagnostics;
+    }catch(error){if(sequence===this.semEntrySequence)this.semError=error.message;}
+    finally {if(sequence===this.semEntrySequence)this.semEvidenceLoading=false;}
   },
   async semReloadEntry() {
     if(!this.semEntry) return;
@@ -476,7 +568,14 @@ window.ZScopeSemantics = {
     if(data) {if(!validate){this.semAdvancedDirty=false;this.semPersistDraft();await this.semOpenAdvanced();}this.semNotice=validate?'正式契约校验通过，尚未保存。':'语义文档已保存；受影响条目仍需发现或审阅。';}
   },
   async semFindSymbols() {
-    this.semError='';try{const data=await this.semFetch('/symbols?'+new URLSearchParams({q:this.semSymbolQuery,page:this.semSymbolPage}));this.semInventory=data;this.semSymbols=data.symbols;this.semSymbolTotal=data.total;}catch(error){this.semError=error.message;}
+    const sequence=++this.semSymbolSequence;
+    this.semError='';this.semSymbolsLoading=true;
+    try {
+      const data=await this.semLatestRead('semSymbolSequence',sequence,'/symbols?'+new URLSearchParams({q:this.semSymbolQuery,page:this.semSymbolPage}));
+      if(sequence!==this.semSymbolSequence)return;
+      this.semInventory=data;this.semSymbols=data.symbols;this.semSymbolTotal=data.total;
+    }catch(error){if(sequence===this.semSymbolSequence)this.semError=error.message;}
+    finally {if(sequence===this.semSymbolSequence)this.semSymbolsLoading=false;}
   },
   async semAddPrimitive() {
     const payload={...this.semPrimitive,inventory_version:this.semInventory?.version};
@@ -493,15 +592,17 @@ window.ZScopeSemantics = {
     clearTimeout(this.semTimer);
     try{const data=await this.semFetch('/task?'+new URLSearchParams({id,cursor:this.semCursor}));this.semTask=data.task;this.semCursor=data.cursor;this.semEvents=[...this.semEvents,...data.events].slice(-100);
       if(['queued','running','publishing','cancelling'].includes(data.task.status)) this.semTimer=setTimeout(()=>this.semWatchTask(id),2000);
-      else {this.semStatus=await this.semFetch('');this.semRefreshCatalogue();await this.semLoadQueue();if(data.task.mode==='inventory') await this.semFindSymbols();}
+      else {await this.loadSemantics();await this.semLoadQueue();if(data.task.mode==='inventory') await this.semFindSymbols();}
     }catch(error){this.semError=error.message;}
   },
   async semRestoreRoute(params) {
+    const sequence=this.navigationSequence;
     this.semQuery=params.get('sq') || '';this.semFilter=params.get('ss') || 'todo';this.semPage=Math.max(1,Number(params.get('sp'))||1);
     await this.semOpenConfirmation(params.get('review'));
-    if(!this.semStatus) await this.loadSemantics();
+    if(sequence!==this.navigationSequence || !this.semStatus) return;
     await this.semLoadQueue(true);
+    if(sequence!==this.navigationSequence) return;
     if(params.get('sid')) await this.semOpenEntry({id:params.get('sid'),collection:params.get('sc') || 'interfaces'},true);
-    if(params.get('st')) await this.semWatchTask(params.get('st'));
+    if(sequence===this.navigationSequence && params.get('st')) await this.semWatchTask(params.get('st'));
   },
 };

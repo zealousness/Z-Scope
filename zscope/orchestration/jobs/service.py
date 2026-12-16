@@ -19,11 +19,11 @@ import subprocess
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
-from ...reporting.json_io import read_report
+from ...reporting.indexed_report import SnapshotMismatch, SnapshotReader, VerifiedReport
 from ..execution_profile import (
     PersistedStopWindow,
     closed_persisted_window_message,
@@ -32,6 +32,7 @@ from ..execution_profile import (
 )
 from ..validation_store import (
     UNIT as VALIDATION_PROGRESS_UNIT,
+    ValidationProjectionCache,
     mark_validation_interrupted,
     read_validation_snapshot,
 )
@@ -73,6 +74,7 @@ class ServiceResponse:
 
     status_code: int
     payload: Dict[str, Any]
+    verified_report: VerifiedReport | None = field(default=None, repr=False, compare=False)
 
 
 def _envelope_errors(func: Any) -> Any:
@@ -142,6 +144,14 @@ class ScanJobService:
         self.spawn_owner = spawn_owner
         self._locate_cache: Optional[Dict[str, Any]] = None
         self._locate_cache_key: Optional[Tuple[int, int]] = None
+        self.snapshot_reader = SnapshotReader()
+        self._validation_cache = ValidationProjectionCache()
+
+    def release_report_caches(self) -> None:
+        """Retire read caches only. In-flight readers keep their own references."""
+        if self.snapshot_reader.progress.current is None:
+            self.snapshot_reader = SnapshotReader()
+        self._validation_cache = ValidationProjectionCache()
 
     # ------------------------------------------------------------------ config
 
@@ -248,10 +258,22 @@ class ScanJobService:
         return JobStore(root / STORE_DB_NAME)
 
     def validation_snapshot(
-        self, job: Dict[str, Any], *, include_issues: bool = False,
+        self,
+        job: Dict[str, Any],
+        *,
+        include_issues: bool = False,
+        project_issue: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        cache_key: tuple[str, ...] = (),
+        detail_keys: frozenset[str] | None = None,
     ) -> tuple[Dict[str, Any] | None, list[tuple[str, Dict[str, Any]]]]:
         return read_validation_snapshot(
-            self._locate_store().db_path.parent, job, include_issues=include_issues,
+            self._locate_store().db_path.parent,
+            job,
+            include_issues=include_issues,
+            project_issue=project_issue,
+            cache=self._validation_cache,
+            cache_key=cache_key,
+            detail_keys=detail_keys,
         )
 
     # ------------------------------------------------------------------ serialize
@@ -889,9 +911,8 @@ class ScanJobService:
             stop_at_epoch = config_window.stop_at_epoch
             stop_at = config_window.requested_stop_at
             stop_at_source = config_window.source
-        for existing in store.list_jobs():
-            if existing["status"] in ACTIVE_STATUSES:
-                self._reconcile(store, existing)
+        for existing in store.list_jobs(active_only=True):
+            self._reconcile(store, existing)
         job_id = f"job_{uuid.uuid4().hex}"
         run_id = f"run_{uuid.uuid4().hex}"
         owner_token = secrets.token_hex(16)
@@ -967,22 +988,24 @@ class ScanJobService:
         return self._serialize_job(self._reconcile(store, job))
 
     @_envelope_errors
-    def list(self, *, compact: bool = False) -> ServiceResponse:
-        """GET /api/jobs uses full details. Assistant history only needs job rows."""
+    def list(self, *, compact: bool = False, dashboard: bool = False) -> ServiceResponse:
+        """Keep the dashboard's live progress without opening every past run."""
 
         store = self._locate_store()
         store.initialize()
         jobs: List[Dict[str, Any]] = []
         latest_job_id: Optional[str] = None
         create_blocked: Optional[Dict[str, Any]] = None
-        serialize = self._job_summary if compact else self._serialize_job
-        for job in store.list_jobs():
+        for job in store.list_jobs(summarize_history=dashboard or compact):
             if job["status"] in ACTIVE_STATUSES:
                 job = self._reconcile(store, job)
             if job["status"] in ACTIVE_STATUSES and create_blocked is None:
                 create_blocked = {"job_id": job["job_id"], "status": job["status"]}
             latest_job_id = job["job_id"]
-            jobs.append(serialize(job))
+            if compact or (dashboard and job["status"] not in ACTIVE_STATUSES):
+                jobs.append(self._job_summary(job))
+            else:
+                jobs.append(self._serialize_job(job))
         reasons: List[Dict[str, str]] = []
         if create_blocked is not None:
             reasons.append(
@@ -1245,8 +1268,19 @@ class ScanJobService:
         report_available = bool(report.get("available"))
         report_id = report.get("report_id")
         reason: Optional[str] = None
+        verified = None
         if report_available:
-            reason = self._verify_report_artifact(job)
+            bound = self.load_bound_report(job_id)
+            if (
+                isinstance(bound, VerifiedReport)
+                and str(bound[1]) == report.get("path")
+                and bound.digest == report_id
+            ):
+                verified = bound
+            else:
+                # Failure or an attempt change: diagnose against the original
+                # binding, without attributing another attempt's file to it.
+                verified, reason = self._read_bound_report(job)
             if reason is not None:
                 report_available = False
                 report_id = None
@@ -1266,26 +1300,23 @@ class ScanJobService:
                 "report_id": report_id,
                 "report_available": report_available,
                 "reason": reason,
-                # The coordinator wires the existing lightweight findings
-                # projection onto the bound snapshot (load_bound_report);
-                # this branch does not re-implement that projection.
+                # Only the coordinator projects findings. The loaded report
+                # travels outside the serializable response.
                 "findings": None,
                 "coverage": serialized["coverage"],
                 "questions": serialized["questions"],
                 "artifacts": serialized["artifacts"],
             },
+            verified_report=verified,
         )
 
     def _read_bound_report(
         self, job: Dict[str, Any]
-    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    ) -> Tuple[Optional[VerifiedReport], Optional[str]]:
         """Re-verify and decode the bound snapshot.
 
-        Returns ``(parsed_report, reason)``.  ``parsed_report`` is the logical
-        report decoded through the formal reader (``read_report`` /
-        ``decode_storage``) — never the raw ``zscope.shared-json.v1`` storage
-        envelope.  ``reason`` is None when the artifact is intact and
-        decodable, otherwise a contract reason string.
+        The decoded logical report, path and digest come from a single read.
+        A failure carries the public availability reason instead.
         """
 
         report = job.get("report_json") or {}
@@ -1297,28 +1328,18 @@ class ScanJobService:
         if not target.is_file():
             return None, "report_artifact_missing"
         try:
-            raw = target.read_bytes()
+            parsed, digest = self.snapshot_reader.read_with_digest(target, expected)
         except OSError:
             return None, "report_artifact_missing"
-        if isinstance(expected, str) and expected:
-            digest = hashlib.sha256(raw).hexdigest()
-            if digest != expected:
-                return None, "report_artifact_mismatch"
-        try:
-            parsed = read_report(target)
-        except (OSError, ValueError, RuntimeError):
+        except SnapshotMismatch:
+            return None, "report_artifact_mismatch"
+        except (ValueError, RuntimeError):
             # A missing object reference, a wrong object digest or any other
             # undecodable graph is rejected, not served.
             return None, "report_artifact_corrupt"
         if not isinstance(parsed, dict):
             return None, "report_artifact_corrupt"
-        return parsed, None
-
-    def _verify_report_artifact(self, job: Dict[str, Any]) -> Optional[str]:
-        """Re-hash and re-decode the bound snapshot; damage revokes availability."""
-
-        _, reason = self._read_bound_report(job)
-        return reason
+        return VerifiedReport(parsed, target, digest), None
 
     def load_bound_report(self, job_id: str) -> Optional[Tuple[Dict[str, Any], Path]]:
         """Return the parsed report bound to the current attempt, if intact.
@@ -1332,11 +1353,5 @@ class ScanJobService:
         store = self._locate_store()
         store.initialize()
         job = self._load_job_or_404(store, job_id)
-        report = job.get("report_json") or {}
-        path = report.get("path")
-        if not isinstance(path, str) or not path:
-            return None
-        parsed, reason = self._read_bound_report(job)
-        if parsed is None:
-            return None
-        return parsed, Path(path)
+        verified, _ = self._read_bound_report(job)
+        return verified

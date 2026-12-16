@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 from pathlib import Path
 
 from ..common.issue_identity import issue_build_context_id
@@ -12,6 +11,7 @@ from ..reporting.issue_markdown import issue_identity, scoped_issue_id
 from ..reporting.views import (
     build_suppressed_view,
     findings_for_view,
+    iter_findings_for_view,
     group_by_severity,
     report_view_summary,
 )
@@ -20,6 +20,9 @@ from ..review_memory.lifecycle import qualify_and_activate
 from ..review_memory.quality import evaluate_rebuttal_quality, refine_rebuttal_with_llm
 from ..wiki.store.revision_store import resolve_project_state_root
 from .review_reports import report_identity
+
+_PENDING = ("local_only", "needs_clarification", "proposal_failed")
+_PAGE_SIZE = 30
 
 
 class ReviewMemoryService:
@@ -123,35 +126,112 @@ class ReviewMemoryService:
         """The sidebar only depends on review records, even before a report exists."""
         if self.settings.mode != "off" and self.store is None:
             raise ValueError("误报记忆状态库不可用，请检查工程目录")
-        records = self.store.list_records() if self.store else []
+        counts = self.store.record_status_counts() if self.store else {}
         return {
-            "pending_count": sum(
-                r["status"] in {"local_only", "needs_clarification", "proposal_failed"}
-                for r in records
-            ),
-            "conflict_count": sum(r["status"] == "conflict_warning" for r in records),
+            "pending_count": sum(counts.get(status, 0) for status in _PENDING),
+            "conflict_count": counts.get("conflict_warning", 0),
         }
 
-    def overview(self):
-        badges = self.badges()
-        patterns = self.store.list_proposals() if self.store else []
-        report = self.feedback.load_report()
-        views = report_view_summary(report)
+    def summary(self):
         return {
-            **badges,
+            **self.badges(),
             "mode": self.settings.mode,
-            "pattern_count": len(patterns),
             "language": self.feedback.project_config.language,
-            "promotion_count": sum(
-                (p.get("promotion_suggestion") or {}).get("target")
-                in {"wiki_constraint", "project_semantics"}
-                for p in patterns
-            ),
-            "suppressed_count": views.get("suppressed", {}).get("issue_count", 0),
+        }
+
+    @staticmethod
+    def _report_counts(report):
+        return {
+            "suppressed_count": report_view_summary(report)
+            .get("suppressed", {})
+            .get("issue_count", 0),
             "overturn_count": sum(
-                bool(i.get("overturned")) for i in findings_for_view(report, "with_needs_review")
+                bool(i.get("overturned"))
+                for i in iter_findings_for_view(report, "with_needs_review")
             ),
         }
+
+    def report_counts(self):
+        return self.feedback.cached_report_value("review_memory:counts", self._report_counts)
+
+    def overview(self):
+        patterns, suggestions = self.store.proposal_counts() if self.store else (0, 0)
+        return {
+            **self.summary(),
+            **self.report_counts(),
+            "pattern_count": patterns,
+            "promotion_count": suggestions,
+        }
+
+    def _baseline_rows(self, *, offset=0, limit=None):
+        store = self.feedback.user_config_store
+        if not store:
+            return []
+        rows = []
+        for row in store.list_false_positive_baselines(offset=offset, limit=limit):
+            finding = json.loads(row["issue_json"])
+            rows.append(
+                {
+                    "dedup_key": row["dedup_key"],
+                    "updated_at": row["updated_at"],
+                    "build_context_id": issue_build_context_id(finding) or "",
+                    "function": finding.get("function"),
+                    "location": finding.get("location"),
+                    "user_rebuttal": finding.get("user_rebuttal"),
+                }
+            )
+        return rows
+
+    def _dashboard_page(self, section, offset):
+        if not 0 <= offset <= 2**31 - 1:
+            raise ValueError("无效的记录位置")
+        if section in {"patterns", "suggestions"}:
+            return self._proposal_page(section == "suggestions", offset)
+        if section == "baselines":
+            rows = self._baseline_rows(offset=offset, limit=_PAGE_SIZE + 1)
+        elif section in {"pending", "conflicts"}:
+            statuses = _PENDING if section == "pending" else ("conflict_warning",)
+            rows = self.store.record_page(statuses, offset, _PAGE_SIZE + 1)
+            for row in rows:
+                finding = row.get("finding") or {}
+                row["finding"] = {k: finding.get(k) for k in ("title", "function", "location")}
+            rows = [
+                {
+                    key: row[key]
+                    for key in (
+                        "review_id",
+                        "status",
+                        "finding",
+                        "user_rebuttal",
+                        "code_contradiction",
+                        "clarification_questions",
+                        "quality_warnings",
+                    )
+                    if key in row
+                }
+                for row in rows
+            ]
+        else:
+            raise ValueError("未知的记录分类")
+        return {"rows": rows[:_PAGE_SIZE], "more": len(rows) > _PAGE_SIZE}
+
+    def _proposal_page(self, suggestions, offset):
+        patterns, total = self.store.proposal_page(offset, _PAGE_SIZE + 1, suggestions=suggestions)
+        page = patterns[:_PAGE_SIZE]
+        fields = ("pattern_id", "status", "required_checks")
+        if suggestions:
+            fields += ("counter_conditions", "promotion_suggestion", "rebuttal_quality")
+            receipts = self.store.promotions(page_ids=tuple(p["pattern_id"] for p in page))
+        else:
+            fields += ("false_positive_reason",)
+        items = []
+        for pattern in page:
+            item = {key: pattern[key] for key in fields if key in pattern}
+            if suggestions:
+                item["suggestion_version"] = self._suggestion_version(pattern)
+                item["promotions"] = receipts.get(pattern["pattern_id"], {})
+            items.append(item)
+        return {"rows": items, "more": len(patterns) > _PAGE_SIZE, "total": total}
 
     def clarify(self, key, text):
         with self.feedback._report_cache_lock:
@@ -195,20 +275,21 @@ class ReviewMemoryService:
             if not self.store.get_record(new_id):
                 self.store.save_record(new)
             job = self.store.create_extraction_job([new_id])
-            current_report = self.feedback.load_report()
+            current_report = self.feedback.report_for_edit()
             original = record["finding"]
+            identity = issue_identity(original)
+            build = issue_build_context_id(original)
             if any(
-                issue_identity(row) == issue_identity(original)
-                and issue_build_context_id(row) == issue_build_context_id(original)
+                issue_identity(row) == identity
+                and issue_build_context_id(row) == build
                 and row.get("validation_status") == "rejected"
                 and row.get("user_rebuttal") == record["user_rebuttal"]
-                for row in findings_for_view(current_report, "with_needs_review")
+                for row in iter_findings_for_view(current_report, "with_needs_review")
             ):
-                updated = deepcopy(current_report)
                 self.feedback.apply_validation_updates(
-                    updated, [new["finding"]], strict_identity=True
+                    current_report, [new["finding"]], strict_identity=True
                 )
-                self.feedback.save_report(updated)
+                self.feedback.save_report(current_report)
             self.store.update_record(dict(record, status="superseded", superseded_by=new_id))
             baselines = self.feedback.user_config_store
             if baselines:
@@ -233,7 +314,7 @@ class ReviewMemoryService:
 
     def overturn(self, data):
         with self.feedback._report_cache_lock:
-            report = deepcopy(self.feedback.load_report())
+            report = self.feedback.report_for_edit()
             item = self._finding(report, data, ["suppressed"])
             # Pattern and suppression level come only from the authoritative report.
             metadata = item.get("suppression_metadata") or {}
@@ -293,6 +374,10 @@ class ReviewMemoryService:
             )
         if method == "GET" and route == ["badges"]:
             return self.badges()
+        if method == "GET" and route == ["summary"]:
+            return self.summary()
+        if method == "GET" and route == ["report_counts"]:
+            return self.report_counts()
         if method == "GET" and route == ["overview"]:
             return self.overview()
         if method == "POST" and route in (["evaluate_rebuttal"], ["refine_rebuttal"]):
@@ -315,6 +400,8 @@ class ReviewMemoryService:
             return self.overturn(data)
         if not self.store:
             raise ValueError("误报记忆不可用，请检查当前项目配置")
+        if method == "GET" and len(route) == 3 and route[0] == "dashboard":
+            return self._dashboard_page(route[1], int(route[2]))
         if method == "GET" and route == ["records"]:
             return {"records": self.store.list_records(status=data.get("status"))}
         if method == "GET" and route == ["patterns"]:
@@ -351,29 +438,19 @@ class ReviewMemoryService:
             )
         baselines = self.feedback.user_config_store
         if method == "GET" and route == ["baselines"]:
-            rows = []
-            for row in baselines.list_false_positive_baselines() if baselines else []:
-                finding = json.loads(row["issue_json"])
-                rows.append(
-                    dict(
-                        dedup_key=row["dedup_key"],
-                        updated_at=row["updated_at"],
-                        build_context_id=issue_build_context_id(finding) or "",
-                        function=finding.get("function"),
-                        location=finding.get("location"),
-                        user_rebuttal=finding.get("user_rebuttal"),
-                    )
-                )
-            return {"baselines": rows}
+            return {"baselines": self._baseline_rows()}
         if method == "DELETE" and len(route) == 2 and route[0] == "baselines":
-            row = baselines.get_finding_baseline(route[1]) if baselines else None
+            build = data.get("build_context_id")
+            if not isinstance(build, str):
+                raise ValueError("缺少构建身份")
+            row = baselines.get_baseline_for_edit(route[1], build) if baselines else None
             if not row or row["status"] not in {"false_positive", "suppressed"}:
                 raise KeyError("基线不存在")
             finding = json.loads(row["issue_json"])
-            if data.get("build_context_id") != (issue_build_context_id(finding) or ""):
+            if build != (issue_build_context_id(finding) or ""):
                 raise ValueError("基线构建身份已变化")
             return self.store.record_overturn(
-                dict(finding, dedup_key=route[1]),
+                dict(finding, dedup_key=finding.get("dedup_key") or row["dedup_key"]),
                 pattern_id=None,
                 new_status="needs_review",
                 reason="人工移除同点基线",

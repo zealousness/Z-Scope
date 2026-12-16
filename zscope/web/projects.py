@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -165,6 +166,7 @@ class ProjectContext:
             self._worker.start()
 
     def close(self) -> None:
+        self._report_feedback_service.prepared_downloads.close()
         if self._worker is not None:
             self._worker.stop()
         self._cpg_service.close()
@@ -179,6 +181,7 @@ class ProjectLibrary:
         self.initial_project_id = ""
         self._lock = threading.RLock()
         self._contexts: dict[str, tuple[str, ProjectContext]] = {}
+        self._recent: OrderedDict[str, None] = OrderedDict()
 
     @staticmethod
     def project_id(path: Path) -> str:
@@ -373,6 +376,7 @@ class ProjectLibrary:
             return path
 
     def context(self, project_id: str) -> ProjectContext:
+        evicted = None
         with self._lock:
             path = self.resolve_path(project_id)
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -394,13 +398,25 @@ class ProjectLibrary:
                 replacement.activate()
                 cached = (digest, replacement)
                 self._contexts[project_id] = cached
-            return cached[1]
+            # Keep the last two projects warm for side-by-side reviews. The
+            # contexts, background workers and outstanding requests stay alive.
+            self._recent[project_id] = None
+            self._recent.move_to_end(project_id)
+            if len(self._recent) > 2:
+                oldest, _ = self._recent.popitem(last=False)
+                evicted = self._contexts[oldest][1]
+        if evicted is not None:
+            # Releasing a large graph must not delay unrelated project lookups.
+            evicted._report_feedback_service.release_idle_report_cache()
+            evicted._scan_jobs_http_service.release_report_caches()
+        return cached[1]
 
     def close(self) -> None:
         with self._lock:
             for _, context in self._contexts.values():
                 context.close()
             self._contexts.clear()
+            self._recent.clear()
 
     def create(self, payload: dict[str, Any]) -> dict[str, Any]:
         from ..cli.init import render_project_config

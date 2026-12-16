@@ -23,7 +23,6 @@ Run as ``python -m zscope.orchestration.jobs`` (see ``__main__.py``).
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
@@ -36,7 +35,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from ...reporting.json_io import read_report
+from ...reporting.indexed_report import SnapshotReader
 from ..validation_store import mark_validation_interrupted
 from .fingerprint import compute_input_fingerprint, diff_components
 from .identity import self_start_ticks, system_boot_id
@@ -393,7 +392,6 @@ class Owner:
                 tmp = self.run_dir / "report.json.tmp"
                 shutil.copyfile(path, tmp)
                 os.replace(tmp, target)
-                digest = hashlib.sha256(target.read_bytes()).hexdigest()
             except OSError as exc:
                 self._event("report_missing", f"report copy failed: {exc}", {"path": str(path)})
                 continue
@@ -404,7 +402,7 @@ class Owner:
             # coverage/questions extraction.
             parsed: Optional[Dict[str, Any]] = None
             try:
-                loaded = read_report(target)
+                loaded, digest = SnapshotReader().read_with_digest(target)
                 if isinstance(loaded, dict):
                     parsed = loaded
             except (OSError, ValueError, RuntimeError) as exc:

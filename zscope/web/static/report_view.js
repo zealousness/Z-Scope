@@ -189,21 +189,21 @@
   function safePath(path) {
     return typeof path === 'string' && !path.includes('\\') && !path.startsWith('/') && path.split('/').every(part => part && !['.', '..'].includes(part) && !/[:\0]/.test(part));
   }
-  function unzipDocuments(data) {
-    const documents = []; let total = 0, count = 0; const paths = new Set();
+  async function unzipDocuments(input, budget, progress) {
+    const documents = [], paths = new Set();
     const unzip = new fflate.Unzip(file => {
       const path = file.name;
       if (!safePath(path.replace(/\/$/, ''))) throw new Error('ZIP 包含不安全路径');
       if (path.endsWith('/') || /(^|\/)index\.html$/i.test(path)) return;
       if (!path.toLowerCase().endsWith('.md')) throw new Error('ZIP 包含不支持的文件');
-      if (paths.has(path) || ++count > MAX_COUNT) throw new Error('ZIP 包含重复路径或过多文件');
+      if (paths.has(path) || ++budget.count > MAX_COUNT) throw new Error('ZIP 包含重复路径或过多文件');
       paths.add(path);
       if (file.originalSize > MAX_FILE) throw new Error('ZIP 中的 Markdown 超过 16 MiB');
       let size = 0; const chunks = [];
       file.ondata = (error, chunk, final) => {
         if (error) throw error;
-        size += chunk.length; total += chunk.length;
-        if (size > MAX_FILE || total > MAX_TOTAL) { file.terminate(); throw new Error('ZIP 解压大小超限'); }
+        size += chunk.length; budget.total += chunk.length;
+        if (size > MAX_FILE || budget.total > MAX_TOTAL) { file.terminate(); throw new Error('ZIP 解压大小超限'); }
         chunks.push(chunk);
         if (final) {
           const output = new Uint8Array(size); let at = 0;
@@ -214,34 +214,112 @@
       file.start();
     });
     unzip.register(fflate.UnzipInflate);
-    for (let at = 0; at < data.length; at += 65536) unzip.push(data.subarray(at, at + 65536), at + 65536 >= data.length);
+    const block = 1024 * 1024;
+    let tick = performance.now();
+    for (let start = 0; start < input.size; start += block) {
+      const data = new Uint8Array(await input.slice(start, start + block).arrayBuffer());
+      for (let at = 0; at < data.length; at += 65536) {
+        unzip.push(data.subarray(at, at + 65536), start + at + 65536 >= input.size);
+        if (performance.now() - tick > 24) {
+          progress('正在解压 · 已读取 ' + budget.count + ' 条');
+          await new Promise(resolve => setTimeout(resolve, 0));
+          tick = performance.now();
+        }
+      }
+    }
+    if (documents.length !== paths.size) throw new Error('ZIP 文件不完整');
     return documents;
   }
-  async function readFiles(files) {
-    const documents = []; let total = 0;
+  async function readFiles(files, progress = () => {}) {
+    const documents = [], budget = {count: 0, total: 0};
+    let pending = [];
+    async function flush() {
+      if (!pending.length) return;
+      documents.push(...await Promise.all(pending.map(async ({path, file}) => ({
+        path, content: decode(await file.arrayBuffer())
+      }))));
+      pending = [];
+      progress('正在读取 Markdown · ' + documents.length + ' 条');
+    }
     for (const file of files) {
       if (file.size > MAX_TOTAL) throw new Error('文件超过 128 MiB');
       const path = file.webkitRelativePath || file.name;
       if (!safePath(path)) throw new Error('不安全的文件路径');
-      if (file.name.toLowerCase().endsWith('.zip')) documents.push(...unzipDocuments(new Uint8Array(await file.arrayBuffer())));
-      else if (file.name.toLowerCase().endsWith('.md')) documents.push({path, content: decode(await file.arrayBuffer())});
+      if (file.name.toLowerCase().endsWith('.zip')) {
+        await flush();
+        documents.push(...await unzipDocuments(file, budget, progress));
+      }
+      else if (file.name.toLowerCase().endsWith('.md')) {
+        if (file.size > MAX_FILE) throw new Error('Markdown 超过 16 MiB');
+        budget.total += file.size;
+        if (++budget.count > MAX_COUNT || budget.total > MAX_TOTAL) throw new Error('导入文件数量或总大小超限');
+        pending.push({path, file});
+        if (pending.length === 8) await flush();
+      }
       else if (file.webkitRelativePath && file.name === 'index.html') continue;
       else throw new Error('仅支持新 Markdown 包；旧版单 HTML 请重新导出');
     }
-    for (const doc of documents) { const size = bytes(doc.content).length; total += size; if (size > MAX_FILE) throw new Error('Markdown 超过 16 MiB'); }
-    if (!documents.length || documents.length > MAX_COUNT || total > MAX_TOTAL) throw new Error('导入文件数量或总大小超限');
+    await flush();
+    if (!documents.length) throw new Error('未找到 Markdown 报告');
+    return documents;
+  }
+  async function prepareImport(documents, progress = () => {}) {
+    // The server owns the full evidence. Preserve the original baseline metadata,
+    // review delimiters and note. Submit every row so duplicate IDs are detected.
+    let tick = performance.now();
+    for (let i = 0; i < documents.length; i++) {
+      const doc = documents[i];
+      try {
+        const content = doc.content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+        const {body, region} = parse(content);
+        if (region) {
+          doc.content = content.slice(0, content.length - body.length) +
+            body.slice(region.markerStart, region.markerEnd);
+        }
+      } catch (_) { /* Keep invalid input intact for per-file errors from the server. */ }
+      if (performance.now() - tick > 24) {
+        progress(`正在整理复核说明 · ${i + 1} / ${documents.length}`);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        tick = performance.now();
+      }
+    }
     return documents;
   }
   function download(data, name, type) {
     const url = URL.createObjectURL(new Blob([data], {type}));
     const link = document.createElement('a'); link.href = url; link.download = name; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-  function downloadReviews(documents) {
-    const entries = {};
+  async function downloadReviews(documents, progress = () => {}) {
+    const chunks = [], seen = new Set();
+    let total = 0, tick = performance.now(), complete = false;
+    const zip = new fflate.Zip((error, chunk, final) => {
+      if (error) throw error;
+      chunks.push(chunk);
+      complete = final;
+    });
+    const block = 128 * 1024;
     for (const doc of documents) {
-      const parsed = parse(doc.content); entries[`issues/${parsed.metadata.issue_id}.md`] = bytes(doc.content);
+      const content = doc.content ?? serialize(doc.original, doc.status, doc.note);
+      const key = parse(content).metadata.issue_id;
+      if (seen.has(key)) throw new Error('修改包包含重复 issue');
+      seen.add(key);
+      const data = bytes(content);
+      total += data.length;
+      if (seen.size > MAX_COUNT || total > MAX_TOTAL) throw new Error('修改包超出导入限制，请分批保存');
+      const entry = new fflate.ZipDeflate(`issues/${key}.md`, {level: 1});
+      zip.add(entry);
+      for (let at = 0; at < data.length; at += block) {
+        entry.push(data.subarray(at, at + block), at + block >= data.length);
+        if (performance.now() - tick > 24) {
+          progress(`正在打包复核修改 · ${seen.size} / ${documents.length}`);
+          await new Promise(resolve => setTimeout(resolve, 0));
+          tick = performance.now();
+        }
+      }
     }
-    download(fflate.zipSync(entries), 'zscope-review-changes.zip', 'application/zip');
+    zip.end();
+    if (!complete) throw new Error('修改包未完成');
+    download(new Blob(chunks), 'zscope-review-changes.zip', 'application/zip');
   }
-  global.ZScopeReport = {parse, serialize, render, mount, jump, copy, readFiles, safePath, download, downloadReviews, STATES, markdown: text => md.render(text)};
+  global.ZScopeReport = {parse, serialize, render, mount, jump, copy, readFiles, prepareImport, safePath, download, downloadReviews, STATES, markdown: text => md.render(text)};
 })(window);

@@ -5,15 +5,76 @@ import os
 import sqlite3
 import hashlib
 import tempfile
+from contextlib import closing, contextmanager
+from itertools import groupby
 from pathlib import Path, PureWindowsPath
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, BinaryIO, Callable, Dict, Iterable, Iterator, List, Optional, TextIO
 
 from .extractor import audited_record
 from .identity import stable_id, utc_now
 from .matcher import finding_tokens, pattern_tokens
 from .schema import validate_pattern, validate_pattern_match, validate_review_record
-from ..common.issue_identity import same_build_context
+from ..common.issue_identity import issue_build_context_id, same_build_context
 from ..wiki.store.revision_store import resolve_project_state_root
+
+
+_SUGGESTION_SQL = (
+    "json_extract(pattern_json, '$.promotion_suggestion.target') "
+    "IN ('wiki_constraint', 'project_semantics')"
+)
+_FINDING_KEYS = (
+    ("dedup_key", "stable_fingerprint"),
+    ("candidate_uid", "candidate_id", "issue_id"),
+    ("id",),
+)
+
+
+def _lookup_terms(finding: dict[str, Any]) -> Iterator[tuple[str, str, str]]:
+    build = issue_build_context_id(finding)
+    for group in _FINDING_KEYS:
+        for key in group:
+            if finding.get(key):
+                yield build, key, str(finding[key])
+
+
+def _proposal_links(proposal: dict[str, Any]) -> Iterator[tuple[str, str]]:
+    for origin in proposal.get("origin_review_ids", []):
+        yield "origin", str(origin)
+    subject = proposal.get("review_subject_id")
+    if isinstance(subject, str) and subject:
+        yield "subject", subject
+
+
+def _last_event_hash(handle: BinaryIO) -> str:
+    """Find the last nonempty JSONL event without rereading the audit history."""
+    pos = handle.seek(0, os.SEEK_END)
+    parts: list[bytes] = []
+    while pos:
+        size = min(8192, pos)
+        pos -= size
+        handle.seek(pos)
+        block = handle.read(size)
+        if not parts:
+            block = block.rstrip()
+            if not block:
+                continue
+        at = block.rfind(b"\n")
+        parts.append(block[at + 1 :])
+        if at >= 0:
+            break
+    if not parts:
+        return ""
+    try:
+        return str(json.loads(b"".join(reversed(parts))).get("event_hash") or "")
+    except json.JSONDecodeError:
+        return ""
+
+
+def _is_suggestion(pattern: dict[str, Any]) -> bool:
+    return (pattern.get("promotion_suggestion") or {}).get("target") in {
+        "wiki_constraint",
+        "project_semantics",
+    }
 
 
 class ReviewMemoryStore:
@@ -71,8 +132,13 @@ class ReviewMemoryStore:
                     updated_at TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_review_project ON review_records(project_id);
+                CREATE INDEX IF NOT EXISTS idx_review_status_time ON review_records(status, created_at);
+                CREATE INDEX IF NOT EXISTS idx_review_time ON review_records(created_at);
                 CREATE INDEX IF NOT EXISTS idx_pattern_scope ON pattern_proposals(project_id, status);
+                CREATE INDEX IF NOT EXISTS idx_pattern_updated ON pattern_proposals(updated_at DESC, pattern_id);
                 CREATE INDEX IF NOT EXISTS idx_pattern_matches_scan ON pattern_matches(scan_id);
+                CREATE INDEX IF NOT EXISTS idx_match_time ON pattern_matches(created_at);
+                CREATE INDEX IF NOT EXISTS idx_job_time ON extraction_jobs(created_at DESC);
             """)
             self.fts_available = self._initialize_fts(conn)
 
@@ -95,7 +161,7 @@ class ReviewMemoryStore:
                 raise
             return False
         conn.execute("DELETE FROM patterns_fts")
-        rows = conn.execute("SELECT pattern_json FROM pattern_proposals").fetchall()
+        rows = conn.execute("SELECT pattern_json FROM pattern_proposals")
         for (raw,) in rows:
             proposal = json.loads(raw)
             conn.execute("INSERT INTO patterns_fts VALUES (?, ?)",
@@ -136,20 +202,27 @@ class ReviewMemoryStore:
 
     def append_audit(self, event: str, payload: Dict[str, Any]) -> None:
         path = self._checked(self.audit_dir / "events.jsonl")
-        previous_hash = ""
-        if path.exists():
-            with path.open("rb") as handle:
-                for line in handle:
-                    if line.strip():
-                        try:
-                            previous_hash = str(json.loads(line).get("event_hash") or "")
-                        except json.JSONDecodeError:
-                            previous_hash = ""
-        entry = {"schema_version": "zscope.review-memory-event.v1", "event": event, "at": utc_now(), "prev_hash": previous_hash, **payload}
-        canonical = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        entry["event_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n")
+        with path.open("a+b") as handle:
+            if os.name == "posix":
+                import fcntl
+
+                # Serialize the tail read and append across Web and CLI writers.
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            previous_hash = _last_event_hash(handle)
+            entry = {
+                "schema_version": "zscope.review-memory-event.v1",
+                "event": event,
+                "at": utc_now(),
+                "prev_hash": previous_hash,
+                **payload,
+            }
+            canonical = json.dumps(entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            entry["event_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+            if handle.seek(0, os.SEEK_END):
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    handle.write(b"\n")
+            handle.write((json.dumps(entry, ensure_ascii=False, sort_keys=True) + "\n").encode())
 
     def verify_audit_integrity(self) -> Dict[str, Any]:
         path = self._checked(self.audit_dir / "events.jsonl")
@@ -249,6 +322,38 @@ class ReviewMemoryStore:
         with sqlite3.connect(self.db_path) as conn:
             return [json.loads(row[0]) for row in conn.execute(query, args)]
 
+    def record_status_counts(self) -> dict[str, int]:
+        with sqlite3.connect(self.db_path) as conn:
+            return dict(conn.execute("SELECT status, COUNT(*) FROM review_records GROUP BY status"))
+
+    def record_page(
+        self, statuses: tuple[str, ...], offset: int, limit: int
+    ) -> list[dict[str, Any]]:
+        placeholders = ",".join("?" for _ in statuses)
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                f"SELECT record_json FROM review_records WHERE status IN ({placeholders}) "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
+                (*statuses, limit, offset),
+            )
+            return [json.loads(row[0]) for row in rows]
+
+    def rebuttals(self, review_ids: Iterable[str]) -> dict[str, str]:
+        keys = list(dict.fromkeys(review_ids))
+        result = {}
+        with sqlite3.connect(self.db_path) as conn:
+            for start in range(0, len(keys), 500):
+                batch = keys[start : start + 500]
+                placeholders = ",".join("?" for _ in batch)
+                for key, raw in conn.execute(
+                    f"SELECT review_id, record_json FROM review_records WHERE review_id IN ({placeholders})",
+                    batch,
+                ):
+                    text = json.loads(raw).get("user_rebuttal")
+                    if text:
+                        result[key] = str(text)[:1600]
+        return result
+
     def save_proposal(
         self, proposal: Dict[str, Any], *, preserve_disabled: bool = False
     ) -> Dict[str, Any]:
@@ -320,10 +425,15 @@ class ReviewMemoryStore:
         return proposal
 
     def _publish_active(self) -> Dict[str, Any]:
-        active = [item for item in self.list_proposals() if item.get("status") == "advisory"]
-        digest = hashlib.sha256(
-            json.dumps(active, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
+        pattern_ids: list[str] = []
+
+        def active() -> Iterator[dict[str, Any]]:
+            for item in self._iter_proposals(status="advisory"):
+                if item.get("status") == "advisory":
+                    pattern_ids.append(str(item["pattern_id"]))
+                    yield item
+
+        digest = self._digest_proposals(active(), compact=True)
         pointer_path = self._checked(self.state / "active.json")
         revision = 0
         if pointer_path.exists():
@@ -335,7 +445,7 @@ class ReviewMemoryStore:
             "schema_version": "zscope.review-memory-active.v1",
             "revision": revision + 1,
             "digest": digest,
-            "pattern_ids": [str(item["pattern_id"]) for item in active],
+            "pattern_ids": pattern_ids,
             "updated_at": utc_now(),
         }
         self._atomic_json(pointer_path, pointer)
@@ -349,14 +459,83 @@ class ReviewMemoryStore:
         return pointer
 
     def list_proposals(self, project_id: Optional[str] = None, status: Optional[str] = None) -> List[Dict[str, Any]]:
+        return list(self._iter_proposals(project_id, status))
+
+    def _iter_proposals(
+        self, project_id: Optional[str] = None, status: Optional[str] = None
+    ) -> Iterator[dict[str, Any]]:
         clauses, args = [], []
         if project_id:
-            clauses.append("project_id = ?"); args.append(project_id)
+            clauses.append("project_id = ?")
+            args.append(project_id)
         if status:
-            clauses.append("status = ?"); args.append(status)
-        query = "SELECT pattern_json FROM pattern_proposals" + ((" WHERE " + " AND ".join(clauses)) if clauses else "") + " ORDER BY updated_at DESC, pattern_id"
+            clauses.append("status = ?")
+            args.append(status)
+        query = "SELECT pattern_json FROM pattern_proposals"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY updated_at DESC, pattern_id"
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            for (raw,) in conn.execute(query, args):
+                yield json.loads(raw)
+
+    def proposal_counts(self) -> tuple[int, int]:
+        """Count both groups in one snapshot without retaining candidate snapshots."""
         with sqlite3.connect(self.db_path) as conn:
-            return [json.loads(row[0]) for row in conn.execute(query, args)]
+            try:
+                total, suggestions = conn.execute(
+                    "SELECT COUNT(*), COUNT(CASE WHEN "
+                    + _SUGGESTION_SQL
+                    + " THEN 1 END) FROM pattern_proposals"
+                ).fetchone()
+                return total, suggestions
+            except sqlite3.OperationalError as exc:
+                if "no such function: json_extract" not in str(exc):
+                    raise
+                total = suggestions = 0
+                for (raw,) in conn.execute("SELECT pattern_json FROM pattern_proposals"):
+                    total += 1
+                    suggestions += _is_suggestion(json.loads(raw))
+                return total, suggestions
+
+    def proposal_page(
+        self, offset: int, limit: int, *, suggestions: bool
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        # Suggestions can be sparse. Select them before applying the page limit
+        # and count only on the first page. Never sort the candidate snapshots.
+        where = " WHERE " + _SUGGESTION_SQL if suggestions else ""
+        with sqlite3.connect(self.db_path) as conn:
+            try:
+                total = (
+                    conn.execute("SELECT COUNT(*) FROM pattern_proposals" + where).fetchone()[0]
+                    if not offset
+                    else None
+                )
+                rows = conn.execute(
+                    "SELECT pattern_json FROM pattern_proposals"
+                    + where
+                    + " ORDER BY updated_at DESC, pattern_id LIMIT ? OFFSET ?",
+                    (limit, offset),
+                )
+                return [json.loads(row[0]) for row in rows], total
+            except sqlite3.OperationalError as exc:
+                if "no such function: json_extract" not in str(exc):
+                    raise
+                # Older SQLite builds can omit the JSON extension.
+                items = []
+                matched = 0
+                for (raw,) in conn.execute(
+                    "SELECT pattern_json FROM pattern_proposals ORDER BY updated_at DESC, pattern_id"
+                ):
+                    candidate = json.loads(raw)
+                    if not _is_suggestion(candidate):
+                        continue
+                    if offset <= matched < offset + limit:
+                        items.append(candidate)
+                    matched += 1
+                    if offset and len(items) == limit:
+                        break
+                return items, matched if not offset else None
 
     def get_record(self, review_id: str) -> Optional[Dict[str, Any]]:
         with sqlite3.connect(self.db_path) as conn:
@@ -375,43 +554,146 @@ class ReviewMemoryStore:
         """Match a feedback update to the immutable finding snapshot."""
         if not same_build_context(record_finding, finding):
             return False
-        for keys in (("dedup_key", "stable_fingerprint"), ("candidate_uid", "candidate_id", "issue_id"), ("id",)):
+        for keys in _FINDING_KEYS:
             comparable = [(record_finding[key], finding[key]) for key in keys
                           if record_finding.get(key) and finding.get(key)]
             if comparable:
                 return any(str(left) == str(right) for left, right in comparable)
         return False
 
-    def supersede_for_finding(self, finding: Dict[str, Any], *, reason: str = "validated") -> Dict[str, Any]:
+    @contextmanager
+    def validation_batch(
+        self, *, reason: str = "validated"
+    ) -> Iterator[Callable[[dict[str, Any]], dict[str, Any]]]:
+        """Index candidate IDs once per batch and still check each original snapshot.
+
+        Keep only references to immutable identities. PRAGMA data_version on
+        this same connection detects commits by other writers between items.
+        Updating a record's status here cannot change its immutable finding.
+        """
+        conn: sqlite3.Connection | None = None
+        version: int | None = None
+        index: dict[tuple[str, str, str], list[tuple[int, str]]] = {}
+        proposal_version: int | None = None
+        links: dict[tuple[str, str], list[tuple[int, str]]] = {}
+
+        def candidates(db: sqlite3.Connection, finding: dict[str, Any]) -> Iterator[dict[str, Any]]:
+            nonlocal version
+            current = db.execute("PRAGMA data_version").fetchone()[0]
+            if version != current:
+                index.clear()
+                version = None
+                rows = db.execute(
+                    "SELECT review_id, record_json FROM review_records "
+                    "ORDER BY created_at DESC, rowid DESC"
+                )
+                for rank, (key, raw) in enumerate(rows):
+                    original = json.loads(raw).get("finding")
+                    if isinstance(original, dict):
+                        for term in _lookup_terms(original):
+                            index.setdefault(term, []).append((rank, key))
+                version = current
+            hits = {hit for term in _lookup_terms(finding) for hit in index.get(term, ())}
+            for _, key in sorted(hits):
+                record = self._get_record(db, key)
+                if record is not None:
+                    yield record
+
+        def proposals(record: dict[str, Any]) -> Iterator[dict[str, Any]]:
+            nonlocal proposal_version
+            assert conn is not None
+            current = conn.execute("PRAGMA data_version").fetchone()[0]
+            if proposal_version != current:
+                links.clear()
+                proposal_version = None
+                rows = conn.execute(
+                    "SELECT pattern_id, pattern_json FROM pattern_proposals "
+                    "ORDER BY updated_at DESC, pattern_id"
+                )
+                for rank, (key, raw) in enumerate(rows):
+                    for link in _proposal_links(json.loads(raw)):
+                        links.setdefault(link, []).append((rank, key))
+                proposal_version = current
+            targets = {("origin", str(record.get("review_id")))}
+            subject = str(record.get("review_subject_id") or "")
+            if subject:
+                targets.add(("subject", subject))
+            hits = {hit for term in targets for hit in links.get(term, ())}
+            for _, key in sorted(hits):
+                row = conn.execute(
+                    "SELECT pattern_json FROM pattern_proposals WHERE pattern_id=?", (key,)
+                ).fetchone()
+                if row is not None:
+                    proposal = json.loads(row[0])
+                    if not targets.isdisjoint(_proposal_links(proposal)):
+                        yield proposal
+
+        def apply(finding: dict[str, Any]) -> dict[str, Any]:
+            nonlocal conn
+            if conn is None:
+                conn = sqlite3.connect(self.db_path)
+            return self._supersede(conn, finding, reason, candidates(conn, finding), proposals)
+
+        try:
+            yield apply
+        finally:
+            if conn is not None:
+                conn.close()
+
+    def supersede_for_finding(
+        self, finding: Dict[str, Any], *, reason: str = "validated"
+    ) -> Dict[str, Any]:
         """Expire rejected-memory artifacts after a later validation reversal.
 
         Review records remain immutable audit history; they are marked
         superseded and their derived proposals are deprecated so they cannot
         be projected as current advisory context.
         """
+        with self.validation_batch(reason=reason) as apply:
+            return apply(finding)
+
+    def _supersede(
+        self,
+        conn: sqlite3.Connection,
+        finding: dict[str, Any],
+        reason: str,
+        records: Iterable[dict[str, Any]],
+        proposals: Callable[[dict[str, Any]], Iterator[dict[str, Any]]],
+    ) -> dict[str, Any]:
         changed_records: List[str] = []
         changed_patterns: List[str] = []
-        for record in self.list_records():
+        for record in records:
             snapshot = record.get("finding")
             if not isinstance(snapshot, dict) or not self._finding_matches(snapshot, finding):
                 continue
             if record.get("status") != "superseded":
-                updated = dict(record, status="superseded", superseded_at=utc_now(), superseded_reason=reason)
-                self.save_record(updated)
+                updated = dict(
+                    record, status="superseded", superseded_at=utc_now(), superseded_reason=reason
+                )
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._save_record(conn, updated)
                 changed_records.append(str(record["review_id"]))
-            subject = str(record.get("review_subject_id") or "")
-            for proposal in self.list_proposals():
-                origins = {str(item) for item in proposal.get("origin_review_ids", [])}
-                if str(record.get("review_id")) in origins or (subject and proposal.get("review_subject_id") == subject):
-                    if proposal.get("status") not in {"deprecated", "disabled"}:
-                        self.save_proposal(dict(proposal, status="deprecated", deprecated_at=utc_now(), deprecated_reason=reason))
-                        changed_patterns.append(str(proposal["pattern_id"]))
+            for proposal in proposals(record):
+                if proposal.get("status") in {"deprecated", "disabled"}:
+                    continue
+                retired = dict(
+                    proposal, status="deprecated", deprecated_at=utc_now(), deprecated_reason=reason
+                )
+                with conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    self._save_proposal(conn, retired, preserve_disabled=False)
+                self._publish_active()
+                changed_patterns.append(str(proposal["pattern_id"]))
         if changed_records or changed_patterns:
-            self.append_audit("review_memory_superseded", {
-                "reason": reason,
-                "review_ids": changed_records,
-                "pattern_ids": changed_patterns,
-            })
+            self.append_audit(
+                "review_memory_superseded",
+                {
+                    "reason": reason,
+                    "review_ids": changed_records,
+                    "pattern_ids": changed_patterns,
+                },
+            )
         return {"review_ids": changed_records, "pattern_ids": changed_patterns}
 
     def record_overturn(self, finding: Dict[str, Any], *, pattern_id: str | None,
@@ -454,13 +736,20 @@ class ReviewMemoryStore:
         self.append_audit("review_memory_overturned", {**result, "new_status": new_status, "reason": reason})
         return result
 
-    def promotions(self, pattern_id: str | None = None) -> dict[str, dict]:
+    def promotions(
+        self, pattern_id: str | None = None, *, page_ids: tuple[str, ...] | None = None
+    ) -> dict[str, dict]:
         result: dict[str, dict] = {}
         query = "SELECT pattern_id, destination, receipt_json FROM knowledge_promotions"
         params: tuple[str, ...] = ()
         if pattern_id is not None:
             query += " WHERE pattern_id=?"
             params = (pattern_id,)
+        elif page_ids is not None:
+            if not page_ids:
+                return result
+            query += " WHERE pattern_id IN (" + ",".join("?" for _ in page_ids) + ")"
+            params = page_ids
         with sqlite3.connect(self.db_path) as conn:
             for key, dest, raw in conn.execute(query, params):
                 result.setdefault(key, {})[dest] = json.loads(raw)
@@ -481,9 +770,22 @@ class ReviewMemoryStore:
             row = conn.execute("SELECT pattern_json FROM pattern_proposals WHERE pattern_id=?", (pattern_id,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    @staticmethod
+    def _digest_proposals(proposals: Iterable[dict[str, Any]], *, compact: bool) -> str:
+        # Preserve the two existing on-disk JSON encodings and their exact digests.
+        separators = (",", ":") if compact else (", ", ": ")
+        digest = hashlib.sha256(b"[")
+        for index, item in enumerate(proposals):
+            if index:
+                digest.update(separators[0].encode())
+            digest.update(
+                json.dumps(item, ensure_ascii=False, sort_keys=True, separators=separators).encode()
+            )
+        digest.update(b"]")
+        return digest.hexdigest()
+
     def proposal_digest(self, project_id: Optional[str] = None) -> str:
-        payload = json.dumps(self.list_proposals(project_id=project_id), ensure_ascii=False, sort_keys=True)
-        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return self._digest_proposals(self._iter_proposals(project_id), compact=False)
 
     def export_json(self) -> Dict[str, Any]:
         return {
@@ -496,6 +798,64 @@ class ReviewMemoryStore:
             "active": self.active_pointer(),
             "audit_integrity": self.verify_audit_integrity(),
         }
+
+    @staticmethod
+    def _listing(conn: sqlite3.Connection) -> dict[str, Any]:
+        from ..reporting.json_stream import streaming_array
+
+        return {
+            "records": streaming_array(
+                json.loads(raw)
+                for (raw,) in conn.execute(
+                    "SELECT record_json FROM review_records ORDER BY created_at DESC, rowid DESC"
+                )
+            ),
+            "proposals": streaming_array(
+                json.loads(raw)
+                for (raw,) in conn.execute(
+                    "SELECT pattern_json FROM pattern_proposals ORDER BY updated_at DESC, pattern_id"
+                )
+            ),
+            "jobs": streaming_array(ReviewMemoryStore._extraction_jobs(conn)),
+        }
+
+    def write_listing(self, stream: TextIO) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("BEGIN")
+            json.dump(self._listing(conn), stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+
+    def write_export(self, output: Path) -> None:
+        """Export all tables from one read transaction, keeping only current rows in memory."""
+        from ..reporting.json_io import write_json_atomic
+        from ..reporting.json_stream import streaming_array, streaming_object
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            conn.execute("BEGIN")
+            listing = self._listing(conn)
+            receipts = conn.execute(
+                "SELECT pattern_id, destination, receipt_json FROM knowledge_promotions "
+                "ORDER BY pattern_id, destination"
+            )
+            payload = {
+                "schema_version": "zscope.review-memory-export.v1",
+                "records": listing["records"],
+                "proposals": listing["proposals"],
+                "promotions": streaming_object(
+                    (pattern, {dest: json.loads(raw) for _, dest, raw in group})
+                    for pattern, group in groupby(receipts, key=lambda row: row[0])
+                ),
+                "matches": streaming_array(
+                    json.loads(raw)
+                    for (raw,) in conn.execute(
+                        "SELECT match_json FROM pattern_matches ORDER BY created_at, rowid"
+                    )
+                ),
+                "jobs": listing["jobs"],
+                "active": self.active_pointer(),
+                "audit_integrity": self.verify_audit_integrity(),
+            }
+            write_json_atomic(output, payload)
 
     def set_proposal_status(self, pattern_id: str, status: str) -> Dict[str, Any]:
         proposal = self.get_proposal(pattern_id)
@@ -622,18 +982,25 @@ class ReviewMemoryStore:
 
     def list_extraction_jobs(self) -> List[Dict[str, Any]]:
         with sqlite3.connect(self.db_path) as conn:
-            rows = conn.execute(
-                "SELECT job_id, status, review_ids_json, attempts, error, created_at, updated_at FROM extraction_jobs ORDER BY created_at DESC"
-            )
-        return [
-            {
+            return list(self._extraction_jobs(conn))
+
+    @staticmethod
+    def _extraction_jobs(conn: sqlite3.Connection) -> Iterable[dict[str, Any]]:
+        for row in conn.execute(
+            "SELECT job_id, status, review_ids_json, attempts, error, created_at, updated_at "
+            "FROM extraction_jobs ORDER BY created_at DESC"
+        ):
+            yield {
                 "schema_version": "zscope.review-memory-operation.v1",
                 "operation": "extraction_job",
-                "job_id": row[0], "status": row[1], "review_ids": json.loads(row[2]),
-                "attempts": row[3], "error": row[4], "created_at": row[5], "updated_at": row[6],
+                "job_id": row[0],
+                "status": row[1],
+                "review_ids": json.loads(row[2]),
+                "attempts": row[3],
+                "error": row[4],
+                "created_at": row[5],
+                "updated_at": row[6],
             }
-            for row in rows
-        ]
 
     def mark_source_drift(self, current_fingerprints: set[str]) -> List[str]:
         stale: List[str] = []

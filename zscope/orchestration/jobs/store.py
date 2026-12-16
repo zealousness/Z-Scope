@@ -970,19 +970,48 @@ class JobStore:
         row = connection.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
         return _row_to_job(row) if row is not None else None
 
-    def list_jobs(self) -> List[Dict[str, Any]]:
+    def list_jobs(
+        self, *, summarize_history: bool = False, active_only: bool = False
+    ) -> List[Dict[str, Any]]:
+        columns = "*"
+        where = ""
+        params: tuple[str, ...] = ()
+        if active_only:
+            params = tuple(sorted(ACTIVE_STATUSES))
+            where = " WHERE status IN (" + ",".join("?" for _ in params) + ")"
+        elif summarize_history:
+            # Keep one ordered read and the complete active rows for reconciliation.
+            # Historical rows need no manifests, coverage, artifacts or event data.
+            params = tuple(sorted(ACTIVE_STATUSES))
+            live = ",".join(f"?{n}" for n in range(1, len(params) + 1))
+            omitted = {
+                "progress_json",
+                "coverage_json",
+                "input_components_json",
+                "questions_json",
+                "artifacts_json",
+            }
+            columns = ", ".join(
+                (
+                    f"CASE WHEN status IN ({live}) THEN {name} END AS {name}"
+                    if name in omitted
+                    else name
+                )
+                for name in _JOB_COLUMNS
+            )
         try:
             with self._read() as connection:
                 rows = connection.execute(
-                    "SELECT * FROM jobs ORDER BY created_at ASC, job_id ASC"
-                ).fetchall()
+                    f"SELECT {columns} FROM jobs{where} ORDER BY created_at ASC, job_id ASC",
+                    params,
+                )
+                return [_row_to_job(row) for row in rows]
         except sqlite3.Error as exc:
             raise JobError(
                 "store_unavailable",
                 f"cannot read job store: {exc}",
                 status_code=503,
             ) from exc
-        return [_row_to_job(row) for row in rows]
 
     def update_job(
         self,

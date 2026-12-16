@@ -1,6 +1,10 @@
+import gzip
+from contextlib import ExitStack
 import http.server
 import json
 from pathlib import Path
+import shutil
+import tempfile
 from urllib.parse import parse_qs, unquote, urlparse
 
 from .._version import __version__
@@ -15,6 +19,7 @@ from ..orchestration.scan_request import ScanRequestError, ScanRequestService
 PORT = 8000
 WEB_DIR = Path(__file__).parent / "static"
 REPORT_FILENAME = "zscope_batch_report.json"
+NATIVE_DOWNLOAD_BYTES = 64 * 1024 * 1024
 CONFIG_FILENAME = "zscope.yaml"
 USER_CONFIG_WORKBOOK_NAME = "user_config.xlsx"
 
@@ -87,15 +92,43 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(WEB_DIR), **kwargs)
 
     def _send_json(self, payload, status=200):
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        try:
-            self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
-            return
+        from ..reporting.json_stream import iter_json
+
+        # Finish encoding before sending headers so a bad lazy node cannot
+        # turn a failed response into a partial HTTP 200. Compress as we go.
+        encodings = getattr(self, "headers", {}).get("Accept-Encoding", "")
+        accepts_gzip = "gzip" in {part.strip().lower() for part in encodings.split(",")}
+        encoder = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"))
+        with tempfile.SpooledTemporaryFile(max_size=2 * 1024 * 1024) as body:
+            buffer = bytearray()
+            large = False
+            with ExitStack() as stack:
+                output = body
+                for part in iter_json(encoder, payload, transient=True):
+                    buffer.extend(part.encode())
+                    if len(buffer) < 64 * 1024:
+                        continue
+                    if not large and accepts_gzip:
+                        output = stack.enter_context(
+                            gzip.GzipFile(fileobj=body, mode="wb", compresslevel=1)
+                        )
+                    large = True
+                    output.write(buffer)
+                    buffer.clear()
+                output.write(buffer)
+            self.send_response(status)
+            self.send_header("Content-type", "application/json")
+            if large:
+                self.send_header("Vary", "Accept-Encoding")
+                if accepts_gzip:
+                    self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(body.tell()))
+            self.end_headers()
+            body.seek(0)
+            try:
+                shutil.copyfileobj(body, self.wfile, length=256 * 1024)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
     def end_headers(self):
         # Avoid stale dashboard cache causing old broken JS to persist in browser.
@@ -199,7 +232,25 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             return
         if self._legacy_semantics_blocked(parsed.path):
             return
-        if parsed.path == "/api/findings":
+        if parsed.path == "/api/report_progress":
+            jobs = self._scan_jobs_http_service
+            query = parse_qs(parsed.query)
+            export_id = (query.get("export_id") or [""])[0]
+            import_id = (query.get("import_id") or [""])[0]
+            self._send_json(
+                {
+                    "current": self._report_feedback_service.index_progress.current,
+                    "export": self._report_feedback_service.export_progress.get(export_id),
+                    **(
+                        {"import": self._report_feedback_service.import_progress.get(import_id)}
+                        if import_id
+                        else {}
+                    ),
+                    "snapshot": jobs.index_progress() if jobs else None,
+                    "semantics": self._semantics_service.progress.current,
+                }
+            )
+        elif parsed.path == "/api/findings":
             params = parse_qs(parsed.query, keep_blank_values=True)
             if "job_id" in params:
                 if len(params["job_id"]) != 1:
@@ -209,7 +260,9 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
                     self._send_json({"error": "持久作业服务不可用"}, status=503)
                     return
                 status, response = self._scan_jobs_http_service.findings(
-                    params["job_id"][0], view=web_services.selected_report_view(self.path),
+                    params["job_id"][0],
+                    view=web_services.selected_report_view(self.path),
+                    projection="queue" if params.get("projection") == ["queue"] else "",
                 )
                 self._send_json(response, status=status)
             else:
@@ -250,8 +303,16 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
                         if self._scan_jobs_http_service is None:
                             self._send_json({"error": "持久作业服务不可用"}, status=503)
                             return
+                        from .review_reports import live_detail_keys
+
                         status, data = self._scan_jobs_http_service.findings(
-                            params["job_id"][0], view="with_needs_review", full_report=True,
+                            params["job_id"][0],
+                            view="with_needs_review",
+                            full_report=True,
+                            projection="detail",
+                            detail_keys=live_detail_keys(
+                                key, (params.get("build_context_id") or [None])[0]
+                            ),
                         )
                         if status != 200:
                             self._send_json(data, status=status)
@@ -265,18 +326,13 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
                         key,
                         build_context_id=(params.get("build_context_id") or [None])[0],
                         view=(params.get("view") or [None])[0],
+                        with_details=params.get("details") == ["1"],
                     )
                     self._send_json({**detail, **fields})
                 else:
-                    body = service.offline_report()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/zip")
-                    self.send_header(
-                        "Content-Disposition", 'attachment; filename="zscope-report.zip"'
+                    self._send_offline_report(
+                        service, parse_qs(parsed.query, keep_blank_values=True)
                     )
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
             except KeyError as exc:
                 self._send_json({"error": str(exc)}, status=404)
             except ValueError as exc:
@@ -396,6 +452,7 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             return
         try:
             payload = json.loads(post_data or b"{}")
+            del post_data
         except (json.JSONDecodeError, UnicodeError):
             self._send_json({"success": False, "error": "Invalid JSON"}, status=400)
             return
@@ -471,15 +528,28 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
             self._send_json(response, status=status)
             return
         if self.path in {"/api/import_reviews", "/api/import_reviews/resolve"}:
+            import_id = payload.get("import_id") if isinstance(payload, dict) else None
+            if not isinstance(import_id, str) or len(import_id) > 128:
+                import_id = None
+            active = self._report_feedback_service.import_progress
+
+            def publish(stage, processed, total):
+                active[import_id] = {"stage": stage, "processed": processed, "total": total}
+
             try:
                 result = ReportReviewService(self._report_feedback_service).import_reviews(
-                    payload, resolve=self.path.endswith("/resolve")
+                    payload,
+                    resolve=self.path.endswith("/resolve"),
+                    progress=publish if import_id else None,
                 )
                 self._send_json(result)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, status=400)
             except Exception as exc:
                 self._send_json({"success": False, "error": f"复核保存失败：{exc}"}, status=500)
+            finally:
+                if import_id:
+                    active.pop(import_id, None)
             return
         if self.path == "/api/config":
             content = payload.get("content", "")
@@ -599,6 +669,56 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
 
     def _handle_get_warnings(self):
         self._send_json(self._user_config_service.warnings_payload())
+
+    def _send_offline_report(self, service, params):
+        if "download_id" in params:
+            item = self._report_feedback_service.prepared_downloads.claim(params["download_id"][0])
+            if item is None:
+                self._send_json({"error": "下载已过期或已领取，请重新导出。"}, status=410)
+                return
+            stream, length, parts = item
+            with stream:
+                self._send_zip(stream, length, parts)
+            return
+        export_id = (params.get("export_id") or [""])[0]
+        active = self._report_feedback_service.export_progress
+
+        def publish(processed, total, parts):
+            active[export_id] = {"processed": processed, "total": total, "parts": parts}
+
+        # Validate every document before sending 200. Spill large archives to an
+        # anonymous temporary file and close it on failure or client disconnect.
+        with ExitStack() as files:
+            output = files.enter_context(tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024))
+            try:
+                parts = service.write_offline_report(
+                    output,
+                    split=params.get("split") == ["1"],
+                    progress=publish if export_id else None,
+                )
+            finally:
+                if export_id:
+                    active.pop(export_id, None)
+            length = output.tell()
+            output.seek(0)
+            if params.get("delivery") == ["browser"] and length >= NATIVE_DOWNLOAD_BYTES:
+                download_id = self._report_feedback_service.prepared_downloads.offer(
+                    output, length, parts
+                )
+                if download_id:
+                    files.pop_all()  # The download or expiration timer now closes the file.
+                    self._send_json({"download_id": download_id, "bytes": length, "parts": parts})
+                    return
+            self._send_zip(output, length, parts)
+
+    def _send_zip(self, stream, length, parts):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", 'attachment; filename="zscope-report.zip"')
+        self.send_header("Content-Length", str(length))
+        self.send_header("X-ZScope-Report-Parts", str(parts))
+        self.end_headers()
+        shutil.copyfileobj(stream, self.wfile, length=256 * 1024)
 
     def _handle_source_snippet(self, parsed):
         status, payload = self._source_snippet_service.snippet_payload(parsed.query)
@@ -775,6 +895,7 @@ def run_server(
     try:
         DashboardHttpServer(handler_class=ZScopeHandler, web_dir=WEB_DIR, host=host, port=port).serve_forever()
     finally:
+        _report_feedback_service.prepared_downloads.close()
         if worker is not None:
             worker.stop()
 

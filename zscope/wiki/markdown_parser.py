@@ -160,6 +160,8 @@ def parse_markdown(
     *,
     relative_path: str = "document.md",
     max_excerpt_chars: int = 8192,
+    metadata_only: bool = False,
+    section_features: bool = True,
 ) -> MarkdownDocument:
     if max_excerpt_chars <= 0:
         raise ValueError("max_excerpt_chars must be positive")
@@ -182,6 +184,12 @@ def parse_markdown(
         # Metadata is searchable separately. Preserve line coordinates for citations.
         end_header = next((i for i, line in enumerate(lines[1:], 1) if line == "---"), -1)
         lines[:end_header + 1] = [""] * (end_header + 1)
+    all_text = "\n".join(lines)
+    document_modules = tuple(sorted(set(item.lower() for item in _MODULE.findall(all_text))))
+    if metadata_only:
+        return MarkdownDocument(
+            sid, parse_frontmatter(document.text), (), _language(all_text), document_modules
+        )
     headings = _heading_lines(lines)
     if (document.original_filename or "").lower().endswith(".pdf"):
         page = None
@@ -206,7 +214,6 @@ def parse_markdown(
 
     sections: List[DocumentSection] = []
     stack: List[Tuple[int, str]] = []
-    all_text = "\n".join(lines)
     number = 0
     for start, end, title, level in boundaries:
         heading_path: Tuple[str, ...]
@@ -220,7 +227,9 @@ def parse_markdown(
         chunks = _bounded_chunks(lines, start, end, max_excerpt_chars)
         for fragment_index, (chunk_start, chunk_end, raw, char_start, char_end) in enumerate(chunks):
             number += 1
-            symbols, modules, normative, links = _section_features(raw)
+            symbols, modules, normative, links = (
+                _section_features(raw) if section_features else ((), (), (), ())
+            )
             sections.append(
                 DocumentSection(
                     section_id=f"docsec_{hashlib.sha256(f'{sid}:{number}:{chunk_start}:{chunk_end}:{_digest(raw)}'.encode()).hexdigest()[:32]}",
@@ -243,8 +252,13 @@ def parse_markdown(
                     char_end=char_end if len(chunks) > 1 else None,
                 )
             )
-    modules = tuple(sorted(set(item.lower() for item in _MODULE.findall(all_text))))
-    return MarkdownDocument(sid, parse_frontmatter(document.text), tuple(sections), _language(all_text), modules)
+    return MarkdownDocument(
+        sid,
+        parse_frontmatter(document.text),
+        tuple(sections),
+        _language(all_text),
+        document_modules,
+    )
 
 
 parse_document = parse_markdown

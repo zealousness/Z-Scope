@@ -7,11 +7,15 @@ import importlib
 import os
 import sys
 from collections import OrderedDict
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 import tempfile
 import time
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
+
+if TYPE_CHECKING:
+    from .indexed_report import IndexProgress
 
 LARGE_REPORT_BYTES = 16 * 1024 * 1024
 
@@ -46,7 +50,7 @@ def require_streaming_json() -> Any:
         ) from exc
 
 
-def read_json_streaming(path: Path) -> Any:
+def read_json_streaming(path: Path | str | BinaryIO) -> Any:
     """Decode one complete JSON value without a report-sized text/bytes buffer.
 
     Retain the complete object (no projection or evidence pruning). Decimal events
@@ -58,7 +62,7 @@ def read_json_streaming(path: Path) -> Any:
     keys: dict[str, str] = {}
     strings: OrderedDict[str, str] = OrderedDict()
     string_bytes = 0
-    with Path(path).open("rb") as stream:
+    with Path(path).open("rb") if isinstance(path, (str, Path)) else nullcontext(path) as stream:
         for event, value in parser.basic_parse(stream):
             # Evidence repeats source text and paths across entries. Sharing only
             # immutable strings is lossless; containers remain independently mutable.
@@ -84,13 +88,19 @@ def read_json_streaming(path: Path) -> Any:
 
 
 def read_report(
-    path: Path, *, strict: bool = False, immutable: bool = False, indexed: bool = False
+    path: Path,
+    *,
+    strict: bool = False,
+    immutable: bool = False,
+    indexed: bool = False,
+    validate_nodes: bool = False,
+    progress: IndexProgress | None = None,
 ) -> Any:
     """Read complete legacy/shared data; optionally share immutable containers."""
     if indexed and not strict and not immutable and Path(path).stat().st_size >= LARGE_REPORT_BYTES:
         from .indexed_report import open_indexed_report
 
-        report = open_indexed_report(Path(path))
+        report = open_indexed_report(Path(path), progress=progress, validate_nodes=validate_nodes)
         if report is not None:
             return report
     value = _read_report(path, strict=strict)
@@ -169,6 +179,8 @@ def _write_shared(stream: BinaryIO, payload: Any) -> dict[str, float]:
 
 
 def _write_plain(stream: BinaryIO, payload: Any, compact: bool) -> dict[str, float]:
+    from .json_stream import iter_json
+
     encoder = json.JSONEncoder(
         ensure_ascii=False,
         indent=None if compact else 2,
@@ -179,7 +191,7 @@ def _write_plain(stream: BinaryIO, payload: Any, compact: bool) -> dict[str, flo
     buffered_chars = 0
     writing = 0.0
     started = time.monotonic()
-    for chunk in encoder.iterencode(payload):
+    for chunk in iter_json(encoder, payload):
         chunks.append(chunk)
         buffered_chars += len(chunk)
         if len(chunks) < 1024 and buffered_chars < 64 * 1024:

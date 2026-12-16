@@ -15,7 +15,7 @@ from ..orchestration.validation_store import READ_ONLY_MESSAGE, has_partial_iden
 from ..reporting.acceptance import acceptance_coverage
 from ..reporting.issue_markdown import endpoint_location, parse_location
 from ..reporting.schema import COMPLETENESS_STATUSES
-from ..web.review_reports import ReportReviewService
+from ..web.review_reports import ReportReviewService, live_detail_keys
 
 if TYPE_CHECKING:
     from ..web.projects import ProjectContext
@@ -31,7 +31,9 @@ def _current_findings(feedback: ReportFeedbackService, view: str) -> dict[str, A
 
     def project(report: dict[str, Any]) -> dict[str, Any]:
         return {
-            **feedback.project_report(report, feedback.report_filename, view=view),
+            **feedback.project_report(
+                report, feedback.report_filename, view=view, projection="cards"
+            ),
             "partial": report.get("report_status") == "partial",
         }
 
@@ -174,8 +176,15 @@ def findings_tool(ctx: ProjectContext, name: str, args: dict[str, Any]) -> dict[
             args["job_id"],
             config_path=ctx.config_path,
             current_report_path=feedback.report_filename,
+            load_current=feedback.load_report,
             view=view,
             full_report=name == "findings.detail",
+            projection="detail" if name == "findings.detail" else "cards",
+            detail_keys=(
+                live_detail_keys(args["issue_id"], args.get("build_context_id"))
+                if name == "findings.detail"
+                else None
+            ),
         )
         if status != 200 or not (envelope.get("report_available") or envelope.get("partial")):
             return {

@@ -6,14 +6,18 @@ from contextlib import nullcontext
 import copy
 import io
 import json
+import secrets
+import threading
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, BinaryIO, Callable, cast
 from urllib.parse import urlencode
 import zipfile
 
+from ..reporting.indexed_report import ReportRowReader
 from ..reporting.issue_markdown import (
     MAX_DOCUMENT_BYTES,
     build_document,
+    build_document_with_revision,
     context_revision,
     digest,
     issue_identity,
@@ -30,7 +34,53 @@ from ..orchestration.validation_store import PARTIAL_ID_PREFIX
 STATIC = Path(__file__).parent / "static"
 MAX_IMPORT_BYTES = 128 * 1024 * 1024
 MAX_IMPORT_DOCUMENTS = 10000
+SNIPPET_CONTEXT = 6
+SNIPPET_LINES = 200
 VIEWS = ("default", "with_needs_review")
+
+
+class PreparedDownloads:
+    """Hand finished anonymous ZIPs to this project's native browser downloads."""
+
+    def __init__(self, lifetime: float = 120.0) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[str, tuple[BinaryIO, int, int, threading.Timer]] = {}
+        self._lifetime = lifetime
+
+    def offer(self, stream: BinaryIO, length: int, parts: int) -> str | None:
+        key = secrets.token_hex(24)
+        timer = threading.Timer(self._lifetime, self._expire, (key,))
+        timer.daemon = True
+        with self._lock:
+            # Concurrent exports beyond the two pending handoffs still use
+            # the ordinary ZIP response, never evicting another tab's file.
+            if len(self._pending) >= 2:
+                return None
+            timer.start()
+            self._pending[key] = stream, length, parts, timer
+        return key
+
+    def claim(self, key: str) -> tuple[BinaryIO, int, int] | None:
+        with self._lock:
+            entry = self._pending.pop(key, None)
+        if entry is None:
+            return None
+        stream, length, parts, timer = entry
+        timer.cancel()
+        return stream, length, parts
+
+    def _expire(self, key: str) -> None:
+        item = self.claim(key)
+        if item:
+            item[0].close()
+
+    def close(self) -> None:
+        with self._lock:
+            entries = list(self._pending.values())
+            self._pending.clear()
+        for stream, _, _, timer in entries:
+            timer.cancel()
+            stream.close()
 
 
 def report_identity(report: dict[str, Any], filename: str) -> str:
@@ -49,6 +99,14 @@ def report_identity(report: dict[str, Any], filename: str) -> str:
 def report_issue_identity(report: dict[str, Any], issue: dict[str, Any]) -> str:
     identity = issue_identity(issue)
     return f"{PARTIAL_ID_PREFIX}{identity}" if report.get("report_status") == "partial" else identity
+
+
+def live_detail_keys(key: str, build: str | None) -> frozenset[str]:
+    """Include the legacy unscoped alias, preserving the partial identity boundary."""
+    keys = {key}
+    if build and key.startswith(PARTIAL_ID_PREFIX):
+        keys.add(PARTIAL_ID_PREFIX + scoped_issue_id(key.removeprefix(PARTIAL_ID_PREFIX), build))
+    return frozenset(keys)
 
 
 def safe_document_path(path: str) -> bool:
@@ -120,13 +178,22 @@ class ReportReviewService:
         if self.snippets is None:
             return None
         query = urlencode(
-            {**location, "end": min(location["end"], location["start"] + 199), "context": 6}
+            {
+                **location,
+                "end": min(location["end"], location["start"] + SNIPPET_LINES - 1),
+                "context": SNIPPET_CONTEXT,
+            }
         )
         status, payload = self.snippets.snippet_payload(query)
         return payload if status == 200 and payload.get("success") else None
 
     def issue_report(
-        self, key: str, *, build_context_id: str | None = None, view: str | None = None
+        self,
+        key: str,
+        *,
+        build_context_id: str | None = None,
+        view: str | None = None,
+        with_details: bool = False,
     ) -> dict[str, Any]:
         # Suppressed evidence is readable without adding it to export or import.
         report, report_id, issues, views, ambiguous = self.catalog(include_suppressed=True)
@@ -145,18 +212,38 @@ class ReportReviewService:
             raise KeyError("issue 不存在，请刷新列表")
         if key in ambiguous:
             raise ValueError("issue 身份存在歧义，无法生成可回写报告")
-        issue = issues[key]
+        # The catalog is shared by all detail requests. Expanding evidence on
+        # that cached wrapper would retain the contents of every opened row.
+        issue = ReportRowReader().read(issues[key])
+        markdown, revision = build_document_with_revision(
+            issue, report_id, bound_issue_id=key, snippet_reader=self._snippet
+        )
         result: dict[str, Any] = {
             "report_id": report_id,
             "issue_id": key,
             "build_context_id": issue_build_context_id(issue),
-            "base_revision": review_revision(issue),
-            "markdown": build_document(issue, report_id, bound_issue_id=key, snippet_reader=self._snippet),
+            "base_revision": revision,
+            "markdown": markdown,
             "review": review_state(issue),
             "business_review": self.business_review(issue, report_id, key),
         }
         if report.get("report_status") == "partial" or key in views[SUPPRESSED_REPORT_VIEW]:
             result["business_review"]["available"] = False
+        if with_details:
+            from .services import DASHBOARD_ARRAY_FIELDS, ReportFeedbackService
+
+            details = ReportFeedbackService._compact_issue(issue)
+            result["details"] = {
+                name: details[name]
+                for name in (
+                    *DASHBOARD_ARRAY_FIELDS,
+                    "code_snippet",
+                    "evidence_pack",
+                    "related_needs_review_observations",
+                    "related_needs_review_omitted",
+                )
+                if name in details
+            }
         return result
 
     def business_review(self, issue: dict[str, Any], report_id: str, key: str) -> dict[str, Any]:
@@ -250,21 +337,14 @@ class ReportReviewService:
         }
 
     def offline_report(self) -> bytes:
-        _, report_id, issues, views, ambiguous = self.catalog()
-        if ambiguous:
-            raise ValueError("报告中存在身份歧义，请刷新或重新生成报告后导出")
-        if len(issues) > MAX_IMPORT_DOCUMENTS:
-            raise ValueError("报告超过 10000 条，无法生成可回写离线包")
-        manifest = {
-            "schema_version": "zscope.offline-report.v1",
-            "report_id": report_id,
-            "views": views,
-            "issues": [{"issue_id": key, "path": f"issues/{key}.md"} for key in issues],
-        }
+        """Keep the single, directly importable ZIP contract for existing callers."""
+        output = io.BytesIO()
+        self.write_offline_report(output)
+        return output.getvalue()
+
+    @staticmethod
+    def _offline_template() -> str:
         page = (STATIC / "offline_template.html").read_text(encoding="utf-8")
-        page = page.replace(
-            "__ZSCOPE_MANIFEST__", json.dumps(manifest, ensure_ascii=False).replace("<", "\\u003c")
-        )
         licenses = {
             name: (STATIC / "vendor" / name).read_text(encoding="utf-8")
             for name in (
@@ -300,22 +380,96 @@ class ReportReviewService:
                 f"__ASSET_{name}__",
                 path.read_text(encoding="utf-8").replace("</script", "<\\/script"),
             )
-        output = io.BytesIO()
-        total_bytes = 0
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("zscope-report/index.html", page.encode("utf-8"))
-            for key, issue in issues.items():
-                document = build_document(issue, report_id, snippet_reader=self._snippet)
-                encoded = document.encode("utf-8")
+        return page
+
+    def write_offline_report(
+        self,
+        output: BinaryIO,
+        *,
+        split: bool = False,
+        progress: Callable[[int, int, int], None] | None = None,
+    ) -> int:
+        """Write complete Markdown documents once, then bind each reader to its own part."""
+        report, report_id, issues, views, ambiguous = self.catalog()
+        if report.get("report_status") == "partial":
+            raise ValueError("实时结果只供查看，请等正式报告生成后再导出")
+        if ambiguous:
+            raise ValueError("报告中存在身份歧义，请刷新或重新生成报告后导出")
+        if not split and len(issues) > MAX_IMPORT_DOCUMENTS:
+            raise ValueError("报告超过 10000 条，请使用分册导出")
+        if progress:
+            progress(0, len(issues), 1)
+        template = self._offline_template()
+        source_reader = getattr(self.snippets, "export_reader", None)
+        excerpts = (
+            source_reader(context=SNIPPET_CONTEXT, max_lines=SNIPPET_LINES)
+            if callable(source_reader)
+            else nullcontext(self._snippet)
+        )
+        reader = ReportRowReader(read_ahead=True)
+        # Leave room for review notes when the dashboard requests multiple parts.
+        target = MAX_IMPORT_BYTES * 15 // 16 if split else MAX_IMPORT_BYTES
+        parts: dict[str, list[str]] = {"zscope-report": []}
+        folder = "zscope-report"
+        size = 0
+        with (
+            excerpts as snippet,
+            zipfile.ZipFile(
+                output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+            ) as archive,
+        ):
+            for count, (key, issue) in enumerate(issues.items(), 1):
+                encoded = build_document(
+                    reader.read(issue), report_id, bound_issue_id=key, snippet_reader=snippet
+                ).encode("utf-8")
                 if len(encoded) > MAX_DOCUMENT_BYTES:
                     raise ValueError("单条报告超过 16 MiB，无法生成可回写离线包")
-                total_bytes += len(encoded)
-                if total_bytes > MAX_IMPORT_BYTES:
+                if split and size and (
+                    size + len(encoded) > target or len(parts[folder]) >= MAX_IMPORT_DOCUMENTS
+                ):
+                    folder = f"zscope-report-{len(parts) + 1:03d}"
+                    parts[folder] = []
+                    size = 0
+                size += len(encoded)
+                if size > MAX_IMPORT_BYTES:
                     raise ValueError("Markdown 总大小超过 128 MiB，无法生成可回写离线包")
-                archive.writestr(f"zscope-report/issues/{key}.md", encoded)
-        return output.getvalue()
+                archive.writestr(f"{folder}/issues/{key}.md", encoded)
+                parts[folder].append(key)
+                if progress:
+                    progress(count, len(issues), len(parts))
 
-    def import_reviews(self, payload: Any, *, resolve: bool = False) -> dict[str, Any]:
+            # Preserve each view's own order with one pass per view, even
+            # when large documents produce hundreds of separate volumes.
+            part_views: dict[str, dict[str, list[str]]] = {
+                name: {view: [] for view in views} for name in parts
+            }
+            by_id = {key: name for name, keys in parts.items() for key in keys}
+            for view, order in views.items():
+                for key in order:
+                    part_views[by_id[key]][view].append(key)
+            for number, (folder, keys) in enumerate(parts.items(), 1):
+                manifest = {
+                    "schema_version": "zscope.offline-report.v1",
+                    "report_id": report_id,
+                    "views": part_views[folder],
+                    "issues": [{"issue_id": key, "path": f"issues/{key}.md"} for key in keys],
+                    "part": number,
+                    "parts": len(parts),
+                }
+                page = template.replace(
+                    "__ZSCOPE_MANIFEST__",
+                    json.dumps(manifest, ensure_ascii=False).replace("<", "\\u003c"),
+                )
+                archive.writestr(f"{folder}/index.html", page.encode("utf-8"))
+        return len(parts)
+
+    def import_reviews(
+        self,
+        payload: Any,
+        *,
+        resolve: bool = False,
+        progress: Callable[[str, int, int], None] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError("导入参数必须为对象")
         documents = payload.get("documents")
@@ -339,6 +493,8 @@ class ReportReviewService:
         counts: dict[str, int] = {}
         occurrences: dict[str, list[int]] = {}
         for index, document in enumerate(documents):
+            if progress:
+                progress("parse", index, len(documents))
             result: dict[str, Any] = {"index": index}
             results.append(result)
             try:
@@ -349,40 +505,59 @@ class ReportReviewService:
                 content = document.get("content", "")
                 if not isinstance(content, str):
                     raise ValueError("Markdown 内容必须为文本")
-                data = parse_document(content)
-                parsed.append(data)
+                data = parse_document(content, include_body=False)
                 key = data["metadata"]["issue_id"]
                 result["issue_id"] = key
                 occurrences.setdefault(key, []).append(index)
+                if not data["user_rebuttal"]:
+                    result.update(status="skipped_empty", message="本次人工说明为空，未更新")
+                    parsed.append(None)
+                else:
+                    parsed.append(data)
             except (ValueError, TypeError) as exc:
                 parsed.append(None)
                 result.update(status="invalid", message=str(exc))
+        for index, entry in enumerate(parsed):
+            if entry and len(occurrences[entry["metadata"]["issue_id"]]) > 1:
+                results[index].update(
+                    status="invalid", message="同一批次包含重复 issue，请只保留一个复核版本"
+                )
+                parsed[index] = None
+
+        def response(persistence: Any = None) -> dict[str, Any]:
+            for result in results:
+                counts[result["status"]] = counts.get(result["status"], 0) + 1
+            return {
+                "success": True,
+                "results": results,
+                "counts": counts,
+                "persistence": persistence,
+            }
+
+        if not any(parsed):
+            return response()
+        if progress:
+            progress("load", 0, 0)
         # Serialize optimistic review imports against concurrent report updates, reading
         # after parsing the entire import so disk changes made during a large parse are seen.
         lock = getattr(self.feedback, "_report_cache_lock", None) or nullcontext()
         with lock:
-            invalidate = getattr(self.feedback, "invalidate_report_cache", None)
-            if callable(invalidate):
-                invalidate()
-            else:
-                self.feedback._report_cache_key = None
-            _, report_id, issues, _, ambiguous = self.catalog()
+            report = self.feedback.report_for_edit()
+            working = ReportReviewService(
+                self.feedback, bound=(report, self.feedback.report_filename)
+            )
+            _, report_id, issues, _, ambiguous = working.catalog()
+            reader = ReportRowReader(read_ahead=True)
             updates = []
             for index, parsed_document in enumerate(parsed):
+                if progress:
+                    progress("compare", index, len(parsed))
                 if parsed_document is None:
                     continue
                 data = parsed_document
                 result = results[index]
                 meta = data["metadata"]
                 key = meta["issue_id"]
-                if not data["user_rebuttal"]:
-                    result.update(status="skipped_empty", message="本次人工说明为空，未更新")
-                    continue
-                if len(occurrences[key]) > 1:
-                    result.update(
-                        status="invalid", message="同一批次包含重复 issue，请只保留一个复核版本"
-                    )
-                    continue
                 if meta["report_id"] != report_id or key not in issues or key in ambiguous:
                     result.update(status="unmatched", message="报告或 issue 身份不匹配，无法自动回写")
                     continue
@@ -397,7 +572,8 @@ class ReportReviewService:
                 expected = (
                     documents[index].get("expected_revision") if resolve else meta["base_revision"]
                 )
-                revision = review_revision(current)
+                transient = reader.read(current)
+                revision = review_revision(transient)
                 if not expected or expected != revision:
                     result.update(
                         status="conflict",
@@ -409,7 +585,7 @@ class ReportReviewService:
                         },
                         current=review_state(current),
                         incoming=desired,
-                        context_changed=meta["base_context"] != context_revision(current),
+                        context_changed=meta["base_context"] != context_revision(transient),
                         validation_reasoning=str(current.get("validation_reasoning") or ""),
                     )
                     continue
@@ -421,8 +597,6 @@ class ReportReviewService:
             if updates:
                 # Only server-owned findings reach the existing report/snapshot/baseline pipeline.
                 persistence = self.feedback.save_validation_feedback(
-                    updates, save_scope="offline_import"
+                    updates, save_scope="offline_import", _prepared_report=report, progress=progress
                 )
-        for result in results:
-            counts[result["status"]] = counts.get(result["status"], 0) + 1
-        return {"success": True, "results": results, "counts": counts, "persistence": persistence}
+        return response(persistence)

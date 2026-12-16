@@ -668,6 +668,9 @@ def test_same_name_snapshots_are_independent_by_index_name(tmp_path) -> None:
     assert store.load_snapshot(left)["summary"] == "left"
     assert store.load_snapshot(right)["summary"] == "right"
     assert store.list_snapshots() == [left, right]
+    assert store.list_snapshots(limit=1) == [left]
+    assert store.list_snapshots(offset=1, limit=2) == [right]
+    assert store.list_snapshots(offset=2) == []
 
 
 def test_final_report_uses_same_index_name_and_cache_isolated(tmp_path) -> None:

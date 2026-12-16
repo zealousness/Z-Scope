@@ -349,6 +349,8 @@ def test_overturn_clears_local_baseline_and_disables_pattern_at_threshold(tmp_pa
 
 def test_report_feedback_resolves_suppressed_row_by_authoritative_identity(tmp_path):
     from zscope.reporting.views import build_report_views
+    from zscope.web.review_memory_service import ReviewMemoryService
+    from zscope.web.review_reports import report_identity
     from zscope.web.services import ReportFeedbackService, issue_identity
 
     baseline = UserConfigStore(tmp_path / "user_config.xlsx")
@@ -371,10 +373,28 @@ def test_report_feedback_resolves_suppressed_row_by_authoritative_identity(tmp_p
         json.dumps({"issues": [], "report_views": build_report_views([], [], suppressed=[issue])})
     )
     service = ReportFeedbackService(baseline, project_config=project, report_filename=str(path))
+    # Folded rows cannot be edited as regular findings. Restore the bound
+    # occurrence first, then submit feedback against the refreshed report.
+    with pytest.raises(ValueError, match="issue 不存在或构建不匹配"):
+        service.save_validation_feedback(
+            [{"issue_id": issue_identity(issue), "validation_status": "validated"}],
+            persist_snapshots=False,
+        )
+    restored = ReviewMemoryService(service, None, None, None).overturn(
+        {
+            "report_id": report_identity(service.load_report(), str(path)),
+            "issue_id": issue_identity(issue),
+            "build_context_id": issue["build_context_id"],
+            "reason": "复核发现边界漏检",
+        }
+    )
+    assert restored["baseline_cleared"]
     result = service.save_validation_feedback(
         [
             {
-                "issue_id": issue_identity(issue),
+                "report_id": report_identity(service.load_report(), str(path)),
+                "issue_id": restored["issue_id"],
+                "build_context_id": issue["build_context_id"],
                 "validation_status": "validated",
                 "user_rebuttal": "复核发现边界漏检",
             }

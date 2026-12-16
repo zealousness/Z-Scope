@@ -106,13 +106,14 @@
     </div>
 
     <main id="workspace" x-ref="workspace" x-cloak x-show="projectReady" class="main-shell p-5" tabindex="-1">
-    <div class="sem-strip" x-show="['overview','prepare','project'].includes(activeTab) && semStatus?.applicable && !semStatus?.ready"><div><strong>完成项目原语引导，再开始扫描</strong><small x-text="semStageLabel(semStatus?.stage)"></small></div><button class="wb-button wb-button-primary" @click="navigate('semantics')">继续原语引导 →</button></div>
+    <div class="sem-strip" x-show="['overview','prepare','project'].includes(activeTab) && setupSemantics()?.applicable && !setupSemantics()?.ready"><div><strong>完成项目原语引导，再开始扫描</strong><small x-text="semStageLabel(setupSemantics()?.stage)"></small></div><button class="wb-button wb-button-primary" @click="navigate('semantics')">继续原语引导 →</button></div>
     <section class="knowledge-page" x-cloak x-show="activeTab==='wiki'" aria-labelledby="wiki-title">
       <header class="sem-heading"><div><h2 id="wiki-title">项目知识库</h2><p class="sem-muted" x-text="wikiOverview ? '共 '+wikiOverview.document_count+' 份文档 · '+(wikiOverview.status?.active?.revision_id || '尚无编译版本') : '读取中…'"></p></div>
         <button class="wb-button wb-button-primary" x-show="wikiOverview?.mode==='off'" :disabled="wikiBusy || configSaving || configLoading" @click="enableWiki()">一键启用知识库</button>
         <button class="wb-button wb-button-primary" x-show="wikiOverview && wikiOverview.mode!=='off'" :disabled="wikiBusy || wikiOverview?.task.status==='running'" @click="compileWiki()" x-text="wikiOverview?.task.status==='running' ? '正在增量重编…' : '增量重编'"></button>
       </header>
       <p role="alert" class="ui-state ui-state-error" x-show="wikiError" x-text="wikiError"></p>
+      <p role="status" class="sem-muted" x-show="wikiLoading">正在核对文档和编译版本…</p>
       <template x-if="wikiOverview && wikiOverview.mode!=='off'"><div class="knowledge-stack">
         <div role="status" class="knowledge-status"><span x-text="'运行模式 · '+wikiOverview.mode"></span><span x-text="wikiOverview.vision_ready ? '扫描页转写已配置' : '扫描页转写未配置'"></span><span x-text="wikiTaskLabel()"></span></div>
         <p class="sem-muted" x-show="wikiOverview.task.compiler_limits" x-text="wikiCompilerLabel()"></p>
@@ -124,14 +125,14 @@
           </header>
           <p class="wiki-stale" x-show="wikiOverview.sources_current===false">文档清单已变化。以下是上次编译保存的记录，仅供对照。点击「增量重编」可更新。</p>
           <p class="sem-muted">同一主题和范围下的不同表述会被标记。展开分组，点击文件名查看原文片段，判断它们是否矛盾。</p>
-          <template x-for="(group,i) in wikiConflicts.groups" :key="group.items[0].constraint_id">
-            <details class="wiki-conflict-group" :open="i===0">
+          <template x-for="(group,i) in wikiConflicts.groups.slice(0,wikiConflictLimit)" :key="group.items[0].constraint_id">
+            <details class="wiki-conflict-group" x-data="{expanded:i===0,limit:30}" :open="expanded" @toggle="expanded=$el.open">
               <summary><strong x-text="wikiKindLabels[group.kind] || group.kind"></strong>
                 <span x-text="group.items.length+' 条'"></span>
                 <span class="sem-muted" x-text="wikiConflictFiles(group)"></span>
               </summary>
               <p class="sem-muted" x-text="'主题 · '+group.subject.canonical_id"></p>
-              <ol><template x-for="item in group.items" :key="item.constraint_id">
+              <template x-if="expanded"><ol><template x-for="item in group.items.slice(0,limit)" :key="item.constraint_id">
                 <li class="wiki-conflict-item"><p x-text="item.statement"></p>
                   <span class="sem-muted" x-show="!item.source_refs.length">上次编译未保留出处</span>
                   <template x-for="refId in item.source_refs" :key="refId">
@@ -141,9 +142,11 @@
                     </details>
                   </template>
                 </li>
-              </template></ol>
+              </template></ol></template>
+              <button class="wb-button" x-show="group.items.length>limit" @click="limit+=30">继续显示本组约束</button>
             </details>
           </template>
+          <button class="wb-button" x-show="wikiConflictLimit < wikiConflicts.groups.length" @click="wikiConflictLimit+=20">显示更多冲突组</button>
         </section></template>
         <section class="sem-card"><h3>导入文档</h3>
           <div class="wiki-drop" :class="wikiDrop && 'is-dragging'" @dragover.prevent="wikiDrop=true" @dragleave.prevent="wikiDrop=false" @drop.prevent="wikiDrop=false;uploadWikiFiles($event.dataTransfer.files)">
@@ -157,21 +160,23 @@
         </section>
         <section class="sem-card"><h3>文档台账</h3><p class="sem-muted" x-show="!wikiOverview.document_count">尚无文档。上传资料，或在工程中加入 Markdown。</p>
           <div class="knowledge-scroll" x-show="wikiOverview.document_count"><table class="ui-table"><thead><tr><th>文档</th><th>来源</th><th>状态</th><th>操作</th></tr></thead><tbody>
-          <template x-for="row in [...wikiOverview.imports,...wikiOverview.documents]" :key="row.import_id || row.source_id"><tr>
+          <template x-for="row in wikiRows.slice(0,wikiLimit)" :key="row.import_id || row.source_id"><tr>
           <td x-text="row.original_filename || row.relative_path"></td><td x-text="row.import_id?'托管导入':'仓库文档'"></td><td x-text="row.conversion_status==='failed'?'转换失败':row.enabled===false?'已停用':row.skipped_scanned_pages?.length?'部分页已跳过':'已收录'"></td>
           <td><button class="wb-button wb-button-sm" :disabled="wikiBusy || row.conversion_status==='failed'" @click="wikiDocument(row,'preview')">预览</button>
           <template x-if="row.import_id"><span><button class="wb-button wb-button-sm" :disabled="wikiBusy || row.conversion_status==='failed'" @click="wikiDocument(row,'toggle')" x-text="row.enabled?'停用':'启用'"></button> <button class="wb-button wb-button-sm" :disabled="wikiBusy" @click="wikiDocument(row,'remove')">移除</button></span></template></td></tr></template>
           </tbody></table></div>
+          <button class="wb-button" x-show="wikiRows.length>wikiLimit" @click="wikiLimit+=50" x-text="'继续显示文档（剩余 '+(wikiRows.length-wikiLimit)+' 份）'"></button>
         </section>
         <aside class="wiki-preview sem-card" role="dialog" aria-label="归一化 Markdown 预览" x-show="wikiPreview" @keydown.escape.window="wikiPreview=null"><header><h3 x-text="wikiPreview?.title"></h3><button class="wb-button" x-ref="wikiClose" @click="wikiPreview=null">关闭预览</button></header><pre x-text="wikiPreview?.markdown"></pre></aside>
         <section class="sem-card"><h3>项目全局背景卡片</h3><p class="sem-muted" x-show="!wikiBrief">尚无当前版本卡片，可在导入后重编。</p>
           <template x-for="[field,label] in Object.entries(briefLabels)" :key="field"><div x-show="wikiBrief?.[field] && (field==='system_overview' || wikiBrief[field].length)" class="wiki-brief-row"><strong x-text="label"></strong><div><template x-for="(entry,i) in [].concat(wikiBrief?.[field] || [])" :key="i"><p x-text="entry.text"></p></template></div></div></template>
           <label class="knowledge-editor">人工钉选（每行一条）<textarea rows="3" maxlength="2411" x-model="wikiPins"></textarea></label><button class="wb-button" :disabled="wikiBusy || wikiOverview.task.status==='running'" @click="compileWiki(true)">保存钉选并重编</button>
         </section>
-        <section class="sem-card" x-show="wikiOverview.sources_current!==false && (!wikiConflicts?.count || wikiConstraints.some(c=>c.status!=='conflicted'))">
+        <section class="sem-card" x-show="wikiOverview.sources_current!==false && (!wikiConflicts?.count || wikiConstraints.length)">
           <h3 x-text="wikiConflicts?.count ? '其他文档约束' : '文档约束'"></h3>
           <p class="sem-muted" x-show="!wikiConstraints.length && wikiConflicts && !wikiConflicts.count">当前版本暂无约束。</p>
-          <template x-for="c in wikiConstraints.filter(c=>!wikiConflicts?.count || c.status!=='conflicted')" :key="c.constraint_id"><p class="wiki-brief-row"><strong x-text="c.status==='conflicted'?'文档冲突':c.status"></strong><span x-text="c.statement"></span></p></template>
+          <template x-for="c in wikiConstraints.slice(0,wikiConstraintLimit)" :key="c.constraint_id"><p class="wiki-brief-row"><strong x-text="c.status==='conflicted'?'文档冲突':c.status"></strong><span x-text="c.statement"></span></p></template>
+          <button class="wb-button" x-show="wikiConstraints.length>wikiConstraintLimit" @click="wikiConstraintLimit+=50" x-text="'继续显示约束（剩余 '+(wikiConstraints.length-wikiConstraintLimit)+' 条）'"></button>
         </section>
         <section class="sem-card"><h3>检索章节</h3><form class="sem-actions" @submit.prevent="searchWiki()"><input aria-label="检索词" x-model="wikiQuery" @input="resetWikiSearch()" placeholder="输入术语、函数或文档关键词（最多 500 字）" maxlength="500" required><button class="wb-button" :disabled="wikiBusy">检索</button></form>
           <p class="sem-muted" role="status" x-show="wikiPage" x-text="'已显示 '+wikiResults.length+' / '+wikiPage?.total+' 条命中'"></p>
@@ -182,15 +187,16 @@
     </section>
     <section class="memory-page" x-cloak x-show="activeTab==='review_memory'" aria-labelledby="memory-title">
       <header class="sem-heading"><h2 id="memory-title">误报记忆</h2><button class="wb-button" @click="loadMemory()">刷新</button></header>
+      <p role="status" class="ui-state ui-state-loading" x-show="memoryLoading">正在读取记录和基线…</p>
       <p role="alert" class="ui-state ui-state-error" x-show="memoryError" x-text="memoryError"></p>
       <button class="wb-button wb-button-primary" x-show="memoryOverview?.mode==='off'" @click="memoryAction('enable',{})" :disabled="memoryBusy || configSaving || configLoading">一键启用误报记忆</button>
       <template x-if="memoryOverview && memoryOverview.mode!=='off'"><div class="knowledge-stack">
         <div class="memory-metrics"><template x-for="pair in [['pattern_count','跨点模式'],['pending_count','待完善'],['conflict_count','源码冲突'],['promotion_count','升级建议'],['suppressed_count','当前报告已抑制'],['overturn_count','当前报告已恢复']]">
-          <div class="sem-card"><span x-text="pair[1]"></span><strong x-text="memoryOverview[pair[0]]"></strong></div></template></div>
+          <div class="sem-card"><span x-text="pair[1]"></span><strong x-text="memoryOverview[pair[0]] ?? '—'"></strong></div></template></div>
         <template x-for="section in ['conflicts','pending']" :key="section"><section class="sem-card">
           <h3 :class="section==='conflicts' && 'memory-danger'" x-text="section==='conflicts'?'源码冲突预警':'待完善理由'"></h3>
           <p class="sem-muted" x-show="!(section==='conflicts'?memoryOverview.conflict_count:memoryOverview.pending_count)">暂无待处理记录。</p>
-          <template x-for="r in memoryRecords.filter(r=>section==='conflicts'?r.status==='conflict_warning':pendingMemory(r))" :key="r.review_id">
+          <template x-for="r in memoryPages[section]" :key="r.review_id">
             <article class="memory-record" :class="section==='conflicts' && 'memory-conflict'"><header><strong x-text="r.finding.function || r.finding.title || r.finding.location"></strong><span class="ui-tag" x-text="memoryStateLabel(r.status)"></span></header>
               <p x-text="r.user_rebuttal || '未填写理由'"></p><p class="memory-danger" x-show="r.code_contradiction" x-text="r.code_contradiction?.summary"></p>
               <small x-text="(r.code_contradiction?.evidence_refs || []).join(' · ')"></small>
@@ -198,9 +204,10 @@
               <label class="knowledge-editor">补充可核查的理由<textarea rows="2" x-model="memoryDrafts[r.review_id]"></textarea></label>
               <button class="wb-button" :disabled="memoryBusy || !memoryDrafts[r.review_id]?.trim()" @click="memoryAction('records/'+encodeURIComponent(r.review_id)+'/clarify',{rebuttal:memoryDrafts[r.review_id]})">提交并重新抽取</button>
             </article></template>
+          <button type="button" class="wb-button" x-show="memoryMore[section]" :disabled="memoryPageLoading[section]" @click="loadMemoryPage(section)">继续显示记录</button>
         </section></template>
-        <section class="sem-card"><h3>知识升级建议</h3><p class="sem-muted" x-show="!memoryOverview.promotion_count">暂无升级建议。</p>
-          <template x-for="p in memoryPatterns.filter(p=>['wiki_constraint','project_semantics'].includes(p.promotion_suggestion?.target))" :key="p.pattern_id">
+        <section class="sem-card"><h3>知识升级建议</h3><p class="sem-muted" x-show="!memoryLoading && !memoryOverview.promotion_count">暂无升级建议。</p>
+          <template x-for="p in memoryPages.suggestions" :key="p.pattern_id">
           <article class="memory-record"><strong x-text="p.promotion_suggestion.target==='wiki_constraint'?'建议加入 Wiki 约束':'建议加入项目原语'"></strong>
             <p x-text="p.promotion_suggestion.reason"></p><pre x-text="JSON.stringify(p.promotion_suggestion.draft_payload,null,2)"></pre>
             <p x-show="p.required_checks?.length" x-text="'核验条件：'+(p.required_checks || []).join('；')"></p>
@@ -213,22 +220,26 @@
               <button class="wb-button" x-show="Object.keys(p.promotions || {}).length" @click="openPromotion(p)"
                 x-text="p.promotions?.project_semantics ? '查看原语条目' : '查看来源文档'"></button>
             </div>
-          </article></template></section>
-        <section class="sem-card"><h3>跨点模式库</h3><p class="sem-muted" x-show="!memoryPatterns.length">暂无抽取的模式。</p><template x-for="p in memoryPatterns" :key="p.pattern_id"><article class="memory-record">
+          </article></template>
+          <button type="button" class="wb-button" x-show="memoryMore.suggestions" :disabled="memoryPageLoading.suggestions" @click="loadMemoryPage('suggestions')">继续显示升级建议</button></section>
+        <section class="sem-card"><h3>跨点模式库</h3><p class="sem-muted" x-show="!memoryLoading && !memoryPages.patterns.length">暂无抽取的模式。</p><template x-for="p in memoryPages.patterns" :key="p.pattern_id"><article class="memory-record">
           <header><strong x-text="p.false_positive_reason || p.pattern_id"></strong><span class="ui-tag" x-text="memoryStateLabel(p.status)"></span></header>
           <p x-text="(p.required_checks || []).join(' · ')"></p><div class="sem-actions">
           <button class="wb-button" :disabled="memoryBusy || !['disabled','proposed','stale'].includes(p.status)" @click="memoryAction('patterns/'+encodeURIComponent(p.pattern_id)+'/state',{state:'enable'})">启用</button>
           <button class="wb-button" :disabled="memoryBusy || p.status==='disabled'" @click="memoryAction('patterns/'+encodeURIComponent(p.pattern_id)+'/state',{state:'disable'})">停用</button>
-          <button class="wb-button" :disabled="memoryBusy || p.status==='stale'" @click="memoryAction('patterns/'+encodeURIComponent(p.pattern_id)+'/state',{state:'stale'})">标记失效</button></div></article></template></section>
-        <section class="sem-card"><h3>同点基线台账</h3><p class="sem-muted" x-show="!memoryBaselines.length">暂无同点误报基线。</p><template x-for="row in memoryBaselines" :key="row.dedup_key"><article class="memory-record">
+          <button class="wb-button" :disabled="memoryBusy || p.status==='stale'" @click="memoryAction('patterns/'+encodeURIComponent(p.pattern_id)+'/state',{state:'stale'})">标记失效</button></div></article></template>
+          <button type="button" class="wb-button" x-show="memoryMore.patterns" :disabled="memoryPageLoading.patterns" @click="loadMemoryPage('patterns')">继续显示模式</button></section>
+        <section class="sem-card"><h3>同点基线台账</h3><p class="sem-muted" x-show="!memoryLoading && !memoryPages.baselines.length">暂无同点误报基线。</p><template x-for="row in memoryPages.baselines" :key="row.dedup_key"><article class="memory-record">
           <header><strong x-text="[row.function,row.location].filter(Boolean).join(' · ') || row.dedup_key"></strong><button class="wb-button" :disabled="memoryBusy" @click="memoryAction('baselines/'+encodeURIComponent(row.dedup_key),{build_context_id:row.build_context_id},'DELETE')">移除基线</button></header>
-          <small x-text="row.build_context_id || '未登记构建变体'"></small><p x-text="row.user_rebuttal"></p></article></template></section>
+          <small x-text="row.build_context_id || '未登记构建变体'"></small><p x-text="row.user_rebuttal"></p></article></template>
+          <button type="button" class="wb-button" x-show="memoryMore.baselines" :disabled="memoryPageLoading.baselines" @click="loadMemoryPage('baselines')">继续显示基线</button></section>
       </div></template>
     </section>
     <section class="sem-shell" x-cloak x-show="activeTab==='semantics'" aria-labelledby="semantics-title">
       <header class="sem-heading"><div><h2 id="semantics-title">让分析理解你的项目接口。</h2><p class="sem-muted">查看已核验的接口，登记推荐配对，审阅需要你决定的契约。</p></div><span class="ui-tag" x-text="semStageLabel(semStatus?.stage)"></span></header>
       <p class="ui-state ui-state-error" role="alert" x-show="semError" x-text="semError"></p><p class="sem-note" role="status" x-show="semNotice" x-text="semNotice"></p>
       <p class="ui-state ui-state-loading" role="status" x-show="semLoading && !semStatus">正在核对工程、发现收据和审阅状态…</p>
+      <p class="ui-state ui-state-loading" role="status" x-show="semLoading && semStatus?.stage==='checking'">已载入保存的原语，可浏览接口队列。正在<span x-text="semProgressLabel()"></span>，完成后显示接口目录与就绪状态。</p>
       <section class="sem-card" x-show="semStatus && !semStatus.applicable"><h3>Java 项目不适用</h3><p class="sem-muted">项目原语发现用于 C/C++ 原生接口。Java 项目可继续检查工程配置并安排扫描。</p><button class="wb-button" @click="navigate('project')">返回项目设置</button></section>
       <template x-if="semStatus?.applicable"><div class="sem-shell">
         <template x-if="semConfirmation"><section class="sem-card sem-assistant-request" aria-label="编程助手请求确认">
@@ -257,15 +268,16 @@
           </div></template>
         </section></template>
         <ol class="sem-steps" aria-label="项目准备步骤"><template x-for="(step,index) in ['工程与模型','声明项目原语','自动发现','审阅结果','扫描就绪']" :key="step"><li :class="semStepDone(index) ? 'done' : ''"><b x-text="semStepDone(index) ? '✓' : index+1"></b><span x-text="step"></span></li></template></ol>
-        <div class="sem-actions"><button class="wb-button" @click="loadSemantics(true);semLoadQueue()" :disabled="semBusy">刷新状态</button><button class="wb-button" @click="navigate('project')">工程与模型设置</button><button class="wb-button" @click="semOpenAdvanced()" :disabled="semStatus.stage==='missing'">高级 YAML</button><button class="wb-button" x-show="['needs_review','ready'].includes(semStatus.stage)" @click="semAdding=!semAdding;semFindSymbols()">接口更新 / 重新发现</button><span class="sem-path"><button type="button" class="ui-path" x-bind="pathControl(() => semStatus.path)"></button></span></div>
+        <div class="sem-actions"><button class="wb-button" @click="loadSemantics(true);semLoadQueue()" :disabled="semBusy || semLoading">刷新状态</button><button class="wb-button" @click="navigate('project')">工程与模型设置</button><button class="wb-button" @click="semOpenAdvanced()" :disabled="semStatus.stage==='missing'">高级 YAML</button><button class="wb-button" x-show="['needs_review','ready'].includes(semStatus.stage)" @click="semAdding=!semAdding;semFindSymbols()">接口更新 / 重新发现</button><span class="sem-path"><button type="button" class="ui-path" x-bind="pathControl(() => semStatus.path)"></button></span></div>
         <section class="sem-card" x-show="semStatus.stage==='missing'"><h3>创建项目语义文档</h3><p class="sem-muted">与主配置保存在同一工程，作为原语声明和人工审阅的唯一来源。已有文件不会被覆盖。</p><button class="wb-button wb-button-primary" @click="semAction('initialize')" :disabled="semBusy">创建语义文档</button></section>
-        <div class="sem-two" x-show="!['missing','needs_review','ready'].includes(semStatus.stage) || semAdding">
+        <div class="sem-two" x-show="!['missing','needs_review','ready','checking'].includes(semStatus.stage) || semAdding">
           <section class="sem-card"><h3>声明项目的基础接口</h3><p class="sem-muted">有自定义分配器、释放函数或锁接口时，从精确函数目录中选择。没有已知原语，也需要明确声明。</p><div class="sem-actions"><button class="wb-button" @click="semAdding=!semAdding;semFindSymbols()" :disabled="semBusy || !!semStatus.active_task">添加已知原语</button><button class="wb-button" @click="semAction('declare',{declaration:'none_known'})" :disabled="semBusy || !!semStatus.active_task">没有已知自定义原语</button></div><p class="sem-muted" x-show="semStatus.declaration" x-text="semStatus.declaration==='none_known' ? '已声明：没有已知自定义原语。仍将基于内置原语发现包装接口。' : '已保存自定义原语声明。更新接口后请重新发现。'"></p></section>
           <section class="sem-card"><h3>自动发现项目接口</h3><p class="sem-muted">识别自研池、句柄表和包装接口。核验通过后自动采用，只需处理争议和手工声明。</p><div class="sem-actions"><button class="wb-button wb-button-primary" @click="semStartTask('discovery')" :disabled="semBusy || !!semStatus.active_task || semStatus.stage==='undeclared'">执行自动发现</button><span class="sem-muted">后台运行 · 完成后进入审阅</span></div><details x-show="semStatus.reasons?.length"><summary>查看当前未就绪原因</summary><template x-for="reason in semStatus.reasons" :key="reason"><p class="sem-muted" x-text="reason"></p></template></details></section>
         </div>
         <section class="sem-card" x-show="semAdding"><div class="sem-heading"><div><h3>添加已知原语</h3><p class="sem-muted">目录准备只调用本地 native 工具，不调用模型。搜索名称、路径、签名或构建身份。</p></div><button class="wb-button" @click="semAdding=false">收起</button></div>
           <div class="sem-actions"><button class="wb-button" @click="semStartTask('inventory')" :disabled="semBusy || !!semStatus.active_task">准备 / 更新接口目录</button><input aria-label="搜索原语接口" x-model="semSymbolQuery" @input.debounce.300ms="semSymbolPage=1;semFindSymbols()" placeholder="例如 alloc、memory.c 或构建 ID"><span class="sem-muted" x-text="semInventory?.reason || (semSymbolTotal+' 个精确实例'+(semInventory?.skipped_symbol_count ? '（已跳过 '+semInventory.skipped_symbol_count+' 个事实不完整函数）' : ''))"></span></div>
           <template x-if="semInventory?.current && semInventory?.skipped_symbol_count"><details class="sem-muted"><summary x-text="'已跳过 '+semInventory.skipped_symbol_count+' 个事实不完整的函数实例（不影响其余接口）'"></summary><pre class="sem-evidence" x-text="JSON.stringify({skipped_symbol_count:semInventory.skipped_symbol_count,coverage_gaps:semInventory.coverage_gaps,truncated:semInventory.coverage_gaps_truncated},null,2)"></pre></details></template>
+          <p role="status" class="ui-state ui-state-loading" x-show="semSymbolsLoading">正在核对接口目录…</p>
           <div class="sem-symbols" role="group" aria-label="精确函数实例"><template x-for="symbol in semSymbols" :key="symbol.id"><label><input type="radio" name="primitive-symbol" :value="symbol.id" x-model="semPrimitive.symbol_id"><span><strong x-text="symbol.name"></strong><small x-text="symbol.signature"></small><small :title="fullDisplayPath(symbol.file)" x-text="displayPath(symbol.file)+' · '+symbol.build_context_id"></small><small x-text="symbol.usr"></small></span></label></template></div>
           <div class="sem-pages" x-show="semSymbolTotal>30"><button class="wb-button" :disabled="semSymbolPage<=1" @click="semSymbolPage--;semFindSymbols()">上一页</button><span x-text="semSymbolPage+' / '+Math.ceil(semSymbolTotal/30)"></span><button class="wb-button" :disabled="semSymbolPage*30>=semSymbolTotal" @click="semSymbolPage++;semFindSymbols()">下一页</button></div>
           <div class="sem-form"><label>原语模板<select x-model="semPrimitive.role" @change="semPrimitive.carrier=['allocator','calloc','reallocator','io_acquire'].includes(semPrimitive.role)?'return':'argument'"><optgroup label="内存与存储"><option value="allocator">申请资源 (allocator)</option><option value="calloc">清零申请 (calloc)</option><option value="reallocator">重新分配 (reallocator)</option><option value="deallocator">释放资源 (deallocator)</option></optgroup><optgroup label="对象与引用"><option value="ownership_transfer">所有权移交 (ownership_transfer)</option><option value="reference_retention">引用留存 (reference_retention)</option></optgroup><optgroup label="句柄与系统资源"><option value="io_acquire">获取句柄/资源 (io_acquire)</option><option value="io_release">关闭句柄/资源 (io_release)</option></optgroup><optgroup label="锁与互斥"><option value="lock">加锁 (lock)</option><option value="unlock">解锁 (unlock)</option><option value="lock_init">初始化锁 (lock_init)</option><option value="lock_destroy">销毁锁 (lock_destroy)</option><option value="lock_state">锁状态 (lock_state)</option></optgroup><optgroup label="同步与等待"><option value="lock_wait">条件等待/释锁 (lock_wait)</option><option value="condition_init">初始化条件变量 (condition_init)</option><option value="condition_destroy">销毁条件变量 (condition_destroy)</option><option value="condition_signal">通知/唤醒 (condition_signal)</option></optgroup><optgroup label="线程与任务"><option value="thread_create">创建线程 (thread_create)</option><option value="thread_release">等待/分离线程 (thread_release)</option></optgroup><optgroup label="回调与异步"><option value="callback_register">注册回调 (callback_register)</option></optgroup><optgroup label="数据与输入输出"><option value="copy">拷贝/填充 (copy)</option><option value="send_sink">发送/写出汇点 (send_sink)</option><option value="recv_source">接收/读取源点 (recv_source)</option><option value="format_sink">格式化输出汇点 (format_sink)</option></optgroup><optgroup label="进程与系统操作"><option value="command_sink">命令执行汇点 (command_sink)</option><option value="standard_operation">标准系统操作 (standard_operation)</option></optgroup></select></label><label x-show="semPrimitive.role==='lock'">锁模式<select x-model="semPrimitive.lock_mode"><option value="exclusive">排他锁 / 写锁 (exclusive)</option><option value="shared">共享锁 / 读锁 (shared)</option></select></label><label>对象载体<select x-model="semPrimitive.carrier"><option value="return">返回值</option><option value="argument">参数</option></select></label><label x-show="semPrimitive.carrier==='argument'">参数索引（从 0 计数）<input type="number" min="0" x-model.number="semPrimitive.argument"></label><label>解引用层数<input type="number" min="0" max="4" x-model.number="semPrimitive.dereference"></label><label>成员路径（可选，点分隔）<input x-model="semPrimitive.members" placeholder="owner.buffer"></label><label>资源族<input x-model="semPrimitive.resource_family" placeholder="malloc / mutex / handle"></label><label>配对接口 ID（逗号分隔）<input x-model="semPrimitive.pairs" placeholder="builtin:free"></label><label>常见生效条件<select x-model="semPrimitive.condition"><option value="always">无条件</option><option value="return_nonnull">返回非空</option><option value="return_zero">返回 0</option><option value="return_nonnegative">返回非负（&gt;= 0）</option><option value="return_nonzero">返回非零（!= 0）</option></select></label></div>
@@ -339,7 +351,7 @@
               <p class="sem-muted" role="status" x-show="semRelationNotice" x-text="semRelationNotice"></p>
               <datalist id="sem-known-categories"><template x-for="label in (semCatalogue.custom_categories||[])" :key="label"><option :value="label"></option></template></datalist>
               <template x-for="(group,i) in semCatalogue.rows" :key="semCatalogue.kind+'-'+semCatalogue.evidence_version+'-'+(group.id||i)">
-                <details class="sem-resource">
+                <details class="sem-resource" x-data="{expanded:false}" @toggle.self="expanded=$el.open">
                   <summary>
                     <span class="sem-resource-heading">
                       <span x-text="group.interfaces ? semResourceName(group) : group.name"></span>
@@ -354,7 +366,7 @@
                     <span class="sem-muted" x-show="group.interfaces" x-text="semCoverage(group)+'　相关接口 '+(group.interfaces?.length||0)"></span>
                     <span class="sem-muted" x-show="!group.interfaces" x-text="semResourceReason(group.reason)"></span>
                   </summary>
-                  <div class="sem-resource-evidence">
+                  <template x-if="expanded"><div class="sem-resource-evidence">
                     <p class="sem-muted" x-text="[group.resource_family,group.build_context_id?.slice(0,12)].filter(Boolean).join(' · ')"></p>
                     <p class="sem-muted" x-show="group.model_reason" x-text="group.model_reason"></p>
                     <p x-show="group.suggested_members?.length" x-text="'模型建议　'+group.suggested_category+' · '+(group.suggested_members||[]).join('、')"></p>
@@ -564,9 +576,10 @@
                           <template x-for="(sample,n) in doc.samples||[]" :key="n"><p x-text="sample.file+':'+sample.line+'　'+sample.caller+'　'+(sample.invocation||(sample.outer_invocation?'外层调用 '+sample.outer_invocation:''))"></p></template>
                           <p x-show="doc.explanation" x-text="'模型引用　'+doc.explanation?.quote"></p>
                           <p class="sem-muted" x-text="doc.missing_evidence.join(' · ')"></p>
-                          <details><summary>查看完整构建标识</summary>
-                            <template x-for="b in doc.builds" :key="b"><p class="sem-muted" x-text="semBuildText(b)"></p></template>
-                            <template x-for="b in doc.declaration_builds||[]" :key="b"><p class="sem-muted" x-text="'引用声明　'+semBuildText(b)"></p></template>
+                          <details x-data="{showBuilds:false,limit:30}" @toggle.self="showBuilds=$el.open"><summary>查看完整构建标识</summary>
+                            <template x-for="b in (showBuilds ? doc.builds.slice(0,limit) : [])" :key="b"><p class="sem-muted" x-text="semBuildText(b)"></p></template>
+                            <template x-for="b in (showBuilds ? (doc.declaration_builds||[]).slice(0,limit) : [])" :key="b"><p class="sem-muted" x-text="'引用声明　'+semBuildText(b)"></p></template>
+                            <button class="wb-button" x-show="doc.builds.length>limit || doc.declaration_builds?.length>limit" @click="limit+=30">继续显示构建标识</button>
                           </details>
                         </details>
                       </article>
@@ -582,10 +595,10 @@
                       <p x-show="api.domain_name" x-text="'所属资源　'+api.domain_name"></p>
                       <p x-show="api.domain" x-text="'所属资源由参数 '+api.domain?.argument_index+' 指定（从 0 计数）'"></p>
                       <p x-text="api.protocol?.close_failure ? '关闭失败时'+(api.protocol.close_failure==='preserves'?'保留句柄':'也会消耗已匹配的句柄') : (api.conditions||[]).filter(c=>c.effect==='applies').map(c=>semPredicate(c.when)).join(' 或 ')"></p>
-                      <details><summary>判断依据与构建实例</summary><pre class="sem-evidence" x-text="JSON.stringify(api,null,2)"></pre></details>
+                      <details x-data="{showApi:false}" @toggle.self="showApi=$el.open"><summary>判断依据与构建实例</summary><template x-if="showApi"><pre class="sem-evidence" x-text="JSON.stringify(api,null,2)"></pre></template></details>
                     </div></template>
                     <template x-if="!group.interfaces"><div><p x-text="group.file"></p><p x-text="group.detail"></p><pre class="sem-evidence" x-text="JSON.stringify(group,null,2)"></pre></div></template>
-                  </div>
+                  </div></template>
                 </details>
               </template>
               <div class="sem-pages" x-show="semCatalogue.total>30"><button class="wb-button" :disabled="semCatalogue.page<=1" @click="semBrowse(semCatalogueKind,semCatalogue.page-1)">上一页</button><span x-text="semCatalogue.page+' / '+Math.ceil(semCatalogue.total/30)"></span><button class="wb-button" :disabled="semCatalogue.page*30>=semCatalogue.total" @click="semBrowse(semCatalogueKind,semCatalogue.page+1)">下一页</button></div>
@@ -595,18 +608,20 @@
         <div class="sem-heading"><div><h3>审阅争议与手工声明</h3><p class="sem-muted">按稳定接口 ID 逐项判断，展开全部构建变体；不同身份不会按名称合并。</p></div><span class="ui-tag" x-text="(semStatus.counts?.pending || 0)+(semStatus.counts?.stale || 0)+' 项待处理'"></span></div>
         <div class="sem-grid" :class="semMobileDetail ? 'is-detail' : ''">
           <aside class="sem-card sem-queue" aria-label="原语审阅队列"><div class="sem-queue-head"><h3>接口队列 <span class="ui-tag" x-text="semTotal"></span></h3><div class="sem-filters"><input aria-label="搜索原语候选" placeholder="接口、路径、构建…" x-model="semQuery" @input.debounce.300ms="semPage=1;semLoadQueue()"><select aria-label="原语审阅状态" x-model="semFilter" @change="semPage=1;semLoadQueue()"><option value="todo">待确认与失效</option><option value="all">全部</option><option value="confirmed">已确认</option><option value="rejected">已拒绝</option></select></div></div>
-            <div class="sem-list"><template x-for="row in semRows" :key="row.collection+':'+row.id"><div class="sem-row" :class="semId===row.id && semCollection===row.collection ? 'active' : ''"><input type="checkbox" :aria-label="'选择 '+row.id" x-model="semSelected[row.collection+':'+row.id]" @change="semBatch=null"><button @click="semOpenEntry(row)" :aria-current="semId===row.id ? 'true' : null"><strong x-text="row.selector?.name || row.id"></strong><small :title="fullDisplayPath(row.selector?.file)" x-text="displayPath(row.selector?.file) || uiLabel(row.collection)"></small><span class="sem-row-meta"><span class="ui-tag" :class="'is-' + row.status" x-text="semStatusLabel(row.status)"></span><span class="sem-muted" x-text="(row.variants?.length || 0)+' 个构建变体'"></span></span><small x-text="row.id"></small></button></div></template>
-            <p class="ui-state" x-show="!semRows.length">此筛选下没有条目。</p></div><div class="sem-pages"><button class="wb-button" :disabled="semPage<=1" @click="semPage--;semLoadQueue()">上一页</button><span x-text="semPage+' / '+Math.max(1,Math.ceil(semTotal/30))"></span><button class="wb-button" :disabled="semPage*30>=semTotal" @click="semPage++;semLoadQueue()">下一页</button></div>
+            <p class="ui-state ui-state-loading" x-show="semQueueLoading" role="status">正在读取原语条目…</p>
+            <div class="sem-list"><template x-for="row in semRows" :key="row.collection+':'+row.id"><div class="sem-row" :class="semId===row.id && semCollection===row.collection ? 'active' : ''"><input type="checkbox" :aria-label="'选择 '+row.id" x-model="semSelected[row.collection+':'+row.id]" @change="semBatch=null"><button @click="semOpenEntry(row)" :aria-current="semId===row.id ? 'true' : null"><strong x-text="row.selector?.name || row.id"></strong><small :title="fullDisplayPath(row.selector?.file)" x-text="displayPath(row.selector?.file) || uiLabel(row.collection)"></small><span class="sem-row-meta"><span class="ui-tag" :class="'is-' + row.status" x-text="semStatusLabel(row.status)"></span><span class="sem-muted" x-text="(row.variant_count ?? row.variants?.length ?? 0)+' 个构建变体'"></span></span><small x-text="row.id"></small></button></div></template>
+            <p class="ui-state" x-show="!semQueueLoading && !semRows.length">此筛选下没有条目。</p></div><div class="sem-pages"><button class="wb-button" :disabled="semPage<=1" @click="semPage--;semLoadQueue()">上一页</button><span x-text="semPage+' / '+Math.max(1,Math.ceil(semTotal/30))"></span><button class="wb-button" :disabled="semPage*30>=semTotal" @click="semPage++;semLoadQueue()">下一页</button></div>
             <div class="sem-queue-head"><p class="sem-muted">仅操作显式勾选的条目。未勾选项不会提交。</p><label class="sem-muted">审阅备注 / 拒绝原因<input aria-label="批量审阅原因" x-model="semReason" @input="semBatch=null"></label><div class="sem-actions"><button class="wb-button" @click="semPreviewReview('confirmed')" :disabled="semBusy || !Object.values(semSelected).some(Boolean)">预检勾选项确认</button><button class="wb-button" @click="semPreviewReview('rejected')" :disabled="semBusy || !Object.values(semSelected).some(Boolean)">预检勾选项拒绝</button></div></div>
           </aside>
           <div class="sem-detail"><button class="wb-button sem-back" @click="semMobileDetail=false">← 返回接口队列</button><section class="sem-card ui-state" x-show="!semEntry">选择一个接口，查看作用、源码和派生证据。</section>
-            <template x-if="semEntry"><div class="sem-detail"><section class="sem-card"><div class="sem-heading"><div><span class="sem-kicker" x-text="semEntry.row.primitive ? '已声明原语' : '发现的接口'"></span><h3 x-text="semEntry.row.selector?.name || semEntry.row.id"></h3><p class="sem-path" x-text="semEntry.row.selector?.signature || semEntry.row.id"></p></div><span class="ui-tag" :class="'is-' + semEntry.row.status" x-text="semStatusLabel(semEntry.row.status)"></span></div><p class="sem-note" x-text="semSummary(semEntry.row)"></p><p class="sem-muted" x-text="semEntry.row.evidence_summary"></p><p class="sem-path"><button type="button" class="ui-path" x-bind="pathControl(() => semEntry.row.selector?.file)"></button></p><details><summary>全部精确构建变体与身份</summary><template x-for="variant in (semEntry.row.variants || [])" :key="variant.build_context_id+variant.usr"><pre class="sem-evidence" x-text="JSON.stringify(variant,null,2)"></pre></template><p class="sem-muted" x-show="!semEntry.row.variants?.length">此条目尚无 native 构建绑定，或属于独立的指针 / dispatcher 契约。</p></details></section>
-              <section class="sem-card"><h3>生效条件与派生依据</h3><div x-show="semEntry.evidence?.contrary_evidence"><h4>冲突证据</h4><pre class="sem-evidence" x-text="JSON.stringify(semEntry.evidence?.contrary_evidence,null,2)"></pre></div><template x-for="(condition,index) in (semEntry.row.cases || [])" :key="index"><p class="sem-note" x-text="semPredicate(condition.when)+' → '+({applies:'产生上述效果',no_effect:'不产生效果',unknown:'效果未知'})[condition.effect]"></p></template><p class="sem-muted" x-text="'配对：'+(semEntry.row.pairs || []).join('、')"></p><p class="sem-path" x-text="'派生自：'+(semEntry.row.derived_from || []).join('、')"></p><details><summary>完整效果与条件契约</summary><pre class="sem-evidence" x-text="JSON.stringify({cases:semEntry.row.cases,effects:semEntry.row.effects,pairs:semEntry.row.pairs,derived_from:semEntry.row.derived_from},null,2)"></pre></details><details><summary>源码证据（当前工程文件，最多 128k 字符）</summary><pre class="sem-evidence" x-text="semEntry.source || '此条目没有可展示的工程内源码文件。'"></pre></details><details><summary>模型建议 · 不代表确认</summary><pre class="sem-evidence" x-text="JSON.stringify(semEntry.row.llm_review || {message:'没有可用的模型意见；请根据确定性证据人工判断。'},null,2)"></pre></details><details><summary>发现原始值与当前决定对照</summary><div class="sem-two"><div><p class="sem-muted">发现证据</p><pre class="sem-evidence" x-text="JSON.stringify(semEntry.evidence,null,2)"></pre></div><div><p class="sem-muted">当前条目</p><pre class="sem-evidence" x-text="JSON.stringify(semEntry.row,null,2)"></pre></div></div></details></section>
-              <section class="sem-card"><h3>人工审阅</h3><p class="sem-muted">确认前需要有效效果、精确身份，以及至少一个可执行的 applies 条件。仅修改状态无法跳过校验。</p><div class="sem-actions" x-show="semEntry.collection==='interfaces'"><select aria-label="审阅生效条件" x-model="semCondition"><option value="always">无条件生效</option><option value="return_nonnull">返回非空时生效</option><option value="return_zero">返回 0 时生效</option></select><button class="wb-button" @click="semApplyCondition()">将所选条件写入待审草稿</button></div><details><summary>编辑条目 YAML / 待审草稿</summary><textarea class="sem-yaml" aria-label="原语条目 YAML" spellcheck="false" x-model="semEntryContent" @input="semEntryDirty=true;semPersistDraft();semBatch=null"></textarea><div class="sem-actions"><button class="wb-button" @click="semSaveEntry()" :disabled="semBusy || !semEntryDirty">保存待审草稿</button><button class="wb-button" @click="semExport(semEntryContent)">导出草稿</button><button class="wb-button" @click="semReloadEntry()">放弃此草稿，载入当前条目</button><span class="sem-muted" x-text="semEntryDirty?'有本地草稿，尚未发布':'已保存'"></span></div></details><label class="sem-muted">审阅备注 / 拒绝原因<input class="sem-full" aria-label="条目审阅原因" x-model="semReason" @input="semBatch=null"></label><div class="sem-actions"><button class="wb-button wb-button-primary" @click="semPreviewReview('confirmed',true)" :disabled="semBusy || semEntryDirty">预检确认</button><button class="wb-button" @click="semPreviewReview('rejected',true)" :disabled="semBusy || semEntryDirty">预检拒绝</button><button class="wb-button" @click="semNextEntry()">下一条 →</button></div></section></div></template>
+            <p class="ui-state ui-state-loading" x-show="semEntryLoading" role="status">正在读取当前条目…</p>
+            <template x-if="semEntry"><div class="sem-detail"><section class="sem-card"><div class="sem-heading"><div><span class="sem-kicker" x-text="semEntry.row.primitive ? '已声明原语' : '发现的接口'"></span><h3 x-text="semEntry.row.selector?.name || semEntry.row.id"></h3><p class="sem-path" x-text="semEntry.row.selector?.signature || semEntry.row.id"></p></div><span class="ui-tag" :class="'is-' + semEntry.row.status" x-text="semStatusLabel(semEntry.row.status)"></span></div><p class="sem-note" x-text="semSummary(semEntry.row)"></p><p class="sem-muted" x-text="semEntry.row.evidence_summary"></p><p class="sem-path"><button type="button" class="ui-path" x-bind="pathControl(() => semEntry.row.selector?.file)"></button></p><details x-data="{expanded:false,limit:30}" @toggle="expanded=$el.open"><summary>全部精确构建变体与身份</summary><template x-for="variant in (expanded ? (semEntry.row.variants || []).slice(0,limit) : [])" :key="variant.build_context_id+variant.usr"><pre class="sem-evidence" x-text="JSON.stringify(variant,null,2)"></pre></template><button class="wb-button" x-show="semEntry.row.variants?.length>limit" @click="limit+=30">继续显示构建变体</button><p class="sem-muted" x-show="!semEntry.row.variants?.length">此条目尚无 native 构建绑定，或属于独立的指针 / dispatcher 契约。</p></details></section>
+              <section class="sem-card"><h3>生效条件与派生依据</h3><p class="ui-state ui-state-loading" x-show="semEvidenceLoading" role="status">正在核对机器证据，已显示保存的条件…</p><p class="ui-state ui-state-error" x-show="semEntry.diagnostics?.length" x-text="(semEntry.diagnostics || []).join('、')"></p><div x-show="semEntry.evidence?.contrary_evidence"><h4>冲突证据</h4><pre class="sem-evidence" x-text="JSON.stringify(semEntry.evidence?.contrary_evidence,null,2)"></pre></div><template x-for="(condition,index) in (semEntry.row.cases || [])" :key="index"><p class="sem-note" x-text="semPredicate(condition.when)+' → '+({applies:'产生上述效果',no_effect:'不产生效果',unknown:'效果未知'})[condition.effect]"></p></template><p class="sem-muted" x-text="'配对：'+(semEntry.row.pairs || []).join('、')"></p><p class="sem-path" x-text="'派生自：'+(semEntry.row.derived_from || []).join('、')"></p><details x-data="{expanded:false}" @toggle="expanded=$el.open"><summary>完整效果与条件契约</summary><template x-if="expanded"><pre class="sem-evidence" x-text="JSON.stringify({cases:semEntry.row.cases,effects:semEntry.row.effects,pairs:semEntry.row.pairs,derived_from:semEntry.row.derived_from},null,2)"></pre></template></details><details><summary>源码证据（当前工程文件，最多 128k 字符）</summary><pre class="sem-evidence" x-text="semEntry.source || '此条目没有可展示的工程内源码文件。'"></pre></details><details x-data="{expanded:false}" @toggle="expanded=$el.open"><summary>模型建议 · 不代表确认</summary><template x-if="expanded"><pre class="sem-evidence" x-text="JSON.stringify(semEntry.row.llm_review || {message:'没有可用的模型意见；请根据确定性证据人工判断。'},null,2)"></pre></template></details><details x-data="{expanded:false}" @toggle="expanded=$el.open"><summary>发现原始值与当前决定对照</summary><template x-if="expanded"><div class="sem-two"><div><p class="sem-muted">发现证据</p><pre class="sem-evidence" x-text="JSON.stringify(semEntry.evidence,null,2)"></pre></div><div><p class="sem-muted">当前条目</p><pre class="sem-evidence" x-text="JSON.stringify(semEntry.row,null,2)"></pre></div></div></template></details></section>
+              <section class="sem-card"><h3>人工审阅</h3><p class="sem-muted">确认前需要有效效果、精确身份，以及至少一个可执行的 applies 条件。仅修改状态无法跳过校验。</p><div class="sem-actions" x-show="semEntry.collection==='interfaces'"><select aria-label="审阅生效条件" x-model="semCondition"><option value="always">无条件生效</option><option value="return_nonnull">返回非空时生效</option><option value="return_zero">返回 0 时生效</option></select><button class="wb-button" @click="semApplyCondition()">将所选条件写入待审草稿</button></div><details><summary>编辑条目 YAML / 待审草稿</summary><textarea class="sem-yaml" aria-label="原语条目 YAML" spellcheck="false" x-model="semEntryContent" @input="semEntryDirty=true;semPersistDraft();semBatch=null"></textarea><div class="sem-actions"><button class="wb-button" @click="semSaveEntry()" :disabled="semBusy || !semEntryDirty">保存待审草稿</button><button class="wb-button" @click="semExport(semEntryContent)">导出草稿</button><button class="wb-button" @click="semReloadEntry()">放弃此草稿，载入当前条目</button><span class="sem-muted" x-text="semEntryDirty?'有本地草稿，尚未发布':'已保存'"></span></div></details><label class="sem-muted">审阅备注 / 拒绝原因<input class="sem-full" aria-label="条目审阅原因" x-model="semReason" @input="semBatch=null"></label><div class="sem-actions"><button class="wb-button wb-button-primary" @click="semPreviewReview('confirmed',true)" :disabled="semBusy || semEntryDirty || semEvidenceLoading">预检确认</button><button class="wb-button" @click="semPreviewReview('rejected',true)" :disabled="semBusy || semEntryDirty || semEvidenceLoading">预检拒绝</button><button class="wb-button" @click="semNextEntry()">下一条 →</button></div></section></div></template>
           </div>
         </div>
         <section class="sem-card sem-review-banner" x-show="semBatch" role="region" aria-label="确认审阅提交"><template x-if="semBatch"><div><h3 x-text="'整批校验通过 · '+semBatch.count+' 项'"></h3><p class="sem-muted">请核对身份范围。提交将一次保存整批决定；版本变化时整批拒绝。</p><template x-for="change in semBatch.review_conditions || []" :key="change.id"><div class="sem-card"><strong x-text="change.id"></strong><p x-show="change.auto_promoted" role="alert">确认后将从效果未知改为每次调用都生效。如果仅在成功时生效，请返回调整条件。</p><p x-text="'当前条件　'+semCases(change.before)"></p><p x-text="'提交后　'+semCases(change.after)"></p></div></template><template x-for="identity in semBatch.scope" :key="identity"><p class="sem-path" x-text="identity"></p></template><div class="sem-actions"><button class="wb-button wb-button-primary" @click="semCommitReview()" :disabled="semBusy">提交本批审阅决定</button><button class="wb-button" @click="semBatch=null">返回调整</button></div></div></template></section>
-        <section class="sem-card sem-gap" x-show="semStatus.receipt?.evidence_ref"><h3>发现摘要与机器覆盖缺口</h3><p class="sem-muted" x-text="'分析函数实例：'+(semStatus.receipt?.analyzed_function_instances ?? '未测量')+(semStatus.receipt?.skipped_function_instances ? '（跳过 '+semStatus.receipt.skipped_function_instances+' 个事实不完整函数）' : '')+'；接口候选：'+(semStatus.receipt?.interface_candidates ?? '未测量')+'；已记录缺口：'+(semStatus.coverage_gap_count ?? '未测量')"></p><p class="sem-muted">函数级事实不完整、未闭合的间接调用等缺口单独记录。审阅完成只表示当前语义可用于扫描，不表示项目已经完整覆盖。</p><details><summary>缺口与模型初审诊断</summary><pre class="sem-evidence" x-text="JSON.stringify({skipped_function_instances:semStatus.receipt?.skipped_function_instances,coverage_gaps:semStatus.receipt?.coverage_gaps,blocking_coverage_gaps:semStatus.receipt?.blocking_coverage_gaps,llm:semStatus.receipt?.llm},null,2)"></pre></details><div class="sem-actions"><button class="wb-button wb-button-primary" x-show="semStatus.can_complete" @click="semAction('complete')" :disabled="semBusy || !semStatus.can_complete || semEntryDirty || semAdvancedDirty">已查看摘要，完成本轮审阅</button><button class="wb-button" @click="navigate('prepare')" :disabled="!semStatus.ready">前往扫描任务 →</button></div></section>
+        <section class="sem-card sem-gap" x-show="semStatus.receipt?.evidence_ref"><h3>发现摘要与机器覆盖缺口</h3><p class="sem-muted" x-text="'分析函数实例：'+(semStatus.receipt?.analyzed_function_instances ?? '未测量')+(semStatus.receipt?.skipped_function_instances ? '（跳过 '+semStatus.receipt.skipped_function_instances+' 个事实不完整函数）' : '')+'；接口候选：'+(semStatus.receipt?.interface_candidates ?? '未测量')+'；已记录缺口：'+(semStatus.coverage_gap_count ?? '未测量')"></p><p class="sem-muted">函数级事实不完整、未闭合的间接调用等缺口单独记录。审阅完成只表示当前语义可用于扫描，不表示项目已经完整覆盖。</p><details x-data="{expanded:false}" @toggle="expanded=$el.open"><summary>缺口与模型初审诊断</summary><template x-if="expanded"><pre class="sem-evidence" x-text="JSON.stringify({skipped_function_instances:semStatus.receipt?.skipped_function_instances,coverage_gaps:semStatus.receipt?.coverage_gaps,blocking_coverage_gaps:semStatus.receipt?.blocking_coverage_gaps,llm:semStatus.receipt?.llm},null,2)"></pre></template></details><div class="sem-actions"><button class="wb-button wb-button-primary" x-show="semStatus.can_complete" @click="semAction('complete')" :disabled="semBusy || !semStatus.can_complete || semEntryDirty || semAdvancedDirty">已查看摘要，完成本轮审阅</button><button class="wb-button" @click="navigate('prepare')" :disabled="!semStatus.ready">前往扫描任务 →</button></div></section>
         <details class="sem-card"><summary>从旧业务模型 XLSX 单向迁移</summary><p class="sem-muted">保留原工作簿；仅向尚未发现的空语义文档导入。迁移后必须重新发现并人工审阅。函数意图请维护在 Wiki；问题复核、误报反馈和业务回答保持独立。</p><label>工程内工作簿路径<input x-model="semWorkbook" aria-label="迁移工作簿路径"></label><div class="sem-actions"><button class="wb-button" @click="semAction('migrate',{workbook:semWorkbook})" :disabled="semBusy">迁移并查看报告</button><button class="wb-button" x-show="semMigrationReport" @click="semExport(semMigrationReport,'semantics-migration-report.json')">导出迁移报告</button></div><pre class="sem-evidence" x-show="semMigrationReport" x-text="JSON.stringify(semMigrationReport,null,2)"></pre></details>
       </div></template>
     </section>
@@ -616,11 +631,13 @@
     <div class="ui-subnav" x-cloak x-show="['coverage','warnings'].includes(activeTab)" aria-label="诊断导航"><button @click="navigate('coverage')" :aria-current="activeTab==='coverage' ? 'page' : null">扫描覆盖</button><button @click="openDashboard()" :aria-current="activeTab==='warnings' ? 'page' : null">工具与配置告警</button></div>
 
     <section class="wb-shell ui-overview" x-show="activeTab==='overview' && !routeError" x-cloak aria-labelledby="overview-title">
-        <div class="wb-heading"><div><h2 id="overview-title">从这里，继续你的审计。</h2><p>扫描进展、需要处理的问题，以及尚未覆盖的范围。</p></div><button class="wb-button" @click="loadPreparation();loadJobs();loadAcceptance()">刷新概览</button></div>
+        <div class="wb-heading"><div><h2 id="overview-title">从这里，继续你的审计。</h2><p>扫描进展、需要处理的问题，以及尚未覆盖的范围。</p></div><button class="wb-button" @click="loadJobs();loadAcceptance('overview')">刷新概览</button></div>
+        <p class="ui-state ui-state-loading" x-show="acceptanceLoading" role="status" x-text="reportReadLabel(acceptancePending==='job', '正在读取报告统计，可先查看工程和任务进展…')"></p>
+        <p class="ui-state ui-state-error" x-show="acceptanceError && acceptanceLoaded" x-text="acceptanceError" role="alert"></p>
         <section class="ui-next-action">
             <div class="ui-next-icon" aria-hidden="true">↗</div>
-            <div><div class="wb-eyebrow">下一步</div><h3 x-text="jobs.some(item=>['starting','running','stopping','queued'].includes(item.status)) ? '扫描正在后台进行' : !preparation || !preparationStartAllowed() || configDirty ? '检查工程，准备开始' : acceptanceLoaded && acceptanceIssues.length ? '查看扫描结果，处理需要关注的问题' : '工程已载入，开始新一轮扫描'"></h3><p x-text="diagnosticText(jobsError || preparationError) || '任务状态与覆盖结论分别记录。检查结果不代表模型连接或扫描完整性已经验证。'"></p></div>
-            <button class="wb-button wb-button-primary" @click="navigate(jobs.some(item=>['starting','running','stopping','queued'].includes(item.status)) ? 'jobs' : !preparation || !preparationStartAllowed() || configDirty ? 'prepare' : acceptanceLoaded && acceptanceIssues.length ? 'findings' : 'prepare')" x-text="jobs.some(item=>['starting','running','stopping','queued'].includes(item.status)) ? '查看运行' : !preparation || !preparationStartAllowed() || configDirty ? '检查工程' : acceptanceLoaded && acceptanceIssues.length ? '处理问题' : '新建扫描'"></button>
+            <div><div class="wb-eyebrow">下一步</div><h3 x-text="jobs.some(item=>['starting','running','stopping','queued'].includes(item.status)) ? '扫描正在后台进行' : acceptanceLoaded && acceptanceTotal ? '查看扫描结果，处理需要关注的问题' : '检查工程，准备开始'"></h3><p x-text="diagnosticText(jobsError || preparationError) || '任务状态与覆盖结论分别记录。检查结果不代表模型连接或扫描完整性已经验证。'"></p></div>
+            <button class="wb-button wb-button-primary" @click="navigate(jobs.some(item=>['starting','running','stopping','queued'].includes(item.status)) ? 'jobs' : acceptanceLoaded && acceptanceTotal ? 'findings' : 'prepare')" x-text="jobs.some(item=>['starting','running','stopping','queued'].includes(item.status)) ? '查看运行' : acceptanceLoaded && acceptanceTotal ? '处理问题' : '检查工程'"></button>
         </section>
         <div class="wb-stats ui-overview-stats">
             <button class="wb-stat" @click="findingAcceptanceFilter='confirmed';navigate('findings')"><span>已确认问题</span><strong x-text="acceptanceLoaded ? acceptanceCount('confirmed') : '—'"></strong><small>已有系统验证结论</small></button>
@@ -629,8 +646,8 @@
             <button class="wb-stat" @click="navigate('coverage')"><span>扫描覆盖</span><strong class="ui-status-value" x-text="!acceptanceCoverage ? '未测量' : acceptanceCoverage.completeness === 'complete' ? '查看范围' : '需关注'"></strong><small x-text="coverageText(acceptanceCoverage)"></small></button>
         </div>
         <div class="wb-grid">
-            <section class="wb-card"><div class="wb-card-head"><h3>最近扫描任务</h3><button class="wb-button wb-button-ghost wb-button-sm" @click="navigate('jobs')">全部任务 →</button></div><p class="ui-state ui-state-error" x-show="jobsError" x-text="diagnosticText(jobsError)"></p><p class="ui-state" x-show="!jobs.length" x-text="jobsLoading ? '正在读取任务…' : (acceptanceLoaded && acceptanceIssues.length ? '当前报告来自已有扫描结果；还没有在本界面发起的扫描任务。' : '还没有任务。从检查工程开始第一次扫描。')"></p><div class="ui-recent-jobs"><template x-for="item in jobs.slice(0,4)" :key="item.job_id"><button class="wb-job-row" @click="navigate('jobs');loadJob(item.job_id)"><span><strong x-text="jobStatusText(item.status)"></strong><small x-text="timeText(item.started_at || item.updated_at)"></small></span><span class="ui-job-id" x-text="item.job_id.slice(0,8)"></span></button></template></div></section>
-            <section class="wb-card"><div class="wb-card-head"><h3>当前工程</h3><button class="wb-button wb-button-ghost wb-button-sm" @click="navigate('project')">设置 →</button></div><dl class="wb-list"><div><dt>工程</dt><dd x-text="projectName()"></dd></div><div><dt>语言</dt><dd x-text="preparation?.project.language === 'c_cpp' ? 'C / C++' : preparation?.project.language === 'java' ? 'Java Preview' : '尚未读取'"></dd></div><div><dt>工程位置</dt><dd class="wb-path"><button type="button" class="ui-path" x-bind="pathControl(() => preparation?.project.root, '尚未读取', true)"></button></dd></div><div><dt>配置状态</dt><dd x-text="configDirty ? '有未保存修改' : preparation ? '已读取保存的配置' : '等待检查'"></dd></div></dl><p class="ui-state ui-state-error" role="alert" x-show="preparationError" x-text="diagnosticText(preparationError)"></p><p class="wb-muted ui-card-note">同一工程的不同编译变体分别保留证据与结论。</p></section>
+            <section class="wb-card"><div class="wb-card-head"><h3>最近扫描任务</h3><button class="wb-button wb-button-ghost wb-button-sm" @click="navigate('jobs')">全部任务 →</button></div><p class="ui-state ui-state-error" x-show="jobsError" x-text="diagnosticText(jobsError)"></p><p class="ui-state" x-show="!jobs.length" x-text="jobsLoading ? '正在读取任务…' : (acceptanceLoaded && acceptanceTotal ? '当前报告来自已有扫描结果；还没有在本界面发起的扫描任务。' : '还没有任务。从检查工程开始第一次扫描。')"></p><div class="ui-recent-jobs"><template x-for="item in jobs.slice(0,4)" :key="item.job_id"><button class="wb-job-row" @click="navigate('jobs');loadJob(item.job_id)"><span><strong x-text="jobStatusText(item.status)"></strong><small x-text="timeText(item.started_at || item.updated_at)"></small></span><span class="ui-job-id" x-text="item.job_id.slice(0,8)"></span></button></template></div></section>
+            <section class="wb-card"><div class="wb-card-head"><h3>当前工程</h3><button class="wb-button wb-button-ghost wb-button-sm" @click="navigate('project')">设置 →</button></div><dl class="wb-list"><div><dt>工程</dt><dd x-text="projectName()"></dd></div><div><dt>语言</dt><dd x-text="(preparation?.project.language || structuredConfig?.project?.language) === 'c_cpp' ? 'C / C++' : (preparation?.project.language || structuredConfig?.project?.language) === 'java' ? 'Java Preview' : '尚未读取'"></dd></div><div><dt>工程位置</dt><dd class="wb-path"><button type="button" class="ui-path" x-bind="pathControl(() => savedProjectRoot(), '尚未读取', true)"></button></dd></div><div><dt>配置状态</dt><dd x-text="configDirty ? '有未保存修改' : structuredConfigAvailable ? '已读取保存的配置' : '等待检查'"></dd></div></dl><p class="ui-state ui-state-error" role="alert" x-show="preparationError" x-text="diagnosticText(preparationError)"></p><p class="wb-muted ui-card-note">同一工程的不同编译变体分别保留证据与结论。</p></section>
         </div>
         <p class="ui-source-note" x-text="acceptanceSource === 'current' ? '问题统计来自当前报告；暂无数据时不显示为零。' : '问题统计来自选定任务快照；进入当前问题工作台时将重新读取当前报告。'"></p>
     </section>
@@ -735,8 +752,9 @@
         <div class="wb-heading"><div><h2 id="wb-jobs-title">扫描任务与运行记录</h2><p>页面重连后读取后台保存的状态；断线时保留最近一次记录。</p></div><button type="button" class="wb-button" @click="loadJobs(); if(job) loadJob(job.job_id)" :disabled="jobsLoading">刷新作业</button></div>
         <p class="ui-state ui-state-error" x-show="jobsError" role="alert"><span x-text="diagnosticText(jobsError)"></span> 最近状态可能已过期，控制操作暂不可用。</p>
         <p class="ui-state ui-state-error" x-show="jobActionError" x-text="diagnosticText(jobActionError)" role="alert"></p>
-        <section class="wb-card schedule-history"><div class="wb-card-head"><h3>扫描计划</h3><button class="wb-button" @click="loadSchedules()">刷新计划</button></div><p class="ui-state ui-state-error" x-show="schedulesError" x-text="diagnosticText(schedulesError)"></p><p class="ui-state" x-show="!schedules.length && !schedulesError">暂无计划。可以指定开始和结束时间，或选择每日窗口续扫。</p>
-            <template x-for="schedule in schedules" :key="schedule.schedule_id"><article class="schedule-history-row"><div><strong x-text="scheduleStatus(schedule.status)"></strong><p x-text="presetLabel(schedule.scan_depth)"></p><p x-show="schedule.next_start_at" x-text="'下次开始：' + timeText(schedule.next_start_at)"></p><p x-show="schedule.window_end_at" x-text="'本轮截止：' + timeText(schedule.window_end_at)"></p><p x-show="schedule.job_status" x-text="'实际作业：' + jobStatusText(schedule.job_status)"></p><p class="ui-state ui-state-error" role="alert" x-show="schedule.error" x-text="schedule.error?.message || schedule.error"></p></div><div class="wb-actions"><button class="wb-button" x-show="schedule.job_id" @click="loadJob(schedule.job_id)">查看运行记录</button><button class="wb-button wb-button-danger" x-show="['waiting','running','blocked'].includes(schedule.status)" @click="cancelSchedule(schedule)" :disabled="schedulesBusy || !!scheduleCommand">取消计划并停止当前运行</button></div></article></template>
+        <section class="wb-card schedule-history" x-data="{ scheduleLimit: 30 }"><div class="wb-card-head"><h3>扫描计划</h3><button class="wb-button" @click="loadSchedules()">刷新计划</button></div><p class="ui-state ui-state-error" x-show="schedulesError" x-text="diagnosticText(schedulesError)"></p><p class="ui-state" x-show="!schedules.length && !schedulesError">暂无计划。可以指定开始和结束时间，或选择每日窗口续扫。</p>
+            <template x-for="schedule in (activeTab==='jobs' ? schedules.slice(0,scheduleLimit) : [])" :key="schedule.schedule_id"><article class="schedule-history-row"><div><strong x-text="scheduleStatus(schedule.status)"></strong><p x-text="presetLabel(schedule.scan_depth)"></p><p x-show="schedule.next_start_at" x-text="'下次开始：' + timeText(schedule.next_start_at)"></p><p x-show="schedule.window_end_at" x-text="'本轮截止：' + timeText(schedule.window_end_at)"></p><p x-show="schedule.job_status" x-text="'实际作业：' + jobStatusText(schedule.job_status)"></p><p class="ui-state ui-state-error" role="alert" x-show="schedule.error" x-text="schedule.error?.message || schedule.error"></p></div><div class="wb-actions"><button class="wb-button" x-show="schedule.job_id" @click="loadJob(schedule.job_id)">查看运行记录</button><button class="wb-button wb-button-danger" x-show="['waiting','running','blocked'].includes(schedule.status)" @click="cancelSchedule(schedule)" :disabled="schedulesBusy || !!scheduleCommand">取消计划并停止当前运行</button></div></article></template>
+            <button class="wb-button" x-show="schedules.length>scheduleLimit" @click="scheduleLimit+=30">继续显示计划</button>
             <div class="wb-notice wb-notice-warning" x-show="scheduleCommand && !schedulesBusy">计划请求尚未确认。<button class="wb-button" @click="sendScheduleCommand()">核对并重试计划</button></div>
         </section>
         <div class="wb-notice wb-notice-warning" x-show="jobCommand && !jobBusy">操作结果尚未确认，原请求标识已保留。<button type="button" class="wb-button" @click="sendJobCommand()">核对并重试原请求</button></div>
@@ -768,23 +786,25 @@
                     <p class="ui-state" x-show="job.prevalidation_plan?.status==='skipped'" x-text="job.prevalidation_plan?.message" role="status"></p>
                     <p class="ui-state ui-state-error" x-show="job.error" x-text="jobErrorText(job.error)" role="alert"></p>
                     <template x-for="(reason, index) in (job.capabilities?.reasons || [])" :key="index"><p class="wb-muted" x-text="capabilityReason(reason)"></p></template>
-                    <div class="wb-actions" style="margin-top:20px"><button type="button" class="wb-button wb-button-primary" x-show="job.validation_progress && !job.report?.available" @click="openValidationFindings(job.job_id)">查看已验出问题</button><button type="button" class="wb-button wb-button-primary" @click="openJobResult()" :disabled="!job.report?.available">查看本轮结果</button><button type="button" class="wb-button" @click="controlJob('resume')" :disabled="!job.capabilities?.resume || jobBusy || !!jobCommand || !!jobsError">继续扫描</button><button type="button" class="wb-button wb-button-danger" @click="controlJob('cancel')" :disabled="!job.capabilities?.cancel || jobBusy || !!jobCommand || !!jobsError">停止并保留已有结果</button></div>
+                    <div class="wb-actions" style="margin-top:20px"><button type="button" class="wb-button wb-button-primary" x-show="job.validation_progress && !job.report?.available" @click="openValidationFindings(job.job_id)">查看已验出问题</button><button type="button" class="wb-button wb-button-primary" @click="openJobResult()" :disabled="!job.report?.available || acceptancePending==='job'">查看本轮结果</button><button type="button" class="wb-button" @click="controlJob('resume')" :disabled="!job.capabilities?.resume || jobBusy || !!jobCommand || !!jobsError">继续扫描</button><button type="button" class="wb-button wb-button-danger" @click="controlJob('cancel')" :disabled="!job.capabilities?.cancel || jobBusy || !!jobCommand || !!jobsError">停止并保留已有结果</button></div>
                     <p class="wb-muted" x-show="job.status === 'stopping'">已请求停止，仍在等待后台确认扫描进程退出；当前并非已停止。</p>
                     <p class="wb-notice wb-notice-warning">停止会停止新增工作、协作收尾并记录未决范围。重新尝试会创建新的运行并重核输入，不保证只处理剩余项；恢复时清空上轮停止窗口，不自动沿用配置或上轮截止时间。</p>
+                    <p class="ui-state ui-state-loading" x-show="acceptancePending==='job'" role="status" x-text="reportReadLabel(true, '正在核对本轮报告与运行记录，可先查看其他页面…')"></p>
                     <p class="ui-state ui-state-error" x-show="jobResultError" x-text="jobResultError" role="alert"></p>
                     <details class="wb-technical"><summary>作业身份与产物</summary><dl class="wb-list"><div><dt>作业</dt><dd class="wb-path" x-text="job.job_id"></dd></div><div><dt>本次运行</dt><dd class="wb-path" x-text="job.run_id"></dd></div><div><dt>输入版本</dt><dd class="wb-path" x-text="job.input_revision || '未记录'"></dd></div></dl><template x-for="(artifact,index) in (job.artifacts || [])" :key="index"><p class="wb-path"><span x-text="uiLabel(artifact.kind) + ' · ' + uiLabel(artifact.status) + ' · '"></span><button type="button" class="ui-path" x-bind="pathControl(() => artifact.path)"></button></p></template></details>
                 </section></template>
                 <section class="wb-card" x-show="job"><h3>集中待回答</h3><p class="wb-muted">问题不会阻塞其他工作。验收时补充前提，再核验受影响结论。</p><p class="ui-state" x-show="!job?.questions?.length">当前没有已记录的业务问题。</p><template x-for="question in (job?.questions || [])" :key="question.id"><article class="wb-notice"><strong x-text="question.question"></strong><p x-text="'影响范围：' + (question.affected_scope || '待明确')"></p><p x-text="question.impact"></p><p x-text="'当前处理：' + (question.current_assumption || '保留未知')"></p></article></template></section>
             </div>
             <div class="wb-stack">
-                <section class="wb-card"><h3>本工程作业</h3><p class="ui-state" x-show="!jobs.length" x-text="jobsReady ? '还没有后台作业。' : '等待作业服务连接。'"></p><div class="wb-list"><template x-for="item in jobs" :key="item.job_id"><button type="button" class="wb-job-row" :aria-pressed="job?.job_id === item.job_id" @click="loadJob(item.job_id)"><span><strong x-text="jobStatusText(item.status)"></strong><small x-text="timeText(item.started_at || item.updated_at)"></small><small x-show="item.validation_progress" x-text="validationProgressText(item.validation_progress)"></small></span><span x-text="item.job_id.slice(0, 8)"></span></button></template></div></section>
+                <section class="wb-card"><h3>本工程作业</h3><p class="ui-state" x-show="!jobs.length" x-text="jobsReady ? '还没有后台作业。' : '等待作业服务连接。'"></p><div class="wb-list"><template x-for="item in (activeTab==='jobs' ? jobs.slice(0,jobLimit) : [])" :key="item.job_id"><button type="button" class="wb-job-row" :aria-pressed="job?.job_id === item.job_id" @click="loadJob(item.job_id)"><span><strong x-text="jobStatusText(item.status)"></strong><small x-text="timeText(item.started_at || item.updated_at)"></small><small x-show="item.validation_progress" x-text="validationProgressText(item.validation_progress)"></small></span><span x-text="item.job_id.slice(0, 8)"></span></button></template></div><button type="button" class="wb-button" x-show="jobs.length>jobLimit" @click="jobLimit+=30">继续显示较早作业</button></section>
                 <section class="wb-card" x-show="job"><h3>最近活动</h3><p class="ui-state ui-state-error" role="alert" x-show="jobEventsError" x-text="jobEventsError"></p><p class="ui-state" x-show="!jobEvents.length">尚无活动记录。</p><template x-for="event in jobEvents.slice().reverse()" :key="event.seq"><div class="wb-event"><time x-text="timeText(event.at)"></time><span x-text="jobEventText(event)"></span></div></template><p class="wb-muted" x-show="jobEvents.length >= 80">显示最近 80 条已读取活动。</p></section>
             </div>
         </div>
     </section>
 
     <section class="wb-shell" x-show="activeTab==='coverage' && !routeError" x-cloak aria-labelledby="coverage-title">
-        <div class="wb-heading"><div><h2 id="coverage-title">看清已经检查与尚未覆盖的范围。</h2><p>任务结束、没有发现问题，与覆盖完整是不同的状态。</p></div><button class="wb-button" @click="loadAcceptance()" :disabled="acceptanceLoading">加载当前报告</button></div>
+        <div class="wb-heading"><div><h2 id="coverage-title">看清已经检查与尚未覆盖的范围。</h2><p>任务结束、没有发现问题，与覆盖完整是不同的状态。</p></div><button class="wb-button" @click="loadAcceptance('coverage')" :disabled="acceptanceLoading">加载当前报告</button></div>
+        <p class="ui-state ui-state-loading" x-show="acceptanceLoading" role="status" x-text="reportReadLabel(acceptancePending==='job', '正在读取覆盖范围与编译实例，可先切换到其他页面…')"></p>
         <div class="ui-report-source"><span x-text="acceptanceSource === 'current' ? '当前报告' : '选定任务快照'"></span><span class="wb-path" x-text="acceptanceReportId ? '报告 ' + acceptanceReportId.slice(0,12) : '尚未载入报告'"></span><span x-text="coverageText(acceptanceCoverage)"></span></div>
         <p class="ui-state ui-state-error" role="alert" x-show="acceptanceError" x-text="acceptanceError"></p>
         <section class="wb-card">
@@ -793,7 +813,8 @@
             <template x-for="(gap, index) in coverageGaps(acceptanceCoverage)" :key="index"><article class="wb-notice wb-notice-warning" x-text="gapText(gap)"></article></template>
             <p class="ui-state" x-show="!coverageGaps(acceptanceCoverage).length" x-text="acceptanceCoverage ? '报告未列出具体缺口，请结合上方完整性与构建覆盖判断。' : '尚无覆盖数据。'"></p>
         </section>
-        <section class="wb-card" aria-labelledby="wb-instance-title" x-show="acceptanceLoaded">
+        <section class="wb-card" aria-labelledby="wb-instance-title" x-show="acceptanceLoaded && ['full','coverage'].includes(acceptanceView)"
+            x-data="{ visibleInstances: [], gapLimit: 30 }" x-effect="visibleInstances = activeTab==='coverage' ? instanceFiltered() : []">
             <div class="wb-card-head"><h3 id="wb-instance-title">编译实例结果</h3><span class="ui-tag">按编译变体分别记录</span></div>
             <p class="wb-muted">同一函数在不同编译配置下可能产生不同结果。以下计数属于当前展示的报告；已分析数量可能包含复用结果。</p>
             <dl class="wb-list">
@@ -807,8 +828,8 @@
             </dl>
             <p class="wb-notice wb-notice-warning">实例身份范围完整不等于全扫描覆盖完整，也不代表项目安全。缺少执行或复用计数时保持未测量。</p>
             <p class="ui-state" x-show="!instancePlan">此报告未提供逐编译实例结果，覆盖状态未知。</p>
-            <label class="wb-field" x-show="instanceRows().length">查找编译实例<input type="search" class="wb-search" x-model="instanceSearch" @input="instanceLimit=12" placeholder="函数、源文件或构建身份"></label>
-            <template x-for="item in instanceFiltered().slice(0, instanceLimit)" :key="item.rowKey">
+            <label class="wb-field" x-show="instanceRows().length">查找编译实例<input type="search" class="wb-search" x-model.debounce.150ms="instanceSearch" @input="instanceLimit=12" placeholder="函数、源文件或构建身份"></label>
+            <template x-for="item in visibleInstances.slice(0, instanceLimit)" :key="item.rowKey">
                 <article class="wb-card">
                     <div class="wb-card-head"><h4 class="wb-path" x-text="item.displayName + ' · 实例 ' + (item.rowKey + 1)"></h4><span class="ui-tag" x-text="instanceStatus(item)"></span></div>
                     <p class="wb-path"><button type="button" class="ui-path" x-bind="pathControl(() => item.source, '源文件未记录')"></button></p>
@@ -824,10 +845,11 @@
                     </details>
                 </article>
             </template>
-            <p class="ui-state" x-show="instancePlan && !instanceFiltered().length" x-text="instanceSearch ? '没有匹配的编译实例。' : '报告未列出实例；不能据此推断已完成。'"></p>
-            <button type="button" class="wb-button" x-show="instanceFiltered().length > instanceLimit" @click="instanceLimit += 12">继续显示编译实例</button>
+            <p class="ui-state" x-show="instancePlan && !visibleInstances.length" x-text="instanceSearch ? '没有匹配的编译实例。' : '报告未列出实例；不能据此推断已完成。'"></p>
+            <button type="button" class="wb-button" x-show="visibleInstances.length > instanceLimit" @click="instanceLimit += 12">继续显示编译实例</button>
             <details class="wb-technical" x-show="instancePlan?.gaps?.length || instancePlan?.scan_coverage_reasons?.length"><summary>查看实例规划与扫描覆盖缺口</summary>
-                <template x-for="(gap, index) in (instancePlan?.gaps || [])" :key="index"><p class="wb-path" x-text="gapText(gap)"></p></template>
+                <template x-for="(gap, index) in (activeTab==='coverage' ? (instancePlan?.gaps || []).slice(0,gapLimit) : [])" :key="index"><p class="wb-path" x-text="gapText(gap)"></p></template>
+                <button type="button" class="wb-button" x-show="instancePlan?.gaps?.length > gapLimit" @click="gapLimit += 30">继续显示覆盖缺口</button>
                 <template x-for="(reason, index) in (instancePlan?.scan_coverage_reasons || [])" :key="index"><p class="wb-path" x-text="reason"></p></template>
             </details>
         </section>
@@ -837,20 +859,21 @@
         <div class="wb-heading"><div><h2 id="wb-acceptance-title">任务结果快照</h2><p>保留选定运行的结果与来源。当前问题可进入工作台复核；历史快照保持只读。</p></div><button type="button" class="wb-button" @click="loadAcceptance()" :disabled="acceptanceLoading">加载当前报告</button></div>
         <p class="wb-notice" x-show="acceptanceSource !== 'current'">正在查看选定作业的报告。详细验收前将核对它是否仍是当前报告。</p>
         <p class="ui-state ui-state-error" x-show="acceptanceError" x-text="acceptanceError" role="alert"></p>
-        <p class="ui-state ui-state-loading" x-show="acceptanceLoading" role="status">正在读取包含待复核项的完整问题列表…</p>
+        <p class="ui-state ui-state-loading" x-show="acceptanceLoading" role="status" x-text="reportReadLabel(acceptancePending==='job', '正在读取包含待复核项的完整问题列表…')"></p>
         <div class="wb-stats"><template x-for="state in ['confirmed','business_conditional','pending']" :key="state"><button type="button" class="wb-stat" :aria-pressed="acceptanceFilter === state" @click="setAcceptanceFilter(state)"><span x-text="acceptanceLabel(state)"></span><strong x-text="acceptanceCount(state)"></strong><small x-text="({confirmed:'已有验证结论，查看触发条件',business_conditional:'技术证据与业务前提分开验收',pending:'证据尚未闭合，继续保留风险',gaps:'未覆盖或未完成的范围'})[state]"></small></button></template></div>
         <p class="wb-notice" x-text="coverageText(acceptanceCoverage)"></p>
         <p class="wb-notice wb-notice-warning" x-show="acceptanceLoaded && acceptanceIssues.some(item => !item.acceptance)">此报告尚无服务端验收投影，问题暂列待确认。请更新服务后刷新，不从置信度推定确认。</p>
-        <section class="wb-card" x-show="acceptanceFilter !== 'gaps'" :aria-busy="acceptanceLoading">
+        <section class="wb-card" x-show="acceptanceFilter !== 'gaps' && !acceptanceLoading && !acceptanceCounts" :aria-busy="acceptanceLoading"
+                 x-data="{ visibleIssues: [] }" x-effect="visibleIssues = activeTab==='acceptance' ? acceptanceFiltered() : []">
             <div class="wb-card-head"><h3 x-text="acceptanceLabel(acceptanceFilter) + '问题'"></h3><button type="button" class="wb-button" @click="setAcceptanceFilter('ruled_out')" x-text="'已排除（' + acceptanceCount('ruled_out') + '）'"></button></div>
             <label class="wb-field">查找问题<input class="wb-search" type="search" x-model="acceptanceSearch" @input="acceptanceLimit=30" placeholder="函数、文件、资源、触发条件或构建"></label>
-            <p class="ui-state" x-show="!acceptanceFiltered().length" x-text="!acceptanceLoaded ? '尚无可验收报告。完成扫描后在这里查看结果。' : acceptanceSearch ? '没有匹配的问题，试试其他关键词。' : '此分类暂无问题。请同时检查其他分类与覆盖缺口。'"></p>
-            <template x-for="(issue, index) in acceptanceFiltered().slice(0, acceptanceLimit)" :key="issue.issue_id || index"><article class="wb-result">
+            <p class="ui-state" x-show="!visibleIssues.length" x-text="!acceptanceLoaded ? '尚无可验收报告。完成扫描后在这里查看结果。' : acceptanceSearch ? '没有匹配的问题，试试其他关键词。' : '此分类暂无问题。请同时检查其他分类与覆盖缺口。'"></p>
+            <template x-for="(issue, index) in visibleIssues.slice(0, acceptanceLimit)" :key="issue.issue_id || index"><article class="wb-result">
                 <div><span class="ui-tag" :class="'is-' + acceptanceState(issue)" x-text="acceptanceLabel(acceptanceState(issue))"></span><span class="ui-tag" :class="getSeverityClass(issue.impact_level)" x-text="severityLabel(issue.impact_level)"></span><span class="ui-tag" :title="issue.category || issue.defect_class" x-text="uiLabel(issue.category || issue.defect_class, '自定义类别')"></span></div>
                 <div><h4 x-text="issue.acceptance?.trigger_summary || issue.root_cause || issue.description || issue.function || '待核对的问题'"></h4><p class="wb-path"><button type="button" class="ui-path" x-bind="pathControl(() => issue.location || issue.file, '位置尚未定位')"></button></p><p x-text="'资源：' + (issue.acceptance?.resource_label || '尚未标注') + ' · 来源：' + numberText(issue.acceptance?.sources_count)"></p><p class="wb-path" x-text="'构建：' + (issue.acceptance?.build_context_id || '身份未知，不与其他构建合并')"></p><p x-text="'复现：' + (issue.acceptance?.reproduction?.summary || ({not_measured:'未测量',not_run:'未运行',unavailable:'暂不可用',reproduced:'已复现',not_reproduced:'本次未复现，不等于安全'})[issue.acceptance?.reproduction?.status] || '详见证据材料')"></p></div>
                 <button type="button" class="wb-button" @click="openAcceptanceIssue(issue)">查看证据与反馈</button>
             </article></template>
-            <button type="button" class="wb-button" x-show="acceptanceFiltered().length > acceptanceLimit" @click="acceptanceLimit += 30" x-text="'继续显示（剩余 ' + (acceptanceFiltered().length - acceptanceLimit) + ' 条）'"></button>
+            <button type="button" class="wb-button" x-show="visibleIssues.length > acceptanceLimit" @click="acceptanceLimit += 30" x-text="'继续显示（剩余 ' + (visibleIssues.length - acceptanceLimit) + ' 条）'"></button>
         </section>
     </section>
 
@@ -862,10 +885,19 @@
             <div class="sem-actions" role="group" aria-label="报告视图">
                 <button class="wb-button wb-button-sm" @click="setReportView('default')" :aria-pressed="reportView==='default'">仅已验证</button>
                 <button class="wb-button wb-button-sm" @click="setReportView('with_needs_review')" :aria-pressed="reportView==='with_needs_review'">含需复核</button>
-                <button class="wb-button wb-button-sm" @click="setReportView('suppressed')" :aria-pressed="reportView==='suppressed'" x-text="'已抑制误报 ('+(viewSummary?.suppressed?.issue_count || 0)+')'"></button>
+                <button class="wb-button wb-button-sm" @click="setReportView('suppressed')" :aria-pressed="reportView==='suppressed'" x-text="'已抑制误报 ('+(viewSummary?.suppressed?.issue_count ?? (findingsLoading ? '—' : 0))+')'"></button>
             </div>
         </div>
-        <div class="wb-actions"><button class="wb-button" @click="refreshData()">刷新</button><button class="wb-button" x-show="!findingsJobId && activeValidationJob()" @click="openValidationFindings(activeValidationJob().job_id)">查看已验出问题</button><button class="wb-button" x-show="findingsJobId" @click="openValidationFindings()">返回项目报告</button><details class="ui-report-menu" x-show="!findingsJobId"><summary class="wb-button">导入与导出</summary><div><button @click="exportOfflinePage()" :disabled="exportingReport" x-text="exportingReport ? '导出中…' : '离线导出'"></button><button @click="triggerOfflineImport()" :disabled="importingReviews">导入 Markdown / ZIP</button><button @click="triggerDirectoryImport()" :disabled="importingReviews">导入目录</button></div></details><button class="wb-button" @click="saveFindings()" :disabled="findingsReadOnly() || savingFindings || savingSingleFinding" x-text="savingFindings ? '保存中…' : '保存全部复核草稿'"></button><button type="button" class="wb-button ui-shortcut-button" @click="showShortcutHelp = !showShortcutHelp" :aria-expanded="showShortcutHelp" title="键盘快捷键（?）">快捷键</button></div>
+        <div class="wb-actions"><button class="wb-button" @click="refreshData()">刷新</button><button class="wb-button" x-show="!findingsJobId && activeValidationJob()" @click="openValidationFindings(activeValidationJob().job_id)">查看已验出问题</button><button class="wb-button" x-show="findingsJobId" @click="openValidationFindings()">返回项目报告</button>
+            <details class="ui-report-menu" x-show="!findingsJobId">
+                <summary class="wb-button">导入与导出</summary>
+                <div>
+                    <button @click="exportOfflinePage(); $el.closest('details').open=false" :disabled="findingsReadOnly() || exportingReport || importingReviews || savingFindings || savingSingleFinding" x-text="exportingReport ? '导出中…' : '离线导出'"></button>
+                    <button @click="triggerOfflineImport()" :disabled="importingReviews || exportingReport">导入 Markdown / ZIP</button>
+                    <button @click="triggerDirectoryImport()" :disabled="importingReviews || exportingReport">导入目录</button>
+                </div>
+            </details>
+            <button class="wb-button" @click="saveFindings()" :disabled="findingsReadOnly() || savingFindings || savingSingleFinding" x-text="savingFindings ? '保存中…' : '保存全部复核草稿'"></button><button type="button" class="wb-button ui-shortcut-button" @click="showShortcutHelp = !showShortcutHelp" :aria-expanded="showShortcutHelp" title="键盘快捷键（?）">快捷键</button></div>
         <div class="ui-shortcut-help" x-show="showShortcutHelp" x-transition @click.outside="showShortcutHelp = false" @keydown.escape.window="showShortcutHelp = false" role="dialog" aria-label="键盘快捷键">
             <dl>
                 <div><dt><kbd>j</kbd> / <kbd>k</kbd></dt><dd>下一条 / 上一条问题</dd></div>
@@ -877,6 +909,12 @@
             <p>在输入框中打字时快捷键不会触发。</p>
         </div>
     </section>
+    <p class="ui-state ui-state-loading" role="status" x-cloak x-show="activeTab==='findings' && exportingReport" x-text="offlineExportLabel()"></p>
+    <p class="ui-state ui-state-loading" role="status" x-cloak x-show="activeTab==='findings' && importingReviews" x-text="offlineImportLabel()"></p>
+    <p class="ui-state ui-state-error" role="alert" x-cloak x-show="activeTab==='findings' && !findingsJobId && offlineExportError">
+        <span x-text="offlineExportError"></span>
+        <button type="button" class="wb-button wb-button-sm" @click="offlineExportError=''">关闭</button>
+    </p>
     <section class="wb-notice wb-notice-warning" x-cloak x-show="activeTab==='findings' && findingsPartial && !routeError" role="status">
         <strong x-text="'当前为实时部分结果（' + ({running:'进行中',interrupted:'已暂停',completed:'等待正式报告'})[findingsValidationProgress?.state] + '）'"></strong>
         <p x-text="validationProgressText(findingsValidationProgress)"></p>
@@ -886,26 +924,30 @@
     <p class="ui-state" x-cloak x-show="activeTab==='findings' && findingsMissing && !findingsLoading && !findingsJobError && !routeError">当前项目尚未生成报告。请在扫描完成后刷新。</p>
     <input type="file" x-ref="reviewDirectoryInput" @change="importOfflinePage($event)" class="hidden" webkitdirectory multiple>
     <input type="file" x-ref="offlineImportInput" @change="importOfflinePage($event)" class="hidden" accept=".md,.zip" multiple>
-    <section class="memory-folds" x-cloak x-show="activeTab==='findings' && reportView==='suppressed' && !routeError && !findingsMissing && !findingsJobError">
+    <p class="ui-state ui-state-loading" role="status" x-cloak x-show="activeTab==='findings' && findingsLoading && (reportView==='suppressed' || selectedFinding)" x-text="reportReadLabel(!!findingsJobId, '正在读取报告…')"></p>
+    <section class="memory-folds" x-cloak x-show="activeTab==='findings' && reportView==='suppressed' && !routeError && !findingsMissing && !findingsJobError && !findingsLoading">
       <template x-for="group in [['suppressed_by_human_baseline','同点基线'],['suppressed_by_review_memory','历史记忆核验']]" :key="group[0]">
-        <section class="sem-card"><h3 x-text="group[1]"></h3><p class="sem-muted" x-show="!findings.some(i=>i.candidate_disposition===group[0])">该组没有已抑制误报。</p>
-          <template x-for="i in findings.filter(i=>i.candidate_disposition===group[0])" :key="JSON.stringify([i.issue_id,i.build_context_id])"><article class="memory-record">
+        <section class="sem-card" x-data="{ rows: [], limit: 30 }" x-effect="rows=activeTab==='findings' && reportView==='suppressed' ? findings.filter(i=>i.candidate_disposition===group[0]) : []"><h3 x-text="group[1]"></h3><p class="sem-muted" x-show="!rows.length">该组没有已抑制误报。</p>
+          <template x-for="i in rows.slice(0,limit)" :key="JSON.stringify([i.issue_id,i.build_context_id])"><article class="memory-record">
             <header><strong x-text="i.title || i.description || i.function"></strong><button class="wb-button" @click="selectFinding(i)">查看证据</button><button class="wb-button" :disabled="findingsReadOnly() || memoryBusy" @click="restoreSuppression(i)">一键恢复 / 推翻</button></header>
             <small x-text="[i.function,i.location,i.build_context_id].filter(Boolean).join(' · ')"></small><p x-text="i.suppression_metadata?.user_rebuttal || i.origin_rebuttals?.join(' · ') || i.user_rebuttal"></p>
             <p x-text="i.suppression_metadata?.verification_summary || i.validation_reasoning"></p><small x-text="(i.suppression_metadata?.supporting_refs || []).join(' · ')"></small>
-          </article></template></section></template></section>
-    <div x-show="activeTab==='findings' && (reportView!=='suppressed' || selectedFinding) && !routeError && !findingsMissing && !findingsJobError" class="findings-shell" x-cloak>
+          </article></template>
+          <button type="button" class="wb-button" x-show="rows.length>limit" @click="limit+=30">继续显示已抑制问题</button>
+        </section></template></section>
+    <div x-show="activeTab==='findings' && (reportView!=='suppressed' || selectedFinding) && !routeError && !findingsMissing && !findingsJobError" class="findings-shell" x-cloak
+         x-effect="refreshFindingQueue()">
         <div class="mobile-findings-switch">
             <button type="button" class="wb-button wb-button-sm flex-1" :class="mobileFindingView === 'queue' ? 'wb-button-primary' : ''" @click="mobileFindingView='queue'">问题列表</button>
             <button type="button" class="wb-button wb-button-sm flex-1" :class="mobileFindingView === 'detail' ? 'wb-button-primary' : ''" @click="mobileFindingView='detail'">问题详情</button>
         </div>
 
         <div class="finding-queue-pane" :class="mobileFindingView === 'detail' ? 'mobile-hidden' : ''"
-             x-data="{ queue: [] }" x-effect="queue = activeTab === 'findings' && !routeError ? sortedFindings() : []">
+             x-effect="locateSelectedFinding()">
             <div class="glass rounded-lg p-4 gap-3">
                 <div class="ui-queue-head">
                     <h2>问题列表</h2>
-                    <span class="ui-queue-count" :title="'符合筛选 ' + queue.length + ' 条，本视图共 ' + findings.length + ' 条'"><b x-text="queue.length"></b> / <span x-text="findings.length"></span></span>
+                    <span class="ui-queue-count" x-show="currentReportId" :title="'符合筛选 ' + findingQueue.length + ' 条，本视图共 ' + findings.length + ' 条'"><b x-text="findingQueue.length"></b> / <span x-text="findings.length"></span></span>
                     <button type="button" class="ui-filter-toggle" :class="showFindingFilters ? 'is-open' : ''" @click="showFindingFilters = !showFindingFilters" :aria-expanded="showFindingFilters" title="展开筛选（f）"><span>筛选</span><b x-show="hiddenFindingFilterCount()" x-text="hiddenFindingFilterCount()"></b><span aria-hidden="true" x-text="showFindingFilters ? '▴' : '▾'"></span></button>
                 </div>
 
@@ -948,7 +990,7 @@
                         <summary>状态说明</summary>
                         <p><b>系统结论</b>：系统能否从报告复算出证明。已确认 = 证明可复算；待确认 = 证据未闭合；业务前提待确认 = 需要你提供业务约定。</p>
                         <p><b>验证状态</b>：验证器或人工对这条问题的判断，角标标明来源（AI / 规则 / 人工）。人工判断不会改变系统结论。</p>
-                        <p x-show="statusRelationText()" x-text="statusRelationText()"></p>
+                        <p x-text="activeTab==='findings' && showFindingFilters ? statusRelationText() : ''"></p>
                     </details>
 
                     <div class="ui-advanced-filters">
@@ -1015,7 +1057,8 @@
                 </div>
 
                 <div class="finding-list-scroll">
-                    <template x-for="finding in queue.slice(0, findingLimit)" :key="finding.uid">
+                    <button type="button" class="wb-button" x-show="findingStart > 0" @click="findingStart -= 50; findingLimit += 50">显示前 50 条</button>
+                    <template x-for="finding in findingQueue.slice(findingStart, findingStart + findingLimit)" :key="finding.uid">
                         <div role="button" tabindex="0" :aria-pressed="selectedFinding?.uid === finding.uid"
                             @keydown.enter.prevent="selectFinding(finding)" @keydown.space.prevent="selectFinding(finding)"
                             @click="selectFinding(finding)"
@@ -1033,8 +1076,8 @@
                             <p class="ui-card-meta"><code x-text="findingShortLocation(finding)"></code><span x-show="finding.function" x-text="finding.function"></span><span class="ui-variant-tag" x-show="findingNeedsBuildTag(finding)" x-text="'构建 ' + findingBuildId(finding).slice(0,8)"></span></p>
                         </div>
                     </template>
-                    <button type="button" class="wb-button" x-show="queue.length > findingLimit" @click="findingLimit += 50" x-text="'继续显示（剩余 ' + (queue.length - findingLimit) + ' 条）'"></button>
-                    <div x-show="!queue.length && !findingsJobError" class="ui-state" x-text="findingsLoading || !currentReportId ? '正在载入报告…' : (findings.length ? '当前筛选下没有问题。可在上方移除筛选条件。' : '当前报告没有问题。')">
+                    <button type="button" class="wb-button" x-show="findingQueue.length > findingStart + findingLimit" @click="findingLimit += 50" x-text="'继续显示（剩余 ' + (findingQueue.length - findingStart - findingLimit) + ' 条）'"></button>
+                    <div x-show="!findingQueue.length && !findingsJobError" class="ui-state" x-text="findingsLoading || !currentReportId ? reportReadLabel(!!findingsJobId, '正在载入报告…') : (findings.length ? '当前筛选下没有问题。可在上方移除筛选条件。' : '当前报告没有问题。')">
                     </div>
                 </div>
             </div>
@@ -1061,9 +1104,9 @@
                                 <button type="button" class="ui-tag ui-tag-link" x-show="selectedFinding.rule_id || selectedFinding.rule" @click="openRuleFromFinding(selectedFinding)" :title="'在规则目录中查看：' + (selectedFinding.rule_id || selectedFinding.rule)"><span>规则</span><span class="ui-tag-value" x-text="selectedFinding.rule_id || selectedFinding.rule"></span></button>
                             </div>
                             <div class="ui-pager" role="group" aria-label="切换问题">
-                                <button type="button" class="wb-button wb-button-sm" @click="stepFinding(-1)" :disabled="!hasPreviousFinding()" aria-label="上一条" title="上一条（k）">‹ 上一条</button>
+                                <button type="button" class="wb-button wb-button-sm" @click="stepFinding(-1)" :disabled="findingIndex <= 0" aria-label="上一条" title="上一条（k）">‹ 上一条</button>
                                 <span x-text="findingPosition()"></span>
-                                <button type="button" class="wb-button wb-button-sm" @click="stepFinding(1)" :disabled="!hasNextFinding()" aria-label="下一条" title="下一条（j）">下一条 ›</button>
+                                <button type="button" class="wb-button wb-button-sm" @click="stepFinding(1)" :disabled="findingIndex < 0 || findingIndex + 1 >= findingQueue.length" aria-label="下一条" title="下一条（j）">下一条 ›</button>
                             </div>
                         </div>
                         <div class="ui-flow" x-show="selectedFinding.source || selectedFinding.sink">
@@ -1171,7 +1214,7 @@
                 </section>
 
                 <div class="context-rail-scroll space-y-3 pr-1">
-                    <div x-show="contextRailMode === 'overview'" class="space-y-3">
+                    <template x-if="activeTab==='findings' && detailSection==='context' && contextRailMode==='overview'"><div class="space-y-3">
                         <section class="glass rounded-lg rail-card">
                             <h3 class="text-sm font-semibold text-slate-950">风险分布</h3>
                             <template x-for="item in riskDistribution()" :key="item.label">
@@ -1216,7 +1259,7 @@
                                 </button>
                             </template>
                         </section>
-                    </div>
+                    </div></template>
 
                     <div x-show="contextRailMode === 'finding'" class="space-y-3">
                         <section class="glass rounded-lg rail-card">
@@ -1280,7 +1323,18 @@
             </template>
             <template x-if="!selectedFinding">
                 <div class="ui-state ui-state-centered">
-                    <p class="text-lg text-slate-600">选择一条问题，查看报告与证据</p>
+                    <template x-if="findingsLoading">
+                        <div role="status">
+                            <strong x-text="reportReadLabel(!!findingsJobId, '正在读取问题列表…')"></strong>
+                            <template x-if="reportProgress?.[findingsJobId ? 'snapshot' : 'current']?.total">
+                                <progress class="wb-progress" aria-label="报告读取进度"
+                                    :max="reportProgress?.[findingsJobId ? 'snapshot' : 'current']?.total || 1"
+                                    :value="reportProgress?.[findingsJobId ? 'snapshot' : 'current']?.processed || 0"></progress>
+                            </template>
+                            <p>可以先查看其他页面，报告会继续在后台读取。</p>
+                        </div>
+                    </template>
+                    <p class="text-lg text-slate-600" x-show="!findingsLoading" x-text="findingQueue.length ? '选择一条问题，查看报告与证据' : '没有可显示的问题详情'"></p>
                 </div>
             </template>
         </div>
@@ -1397,7 +1451,7 @@
 
             <p class="ui-state ui-state-error" role="alert" x-show="configError" x-text="diagnosticText(configError)"></p>
             <p class="wb-notice wb-notice-warning" role="status" x-show="configExecutionError" x-text="'配置可以继续编辑；执行前需处理：' + diagnosticText(configExecutionError)"></p>
-            <section class="wb-card setup-guide"><div class="wb-card-head"><h3>项目配置指引</h3><button class="wb-button" x-show="projectPickerEnabled" @click="leaveProject()">打开或创建其他项目</button></div><ol class="setup-steps"><li>1 确认 YAML 所在工程</li><li>2 填写构建目标</li><li>3 设置模型连接</li><li>4 保存并检查</li></ol><p class="wb-muted">工程根由 YAML 所在目录自动确定，无需另填 root 或 source_root。迁移工程时保持内部相对路径；本机工具和模型凭据在目标机器重新配置。</p><div class="wb-actions"><button class="wb-button" @click="loadPreparation()" :disabled="configDirty || configSaving || preparationLoading">检查已保存配置</button><button class="wb-button" @click="navigate(semStatus?.applicable ? 'semantics' : 'prepare')" :disabled="configDirty">下一步：原语引导 / 扫描</button></div></section>
+            <section class="wb-card setup-guide"><div class="wb-card-head"><h3>项目配置指引</h3><button class="wb-button" x-show="projectPickerEnabled" @click="leaveProject()">打开或创建其他项目</button></div><ol class="setup-steps"><li>1 确认 YAML 所在工程</li><li>2 填写构建目标</li><li>3 设置模型连接</li><li>4 保存并检查</li></ol><p class="wb-muted">工程根由 YAML 所在目录自动确定，无需另填 root 或 source_root。迁移工程时保持内部相对路径；本机工具和模型凭据在目标机器重新配置。</p><div class="wb-actions"><button class="wb-button" @click="loadPreparation()" :disabled="configDirty || configSaving || preparationLoading">检查已保存配置</button><button class="wb-button" @click="navigate((v3Form?.project?.language==='c_cpp' || setupSemantics()?.applicable) ? 'semantics' : 'prepare')" :disabled="configDirty">下一步：原语引导 / 扫描</button></div></section>
             <details id="wb-config-preparation" class="wb-card space-y-3"><summary>已保存配置检查与路径详情</summary>
                 <div class="wb-config-heading">
                     <h3 class="font-semibold text-slate-950">扫描准备</h3>
@@ -1585,7 +1639,7 @@
     </div><!-- end config tab -->
 
     <!-- ── Dashboard Tab ── -->
-    <div x-show="activeTab==='warnings'" class="wb-shell" x-cloak>
+    <template x-if="activeTab==='warnings'"><div class="wb-shell" x-cloak>
         <div class="wb-stack">
             <section class="wb-card space-y-5">
                 <div class="flex flex-wrap items-center justify-between gap-3">
@@ -1625,7 +1679,7 @@
                     <div class="dashboard-stat-card ui-status-relation">
                         <h3>这些数字之间的关系</h3>
                         <p><b>验证状态</b>来自验证器或人工复核；<b>系统结论</b>只看能否从报告复算出证明。两者分开记录，所以“已验证”的数量可以大于“已确认”。</p>
-                        <p x-show="statusRelationText()" x-text="statusRelationText()"></p>
+                        <p x-text="statusRelationText()"></p>
                         <dl>
                             <div><dt>已验证 · AI / 规则</dt><dd x-text="findings.filter(item => item.validation_status === 'validated' && validationSource(item) !== 'human').length"></dd></div>
                             <div><dt>已验证 · 人工</dt><dd x-text="findings.filter(item => item.validation_status === 'validated' && validationSource(item) === 'human').length"></dd></div>
@@ -1649,7 +1703,7 @@
                 </template>
                 <div class="grid grid-cols-1 xl:grid-cols-2 gap-4" x-show="warnings.length>0">
                     <template x-for="group in groupedWarnings()" :key="group.type">
-                        <section class="soft-panel rounded-lg overflow-hidden">
+                        <section class="soft-panel rounded-lg overflow-hidden" x-data="{ limit: 50 }">
                             <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
                                 <div class="flex items-center gap-2">
                                     <span class="ui-tag ui-tone-warning" :title="group.type" x-text="uiLabel(group.type, '配置待补充')"></span>
@@ -1661,7 +1715,7 @@
                                 <table class="ui-table">
                                     <thead><tr><th>上下文</th><th>消息</th></tr></thead>
                                     <tbody>
-                                        <template x-for="w in group.items" :key="w.id">
+                                        <template x-for="w in group.items.slice(0,limit)" :key="w.id">
                                             <tr>
                                                 <td class="code-font text-xs" x-text="w.context"></td>
                                                 <td x-text="w.message"></td>
@@ -1669,18 +1723,22 @@
                                         </template>
                                     </tbody>
                                 </table>
+                                <button class="wb-button" x-show="group.items.length>limit" @click="limit+=50">继续显示告警</button>
                             </div>
                         </section>
                     </template>
                 </div>
             </section>
         </div>
-    </div><!-- end dashboard tab -->
+    </div></template><!-- end dashboard tab -->
 
     </main>
 
     <script>
         function zscopeApp() {
+            // Loaded view arrays are replaced as a unit. Discard their lookup
+            // tables with them instead of scanning all rows on every keystroke.
+            const findingIndexes = new WeakMap();
             return {
                 ...ZScopeDashboardReports,
                 ...ZScopeWorkbench,
@@ -1701,7 +1759,6 @@
                 viewSummary: null,
                 reportViewCache: {},
                 findingsLoading: false,
-                findingLimit: 50,
                 findingsRequestSeq: 0,
                 findingsJobId: '',
                 findingsRunId: '',
@@ -1764,26 +1821,25 @@
                 ptrForm: { pointer_location:'', scope:'local', targets_str:'' },
                 intentForm: { func_name:'', file_path:'', concurrency_group:'', concurrent_str:'', caller_constraints:'', notes:'' },
 
-                projectSetupDeferred: false,
-                projectSetupRequest: null,
+                setupSemantics() {
+                    return this.preparation?.project_semantics || this.semStatus;
+                },
                 ensureProjectSetup(tab) {
-                    if (!this.projectSetupDeferred || !['overview','prepare','jobs','project','config','semantics'].includes(tab)) return;
-                    if (!this.projectSetupRequest) {
-                        this.projectSetupRequest = this.initSemantics().then(() => {
-                            this.projectSetupDeferred = false;
-                            // Preparation checks the same archive. Reuse the completed read.
-                            if (!this.configRequest) this.loadStructuredConfig();
-                            if (!this.semStatus?.applicable) this.loadWorkbookConfig();
+                    if (tab === 'semantics' || tab === 'config') {
+                        return this.openSemantics().then(() => {
+                            if (tab === 'config' && this.activeTab === tab && !this.semStatus?.applicable) this.loadWorkbookConfig();
                         });
                     }
-                    return this.projectSetupRequest;
+                    if (['overview','prepare','project'].includes(tab) && !this.configLoading) {
+                        if (!this.configRequest || !this.structuredConfigAvailable) this.loadStructuredConfig();
+                        else if (tab!=='overview' && !this.preparation && !this.preparationLoading) this.loadPreparation();
+                    }
                 },
 
                 async init() {
                     if (this.initProjects && !(await this.initProjects())) return;
-                    // Report and Wiki links don't need scan preparation or the project settings editor.
-                    this.projectSetupDeferred = ['findings', 'wiki'].includes(this.activeTab);
-                    if (!this.projectSetupDeferred) await this.initSemantics?.();
+                    // Restore local drafts now. Each route starts its own reads below.
+                    this.initSemantics?.();
                     if (this.projectPickerEnabled) {
                         if (this.activeTab !== 'review_memory') this.loadMemoryBadges?.().catch(() => {});
                         if (this.activeTab !== 'wiki') this.loadWikiBadges?.().catch(() => {});
@@ -1795,10 +1851,6 @@
                         this.viewportWidth = window.innerWidth || this.viewportWidth;
                     });
                     this.loadVersion();
-                    if (!this.projectSetupDeferred) {
-                        this.loadStructuredConfig();
-                        if (!this.semStatus?.applicable) this.loadWorkbookConfig();
-                    }
                     this.pollCpgStatus();
                     this.initWorkbench();
                     this.initNavigation?.();
@@ -1975,6 +2027,8 @@
                     const source = issue && typeof issue === 'object' ? issue : {};
                     const normalized = {
                         ...source,
+                        // Loading the read-only evidence pack must not re-sort the queue.
+                        _queue_score: source.final_score ?? source.evidence_pack?.final_score ?? source.confidence ?? 0,
                         validation_status: source.validation_status || 'pending',
                         validation_reasoning: source.validation_reasoning || '',
                         user_rebuttal: source.user_rebuttal || '',
@@ -1983,23 +2037,19 @@
                     return this.resetFindingValidationBaseline(normalized);
                 },
 
-                allLoadedFindings() {
-                    const items = [];
+                loadedFindingLists() {
                     const seen = new Set();
                     const addList = (list) => {
-                        if (Array.isArray(list) && !seen.has(list)) {
-                            seen.add(list);
-                            list.forEach(item => {
-                                if (item && typeof item === 'object') {
-                                    items.push(item);
-                                }
-                            });
-                        }
+                        if (Array.isArray(list)) seen.add(list);
                     };
                     addList(this.findings);
                     Object.values(this.reportViewCache || {}).forEach(addList);
                     Object.values(this.reportViews || {}).forEach(view => addList(view?.issues));
-                    return items;
+                    return [...seen];
+                },
+
+                allLoadedFindings() {
+                    return this.loadedFindingLists().flat().filter(item => item && typeof item === 'object');
                 },
 
                 syncFindingValidationState(source) {
@@ -2007,15 +2057,26 @@
                     if (!key) {
                         return;
                     }
-                    this.allLoadedFindings().forEach(issue => {
-                        if (issue === source || this.findingIdentity(issue) !== key) {
-                            return;
+                    for (const list of this.loadedFindingLists()) {
+                        let index = findingIndexes.get(list);
+                        if (!index || index.length !== list.length) {
+                            index = {length: list.length, rows: new Map()};
+                            for (const item of list) {
+                                const id = this.findingIdentity(item);
+                                if (!id) continue;
+                                if (!index.rows.has(id)) index.rows.set(id, []);
+                                index.rows.get(id).push(item);
+                            }
+                            findingIndexes.set(list, index);
                         }
-                        issue.validation_status = source.validation_status;
-                        issue.validation_reasoning = source.validation_reasoning;
-                        issue.user_rebuttal = source.user_rebuttal;
-                        this.updateFindingDirtyFlag(issue);
-                    });
+                        for (const issue of index.rows.get(key) || []) {
+                            if (issue === source) continue;
+                            issue.validation_status = source.validation_status;
+                            issue.validation_reasoning = source.validation_reasoning;
+                            issue.user_rebuttal = source.user_rebuttal;
+                            this.updateFindingDirtyFlag(issue);
+                        }
+                    }
                 },
 
                 markFindingValidationDirty(issue) {
@@ -2063,19 +2124,17 @@
                 },
 
                 markSavedFindingsClean(issues, options = {}) {
-                    const keys = new Set((Array.isArray(issues) ? issues : [])
-                        .map(issue => this.findingIdentity(issue))
-                        .filter(Boolean));
-                    if (!keys.size) {
-                        return;
-                    }
+                    const saved = new Map(issues.map(issue => [this.findingIdentity(issue), issue]));
                     this.allLoadedFindings().forEach(issue => {
-                        if (keys.has(this.findingIdentity(issue))) {
-                            issue.validation_source = 'human';
-                            this.resetFindingValidationBaseline(issue, {
-                                snapshotPending: Boolean(options.snapshotPending),
-                            });
-                        }
+                        const submitted = saved.get(this.findingIdentity(issue));
+                        if (!submitted) return;
+                        // Preserve edits made while a large report was being persisted.
+                        issue.validation_source = 'human';
+                        issue._validation_original_status = this.validationStatus(submitted);
+                        issue._validation_original_rebuttal = this.validationRebuttal(submitted);
+                        issue._validation_original_reasoning = this.validationReasoning(submitted);
+                        issue._snapshot_sync_pending = Boolean(options.snapshotPending);
+                        this.updateFindingDirtyFlag(issue);
                     });
                 },
 
@@ -2107,7 +2166,6 @@
                     this.statusText = '在线';
                     this.statusClass = 'ui-tone-success';
                     this.findingsJobError = '';
-                    this.findingLimit = 50;
                     this.reportView = view;
                     this.findings = findings;
                     this.reportViews[view] = {
@@ -2355,6 +2413,15 @@
                     if (!issue || typeof issue !== 'object') {
                         return issue;
                     }
+                    if (issue.issue_id) {
+                        const {issue_id, report_id, build_context_id, validation_status, user_rebuttal} = issue;
+                        const update = {issue_id, report_id, build_context_id, validation_status};
+                        if (!issue._truncated_fields?.includes('user_rebuttal') ||
+                            user_rebuttal !== issue._validation_original_rebuttal) {
+                            update.user_rebuttal = user_rebuttal;
+                        }
+                        return update;
+                    }
                     const {
                         uid,
                         _offline_id,
@@ -2404,7 +2471,7 @@
                 },
 
                 saveFindings(issuesOverride = null, options = {}) {
-                    if (this.findingsReadOnly() || this.savingFindings || this.savingSingleFinding) {
+                    if (this.findingsReadOnly() || this.savingFindings || this.savingSingleFinding || this.importingReviews) {
                         return;
                     }
                     const jobId = this.findingsJobId;
@@ -2425,6 +2492,12 @@
                     }
                     this.saveFeedbackStatus = isSingleFindingSave ? '正在保存当前验证结果...' : '正在保存验证结果...';
                     this.saveFeedbackType = 'info';
+                    const submitted = issuesToSave.map(issue => ({
+                        issue_id: this.findingIdentity(issue),
+                        validation_status: issue.validation_status,
+                        validation_reasoning: issue.validation_reasoning,
+                        user_rebuttal: issue.user_rebuttal,
+                    }));
                     const requestBody = {
                         issues: issuesToSave.map(issue => this.stripOfflineRuntimeFields(issue)),
                     };
@@ -2442,12 +2515,13 @@
                         .then(res => res.json())
                         .then(data => {
                             if (data.success) {
+                                if (this.currentReportId !== reportId || this.findingsJobId !== jobId) return;
                                 this.followEditedProjectReport(jobId, reportId);
                                 if (this.projectPickerEnabled) this.loadMemoryOverview?.().catch(() => {});
                                 const persistence = data.feedback_persistence || {};
                                 const snapshotPersistence = data.snapshot_persistence || {};
                                 const snapshotPending = Boolean(data.snapshot_sync_pending || snapshotPersistence.pending || snapshotPersistence.skipped);
-                                this.markSavedFindingsClean(issuesToSave, {
+                                this.markSavedFindingsClean(submitted, {
                                     snapshotPending,
                                 });
                                 if (issuesToSave.includes(this.selectedFinding)) {
@@ -2626,22 +2700,15 @@
                 },
 
                 findingConfidenceScore(finding) {
-                    const evidencePack = finding.evidence_pack || {};
-                    const score = finding.final_score ?? evidencePack.final_score ?? finding.confidence ?? 0;
+                    const score = finding._queue_score ?? finding.final_score ?? finding.evidence_pack?.final_score ?? finding.confidence ?? 0;
                     const numeric = Number(score);
                     return Number.isFinite(numeric) ? numeric : 0;
                 },
 
                 findingFieldText(finding, field) {
-                    const values = {
-                        module_path: this.findingModulePath(finding),
-                        validation_status: finding.validation_status || 'pending',
-                        impact_level: finding.impact_level || '',
-                        category: [finding.category, finding.subcategory, finding.defect_class].filter(Boolean).join(' '),
-                        function: finding.function || '',
-                        description: finding.description || '',
-                    };
-                    return String(values[field] || '').toLowerCase();
+                    if (field === 'module_path') return this.findingModulePath(finding).toLowerCase();
+                    if (field === 'category') return [finding.category, finding.subcategory, finding.defect_class].filter(Boolean).join(' ').toLowerCase();
+                    return String(finding[field] || '').toLowerCase();
                 },
 
                 findingSearchText(finding) {
@@ -2690,14 +2757,6 @@
                     return rule.operator === 'equals' ? actual === query : actual.includes(query);
                 },
 
-                filteredFindings() {
-                    const query = String(this.filterQuery || '').trim().toLowerCase();
-                    return this.findings.filter(finding =>
-                        this.findingFilters.every(rule => this.matchesFindingRule(finding, rule)) &&
-                        (!query || this.findingSearchText(finding).includes(query))
-                    );
-                },
-
                 severityWeight(level) {
                     const weights = { critical: 4, high: 3, medium: 2, low: 1 };
                     return weights[String(level || '').toLowerCase()] || 0;
@@ -2715,21 +2774,16 @@
                     return weights[String(status || '').toLowerCase()] ?? 0;
                 },
 
-                sortedFindings() {
-                    return [...this.filteredFindings()].sort((a, b) => {
-                        const scoreDelta = this.findingConfidenceScore(b) - this.findingConfidenceScore(a);
-                        if (this.sortMode === 'confidence_desc') {
-                            return scoreDelta;
-                        }
-                        if (this.sortMode === 'confidence_asc') {
-                            return this.findingConfidenceScore(a) - this.findingConfidenceScore(b);
-                        }
-                        return (
-                            this.severityWeight(b.impact_level) - this.severityWeight(a.impact_level) ||
-                            this.validationWeight(b.validation_status) - this.validationWeight(a.validation_status) ||
-                            scoreDelta
-                        );
-                    });
+                sortedFindings(facets = null) {
+                    const mode = this.sortMode;
+                    const byScore = mode === 'confidence_desc' || mode === 'confidence_asc';
+                    return this.filteredFindings(facets).map(item => ({
+                        item, score: this.findingConfidenceScore(item),
+                        severity: byScore ? 0 : this.severityWeight(item.impact_level),
+                        status: byScore ? 0 : this.validationWeight(item.validation_status),
+                    })).sort((a, b) => b.severity - a.severity || b.status - a.status ||
+                        (mode === 'confidence_asc' ? a.score - b.score : b.score - a.score)
+                    ).map(row => row.item);
                 },
 
                 countBy(field, value) {
@@ -2830,17 +2884,11 @@
                 switchToWorkbookSheet(sheet) {
                     this.navigate('config');
                     this.configSubTab = 'workbook';
-                    if (!this.projectSetupDeferred && !this.semStatus?.applicable && !this.workbookSheetNames.length) {
-                        this.loadWorkbookConfig();
-                    }
                     this.workbookSheet = sheet || this.workbookSheet || 'resource';
                 },
 
                 selectFinding(finding, options = {}) {
                     this.selectedFinding = finding;
-                    if (this.findings.length > this.findingLimit) {
-                        this.findingLimit = Math.max(this.findingLimit, this.currentFindingIndex() + 1);
-                    }
                     if (!this.findingReviewReadOnly()) this.checkRebuttal?.(finding);
                     this.activeCodeSnippet = this.defaultCodeSnippet(finding);
                     if (!['evidence', 'reasoning', 'fix', 'context'].includes(this.activeDetailTab)) {
@@ -2861,27 +2909,12 @@
                     }
                 },
 
-                currentFindingIndex() {
-                    const items = this.sortedFindings();
-                    const key = this.findingIdentity(this.selectedFinding);
-                    return key ? items.findIndex(item => this.findingIdentity(item) === key) : -1;
-                },
-
-                hasPreviousFinding() {
-                    return this.currentFindingIndex() > 0;
-                },
-
-                hasNextFinding() {
-                    const index = this.currentFindingIndex();
-                    return index >= 0 && index < this.sortedFindings().length - 1;
-                },
-
                 selectFindingByOffset(offset) {
-                    const items = this.sortedFindings();
+                    const items = this.findingQueue;
                     if (!items.length) {
                         return;
                     }
-                    const current = this.currentFindingIndex();
+                    const current = this.findingIndex;
                     const base = current >= 0 ? current : 0;
                     const next = Math.max(0, Math.min(items.length - 1, base + offset));
                     this.selectFinding(items[next]);

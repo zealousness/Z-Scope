@@ -31,6 +31,7 @@ sources:
   - zscope/common/validator_protocol.py
   - zscope/reporting/views.py
 tests:
+  - tests/test_review_bulk_io.py
   - tests/test_review_memory_acceptance_gaps.py
   - tests/test_review_memory_extractor_boundaries.py
   - tests/test_review_memory_lifecycle.py
@@ -81,6 +82,7 @@ Web save_validation_feedback
 - `ReportFeedbackService` 在 `project.review_memory.mode != off` 时尝试创建 Store。当前归档位于既有 user-config 反馈持久化分支内，没有 `user_config_store` 时会提前返回。
 - 只有 rejected 更新生成 ReviewRecord。空白、纯结论、过短或缺少锚点的理由保存为 `local_only`，同时写同点基线。合格理由保存为 `pending_extraction`，后台执行抽取。质检返回中文提示和缺陷模板，草稿整理可标出待用户补充的位置。
 - 归档分支异常进入 `review_memory.errors`，不回滚已执行的 baseline/suppression 写入。Store 初始化异常当前只使 Store 不可用，未逐条回传初始化错误。
+- 批量导入复用基线库连接。每条复核独立提交，计算指纹和处理下一条时不持有上一条的数据库写锁。同一位置的多个构建分别落库，旧版删除链接仍须提供与原记录相符的构建身份。折叠项先恢复到待复核视图，再按刷新后的报告身份提交复核。
 - `extraction=auto_extract` 时，`extract/active` 保存反馈后自动创建并消费后台任务；`async_cli` 保留手动 CLI 抽取。
 - Validation runner 仅在 `mode=active` 时查询模式；查询异常记 debug 日志，继续原验证路径。
 
@@ -135,6 +137,12 @@ Web save_validation_feedback
 - Schema registry 独立于 Wiki，登记 review record、pattern proposal、pattern match 和 operation 四份 schema。`validate_registered()` 检查 schema ID 与文件 `$id`；安装 `jsonschema` 时执行 Draft 2020-12 校验，未安装时只保留手写校验，不能宣称完整 schema 校验始终启用。
 - `append_audit()`、`verify_audit_integrity()` 位于 `store.py`；`audit.py` 目前只是说明入口。hash chain 可检查事件链一致性，但不是签名或可信时间证明。事件未保存全部对象快照，不能单凭事件链重建完整状态。
 - `export_json()` 返回 records、proposals、matches、jobs、active 与 audit integrity；应连同原始数据库和 JSON 状态备份，而不是将摘要当作恢复机制。
+
+Web 侧栏和 `/api/review_memory/summary` 使用 SQLite 分组计数。待完善记录、冲突、误报基线、模式摘要和升级建议分开读取，每批 30 条。升级建议先按目标筛选再分页，只取本页对应的升级收据。与当前报告关联的抑制和推翻数量由 `/api/review_memory/report_counts` 独立读取，按报告版本复用统计结果。大报告仍在建立索引时，用户可以浏览和编辑记忆记录。
+
+CLI `list` 和 `export` 在同一 SQLite 读事务中逐行输出各表，`export` 在完成后原子替换目标文件。活动提案清单和提案摘要按原有排序及 JSON 编码逐项计算。Linux 追加审计事件时持有文件锁并从尾部读取上一条摘要，`verify_audit_integrity()` 仍从头核验整条链。
+
+批量回写按构建身份和原始匹配字段建立仅在本批有效的记录索引。命中记录后才按来源记录和复核主题建立提案索引。每次命中仍检查原记录、匹配优先级和当前状态。同一连接观察到 SQLite `data_version` 变化时重新读取，避免遗漏其他写入者新增的记录或提案。
 
 ## 抽取与生命周期
 

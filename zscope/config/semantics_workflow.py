@@ -18,12 +18,15 @@ import shutil
 import sys
 import threading
 import time
-from typing import Any, BinaryIO, Iterator, Mapping
+from typing import Any, BinaryIO, Callable, Iterator, Mapping
+from weakref import WeakValueDictionary
 
+from .evidence_json import EvidenceProgress
 from .project_semantics import (
     ProjectSemanticsError,
     ProjectSemanticsStore,
     canonical_digest,
+    discovery_digests,
     file_sha256,
     semantics_readiness,
     streaming_canonical_digest,
@@ -302,8 +305,19 @@ class _EvidenceCache:
     def __init__(self, idle_seconds: float = 120.0) -> None:
         self._idle_seconds = idle_seconds
         self._entries: dict[_EvidenceKey, tuple[float, _EvidenceEntry]] = {}
+        self._readers: WeakValueDictionary[Path, threading.Lock] = WeakValueDictionary()
         self._lock = threading.Lock()
         self._timer: threading.Timer | None = None
+
+    def reader(self, path: Path) -> threading.Lock:
+        # Serialize cold reads of one archive only. Each waiter still opens and
+        # hashes the current file, including after replacement or a failed read.
+        with self._lock:
+            return self._readers.setdefault(path, threading.Lock())
+
+    def has_path(self, path: Path) -> bool:
+        with self._lock:
+            return any(cached_path == path for cached_path, _ in self._entries)
 
     def get(self, key: _EvidenceKey, *, include_fact_summaries: bool) -> _EvidenceEntry | None:
         with self._lock:
@@ -385,37 +399,43 @@ def _load_evidence_cached(
     copy: bool = True,
     include_fact_summaries: bool = True,
     cache: bool = True,
+    progress: EvidenceProgress | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     if not path.is_file():
         raise ProjectSemanticsError("发现证据文件不存在，请重新发现。")
     is_discovery = path.name.startswith("discovery-")
     key: tuple[Path, bytes] | None = None
     with path.open("rb") as handle:
-        if cache and os.fstat(handle.fileno()).st_size >= _EVIDENCE_CACHE_MIN_BYTES:
+        large = os.fstat(handle.fileno()).st_size >= _EVIDENCE_CACHE_MIN_BYTES
+        # The decoder also hashes the bytes it consumes. A cold discovery
+        # needs no preliminary pass over an archive that cannot be cached yet.
+        if cache and large and (not is_discovery or _EVIDENCE_CACHE.has_path(path)):
             key = (path, _file_sha256_bytes(handle))
             cached = _EVIDENCE_CACHE.get(key, include_fact_summaries=include_fact_summaries)
             if cached is not None:
                 return (deepcopy(cached[0]) if copy else cached[0]), cached[1]
             handle.seek(0)
-        raw = handle.read()
-    if key is not None:
-        # An open descriptor survives atomic replacement. Rehash the parsed
-        # bytes on misses so an in-place edit cannot associate them with an old key.
-        key = (path, hashlib.sha256(raw).digest())
-    content = raw.decode("utf-8")
-    del raw
-    payload = json.loads(content)
-    del content
-    if is_discovery and path.stem != "discovery-" + streaming_canonical_digest(payload):
-        raise ProjectSemanticsError("发现证据摘要不匹配，请重新发现。")
+        if large:
+            from .evidence_json import read_evidence_json
+
+            payload, digest = read_evidence_json(handle, progress)
+            # Use exactly the bytes decoded, even if the file was edited in
+            # place between the cache lookup and the read.
+            if cache:
+                key = (path, digest)
+        else:
+            payload = json.loads(handle.read().decode("utf-8"))
     if not isinstance(payload, dict):
         raise ProjectSemanticsError("发现证据必须是对象。")
-    snapshot = (
-        payload.get("receipt", {}).get("workflow")
-        if is_discovery
-        else payload.get("snapshot")
-    )
-    snap_digest = streaming_canonical_digest(snapshot) if isinstance(snapshot, dict) else None
+    if is_discovery:
+        if progress:
+            progress.update("digest")
+        archive_digest, snap_digest = discovery_digests(payload)
+        if path.stem != "discovery-" + archive_digest:
+            raise ProjectSemanticsError("发现证据摘要不匹配，请重新发现。")
+    else:
+        snapshot = payload.get("snapshot")
+        snap_digest = streaming_canonical_digest(snapshot) if isinstance(snapshot, dict) else None
     compact, omitted = _compact_discovery_payload(payload) if is_discovery else (payload, False)
     if key is not None:
         # Discovery archives can contain gigabytes of per-function facts.
@@ -425,7 +445,9 @@ def _load_evidence_cached(
     if is_discovery and not include_fact_summaries:
         if omitted:
             del payload
-            _trim_linux_heap()
+            # JSON is acyclic. A process-wide collection here would pause all
+            # other HTTP requests while walking the retained workflow.
+            _trim_linux_heap(collect=False)
         return (deepcopy(compact) if copy else compact), snap_digest
     return payload, snap_digest
 
@@ -437,6 +459,7 @@ def evidence_payload_with_digest(
     copy: bool = True,
     include_fact_summaries: bool = True,
     cache: bool = True,
+    progress: EvidenceProgress | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     name = reference.split("#", 1)[0]
     path = (root / name).resolve()
@@ -448,10 +471,18 @@ def evidence_payload_with_digest(
         or path.suffix != ".json"
     ):
         raise ProjectSemanticsError("证据引用不属于当前工程。")
-    payload, snap_digest = _load_evidence_cached(
-        path, copy=copy, include_fact_summaries=include_fact_summaries, cache=cache
+    if cache:
+        with _EVIDENCE_CACHE.reader(path):
+            return _load_evidence_cached(
+                path, copy=copy, include_fact_summaries=include_fact_summaries, progress=progress
+            )
+    return _load_evidence_cached(
+        path,
+        copy=copy,
+        include_fact_summaries=include_fact_summaries,
+        cache=False,
+        progress=progress,
     )
-    return payload, snap_digest
 
 
 def evidence_payload(
@@ -473,7 +504,13 @@ def evidence_payload(
 
 
 def discovery_current(
-    document: Mapping[str, Any], root: Path, config_path: Path | None = None, *, scan: bool = False
+    document: Mapping[str, Any],
+    root: Path,
+    config_path: Path | None = None,
+    *,
+    scan: bool = False,
+    on_current: Callable[[dict[str, Any]], None] | None = None,
+    progress: EvidenceProgress | None = None,
 ) -> tuple[bool, str]:
     receipt = document.get("discovery_receipt") or {}
     evidence_ref = str(receipt.get("evidence_ref") or "").strip()
@@ -483,7 +520,12 @@ def discovery_current(
         # One-shot scan pre-checks do not need to pin multi-GB workflow.contexts
         # inside _EVIDENCE_CACHE for the entire lifetime of the scanner process.
         evidence, workflow_digest = evidence_payload_with_digest(
-            root, evidence_ref, copy=False, include_fact_summaries=False, cache=not scan
+            root,
+            evidence_ref,
+            copy=False,
+            include_fact_summaries=False,
+            cache=not scan,
+            progress=progress,
         )
         try:
             snapshot = evidence.get("receipt", {}).get("workflow")
@@ -504,6 +546,8 @@ def discovery_current(
                 evidence.get("receipt", {}).get("blocking_coverage_gaps") or []
             ):
                 return False, "阻塞性缺口与发现证据不一致，请重新发现。"
+            if progress:
+                progress.update("inputs")
             if not scan and not _inputs_match(
                 snapshot.get("inputs"), project_inputs(root, config_path)
             ):
@@ -523,26 +567,38 @@ def discovery_current(
         path_state_cache: dict[Path, Any] = {}
         lookup_path_caches: dict[str, dict[Any, Any]] = {}
         with input_validation_pass():
-            if not contexts or any(
-                not _discovery_context_current(
+            if not contexts:
+                return False, "native 依赖或编译实例已失效，请重新发现。"
+            for index, context in enumerate(contexts):
+                if progress:
+                    progress.update("contexts", index, len(contexts))
+                if not _discovery_context_current(
                     context,
                     snapshot.get("lookup_inputs") or {},
                     path_state_cache=path_state_cache,
                     path_caches=lookup_path_caches,
-                )
-                for context in contexts
-            ):
-                return False, "native 依赖或编译实例已失效，请重新发现。"
+                ):
+                    return False, "native 依赖或编译实例已失效，请重新发现。"
         tool = snapshot.get("native_tool") or {}
         if tool.get("path") and revision(Path(tool["path"])) != tool.get("sha256"):
             return False, "native 工具已变化，请重新发现。"
-        return True, ""
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return False, f"发现证据不可核验：{exc}"
+    # Read-only consumers can use the exact archive just verified. Reopening
+    # the path here would both hash it again and race an external replacement.
+    if on_current is not None:
+        on_current(evidence)
+    return True, ""
 
 
 def workflow_status(
-    document: Mapping[str, Any], root: Path, config_path: Path | None = None, *, scan: bool = False
+    document: Mapping[str, Any],
+    root: Path,
+    config_path: Path | None = None,
+    *,
+    scan: bool = False,
+    on_current: Callable[[dict[str, Any]], None] | None = None,
+    progress: EvidenceProgress | None = None,
 ) -> dict[str, Any]:
     receipt = document.get("discovery_receipt") or {}
     from .project_semantics import BUILTIN_ONLY_SKIPPED
@@ -560,7 +616,11 @@ def workflow_status(
     declared = bool(receipt.get("declaration")) or any(
         row.get("primitive") for row in document.get("interfaces", [])
     )
-    current, reason = discovery_current(document, root, config_path, scan=scan)
+    current, reason = discovery_current(
+        document, root, config_path, scan=scan, on_current=on_current, progress=progress
+    )
+    if progress:
+        progress.update("review")
     try:
         checks = semantics_readiness(document, project_root=root)
         row_ready, reasons = checks.ready, list(checks.reasons)
@@ -623,7 +683,7 @@ def catalog_entries(
 
     directory = receipt.get("api_directory") or {}
     docs = directory.get("groups", [])
-    if reviews is not None:
+    if reviews is not None and state in {"catalog", "interfaces", "optional"}:
         docs = reviews.annotate_groups(docs)
     if state in {"catalog", "interfaces"}:
         cards = [*receipt.get("resource_groups", []), *receipt.get("recommended_groups", [])]

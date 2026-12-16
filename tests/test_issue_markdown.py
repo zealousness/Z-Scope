@@ -110,6 +110,7 @@ def test_empty_review_never_writes_any_persistence(service, note, monkeypatch):
         pytest.fail("Empty review reached persistence")
 
     monkeypatch.setattr(service.feedback, "save_validation_feedback", forbidden)
+    monkeypatch.setattr(service.feedback, "report_for_edit", forbidden)
     result = service.import_reviews({"documents": docs})
     assert result["counts"] == {"skipped_empty": 2}
     assert Path(service.feedback.report_filename).read_bytes() == original
@@ -293,6 +294,129 @@ def test_export_structure_all_views_and_embedded_assets(service):
     docs = [name for name in names if name.endswith(".md")]
     assert len(docs) == 2
     assert all(parse_document(archive.read(name).decode())["user_rebuttal"] == "" for name in docs)
+
+
+def test_split_export_keeps_each_view_and_review_scope(service, monkeypatch):
+    first = dict(finding(), build_context_id="one")
+    other = dict(first, build_context_id="two", validation_status="needs_review")
+    report = {
+        "issues": [first],
+        "report_views": {
+            "default": {"issues": [first]},
+            "with_needs_review": {"issues": [other, first]},
+            "suppressed": {"issues": [finding(99)]},
+        },
+    }
+    service.feedback.save_report(report)
+    _, report_id, issues, views, _ = service.catalog()
+    expected = {key: build_document(issue, report_id) for key, issue in issues.items()}
+    limit = max(len(doc.encode()) for doc in expected.values()) + 512
+    monkeypatch.setattr("zscope.web.review_reports.MAX_IMPORT_BYTES", limit)
+    with pytest.raises(ValueError, match="总大小"):
+        service.offline_report()
+    progress = []
+    output = io.BytesIO()
+    assert (
+        service.write_offline_report(
+            output, split=True, progress=lambda *args: progress.append(args)
+        )
+        == 2
+    )
+    assert progress == [(0, 2, 1), (1, 2, 1), (2, 2, 2)]
+    with zipfile.ZipFile(output) as archive:
+        assert archive.testzip() is None
+        assert len(archive.namelist()) == 4
+        for index, (key, doc) in enumerate(expected.items(), 1):
+            folder = "zscope-report" if index == 1 else "zscope-report-002"
+            html = archive.read(f"{folder}/index.html").decode()
+            manifest = json.loads(
+                html.split('id="zscope-manifest" type="application/json">')[1].split("</script>")[0]
+            )
+            assert manifest["part"] == index and manifest["parts"] == 2
+            assert manifest["report_id"] == report_id
+            assert manifest["views"] == {
+                view: [key] if key in keys else [] for view, keys in views.items()
+            }
+            assert manifest["issues"] == [{"issue_id": key, "path": f"issues/{key}.md"}]
+            path = f"{folder}/issues/{key}.md"
+            assert archive.read(path).decode() == doc
+    update = {"path": path, "content": edited(doc, note="只复核构建 two")}
+    assert service.import_reviews({"documents": [update]})["counts"] == {"updated": 1}
+    saved = service.feedback.load_report()["report_views"]["with_needs_review"]["issues"]
+    assert [item["user_rebuttal"] for item in saved] == ["只复核构建 two", first["user_rebuttal"]]
+
+
+def test_split_export_enforces_document_count_per_volume_and_preserves_view_order(
+    service, monkeypatch
+):
+    rows = [finding(i) for i in range(5)]
+    service.feedback.save_report(
+        {
+            "issues": rows,
+            "report_views": {
+                "default": {"issues": rows},
+                "with_needs_review": {"issues": list(reversed(rows))},
+            },
+        }
+    )
+    monkeypatch.setattr("zscope.web.review_reports.MAX_IMPORT_DOCUMENTS", 2)
+    with pytest.raises(ValueError, match="分册"):
+        service.offline_report()
+    stream = io.BytesIO()
+    assert service.write_offline_report(stream, split=True) == 3
+    with zipfile.ZipFile(stream) as archive:
+        documents = []
+        for part, directory in enumerate(
+            ("zscope-report", "zscope-report-002", "zscope-report-003")
+        ):
+            page = archive.read(f"{directory}/index.html").decode()
+            manifest = json.loads(
+                page.split('id="zscope-manifest" type="application/json">')[1].split("</script>")[0]
+            )
+            expected = [issue_identity(row) for row in rows[part * 2 : part * 2 + 2]]
+            assert manifest["part"] == part + 1 and manifest["parts"] == 3
+            assert manifest["views"]["default"] == expected
+            assert manifest["views"]["with_needs_review"] == expected[::-1]
+            for key in expected:
+                path = f"{directory}/issues/{key}.md"
+                documents.append({"path": path, "content": edited(archive.read(path).decode())})
+    with pytest.raises(ValueError, match="Markdown"):
+        service.import_reviews({"documents": documents})
+    for i in range(0, len(rows), 2):
+        batch = documents[i : i + 2]
+        assert service.import_reviews({"documents": batch})["counts"] == {"updated": len(batch)}
+
+
+def test_export_excerpt_cache_is_local_and_matches_online_ranges(tmp_path, monkeypatch):
+    source = tmp_path / "sample.h"
+    source.write_bytes("\r\n".join(f"示例 {i}" for i in range(1, 401)).encode())
+    snippets = SourceSnippetService(SimpleNamespace(project_root=tmp_path))
+    service = ReportReviewService(None, snippets)
+    ranges = [
+        {"path": "sample.ph", "start": start, "end": end}
+        for start, end in ((1, 1), (90, 399), (400, 400), (800, 800))
+    ]
+    expected = [service._snippet(loc)["lines"] for loc in ranges]
+    original = Path.open
+    reads = []
+
+    def counted(path, *args, **kwargs):
+        if path == source:
+            reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counted)
+    with snippets.export_reader(context=6, max_lines=200) as reader:
+        assert [reader(loc)["lines"] for loc in ranges] == expected
+    assert reads == [source]
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    restricted = SourceSnippetService(SimpleNamespace(project_root=outside))
+    with restricted.export_reader(context=6, max_lines=200) as reader:
+        assert reader({**ranges[0], "path": "../sample.h"}) is None
+    source.write_text("更新\n", encoding="utf-8")
+    with snippets.export_reader(context=6, max_lines=200) as reader:
+        assert reader(ranges[0])["lines"] == [{"no": 1, "text": "更新"}]
 
 
 def test_new_online_save_preserves_complete_server_fields(service):

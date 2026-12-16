@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -1433,13 +1434,17 @@ def _write_discovery_evidence(
         # human-maintained YAML authority document.
         "llm_audit": dict(llm_audit or {}),
     }
-    digest = streaming_canonical_digest(payload)
-    path = directory / f"discovery-{digest}.json"
-    temporary = path.with_suffix(".json.tmp")
-    with temporary.open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, ensure_ascii=False, sort_keys=True, indent=2, default=str)
-        handle.write("\n")
-    temporary.replace(path)
+    # The content address is known only after the final record. Write the
+    # canonical bytes as we hash them, then publish the completed archive.
+    handle = tempfile.NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False)
+    temporary = Path(handle.name)
+    try:
+        with handle:
+            digest = streaming_canonical_digest(payload, write=handle.write)
+        path = directory / f"discovery-{digest}.json"
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
     return path.relative_to(root).as_posix()
 
 

@@ -1,26 +1,64 @@
 window.ZScopeReviewMemory = {
-  memoryOverview: null, memoryBadges: null, memoryRecords: [], memoryPatterns: [], memoryBaselines: [],
+  memoryOverview: null, memoryBadges: null,
+  memoryPages: {pending:[], conflicts:[], baselines:[], patterns:[], suggestions:[]},
+  memoryMore: {}, memoryPageLoading: {}, memoryOffsets: {}, memoryLoading: false, memoryLoadId: 0,
   memoryDrafts: {}, memoryBusy: false, memoryError: '', rebuttalQuality: null, rebuttalSequence: 0,
-  pendingMemory(record) { return ['local_only','needs_clarification','proposal_failed'].includes(record.status); },
   async loadMemoryBadges() {
-    this.memoryBadges = await this.managementRequest('review_memory/badges');
+    const id = this.memoryLoadId;
+    const data = await this.managementRequest('review_memory/badges');
+    if (id === this.memoryLoadId) this.memoryBadges = data;
   },
   memoryBadgeText() {
     const {pending_count = 0, conflict_count = 0} = this.memoryOverview || this.memoryBadges || {};
     return pending_count || conflict_count ? `${pending_count} 待完善 · ${conflict_count} 冲突` : '';
   },
-  async loadMemoryOverview() {
-    this.memoryOverview = await this.managementRequest('review_memory/overview');
+  async loadMemorySummary() {
+    const id = ++this.memoryLoadId;
+    this.memoryLoading = false;
+    const data = await this.managementRequest('review_memory/summary');
+    if (id === this.memoryLoadId) this.memoryOverview = data;
+  },
+  async loadMemoryCounts(id = this.memoryLoadId) {
+    try {
+      const data = await this.managementRequest('review_memory/report_counts');
+      if (id === this.memoryLoadId && this.memoryOverview) Object.assign(this.memoryOverview, data);
+    } catch (error) { if (id === this.memoryLoadId) this.memoryError = error.message; }
+  },
+  async loadMemoryPage(section, id = this.memoryLoadId) {
+    if (this.memoryPageLoading[section]) return;
+    this.memoryPageLoading[section] = true;
+    try {
+      const rows = this.memoryPages[section];
+      const offset = this.memoryOffsets[section] || 0;
+      const page = await this.managementRequest('review_memory/dashboard/' + section + '/' + offset);
+      if (id !== this.memoryLoadId) return;
+      const key = ({baselines:'dedup_key',patterns:'pattern_id',suggestions:'pattern_id'})[section] || 'review_id';
+      const known = new Set(rows.map(row => row[key]));
+      rows.push(...page.rows.filter(row => !known.has(row[key])));
+      this.memoryOffsets[section] = offset + page.rows.length;
+      this.memoryMore[section] = page.more;
+      if (page.total != null) this.memoryOverview[section==='patterns'?'pattern_count':'promotion_count'] = page.total;
+    } catch (error) { if (id === this.memoryLoadId) this.memoryError = error.message; }
+    finally { if (id === this.memoryLoadId) this.memoryPageLoading[section] = false; }
   },
   async loadMemory() {
-    this.memoryError = '';
+    const id = ++this.memoryLoadId;
+    this.memoryError = ''; this.memoryLoading = true;
     try {
-      await this.loadMemoryOverview();
+      const summary = await this.managementRequest('review_memory/summary');
+      if (id !== this.memoryLoadId) return;
+      this.memoryOverview = summary;
+      this.memoryPages = {pending:[], conflicts:[], baselines:[], patterns:[], suggestions:[]};
+      this.memoryMore = {}; this.memoryPageLoading = {}; this.memoryOffsets = {};
       if (this.memoryOverview.mode === 'off') return;
-      const [records, patterns, baselines] = await Promise.all(['records','patterns','baselines'].map(part =>
-        this.managementRequest('review_memory/' + part)));
-      this.memoryRecords = records.records; this.memoryPatterns = patterns.patterns; this.memoryBaselines = baselines.baselines;
-    } catch (error) { this.memoryError = error.message; }
+      // Current report counts may require a cold index. They do not gate any editor.
+      void this.loadMemoryCounts(id);
+      await Promise.all([
+        this.loadMemoryPage('patterns',id), this.loadMemoryPage('suggestions',id), this.loadMemoryPage('baselines',id),
+        summary.pending_count && this.loadMemoryPage('pending',id),
+        summary.conflict_count && this.loadMemoryPage('conflicts',id)]);
+    } catch (error) { if (id === this.memoryLoadId) this.memoryError = error.message; }
+    finally { if (id === this.memoryLoadId) this.memoryLoading = false; }
   },
   async memoryAction(path, data, method = 'POST') {
     if (this.memoryBusy) return;
@@ -95,7 +133,7 @@ window.ZScopeReviewMemory = {
       this.followEditedProjectReport(jobId, reportId);
       delete this.reportViewCache.with_needs_review;
       await this.fetchFindingsForView('suppressed',{force:true});
-      await this.loadMemoryOverview();
+      void this.loadMemorySummary().catch(error=>{this.memoryError=error.message;});
       this.showToast('已恢复到含需复核视图','success');
     } catch (error) { this.showToast(error.message,'error'); }
     finally { this.memoryBusy = false; }

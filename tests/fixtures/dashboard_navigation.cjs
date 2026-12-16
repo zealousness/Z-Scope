@@ -5,15 +5,35 @@ const vm = require('node:vm');
 const location = {hash:''};
 const listeners={};
 const context = vm.createContext({window:{location, history:{pushState(_a,_b,hash){location.hash=hash;}},addEventListener(type,listener){(listeners[type] ||= []).push(listener);}},URLSearchParams,Date});
-for (const name of ['dashboard_workbench.js','dashboard_navigation.js','dashboard_review_memory.js']) vm.runInContext(fs.readFileSync('zscope/web/static/'+name,'utf8'),context);
+for (const name of ['dashboard_workbench.js','dashboard_navigation.js','dashboard_review_memory.js','dashboard_semantics.js']) vm.runInContext(fs.readFileSync('zscope/web/static/'+name,'utf8'),context);
 function app() { return {...context.window.ZScopeWorkbench,...context.window.ZScopeNavigation, findings:[],findingFilters:[],filterQuery:'',currentReportId:'report-1',
   findingSearchText:item=>String(item.description||'').toLowerCase(),selectFinding(item){this.selectedFinding=item;},loadRules(){},loadJobs(){},
   loadJob:async function(id){this.job={job_id:id,run_id:'run-1',report:{report_id:'report-1'}};}}; }
 (async()=>{
+  const lookups=[];
+  let rejectFirst;
+  const semantics={...context.window.ZScopeSemantics,async semFetch(path) {
+    const query=new URLSearchParams(path.split('?')[1]).get('q');
+    lookups.push(query);
+    if(lookups.length===1)return new Promise((_,reject)=>{rejectFirst=reject;});
+    return {symbols:[query],total:1};
+  }};
+  const queries=['a','ab','abc','abcd'].map(value=>{
+    semantics.semSymbolQuery=value;
+    return semantics.semFindSymbols();
+  });
+  assert.deepEqual(lookups,['a']);
+  rejectFirst(new Error('outdated read'));
+  await Promise.all(queries);
+  assert.deepEqual(lookups,['a','abcd']);
+  assert.deepEqual(semantics.semSymbols,['abcd']);
+  assert.equal(semantics.semError,'');
+  assert.equal(semantics.semSymbolsLoading,false);
+  assert.equal(Object.keys(semantics.semPendingReads).length,0);
   let releaseBadges;
   const memory={...context.window.ZScopeReviewMemory,managementRequest(path){
     if (path==='review_memory/badges') return new Promise(resolve=>{releaseBadges=resolve;});
-    assert.equal(path,'review_memory/overview');
+    assert.equal(path,'review_memory/summary');
     return {mode:'off',pending_count:0,conflict_count:0};
   }};
   const badges=memory.loadMemoryBadges();
@@ -23,6 +43,13 @@ function app() { return {...context.window.ZScopeWorkbench,...context.window.ZSc
   assert.equal(memory.memoryOverview.mode,'off');
   assert.equal(memory.memoryBadgeText(),'','a delayed sidebar response cannot replace the full overview');
   const current=app(); assert.equal(current.activeTab,'overview');
+  let releaseWiki;
+  const switching=app();
+  switching.loadWiki=()=>new Promise(resolve=>{releaseWiki=resolve;});
+  location.hash='#tab=wiki&q=old';const delayed=switching.restoreNavigationRoute();
+  location.hash='#tab=findings&q=new';await switching.restoreNavigationRoute();
+  releaseWiki();await delayed;
+  assert.equal(switching.activeTab,'findings');assert.equal(switching.filterQuery,'new');
   assert.equal(current.coverageGapCount(),'未测量');current.acceptanceCoverage={gaps:[]};assert.equal(current.coverageGapCount(),0);
   location.hash='#tab=findings&report=r';assert.equal(vm.runInContext('zscopeInitialTab()',context),'findings');location.hash='#tab=bogus';assert.equal(vm.runInContext('zscopeInitialTab()',context),'overview');location.hash='';
   const labels=app();assert.equal(labels.validationLabel('validated'),'已验证');assert.equal(labels.acceptanceLabel('pending'),'待确认');
@@ -31,7 +58,13 @@ function app() { return {...context.window.ZScopeWorkbench,...context.window.ZSc
   assert.equal(labels.validationBadgeText({validation_status:'pending',attribution:{decided_by:'validator_llm'}}),'待处理');
   labels.findings=[{validation_status:'validated',impact_level:'high',acceptance:{state:'confirmed'}},{validation_status:'validated',impact_level:'low',acceptance:{state:'pending'}},{validation_status:'needs_review',impact_level:'high',acceptance:{state:'pending'}}];
   labels.matchesFindingRule=(item,rule)=>rule.field!=='impact_level'||item.impact_level===rule.value;labels.findingFilters=[{id:1,field:'impact_level',value:'high'}];
+  labels.findingFacets={};
+  assert.equal(labels.filteredFindings(labels.findingFacets).length,2);
   assert.equal(labels.findingFacetCount('impact_level','low'),1);assert.equal(labels.findingFacetCount('validation_status','validated'),1);assert.equal(labels.findingFacetCount('acceptance','pending'),1);
+  labels.findingAcceptanceFilter='confirmed';labels.findingFacets={};
+  assert.equal(labels.filteredFindings(labels.findingFacets).length,1);
+  assert.equal(labels.findingFacetCount('impact_level','low'),0);assert.equal(labels.findingFacetCount('acceptance','pending'),1);
+  labels.findingAcceptanceFilter='active';
   assert.match(labels.statusRelationText(),/已验证 2 条中，1 条/);assert.equal(labels.activeFindingFilterChips().length,1);labels.clearAllFindingFilters();assert.equal(labels.filteredFindings().length,3);
   labels.activeTab='warnings';assert.equal(labels.pageTitle(),'覆盖与诊断');assert.equal(labels.pageSubtitle(),'工具与配置告警');
   assert.match(labels.diagnosticText('config.llms.default.base_urls[0] references unset environment variable(s): Z_SCOPE_LLM_BASE_URL'),/^配置项 config\.llms\.default\.base_urls\[0\] 引用的环境变量未设置：Z_SCOPE_LLM_BASE_URL。/);assert.equal(labels.diagnosticText('other text'),'other text');
@@ -137,9 +170,78 @@ async function browserRoutes() {
     await page.keyboard.press('3');assert.equal(await page.evaluate(()=>Alpine.$data(document.querySelector('[x-data]')).detailSection),'context');await page.keyboard.press('1');
     await page.keyboard.press('?');await page.locator('.ui-shortcut-help').waitFor({state:'visible'});await page.keyboard.press('Escape');await page.locator('.ui-shortcut-help').waitFor({state:'hidden',timeout:3000});
     assert.match(await page.locator('.ui-detail-head .ui-pager').innerText(),/1 \/ 2/);
-    const cold=await browser.newPage();await cold.goto(base+'/#tab=findings&report=inner-report&issue=issue-a&view=with_needs_review',{waitUntil:'domcontentloaded'});
-    await cold.waitForFunction(()=>window.Alpine&&Alpine.$data(document.querySelector('[x-data]')));
-    assert.equal(await cold.evaluate(()=>Alpine.$data(document.querySelector('[x-data]')).activeTab),'findings');await cold.close();
+    let exportId, finishExport;
+    const exportGate = new Promise(resolve => { finishExport = resolve; });
+    await page.route('**/api/offline_report?*', async route => {
+      const params = new URL(route.request().url()).searchParams;
+      assert.equal(params.get('split'), '1');
+      exportId = params.get('export_id');
+      assert.ok(exportId);
+      await exportGate;
+      await route.fulfill({status:400,json:{error:'单条报告过大'}});
+    });
+    let importId, finishImport;
+    await page.route('**/api/report_progress?*', route => {
+      const params = new URL(route.request().url()).searchParams;
+      if (params.has('import_id')) {
+        assert.equal(params.get('import_id'), importId);
+        return route.fulfill({json:{import:{stage:'feedback', processed:2112, total:4601}}});
+      }
+      assert.equal(params.get('export_id'), exportId);
+      return route.fulfill({json:{export:{processed:2934,total:4601,parts:2}}});
+    });
+    const menu = page.locator('.ui-report-menu');
+    await menu.locator('summary').click();
+    await menu.getByRole('button',{name:'离线导出'}).click();
+    const exportStatus = page.getByRole('status').filter({hasText:'2934 / 4601 条'});
+    await exportStatus.waitFor({timeout:5000});
+    assert.match(await exportStatus.innerText(), /第 2 册/);
+    assert.equal(await menu.evaluate(el=>el.open),false,'progress stays visible with the menu closed');
+    finishExport();
+    await page.getByRole('alert').filter({hasText:'单条报告过大'}).waitFor();
+    await exportStatus.waitFor({state:'hidden'});
+    await menu.locator('summary').click();
+    assert.ok(await menu.getByRole('button',{name:'离线导出'}).isEnabled());
+    await menu.locator('summary').click();
+    assert.equal(await page.evaluate(()=>Alpine.$data(document.body).reportProgress),null);
+    const importGate = new Promise(resolve => { finishImport = resolve; });
+    await page.route('**/api/import_reviews', async route => {
+      importId = route.request().postDataJSON().import_id;
+      assert.ok(importId && importId !== exportId);
+      await importGate;
+      await route.fulfill({status:500, json:{error:'写入失败'}});
+    });
+    await page.locator('[x-ref="offlineImportInput"]').setInputFiles({
+      name:'sample.md', mimeType:'text/markdown', buffer:Buffer.from('malformed')
+    });
+    const importStatus=page.getByRole('status').filter({hasText:'正在保存复核记录 · 2112 / 4601 条'});
+    await importStatus.waitFor({timeout:5000});
+    finishImport();
+    await importStatus.waitFor({state:'hidden'});
+    await page.waitForFunction(()=>!Alpine.$data(document.body).importingReviews);
+    assert.equal(await page.evaluate(()=>Alpine.$data(document.body).reportProgress),null);
+    const cold=await browser.newPage();
+    let resumeCold, coldReads=0;
+    const gate=new Promise(resolve=>{resumeCold=resolve;});
+    await cold.route('**/api/findings?*',async route=>{coldReads++;await gate;await route.continue();});
+    await cold.route('**/api/report_progress',route=>route.fulfill({json:{current:{processed:1048576,total:4194304}}}));
+    await cold.goto(base+'/#tab=findings&report=inner-report&issue=issue-b&view=with_needs_review',{waitUntil:'domcontentloaded'});
+    await cold.waitForFunction(()=>window.Alpine&&Alpine.$data(document.body).findingsLoading);
+    assert.equal(await cold.evaluate(()=>Alpine.$data(document.body).activeTab),'findings');
+    const progress=cold.getByRole('progressbar',{name:'报告读取进度'});
+    await progress.waitFor({timeout:5000});
+    assert.equal(await progress.evaluate(el=>el.position),0.25);
+    assert.equal(await cold.getByText('选择一条问题，查看报告与证据').isVisible(),false);
+    await cold.evaluate(async()=>{
+      const ui=Alpine.$data(document.body);
+      await ui.navigate('rules');
+      await ui.navigate('findings');
+    });
+    resumeCold();
+    await cold.waitForFunction(()=>Alpine.$data(document.body).selectedFinding?.issue_id==='issue-a',null,{timeout:5000});
+    await progress.waitFor({state:'detached'});
+    assert.equal(coldReads,1,'returning to a cold report must reuse its pending request');
+    await cold.close();
     await page.goto(base+'/#tab=findings&report=stale-report&issue=issue-a');
     await page.waitForFunction(()=>!!Alpine.$data(document.querySelector('[x-data]')).routeError);
     await page.locator('.findings-shell').waitFor({state:'hidden',timeout:5000});
@@ -157,7 +259,13 @@ async function browserRoutes() {
       const path = new URL(request.url()).pathname;
       if (['/api/semantics','/api/config/structured','/api/scan/prepare','/api/user_config/workbook'].includes(path)) setupReads.push(path);
     });
-    await large.route('**/api/semantics',route=>route.fulfill({json:{applicable:true,stage:'ready',ready:true}}));
+    let finishCheck;
+    const check = new Promise(resolve => {finishCheck=resolve;});
+    await large.route('**/api/semantics?*',async route=>{
+      const view = new URL(route.request().url()).searchParams.get('view');
+      if(view==='dashboard') await check;
+      return route.fulfill({json:{applicable:true,stage:view==='summary'?'checking':'ready',ready:view!=='summary',receipt:{},counts:{}}});
+    });
     await large.route('**/api/semantics/entries?*',route=>route.fulfill({json:{rows:[],total:0}}));
     let finishDefault;
     const held = new Promise(resolve => {finishDefault=resolve;});
@@ -182,6 +290,17 @@ async function browserRoutes() {
     await cards.filter({hasText:'条目 120'}).waitFor();
     assert.equal(await cards.count(),1,'search must include rows not yet rendered');
     assert.deepEqual(requests, ['default']);
+    await large.goto(base+'/#tab=findings&view=default&report=inner-report&issue=row-100');
+    const activeCard = large.locator('.finding-list-scroll .audit-card-active');
+    await activeCard.filter({hasText:'条目 100'}).waitFor();
+    assert.equal(await cards.count(),21,'deep links should not mount the preceding pages');
+    await large.getByRole('button',{name:'上一条',exact:true}).click();
+    await activeCard.filter({hasText:'条目 99'}).waitFor();
+    assert.equal(await cards.count(),50);
+    await large.keyboard.press('j');
+    await activeCard.filter({hasText:'条目 100'}).waitFor();
+    await large.locator('.finding-list-scroll').getByRole('button',{name:'显示前 50 条'}).click();
+    assert.equal(await cards.count(),71);
     assert.deepEqual(setupReads, [], 'a direct findings link bypasses project and scan preparation');
     await large.evaluate(() => {
       const ui = Alpine.$data(document.body);
@@ -189,8 +308,8 @@ async function browserRoutes() {
       ui.navigate('prepare');
       ui.navigate('project');
     });
-    await large.waitForFunction(()=>{const ui=Alpine.$data(document.body);return ui.semStatus?.ready && ui.preparation && ui.v3Form;});
-    assert.deepEqual(setupReads.sort(), ['/api/config/structured','/api/scan/prepare','/api/semantics']);
+    await large.waitForFunction(()=>{const ui=Alpine.$data(document.body);return ui.preparation && ui.v3Form;});
+    assert.deepEqual(setupReads.sort(), ['/api/config/structured','/api/scan/prepare']);
     await large.goto(base+'/#tab=findings&view=with_needs_review');
     setupReads.length=0;
     await large.reload();
@@ -199,6 +318,15 @@ async function browserRoutes() {
     await large.goto(base+'/#tab=config');
     await large.waitForFunction(()=>{const ui=Alpine.$data(document.body);return ui.activeTab==='semantics' && !ui.navigationRestoring;});
     assert.ok(setupReads.includes('/api/semantics'), 'a legacy configuration link resolves native project semantics on demand');
+    assert.equal(await large.evaluate(()=>Alpine.$data(document.body).semStatus.stage),'checking');
+    await large.evaluate(()=>Alpine.$data(document.body).navigate('findings'));
+    await cards.first().waitFor();
+    await large.evaluate(()=>Alpine.$data(document.body).navigate('semantics'));
+    assert.equal(setupReads.filter(path=>path==='/api/semantics').length,2,'reuse the pending check after returning to the tab');
+    await large.evaluate(()=>Alpine.$data(document.body).navigate('findings'));
+    finishCheck();
+    await large.waitForFunction(()=>Alpine.$data(document.body).semStatus?.ready);
+    assert.equal(await large.evaluate(()=>Alpine.$data(document.body).activeTab),'findings','a late check cannot override navigation');
     await large.close();
     assert.deepEqual(errors,[]);console.log('Real shipped page browser routes: current issue, stale report refusal, exact snapshot scope and reload passed.');
   } finally {if(browser) await browser.close();await new Promise(resolve=>server.close(resolve));}

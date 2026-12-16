@@ -18,6 +18,7 @@ sources:
   - zscope/reporting/artifact_reuse.py
   - zscope/reporting/schema.py
   - zscope/reporting/json_io.py
+  - zscope/reporting/json_stream.py
   - zscope/reporting/indexed_report.py
   - zscope/reporting/shared_objects.py
   - zscope/reporting/immutable_evidence.py
@@ -47,6 +48,8 @@ sources:
   - requirements/portable/web-assets.lock.json
   - zscope/reporting/views.py
 tests:
+  - tests/test_large_report_consumers.py
+  - tests/fixtures/offline_review_scale.cjs
   - tests/test_assistant_server.py
   - tests/test_assistant_knowledge.py
   - tests/test_semantics_ui.py
@@ -180,6 +183,7 @@ Web 和 MCP 在原始 `rows` 旁返回当前页的 `pair_reviews`（含结构化
 - Issue 详情与离线阅读器共用 `static/report_view.js`。结构化证据整章默认折叠，标题可展开/收起，章节导航自动展开目标；旧版 JSON 证据章节同样适用。`reporting/issue_markdown.py` 从完整 finding 生成 `zscope.issue-markdown.v1`，列表压缩不得影响正文；真实源码行号与片段内行号必须区分，IR 记录编号不构成源码位置。
 - `reporting/issue_markdown.py` 以确定性字段映射生成结构化证据摘要及折叠附录；原始 JSON 完整保留，重复字段只在展示中合并。候选阶段事实、启发式保护条件扫描和配置的引擎不得升级为验证结论，坐标必须绑定正确的文件与函数范围。展示变更不改变复核基线或导入协议。
 - `web/review_reports.py` 提供 `/api/issue_report`、`/api/offline_report`、`/api/import_reviews` 和 `/api/import_reviews/resolve`。导出 ZIP 包含内嵌本地资源的 HTML 与独立 Markdown，默认及含复核视图共享 issue 文件。原始说明作为历史只读内容，本次说明默认为空。
+- 网页通过 `/api/offline_report?split=1` 下载一个 ZIP。大报告按完整问题分册，每册最多 10,000 条、120 MiB Markdown，独立保留视图归属、各视图原有顺序、原报告身份与证据基线。默认接口仍生成可直接导入的单册。导出按问题读取共享证据，源码行索引仅本次请求有效。服务端在发送成功响应前完成校验，大包使用临时文件，按块发送。工作台用工程内的 `export_id` 从 `/api/report_progress` 读取本次导出进度。
 - Markdown 导入只接受本次人工说明和验证状态；空说明在任何持久化前跳过。按报告/issue 身份和验证/证据基线做增量合并；冲突保留线上结果，人工确认时再次检查版本。不得信任导入文件中的其他正文，也不得用整个离线 findings 替换线上报告。旧单 HTML 导入不再支持。
 - 离线目录读写需浏览器授权；不支持时选择 Markdown/ZIP 并下载修改包。只保存修改过的文件，保存前比较磁盘内容，失败保留草稿。单 Markdown 上限 16 MiB，导入总正文上限 128 MiB、最多 10000 条；超限报错，不截断复核内容。
 - MCP stdio/HTTP server 复用工具与资源 provider；远程 HTTP 额外经过 token、allowlist 和绑定地址校验。
@@ -242,7 +246,7 @@ python -m pytest -q tests/test_report_assembler.py tests/test_report_schema_v2.p
 python -m pytest -q tests/test_sarif_exporter.py tests/test_web_dashboard_server.py
 python -m pytest -q tests/test_mcp_policy.py tests/test_mcp_http_server.py tests/test_mcp_security.py
 python -m pytest -q tests/test_web_wiki_api.py tests/test_wiki_control.py
-python -m pytest -q tests/test_issue_markdown.py tests/test_report_views.py
+python -m pytest -q tests/test_issue_markdown.py tests/test_report_views.py tests/test_web_large_report.py tests/test_indexed_report.py
 ```
 
 ## 权威源码和关联文档
@@ -308,11 +312,21 @@ hash 中的 `tab` 在项目与原语引导加载前同步决定首屏页签，�
 
 普通 Web `/api/findings` 对未生成的报告返回 `report_status=missing` 和空的 `report_id`。已有报告解析失败或无法读取时返回 HTTP 503 和 `report_unavailable`，状态分别为 `invalid` 和 `unreadable`。只有成功读到报告时才按条目数判断是否零问题。
 
-直接打开问题页时只请求当前视图。侧栏通过 `/api/review_memory/badges` 读取待完善和冲突数量，进入误报记忆页才读取包含报告统计的完整概览。项目原语和配置也推迟到相关页面初始化。问题列表分批显示，每次增加 50 条，搜索、筛选和键盘导航仍覆盖当前视图的全部问题。
+直接打开问题页时只请求当前视图和选中条目的详情。概览独立读取工程配置、任务摘要和报告统计，进入扫描准备或工程设置页时再做完整准备检查。侧栏通过 `/api/review_memory/badges` 读取待完善和冲突数量。知识库和项目原语页可独立于报告初始化。
+
+`/api/findings` 支持按用途选择 `projection`。概览用 `overview` 读取验收计数和覆盖摘要，覆盖页用 `coverage` 增加实例身份与执行结果，问题队列和验收列表用 `queue` 读取筛选所需字段。单条 `/api/issue_report?details=1` 随 Markdown 补充证据包、知识摘录和关联项。前端核对请求序号、报告和问题身份，保留本地复核草稿。搜索、分面计数和键盘导航覆盖当前视图的全部问题。列表每次显示 50 条，深链接直接显示目标所在的一批。
 
 当前工程报告由 `ReportFeedbackService` 按文件版本共用一次读取和各视图的投影。对于至少 16 MiB 的紧凑 `zscope.shared-json.v1` 报告，`json_io.read_report(indexed=True)` 顺序检查对象摘要和引用，记录对象位置，访问时再从同一文件句柄读取并校验节点结构。原子替换后，新请求重建索引，旧请求仍读取原文件。小文件、旧格式和严格校验沿用原读取路径。
 
-普通 `/api/findings` 的 `summary` 和 `run_manifest` 保留标量，省去逐项分析记录和调用日志。单条详情和处置仍从原始问题计算证据版本，显式 `full_report=1` 仍返回完整报告。带 `job_id` 的作业结果继续核验绑定快照。
+普通 `/api/findings` 的 `summary` 和 `run_manifest` 保留标量，省去逐项分析记录和调用日志。单条详情和处置仍从原始问题计算证据版本，显式 `full_report=1` 仍返回完整报告。浏览器支持 gzip 时，服务端压缩较大的 JSON 响应。长读取期间，`/api/report_progress` 可独立返回当前报告、任务快照和原语证据的读取进度。进度只用于显示，加载失败或尚未完成时不能据此判断零问题或工程就绪。
+
+`/api/jobs?view=summary` 从作业行读取历史摘要，保留活动作业的实时进度，选中作业时再请求详情。`/api/jobs/result?job_id=…&projection=snapshot` 只投影界面所需的问题与覆盖信息。每次读取仍核对绑定字节摘要和运行身份。大快照首次检查全部对象和引用，后续只对相同摘要复用对象位置，重新打开文件并独立解码。快照与当前报告逻辑内容完全一致时才能共享复核范围。
+
+队列把长文本、源码和证据留给单条详情，折叠视图保留复核说明作为验证摘要的后备值。切换问题时释放旧详情，保存时只发送已编辑项并保留请求期间的新草稿。切换工程后，Web 尝试释放最近两个工程之外的空闲报告和快照读缓存。正在使用的缓存可能暂时保留。
+
+`reporting/json_stream.py` 逐项读取共享对象。大报告的 `legacy-json` 和 SARIF 导出在索引时校验全部节点，再逐项写入并原子替换文件。HTTP JSON 响应先完成编码和可选的 gzip 压缩，超过 2 MiB 的响应缓冲转到临时文件，成功后再发响应头。离线 ZIP 的浏览器下载、分册和导入规则见[离线复核](../guides/offline-reviews.md)。
+
+MCP 资源和工具预览遇到字符上限时停止遍历，截断信息使用 `original_chars_at_least` 表示已知下限，省去精确统计 `original_chars` 所需的全量展开。预览同时计入外层 JSON 转义开销。快照列表由 SQLite 按页读取，多取一项判断 `has_more`。
 
 ### Dashboard 视觉与交互约定
 

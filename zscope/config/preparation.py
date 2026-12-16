@@ -13,7 +13,29 @@ from ..common.portable import default_tool
 from ..retrieval.indexing_identity import command_arguments, digest_json, source_path
 
 
-def prepare_project(config: Any, config_path: Path) -> dict[str, Any]:
+def _prepare_semantics(
+    root: Path,
+    config_path: Path,
+    semantics_path: Path | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    from .project_semantics import load_project_semantics
+    from .semantics_workflow import workflow_status
+
+    try:
+        if not semantics_path:
+            raise ValueError("请设置 project.semantics_file 并完成原语引导。")
+        document = load_project_semantics(semantics_path, allow_unbound_primitive_proposals=True)
+        return document, workflow_status(document, root, config_path)
+    except (OSError, ValueError) as exc:
+        return None, {"ready": False, "stage": "needs_discovery", "reasons": [str(exc)]}
+
+
+def prepare_project(
+    config: Any,
+    config_path: Path,
+    *,
+    workflow: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     root = Path(config.project.project_root).resolve()
     messages: list[dict[str, str]] = []
     if not root.is_dir():
@@ -127,17 +149,9 @@ def prepare_project(config: Any, config_path: Path) -> dict[str, Any]:
         )
     semantics: dict[str, Any] = {"applicable": False, "ready": True}
     if config.project.language == "c_cpp":
-        from .project_semantics import ProjectSemanticsStore
-        from .semantics_workflow import workflow_status
-
-        try:
-            if not config.project.semantics_file:
-                raise ValueError("请设置 project.semantics_file 并完成原语引导。")
-            semantics = {"applicable": True, **workflow_status(
-                ProjectSemanticsStore(config.project.semantics_file).read(allow_unbound_primitive_proposals=True), root, config_path
-            )}
-        except (OSError, ValueError) as exc:
-            semantics = {"applicable": True, "ready": False, "stage": "needs_discovery", "reasons": [str(exc)]}
+        if workflow is None:
+            _, workflow = _prepare_semantics(root, config_path, config.project.semantics_file)
+        semantics = {"applicable": True, **workflow}
         if not semantics["ready"]:
             messages.append({"code": "project_semantics_not_ready", "message": "项目原语未就绪：" + "; ".join(semantics.get("reasons", []) or ["请完成发现与人工审阅。"] )})
     return {

@@ -9,7 +9,6 @@ from click.testing import CliRunner
 
 import zscope.cli.cli as cli_module
 import zscope.config.user_config_workbook as workbook_module
-import zscope.orchestration.user_config_inference as inference_module
 from zscope.cli.cli import _resolve_user_config_workbook_path
 from zscope.config.user_config_store import UserConfigStore
 from zscope.config.user_config_workbook import SHEET_HEADERS, UserConfigWorkbook
@@ -252,123 +251,78 @@ def test_infer_user_config_rejects_database_config_paths(tmp_path: Path) -> None
 
 
 def test_infer_user_config_defers_svf(monkeypatch, tmp_path: Path) -> None:
+    """The deprecated CLI alias must use the same bounded preparation as discovery."""
+    from zscope.config.config import LLMConfig
+    from zscope.config.project_semantics import render_empty_project_semantics
+    from zscope.framework import llm_client
+    from zscope.orchestration import primitive_discovery
+    from zscope.retrieval import code_index
+
     config_path = tmp_path / "zscope.yaml"
     config_path.write_text("project: {}\n", encoding="utf-8")
+    config = SimpleNamespace(
+        config_path=config_path,
+        project=SimpleNamespace(
+            language="c_cpp",
+            project_root=tmp_path,
+            compile_commands_path=None,
+            include_paths=[],
+            exclude_paths=[],
+        ),
+        indexing=SimpleNamespace(backend="unified"),
+        analysis=SimpleNamespace(snapshot_dir=str(tmp_path / "snapshots")),
+        concurrency=SimpleNamespace(svf_workers=2, index_workers=4, llm_max_inflight=3),
+        scan=SimpleNamespace(llm_profiles=SimpleNamespace(modeling="default")),
+        llms={"default": LLMConfig(base_url="http://127.0.0.1:1/v1", models=["fake-model"])},
+    )
     captured = {}
-    captured_filter = {}
 
     class FakeCodeIndex:
         def __init__(self, *args, **kwargs):
-            captured["kwargs"] = kwargs
-
-        def list_functions(self, **kwargs):
-            return ["entry"]
-
-        def find_function_infos(self, name):
-            return [{"function_name": name, "file_path": "entry.c"}]
+            captured["index"] = kwargs
 
         def close(self):
-            captured["closed"] = True
+            captured["index_closed"] = True
 
-    def fake_load(_path: str, **_kwargs):
-        return SimpleNamespace(
-            project=SimpleNamespace(
-                project_root=tmp_path,
-                compile_commands_path=None,
-                source_root=tmp_path,
-                include_paths=[],
-                exclude_paths=[],
-            ),
-            indexing=SimpleNamespace(backend="unified"),
-            analysis=SimpleNamespace(
-                snapshot_dir=str(tmp_path / "snapshots"),
-                user_config_db=str(tmp_path / "user_config.xlsx"),
-            ),
-            concurrency=SimpleNamespace(
-                svf_workers=2,
-                index_workers=4,
-                llm_max_inflight=3,
-            ),
-            llms={
-                "default": SimpleNamespace(
-                    api_key="test",
-                    base_url="http://127.0.0.1:1/v1",
-                    models=["fake-model"],
-                    timeout=1,
-                    max_retries=0,
-                    max_tokens=512,
-                )
-            },
+    class FakeClient:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+
+        def close(self):
+            captured["client_closed"] = True
+
+    def fake_discover(current, index, *, llm_client, progress):
+        assert current is config and isinstance(index, FakeCodeIndex)
+        assert isinstance(llm_client, FakeClient)
+        progress(
+            "model_contract_proposals",
+            dict(completed=1, eligible=1, cache_hits=0, failed=0, remaining=0),
         )
-
-    monkeypatch.setattr(cli_module, "CodeIndex", FakeCodeIndex)
-    monkeypatch.setattr(cli_module.ConfigLoader, "load", fake_load)
-    monkeypatch.setattr(
-        inference_module,
-        "infer_user_config_rows",
-        lambda *args, **kwargs: {name: [] for name in SHEET_HEADERS},
-    )
-
-    def fake_filter_user_config_rows_with_llm(rows, *args, **kwargs):
-        captured_filter["kwargs"] = kwargs
-        return (
-            rows,
-            {
-                "reviewed": 0,
-                "kept": 0,
-                "dropped": 0,
-                "revised": 0,
-                "unreviewed": 0,
-                "recheck": 0,
-                "errors": 0,
-            },
-        )
-
-    monkeypatch.setattr(
-        inference_module,
-        "filter_user_config_rows_with_llm",
-        fake_filter_user_config_rows_with_llm,
-    )
-
-    def fake_classify_ambiguous_interfaces_with_llm(code_index, llm_client, **kwargs):
-        return {"resource": [], "lock": []}, {
-            "collected": 0,
-            "classified": 0,
-            "dropped": 0,
-            "errors": 0,
+        path = tmp_path / "zscope.semantics.yaml"
+        path.write_text(render_empty_project_semantics(), encoding="utf-8")
+        return {
+            "receipt": {"interface_candidates": 1},
+            "merge": {},
+            "path": path,
         }
 
-    monkeypatch.setattr(
-        inference_module,
-        "classify_ambiguous_interfaces_with_llm",
-        fake_classify_ambiguous_interfaces_with_llm,
-    )
-
-    from zscope.core.analysis import analyzer as analyzer_module
-
-    class FakeAnalyzer:
-        def __init__(self, config, **kwargs):
-            captured["modeling_workers"] = config.concurrency.llm_max_inflight
-
-        def prepare_semantics(self, entries):
-            captured["entries"] = [entry.function_name for entry in entries]
-            return None
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(analyzer_module, "Analyzer", FakeAnalyzer)
+    monkeypatch.setattr(cli_module.ConfigLoader, "load", lambda *_args, **_kwargs: config)
+    monkeypatch.setattr(code_index, "CodeIndex", FakeCodeIndex)
+    monkeypatch.setattr(llm_client, "LLMClient", FakeClient)
+    monkeypatch.setattr(primitive_discovery, "discover_project_primitives", fake_discover)
     result = CliRunner().invoke(
         cli_module.main,
         ["--config", str(config_path), "--infer-user-config"],
     )
 
     assert result.exit_code == 0, result.output
-    assert captured["kwargs"]["wait_for_cpg"] is True
-    assert captured["kwargs"]["defer_svf"] is True
-    assert captured["modeling_workers"] == 3
-    assert captured["entries"] == ["entry"]
-    assert captured["closed"] is True
+    assert "--infer-user-config is deprecated" in result.output
+    assert "1/1" in result.output
+    assert captured["index"]["wait_for_cpg"] is True
+    assert captured["index"]["defer_svf"] is True
+    assert captured["index"]["svf_parallel_workers"] == 2
+    assert captured["client"]["global_max_concurrent_requests"] == 3
+    assert captured["client_closed"] and captured["index_closed"]
 
 
 class FakeCodeIndex:
