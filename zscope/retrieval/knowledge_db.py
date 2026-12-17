@@ -2812,9 +2812,11 @@ class KnowledgeDB:
             "SELECT f.data, f.blob_id, b.encoding, b.raw_bytes, b.payload FROM compilation_facts f "
             "LEFT JOIN fact_blobs b ON b.blob_id=f.blob_id WHERE " + " AND ".join(terms)
         )
-        return [
-            self.hydrate_fact_row(row) for row in self._conn.execute(query + " ORDER BY sequence", args)
-        ]
+        # Without planner statistics SQLite can scan the entire (context_id, sequence)
+        # index just to avoid sorting a handful of symbol matches. Unary + keeps the
+        # integer order but lets the selective symbol/USR lookup drive the query.
+        order = " ORDER BY +f.sequence" if symbol else " ORDER BY f.sequence"
+        return [self.hydrate_fact_row(row) for row in self._conn.execute(query + order, args)]
 
     @staticmethod
     def hydrate_fact_row(row: sqlite3.Row) -> Dict[str, Any]:

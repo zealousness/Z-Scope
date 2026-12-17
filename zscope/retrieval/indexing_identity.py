@@ -20,8 +20,32 @@ import uuid
 from concurrent.futures import Future
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import lru_cache
+from itertools import chain
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, NoReturn, Optional, Sequence, Tuple
+from typing import (
+    AbstractSet,
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Mapping,
+    NamedTuple,
+    NoReturn,
+    Optional,
+    Sequence,
+    Tuple,
+)
+
+from .directory_changes import DirectoryJournal
+from .directory_membership import (
+    DirectoryListing,
+    DirectoryTable,
+    project_directory,
+    read_directory,
+)
 
 CLANG_ENVIRONMENT_KEYS = (
     "CPATH",
@@ -240,6 +264,30 @@ def compiler_search_directories(stderr: str, directory: Path) -> Optional[List[P
     return None
 
 
+class _LookupBatches:
+    """Share one name set and one difference operation across equivalent roots."""
+
+    def __init__(self) -> None:
+        self._known: dict[Path, frozenset[str]] = {}
+
+    def pending(self, roots: Iterable[Path], names: set[str]) -> Iterator[tuple[Path, set[str]]]:
+        if not names:
+            return
+        groups: dict[frozenset[str], list[Path]] = {}
+        empty: frozenset[str] = frozenset()
+        for root in dict.fromkeys(roots):
+            groups.setdefault(self._known.get(root, empty), []).append(root)
+        for known, group in groups.items():
+            missing = names - known
+            if not missing:
+                continue
+            updated = known.union(missing)
+            for root in group:
+                # Only completed roots can be used by a subsequent context.
+                yield root, missing
+                self._known[root] = updated
+
+
 def include_probes_current(receipt: Any, lookup_receipt: Any = None) -> bool:
     """Check native existence-only lookups without executing stored commands.
 
@@ -256,7 +304,7 @@ def include_probes_current(receipt: Any, lookup_receipt: Any = None) -> bool:
     if not isinstance(roots, list) or not isinstance(queries, list):
         return False
     probe_modes: list[Any] | None = None
-    ordered_roots: list[str] | None = None
+    ordered_roots: list[Path] | None = None
     if lookup_receipt is not None:
         if (
             not isinstance(lookup_receipt, dict)
@@ -273,10 +321,20 @@ def include_probes_current(receipt: Any, lookup_receipt: Any = None) -> bool:
             if not isinstance(row, dict) or not isinstance(row.get("path"), str):
                 return False
             if row["path"]:
-                ordered_roots.append(row["path"])
+                ordered_roots.append(Path(row["path"]))
     try:
-        if any(not isinstance(root, str) or not Path(root).is_absolute() for root in roots):
+        if any(not isinstance(root, str) for root in roots):
             return False
+        search_roots = [Path(root) for root in roots]
+        if any(not root.is_absolute() for root in search_roots):
+            return False
+        cache = _ACTIVE_PASS_CACHE.get()
+        absent = cache.negative_probes if cache is not None else _LookupBatches()
+        present: set[Path] = cache.positive_probes if cache is not None else set()
+        search_names: set[str] = set()
+        direct: dict[Path, set[str]] = {}
+        after_origin: dict[int, set[str]] = {}
+        origins: dict[Path, int | None] = {}
         for index, query in enumerate(queries):
             if not isinstance(query, dict) or type(query.get("found")) is not bool:
                 return False
@@ -297,51 +355,61 @@ def include_probes_current(receipt: Any, lookup_receipt: Any = None) -> bool:
             name = Path(query["name"])
             if query["found"]:
                 target = Path(query.get("target_file", ""))
-                if not target.is_absolute() or not target.is_file():
+                if not target.is_absolute() or (target not in present and not target.is_file()):
                     return False
+                present.add(target)
             else:
                 including = Path(query.get("including_file", ""))
                 if not including.is_absolute():
                     return False
-                candidate_roots = list(roots)
-                if mode is not None:
-                    operator = mode.get("operator")
-                    if operator == "__has_include_next":
-                        assert ordered_roots is not None
-                        origin = next(
+                if name.is_absolute():
+                    direct.setdefault(Path(), set()).add(str(name))
+                    continue
+                if mode is not None and mode.get("operator") == "__has_include_next":
+                    assert ordered_roots is not None
+                    if including not in origins:
+                        origins[including] = next(
                             (
                                 offset
                                 for offset, root in enumerate(ordered_roots)
-                                if including.is_relative_to(Path(root))
+                                if including.is_relative_to(root)
                             ),
                             None,
                         )
-                        # When the including file was itself found in the search
-                        # list, include-next starts strictly after that entry.
-                        # An unknown origin retains the conservative all-roots
-                        # check used by legacy receipts.
-                        if origin is not None:
-                            candidate_roots = ordered_roots[origin + 1 :]
-                candidates = (
-                    [name]
-                    if name.is_absolute()
-                    else [Path(root) / name for root in candidate_roots]
-                )
-                if (
-                    (mode is None or mode.get("operator") != "__has_include_next")
-                    and not query["angled"]
-                    and not name.is_absolute()
-                ):
-                    candidates.append(including.parent / name)
-                for candidate in candidates:
+                    origin = origins[including]
+                    if origin is not None:
+                        after_origin.setdefault(origin, set()).add(str(name))
+                        continue
+                    # Unknown include-next origins retain the all-roots check.
+                elif not query["angled"]:
+                    direct.setdefault(including.parent, set()).add(str(name))
+                search_names.add(str(name))
+        # Select the search range first, then share work on exactly those roots.
+        groups: list[tuple[Iterable[Path], set[str]]] = [(search_roots, search_names)]
+        groups.extend(((root,), names) for root, names in direct.items())
+        if ordered_roots is not None:
+            groups.extend(
+                (ordered_roots[origin + 1 :], names) for origin, names in after_origin.items()
+            )
+        for directories, names in groups:
+            for directory, pending in absent.pending(directories, names):
+                for filename in pending:
                     try:
-                        if stat.S_ISREG(candidate.stat().st_mode):
+                        if stat.S_ISREG((directory / filename).stat().st_mode):
                             return False
                     except (FileNotFoundError, NotADirectoryError):
                         pass
         return True
     except (OSError, TypeError, ValueError):
         return False
+
+
+def _nested_roots(roots: Sequence[Path]) -> bool:
+    """Sorted, separator-terminated keys put a parent next to its first child."""
+    if len(roots) < 2:
+        return False
+    keys = sorted({_normalize_raw_path(p).rstrip(os.sep) + os.sep for p in roots})
+    return any(child.startswith(parent) for parent, child in zip(keys, keys[1:]))
 
 
 def search_directories_snapshot(
@@ -352,9 +420,13 @@ def search_directories_snapshot(
     Only names/link targets are scanned here; dependency contents have their own
     hashes. Missing/unreadable roots disable persistent reuse conservatively.
     """
+    paths = tuple(roots)
+    if _nested_roots(paths):
+        values = _ValidationPassCache().directory_digests(paths, tuple(exclude_paths))
+        return dict(values.values())
     return {
-        path: value[0]
-        for path, value in _search_membership(roots, exclude_paths=exclude_paths).items()
+        resolved: walk.digest
+        for _, resolved, walk in _search_membership_by_raw(paths, exclude_paths=exclude_paths)
     }
 
 
@@ -370,28 +442,206 @@ def search_directories_current(snapshot: Any, *, exclude_paths: Iterable[Path] =
     )
 
 
+_Entries = tuple[tuple[str, str], ...] | DirectoryListing
+_Membership = tuple[str, _Entries]
+_PhysicalNode = tuple[str, int, int, int, int, str]
+_PhysicalChain = tuple[_PhysicalNode, ...]
+
+
+class _RootWalk(NamedTuple):
+    digest: str
+    entries: _Entries
+    directory_links: frozenset[str]
+
+
+class _SearchExclusions:
+    """Index a view's physical excludes by ancestor once, outside the root loop."""
+
+    def __init__(self, paths: tuple[str, ...], resolutions: dict[str, Path]) -> None:
+        with _FS_IO_GATE.high():
+            for name in paths:
+                if name not in resolutions:
+                    resolutions[name] = Path(name).resolve()
+        resolved = {resolutions[name] for name in paths}
+        self.paths = frozenset(str(path) for path in resolved)
+        below: dict[str, set[str]] = {}
+        for path in resolved:
+            for parent in path.parents:
+                below.setdefault(str(parent), set()).add(str(path))
+        self.below = {root: frozenset(names) for root, names in below.items()}
+
+
+class _RootMemberships:
+    """Share listings only when every exclusion affecting this walk agrees."""
+
+    def __init__(self, resolved: str) -> None:
+        self.resolved = resolved
+        self.directory_links: set[str] = set()
+        self.digests: dict[frozenset[str], str] = {}
+        self.listings: dict[frozenset[str], _Membership] = {}
+        self.by_digest: dict[str, _Membership] = {}
+
+    def key(self, exclusions: _SearchExclusions, directories: DirectoryTable) -> frozenset[str]:
+        # The walker can also prune a directory symlink by its external target.
+        # Include targets even when the first view omitted the link itself.
+        local = exclusions.below.get(self.resolved, frozenset())
+        if local and (directory := directories.get(self.resolved)) is not None:
+            # A missing direct child cannot suppress an ancestor's name.
+            # Deeper excludes can, even if the leaf itself does not exist.
+            local = frozenset(
+                path
+                for path in local
+                if os.path.dirname(path) != self.resolved
+                or directory.contains(os.path.basename(path))
+            )
+        if self.directory_links:
+            return local.union(self.directory_links.intersection(exclusions.paths))
+        return local
+
+    def retain_listing(
+        self, key: frozenset[str], walk: _RootWalk, baseline: _Membership | None
+    ) -> None:
+        # Compare fresh results before sharing storage across different local
+        # filters or with the baseline. This avoids retaining two full copies
+        # of every unchanged listing for the duration of a validation pass.
+        entry = self.by_digest.get(walk.digest)
+        if entry is None and baseline is not None and baseline[0] == walk.digest:
+            entry = baseline
+        if entry is None or entry[1] != walk.entries:
+            entry = (walk.digest, walk.entries)
+        self.by_digest[walk.digest] = entry
+        self.listings[key] = entry
+
+
 class _ValidationPassCache:
     """Ephemeral thread-local per-pass filesystem cache; never persisted across boundaries."""
 
     __slots__ = (
         "files",
-        "lookup_states",
+        "negative_probes",
+        "positive_probes",
         "physical_chains",
+        "plain_directories",
+        "exclusions",
+        "exclusion_paths",
         "memberships",
-        "stat_ids",
+        "search_rows",
+        "digest_rows",
+        "accepted_memberships",
+        "output_stats",
         "verified_views",
     )
 
     def __init__(self) -> None:
         self.files: Dict[str, str] = {}
-        self.lookup_states: Dict[Path, tuple[Any, ...]] = {}
-        self.physical_chains: Dict[Path, tuple[tuple[str, int, int, int, int, str], ...]] = {}
-        self.memberships: Dict[
-            tuple[str, tuple[str, ...], bool],
-            tuple[str, tuple[tuple[str, str], ...]],
-        ] = {}
-        self.stat_ids: Dict[Path, Optional[tuple[int, int]]] = {}
-        self.verified_views: Dict[int, bool] = {}
+        self.negative_probes = _LookupBatches()
+        self.positive_probes: set[Path] = set()
+        self.physical_chains: dict[Path, _PhysicalChain] = {}
+        self.plain_directories: dict[str, bool] = {}
+        self.exclusions: dict[tuple[str, ...], _SearchExclusions] = {}
+        self.exclusion_paths: dict[str, Path] = {}
+        self.memberships: dict[str, _RootMemberships] = {}
+        self.search_rows = DirectoryTable()
+        self.digest_rows = DirectoryTable(limit=65_536)
+        self.accepted_memberships: dict[tuple[object, str, int], _Membership] = {}
+        self.output_stats: dict[Path, os.stat_result | None] = {}
+        self.verified_views: dict[object, bool] = {}
+
+    def physical_chain(self, path: Path) -> _PhysicalChain:
+        if path not in self.physical_chains:
+            self.physical_chains[path] = _physical_chain(path, self.physical_chains)
+        return self.physical_chains[path]
+
+    def plain_directory(self, directory: str) -> bool:
+        """Check each shared parent just once for scattered single-name lookups."""
+        pending = []
+        while directory not in self.plain_directories:
+            pending.append(directory)
+            parent = os.path.dirname(directory)
+            if parent == directory:
+                break
+            directory = parent
+        plain = self.plain_directories.get(directory, True)
+        for component in reversed(pending):
+            if plain:
+                try:
+                    plain = stat.S_ISDIR(os.lstat(component).st_mode)
+                except OSError:
+                    plain = False
+            self.plain_directories[component] = plain
+        return plain
+
+    def output_stat(self, path: Path) -> os.stat_result | None:
+        if path not in self.output_stats:
+            try:
+                self.output_stats[path] = path.lstat()
+            except FileNotFoundError:
+                # A declared temporary file can disappear after enumeration.
+                self.output_stats[path] = None
+        return self.output_stats[path]
+
+    def search_membership(
+        self,
+        roots: Iterable[str],
+        *,
+        exclude_paths: tuple[Path, ...] = (),
+        baseline: Mapping[str, _Membership] | None = None,
+    ) -> dict[str, _Membership]:
+        return {
+            root.resolved: root.listings[key]
+            for _, root, key in self._search_roots(
+                roots, exclude_paths, keep_entries=True, baseline=baseline
+            )
+        }
+
+    def directory_digests(
+        self, roots: Iterable[Path], exclude_paths: tuple[Path, ...]
+    ) -> dict[str, tuple[str, str]]:
+        """Share only digests when checking receipts before creating runtime views."""
+        return {
+            raw: (root.resolved, root.digests[key])
+            for raw, root, key in self._search_roots(roots, exclude_paths, keep_entries=False)
+        }
+
+    def _search_roots(
+        self,
+        roots: Iterable[str | Path],
+        exclude_paths: tuple[Path, ...],
+        *,
+        keep_entries: bool,
+        baseline: Mapping[str, _Membership] | None = None,
+    ) -> Iterator[tuple[str, _RootMemberships, frozenset[str]]]:
+        raw_excludes = tuple(sorted({_normalize_raw_path(p) for p in exclude_paths}))
+        if raw_excludes not in self.exclusions:
+            self.exclusions[raw_excludes] = _SearchExclusions(raw_excludes, self.exclusion_paths)
+        exclusions = self.exclusions[raw_excludes]
+        directories = self.search_rows if keep_entries else self.digest_rows
+        for name in roots:
+            raw = _normalize_raw_path(name)
+            root = self.memberships.get(raw)
+            if root is not None:
+                key = root.key(exclusions, directories)
+                if key in (root.listings if keep_entries else root.digests):
+                    yield raw, root, key
+                    continue
+            # Directory observations from this pass must never be handed to a
+            # later, concurrent caller via the standalone next-wave registry.
+            with _FS_IO_GATE.high():
+                path = Path(raw).resolve()
+                resolved = str(path)
+                walk = _walk_membership_root(
+                    path, resolved, exclusions.paths, exclusions.below.keys(), False, directories
+                )
+            if root is None or root.resolved != resolved:
+                root = self.memberships[raw] = _RootMemberships(resolved)
+            root.directory_links.update(walk.directory_links)
+            key = root.key(exclusions, directories)
+            root.digests[key] = walk.digest
+            if keep_entries:
+                previous = baseline.get(resolved) if baseline is not None else None
+                root.retain_listing(key, walk, previous)
+            del walk  # Release a matching temporary listing before walking the next root.
+            yield raw, root, key
 
 
 _ACTIVE_PASS_CACHE: ContextVar[_ValidationPassCache | None] = ContextVar(
@@ -400,10 +650,10 @@ _ACTIVE_PASS_CACHE: ContextVar[_ValidationPassCache | None] = ContextVar(
 
 
 @contextmanager
-def validation_pass_cache() -> Iterator[_ValidationPassCache]:
+def validation_pass_cache(*, fresh: bool = False) -> Iterator[_ValidationPassCache]:
     """Share read-only filesystem checks within a single validation pass."""
     existing = _ACTIVE_PASS_CACHE.get()
-    if existing is not None:
+    if existing is not None and not fresh:
         yield existing
         return
     cache = _ValidationPassCache()
@@ -596,19 +846,29 @@ class InputValidator:
                 self.stats["directory_hits"] = self.stats.get("directory_hits", 0) + hits
         if not missing:
             return result
-        computed = _search_membership_by_raw(
-            [path for _, path in missing], exclude_paths=self.exclude_paths
-        )
+        cache = _ACTIVE_PASS_CACHE.get()
+        paths = [path for _, path in missing]
+        if cache is None and _nested_roots(paths):
+            cache = _ValidationPassCache()
+        if cache is not None:
+            computed = cache.directory_digests(paths, self.exclude_paths)
+        else:
+            computed = {
+                raw: (resolved, walk.digest)
+                for raw, resolved, walk in _search_membership_by_raw(
+                    paths, exclude_paths=self.exclude_paths
+                )
+            }
         with self._lock:
             for raw_str, path in missing:
                 norm_key = _normalize_raw_path(path)
-                resolved_str, entry = computed[norm_key]
+                resolved_str, digest = computed[norm_key]
                 self._paths.setdefault(raw_str, resolved_str)
-                self._directories.setdefault(resolved_str, entry[0])
-                result[resolved_str] = entry[0]
-            self.stats["directory_computations"] = (
-                self.stats.get("directory_computations", 0) + len(missing)
-            )
+                self._directories.setdefault(resolved_str, digest)
+                result[resolved_str] = digest
+            self.stats["directory_computations"] = self.stats.get(
+                "directory_computations", 0
+            ) + len(missing)
         return result
 
     def searches(self, expected: Any) -> bool:
@@ -767,21 +1027,42 @@ def atomic_json(path: Path, value: Any) -> None:
         temporary.unlink(missing_ok=True)
 
 
+class _RuntimeLookupPaths:
+    """Collect the union for a job after validating each context on its own."""
+
+    def __init__(self) -> None:
+        self.paths: set[Path] = set()
+        self.cache: dict[str, dict[Any, Any]] = {}
+        self.batches: dict[tuple[tuple[Path, Path], ...], _LookupBatches] = {}
+
+    def add(self, context: Mapping[str, Any]) -> None:
+        _collect_runtime_lookups(context, self)
+
+
 def _runtime_lookup_candidates(
     context: Mapping[str, Any],
     *,
     path_caches: dict[str, dict[Any, Any]] | None = None,
 ) -> frozenset[Path]:
+    collection = _RuntimeLookupPaths()
+    if path_caches is not None:
+        collection.cache = path_caches
+        path_caches.setdefault("joined", {})
+    collection.add(context)
+    return frozenset(collection.paths)
+
+
+def _collect_runtime_lookups(context: Mapping[str, Any], collection: _RuntimeLookupPaths) -> None:
     def refuse() -> NoReturn:
         raise ValueError("job_runtime_output_lookup_unverifiable")
 
     sdk_aliases: dict[Path, Path] = {}
-    symlink_cache: dict[Path, bool] = path_caches.setdefault("symlink", {}) if path_caches is not None else {}
-    resolve_cache: dict[Path, Path] = path_caches.setdefault("resolve", {}) if path_caches is not None else {}
-    isfile_cache: dict[Path, bool] = path_caches.setdefault("isfile", {}) if path_caches is not None else {}
-    isdir_cache: dict[Path, bool] = path_caches.setdefault("isdir", {}) if path_caches is not None else {}
+    symlink_cache: dict[Path, bool] = collection.cache.setdefault("symlink", {})
+    resolve_cache: dict[Path, Path] = collection.cache.setdefault("resolve", {})
+    isfile_cache: dict[Path, bool] = collection.cache.setdefault("isfile", {})
+    isdir_cache: dict[Path, bool] = collection.cache.setdefault("isdir", {})
     plain_cache: dict[tuple[Path, tuple[tuple[Path, Path], ...]], bool] = (
-        path_caches.setdefault("plain", {}) if path_caches is not None else {}
+        collection.cache.setdefault("plain", {})
     )
     aliases_key: tuple[tuple[Path, Path], ...] = ()
 
@@ -980,15 +1261,19 @@ def _runtime_lookup_candidates(
     if any(not plain(root) for root in roots):
         refuse()
     all_queries = [*ordinary, *modes]
+    including_files: set[str] = set()
     for row in all_queries:
         if not isinstance(row, dict) or not isinstance(row.get("including_file"), str):
             refuse()
+        if row["including_file"] in including_files:
+            continue
         including = Path(row["including_file"])
         if not plain(including) or not is_file(including) or str(including) not in dependencies:
             refuse()
         roots.add(
             including.parent
         )  # Conservative superset includes every real quote-stack location.
+        including_files.add(row["including_file"])
     for mode, probe in zip(modes, probes["queries"]):
         if not isinstance(probe, dict) or mode.get("operator") not in {
             "__has_include",
@@ -1000,28 +1285,45 @@ def _runtime_lookup_candidates(
             field: probe.get(field) for field in fields
         }:
             refuse()
-    candidates: set[Path] = set()
-    possible_by_name: dict[str, set[Path]] = {}
+    names: set[str] = set()
+    parent_lookups: dict[str, set[Path]] = {}
     for row in all_queries:
         name = row.get("name")
         if (
             not isinstance(name, str)
             or not name
             or "\0" in name
-            or Path(name).is_absolute()
             or type(row.get("angled")) is not bool
             or type(row.get("found")) is not bool
             or not isinstance(row.get("target_file"), str)
         ):
             refuse()
-        possible = possible_by_name.get(name)
-        if possible is None:
-            possible = {join_relative_include(root, name) for root in roots}
-            possible_by_name[name] = possible
-            candidates.update(possible)
+        # A target must be reachable from THIS context. Membership of the
+        # job-wide union says nothing about a different context's roots.
+        relative = Path(name)
+        if relative.is_absolute():
+            refuse()
+        parts = relative.parts
+        if ".." in parts:
+            if name not in parent_lookups:
+                parent_lookups[name] = {join_relative_include(root, name) for root in roots}
+        else:
+            names.add(name)
         if row["found"]:
             target = Path(row["target_file"])
-            if not plain(target) or not is_file(target) or target not in possible:
+            if not plain(target) or not is_file(target):
+                refuse()
+            if name in parent_lookups:
+                if target not in parent_lookups[name]:
+                    refuse()
+            elif not parts:
+                if target not in roots:
+                    refuse()
+            elif (
+                len(target.parts) <= len(parts)
+                or target.parts[-len(parts) :] != parts
+                or target.parents[len(parts) - 1] not in roots
+            ):
                 refuse()
         elif row["target_file"]:
             refuse()
@@ -1062,6 +1364,23 @@ def _runtime_lookup_candidates(
             refuse()
         if not plain(search) or Path(os.path.normpath(search / row["name"])) != target:
             refuse()
+    # Union the names per root before joining. The common roots of hundreds
+    # of views need no additional Path objects or temporary candidate sets.
+    candidates = collection.paths if not sdk_aliases else set()
+    joined = collection.cache.get("joined")
+    if joined is not None:
+        for root in roots:
+            # Standalone callers still expect the exact per-context result.
+            by_name = joined.setdefault(root, {})
+            for name in names - by_name.keys():
+                by_name[name] = root / name
+            candidates.update(by_name[name] for name in names)
+    else:
+        batches = collection.batches.setdefault(aliases_key, _LookupBatches())
+        for root, missing in batches.pending(roots, names):
+            candidates.update(root / name for name in missing)
+    for paths in parent_lookups.values():
+        candidates.update(paths)
     # Native lexical roots and their proved physical SDK twins are both
     # candidates; this removes no names from the original namespace receipt.
     if sdk_aliases:
@@ -1077,7 +1396,7 @@ def _runtime_lookup_candidates(
                 extra_resolved.append(resolve_path(path))
         if extra_resolved:
             candidates.update(extra_resolved)
-    return frozenset(candidates)
+        collection.paths.update(candidates)
 
 
 def _lookup_path_state(path: Path) -> tuple[Any, ...]:
@@ -1105,13 +1424,14 @@ class _MembershipWave:
     def __init__(self) -> None:
         self.start_event = threading.Event()
         self.done_event = threading.Event()
-        self.result: Optional[tuple[str, tuple[str, tuple[tuple[str, str], ...]]]] = None
+        self.result: tuple[str, _RootWalk] | None = None
         self.error: Optional[BaseException] = None
 
 
+_WaveKey = tuple[str, tuple[str, ...], bool]
 _MEMBERSHIP_STATE_LOCK = threading.Lock()
-_MEMBERSHIP_ACTIVE: set[tuple[str, tuple[str, ...], bool]] = set()
-_MEMBERSHIP_NEXT_WAVE: dict[tuple[str, tuple[str, ...], bool], _MembershipWave] = {}
+_MEMBERSHIP_ACTIVE: set[_WaveKey] = set()
+_MEMBERSHIP_NEXT_WAVE: dict[_WaveKey, _MembershipWave] = {}
 
 
 def _normalize_raw_path(path: Path | str) -> str:
@@ -1123,12 +1443,11 @@ def _normalize_raw_path(path: Path | str) -> str:
 def _walk_membership_root(
     root: Path,
     root_str: str,
-    excluded: set[str],
-    excluded_parents: set[str],
+    excluded: AbstractSet[str],
+    excluded_parents: AbstractSet[str],
     include_all_names: bool,
-) -> tuple[str, tuple[tuple[str, str], ...]]:
-    ignored = {".git", ".zscope_bc", "clang_batch_cache", "__pycache__"}
-    sep = os.sep
+    directories: DirectoryTable | None = None,
+) -> _RootWalk:
     if not root.is_dir():
         try:
             root.stat()
@@ -1137,84 +1456,53 @@ def _walk_membership_root(
             state = "absent"
         except OSError:
             state = "missing"
-        return (state, ())
-    entries: list[tuple[str, str]] = []
-    errors: list[OSError] = []
-
-    def walk_dir(current: str, rel_prefix: str) -> None:
+        return _RootWalk(state, (), frozenset())
+    direct: dict[str, set[str]] = {}
+    if not include_all_names and root_str in excluded_parents:
+        for name in excluded:
+            parent, child = os.path.split(name)
+            direct.setdefault(parent, set()).add(child)
+    elif include_all_names:
+        excluded = excluded_parents = frozenset()
+    parts = []
+    directory_links: set[str] = set()
+    failed = False
+    # Avoid retaining a recursive closure (and every listing) until a GC pass.
+    pending = [(root_str, "")]
+    while pending:
+        current, prefix = pending.pop()
         try:
-            with os.scandir(current) as it:
-                scanned = list(it)
-        except OSError as exc:
-            errors.append(exc)
-            return
-
-        dirs: list[tuple[str, str, bool]] = []
-        files: list[tuple[str, str, bool]] = []
-        for entry in scanned:
-            name = entry.name
-            try:
-                is_sym = entry.is_symlink()
-            except OSError:
-                is_sym = False
-            try:
-                is_dir = entry.is_dir()
-            except OSError:
-                is_dir = False
-            full = entry.path
-            if is_dir:
-                if not include_all_names:
-                    if name in ignored or name.startswith(".zscope"):
-                        continue
-                    if excluded:
-                        resolved_full = os.path.realpath(full) if is_sym else full
-                        if resolved_full in excluded:
-                            continue
-                dirs.append((name, full, is_sym))
-            else:
-                files.append((name, full, is_sym))
-
-        dirs.sort(key=lambda item: item[0])
-        dir_names = (
-            {item[0] for item in dirs} if excluded_parents and not include_all_names else None
+            directory = (
+                directories.read(current)
+                if directories is not None
+                else read_directory(current, include_all_names)
+            )
+        except OSError:
+            failed = True
+            continue
+        directory_links.update(target for _, target in directory.directory_links)
+        hidden = direct.get(current, set())
+        parts.append(
+            project_directory(
+                directory, prefix, current, excluded, excluded_parents, hidden, directories
+            )
         )
-        combined = sorted(dirs + files, key=lambda item: item[0])
-        for name, full, is_sym in combined:
-            if not include_all_names:
-                if excluded and full in excluded:
-                    continue
-                if (
-                    dir_names is not None
-                    and name in dir_names
-                    and full in excluded_parents
-                    and not is_sym
-                ):
-                    continue
-            rel = f"{rel_prefix}{name}" if rel_prefix else name
-            if sep != "/":
-                rel = rel.replace(sep, "/")
-            entries.append((rel, os.readlink(full) if is_sym else ""))
+        for name in reversed(directory.children):
+            if name not in hidden:
+                pending.append((os.path.join(current, name), f"{prefix}{name}/"))
 
-        for name, full, is_sym in dirs:
-            if not is_sym:
-                child_prefix = f"{rel_prefix}{name}/" if rel_prefix else f"{name}/"
-                walk_dir(full, child_prefix)
-
-    walk_dir(root_str, "")
-    return ("missing" if errors else digest_json(entries), tuple(entries))
+    entries = DirectoryListing(parts)
+    return _RootWalk("missing" if failed else entries.digest(), entries, frozenset(directory_links))
 
 
 def _search_membership_singleflight(
     raw_root: str,
     raw_excl: tuple[str, ...],
     include_all_names: bool,
-) -> tuple[str, tuple[str, tuple[tuple[str, str], ...]]]:
+) -> tuple[str, _RootWalk]:
     """Run one root walk with leader-handoff next-wave coalescing.
 
-    - Resolves symlinks for ``raw_root`` and ``raw_excl`` strictly inside the
-      wave leader under ``_FS_IO_LOCK``, so waiting followers execute zero
-      ``realpath()``/``lstat()`` syscalls and never contend on the GIL while a
-      walk is in progress.
+    - The leader resolves the root and excludes under the I/O gate.
     - Never shares an already-started walk with later arrivals: callers arriving
       while a walk is active join a fresh next-wave that starts strictly AFTER
       every member of that wave entered, preserving strict linearizability and
@@ -1249,7 +1537,7 @@ def _search_membership_singleflight(
     if my_wave is not None:
         my_wave.start_event.wait()
 
-    result: Optional[tuple[str, tuple[str, tuple[tuple[str, str], ...]]]] = None
+    result: tuple[str, _RootWalk] | None = None
     error: Optional[BaseException] = None
     try:
         with _FS_IO_GATE.high():
@@ -1257,9 +1545,7 @@ def _search_membership_singleflight(
             resolved_root_str = str(resolved_root)
             excluded_paths = [Path(p).resolve() for p in raw_excl]
             excluded = {str(p) for p in excluded_paths}
-            excluded_parents = {
-                str(parent) for p in excluded_paths for parent in p.parents
-            }
+            excluded_parents = {str(parent) for p in excluded_paths for parent in p.parents}
             walked = _walk_membership_root(
                 resolved_root,
                 resolved_root_str,
@@ -1291,28 +1577,37 @@ def _search_membership_singleflight(
 
 def _search_membership_by_raw(
     roots: Iterable[Path], *, exclude_paths: Iterable[Path] = (), include_all_names: bool = False
-) -> dict[str, tuple[str, tuple[str, tuple[tuple[str, str], ...]]]]:
-    raw_excl = tuple(sorted(_normalize_raw_path(p) for p in exclude_paths))
+) -> Iterator[tuple[str, str, _RootWalk]]:
+    """Yield one root at a time so digest-only callers can discard its entries."""
+    raw_excl = tuple(sorted({_normalize_raw_path(p) for p in exclude_paths}))
     raw_roots = sorted({_normalize_raw_path(p) for p in roots})
-    return {
-        raw_root: _search_membership_singleflight(raw_root, raw_excl, include_all_names)
-        for raw_root in raw_roots
-    }
+    for raw in raw_roots:
+        resolved, walk = _search_membership_singleflight(raw, raw_excl, include_all_names)
+        yield raw, resolved, walk
 
 
 def _search_membership(
     roots: Iterable[Path], *, exclude_paths: Iterable[Path] = (), include_all_names: bool = False
-) -> dict[str, tuple[str, tuple[tuple[str, str], ...]]]:
+) -> dict[str, _Membership]:
     """The one original namespace walker, shared by raw and derived checks."""
-    by_raw = _search_membership_by_raw(
-        roots, exclude_paths=exclude_paths, include_all_names=include_all_names
-    )
-    return {resolved_str: walked for resolved_str, walked in by_raw.values()}
+    return {
+        resolved: (walk.digest, walk.entries)
+        for _, resolved, walk in _search_membership_by_raw(
+            roots, exclude_paths=exclude_paths, include_all_names=include_all_names
+        )
+    }
 
 
-def _physical_chain(path: Path) -> tuple[tuple[str, int, int, int, int, str], ...]:
-    result = []
-    for parent in (path, *path.parents):
+def _physical_chain(path: Path, shared: dict[Path, _PhysicalChain] | None = None) -> _PhysicalChain:
+    result: list[_PhysicalNode] = []
+    tail: _PhysicalChain = ()
+    prefixes = []
+    for parent in chain((path,), path.parents):
+        if shared is not None and parent != path:
+            if parent in shared:
+                tail = shared[parent]
+                break
+            prefixes.append((parent, len(result)))
         try:
             observed = parent.lstat()
         except FileNotFoundError:
@@ -1327,7 +1622,11 @@ def _physical_chain(path: Path) -> tuple[tuple[str, int, int, int, int, str], ..
                 os.readlink(parent) if stat.S_ISLNK(observed.st_mode) else "",
             )
         )
-    return tuple(result)
+    full = tuple(result) + tail
+    if shared is not None:
+        for parent, offset in prefixes:
+            shared[parent] = full[offset:]
+    return full
 
 
 def _same_entry(left: Path, right: Path) -> bool:
@@ -1346,48 +1645,344 @@ def _same_entry(left: Path, right: Path) -> bool:
         return False
 
 
-class _RuntimeNamespaceView:
-    """Immutable raw baseline plus individually proved added output names."""
+class _AbsentDirectory:
+    """Group missing lookups by the first missing component under a real directory.
+
+    An unfiltered, shallow listing also sees new links to excluded directories.
+    Keep only the requested names, never another copy of all directory entries.
+    """
+
+    # Cap enumeration in a very large directory with only a few requested names.
+    _ENTRIES_PER_LOOKUP = 32
+
+    def __init__(self, directory: str, capture: _ValidationPassCache) -> None:
+        self.directory = Path(directory)
+        self.depth = len(self.directory.parts)
+        self.parents = capture.physical_chain(self.directory)
+        self._by_name: dict[str, Path | list[Path]] = {}
+        self._children: dict[str, _AbsentDirectory] = {}
+        self.no_match = False
+        self.count = 0
+
+    def has_plain_parents(self) -> bool:
+        return len(self.parents) == self.depth and all(stat.S_ISDIR(row[4]) for row in self.parents)
+
+    @staticmethod
+    def _key(name: str) -> str:
+        # Some Linux mounts fold case. A possible alias only triggers an exact
+        # check, never a decision by spelling alone.
+        folded = name.casefold()
+        return name if folded == name else folded
+
+    @staticmethod
+    def missing_name(path: Path) -> bool:
+        # The existing prefix is a chain of real directories. Keep an actual
+        # lstat for each candidate so inaccessible or present names cannot be
+        # treated as missing just because they weren't listed.
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return True
+        except NotADirectoryError:
+            pass
+        return False
+
+    def add(self, path: Path) -> None:
+        name = self._key(path.parts[self.depth])
+        previous = self._by_name.get(name)
+        if previous is None:
+            self._by_name[name] = path
+        elif isinstance(previous, list):
+            previous.append(path)
+        else:
+            self._by_name[name] = [previous, path]
+        self.count += 1
+
+    @staticmethod
+    def _still_absent(paths: Path | list[Path]) -> bool:
+        if isinstance(paths, Path):
+            return _lookup_path_state(paths) == ("absent", str(paths))
+        return all(_lookup_path_state(p) == ("absent", str(p)) for p in paths)
+
+    def current(self, cache: _ValidationPassCache) -> bool:
+        pending = [self]
+        while pending:
+            if not pending.pop()._check_level(cache, pending):
+                return False
+        return True
+
+    def _check_level(self, cache: _ValidationPassCache, pending: list[_AbsentDirectory]) -> bool:
+        limit = self._ENTRIES_PER_LOOKUP * self.count
+        self.no_match = False
+        matched = False
+        try:
+            if cache.physical_chain(self.directory) == self.parents:
+                with os.scandir(self.directory) as entries:
+                    for i, entry in enumerate(entries):
+                        if i >= limit:
+                            break
+                        affected = self._by_name.get(self._key(entry.name))
+                        if affected is None:
+                            continue
+                        matched = True
+                        # An empty, newly created parent can cover thousands
+                        # of missing names. Descend once, without treating a
+                        # symlink, a case alias or a requested leaf as a parent.
+                        if (
+                            isinstance(affected, list)
+                            and len(affected) > 2
+                            and entry.is_dir(follow_symlinks=False)
+                        ):
+                            child = self._children.get(entry.name)
+                            if child is None and all(
+                                len(p.parts) > self.depth + 1 and p.parts[self.depth] == entry.name
+                                for p in affected
+                            ):
+                                branch = _AbsentDirectory(entry.path, cache)
+                                if branch.has_plain_parents():
+                                    for path in affected:
+                                        branch.add(path)
+                                    child = self._children[entry.name] = branch
+                            if child is not None:
+                                pending.append(child)
+                                continue
+                        if not self._still_absent(affected):
+                            return False
+                    else:
+                        self.no_match = not matched
+                        return True
+        except OSError:
+            pass
+        return all(self._still_absent(paths) for paths in self._by_name.values())
+
+
+class _WatchedSearch:
+    """A successful full validation of one job's active search receipts."""
 
     def __init__(
         self,
-        raw: Mapping[str, str],
-        excludes: Iterable[Path],
+        journal: DirectoryJournal,
+        views: tuple[_RuntimeNamespaceView, ...],
+        cache: _ValidationPassCache,
+    ) -> None:
+        self.journal = journal
+        self.views = frozenset(map(id, views))
+        self.roots = tuple(cache.memberships)
+        self.excludes = tuple(cache.exclusion_paths.items())
+        self.clean_absences = {
+            str(group.directory)
+            for group in views[0].namespace._absent
+            if group.no_match and str(group.directory) in journal.directories
+        }
+        # A link's external target can change its directory classification
+        # without generating any event in the directory containing the link.
+        self.linked = tuple(
+            (path, rows) for path, rows in cache.search_rows.items() if rows.has_links
+        )
+
+    def accepts(self, namespace: _RuntimeNamespace, cache: _ValidationPassCache) -> bool:
+        if self not in cache.verified_views:
+            verified = False
+            try:
+                verified = self._check(namespace, cache)
+            except (OSError, RuntimeError):
+                pass
+            finally:
+                if not verified:
+                    self.journal.close()
+            cache.verified_views[self] = verified
+        return cache.verified_views[self]
+
+    def _check(self, namespace: _RuntimeNamespace, cache: _ValidationPassCache) -> bool:
+        changed = self.journal.changes()
+        if changed is None:
+            return False
+        for path in changed:
+            parent, name = os.path.split(path)
+            self.clean_absences.discard(parent)
+            original = namespace._baseline_rows.get(parent)
+            if original is not None and original.contains(name):
+                return False
+            # An unfiltered search root may enclose the run directory.
+            # Previously absent names can only be gone temporaries or exact
+            # registered files. Any directory change requires a new walk.
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or namespace._output_paths.get(path) not in namespace.files
+            ):
+                return False
+        for root in self.roots:
+            if root in self.journal.directories:
+                if not cache.plain_directory(root):
+                    return False
+            else:
+                # A missing search root has no descriptor to watch.
+                if str(Path(root).resolve()) != root:
+                    return False
+                try:
+                    os.lstat(root)
+                except FileNotFoundError:
+                    continue
+                return False
+        for name, expected in self.excludes:
+            if str(expected) == name and cache.plain_directory(os.path.dirname(name)):
+                try:
+                    if not stat.S_ISLNK(os.lstat(name).st_mode):
+                        continue
+                except FileNotFoundError:
+                    continue
+            if Path(name).resolve() != expected:
+                return False
+        return all(read_directory(path, False) == rows for path, rows in self.linked)
+
+
+class _WatchedFootprint:
+    """Track the complete run tree and every published result inode."""
+
+    def __init__(
+        self,
+        root: Path,
+        baseline: _Membership,
+        directories: Iterable[Path],
+        history: set[Path],
+        journal: DirectoryJournal,
+    ) -> None:
+        self.root = root
+        self.journal = journal
+        self.pending: set[Path] = set()
+        self.original = {os.path.join(root, name): target for name, target in baseline[1]}
+        # Every directory in a valid footprint either already existed or was
+        # explicitly declared. Watch them before the initial full census.
+        for directory in self._directories(baseline):
+            journal.watch_directory(directory)
+        for path in directories:
+            if path.is_relative_to(root) and path.is_dir():
+                journal.watch_directory(str(path))
+        for path in history:
+            journal.watch_file(str(path))
+
+    def _directories(self, membership: _Membership) -> Iterator[str]:
+        entries = membership[1]
+        if isinstance(entries, DirectoryListing):
+            for part in entries.parts:
+                yield (
+                    os.path.join(self.root, part.prefix.rstrip("/"))
+                    if part.prefix
+                    else str(self.root)
+                )
+
+    def covers(self, observed: _Membership) -> bool:
+        return self.journal.active and self.journal.directories.keys() == set(
+            self._directories(observed)
+        )
+
+    def changed_outputs(
+        self,
+        outputs: Mapping[str, Path],
+        history: set[Path],
+        cache: _ValidationPassCache,
+    ) -> set[Path] | None:
+        """Return files needing identity checks. Uncertain deltas force a full census."""
+        changed = self.journal.changes()
+        if changed is None or not cache.plain_directory(str(self.root)):
+            return None
+        changed.update(map(str, self.pending))
+        self.pending.clear()
+        dirty: set[Path] = set()
+        for name in changed:
+            if name in self.journal.directories:
+                return None
+            path = outputs.get(name)
+            if path is not None and path in history:
+                self.journal.watch_file(name)
+                dirty.add(path)
+            try:
+                observed = cache.output_stat(path or Path(name))
+            except OSError:
+                return None
+            if observed is None:
+                if name in self.original:
+                    return None
+                # Unregistered atomic-publisher temporaries can be gone by now.
+            elif not stat.S_ISREG(observed.st_mode):
+                return None
+            elif name in self.original:
+                if self.original[name]:
+                    return None
+            elif path is None:
+                return None
+        return dirty if self.journal.active else None
+
+
+class _RuntimeNamespace:
+    """The physical inputs and exact output declarations of one live job."""
+
+    def __init__(
+        self,
         protected: Iterable[Path],
         candidates: Iterable[Path],
         *,
         provenance: Iterable[Path] = (),
         footprint_roots: Iterable[Path] = (),
+        result_directory: Path | None = None,
     ) -> None:
-        self.raw = dict(raw)
-        self.excludes = tuple(excludes)
-        self.baseline = _search_membership(
-            (Path(path) for path in raw), exclude_paths=self.excludes
-        )
-        if {path: value[0] for path, value in self.baseline.items()} != self.raw:
-            raise ValueError("job_runtime_output_raw_namespace_changed_before_issuance")
-        if not raw or any(value in {"missing", "not_directory"} for value in raw.values()):
-            raise ValueError("job_runtime_output_raw_namespace_unverifiable")
-        self.protected = tuple(protected)
-        self.protected_chains = {path: _physical_chain(path) for path in self.protected}
-        self.provenance_chains = {path: _physical_chain(path) for path in provenance}
+        self.protected = frozenset(protected)
+        capture = _ValidationPassCache()
+        self._capture: _ValidationPassCache | None = capture
+        self._baseline_rows = capture.search_rows
+        self._search: _WatchedSearch | None = None
+        self._watch_search = False
+        self.provenance_chains = {path: capture.physical_chain(path) for path in provenance}
         self.footprint_roots = tuple(footprint_roots)
         # An additional complete run-directory census never removes an entry
         # from the original raw receipt. It also catches unknown names when a
         # normal project cache exclude predates this live factory scope.
         self.footprint_baseline = _search_membership(self.footprint_roots, include_all_names=True)
+        self._result_directory = result_directory
+        self._watch_footprint = (
+            result_directory is not None
+            and self.footprint_roots == (result_directory.parent,)
+            and str(result_directory.parent) in self.footprint_baseline
+        )
+        self._footprint: _WatchedFootprint | None = None
+        self._fixed_outputs: set[Path] = set()
+        self._history_files: set[Path] = set()
+        self._last_indirect_ids: set[tuple[int, int]] = set()
         self.candidates = frozenset(candidates)
-        self.candidate_states = {path: _lookup_path_state(path) for path in self.candidates}
+        self._exact: dict[Path, tuple[Any, ...]] = {}
+        self._absent: list[_AbsentDirectory] = []
+        self._single_names: list[tuple[str, Path]] = []
         self.files: set[Path] = set()
         self.directories: set[Path] = set()
         self.uncreated_directories: set[Path] = set()
-        self.output_chains: dict[Path, tuple[tuple[str, int, int, int, int, str], ...]] = {}
-        # Pre-index deduplicated protected-chain nodes and root-covered absent
-        # lookup candidates so steady-state currentness verification stays fast
-        # while remaining mathematically equivalent to full re-traversal.
+        self.output_chains: dict[Path, _PhysicalChain] = {}
+        self._output_paths: dict[str, Path] = {}
+        self._parents: dict[Path, _PhysicalChain] = {}
+        self._protected_ids: set[tuple[int, int]] = set()
+        self._indirect_inputs: list[Path] = []
+        # Keep each shared ancestor only once, retaining incomplete chains in full.
         protected_nodes: dict[str, tuple[int, int, int, int, str]] = {}
-        partial_protected: list[tuple[Path, tuple[tuple[str, int, int, int, int, str], ...]]] = []
-        for path, chain in self.protected_chains.items():
+        partial_protected: list[tuple[Path, _PhysicalChain]] = []
+        for path in self.protected:
+            chain = self.provenance_chains.get(path)
+            if chain is None:
+                chain = _physical_chain(path, capture.physical_chains)
+            # Ordinary inputs are already pinned node by node. Index their
+            # original identities once, and keep resolving links and incomplete
+            # chains at each collision check.
+            if (
+                path.is_absolute()
+                and ".." not in path.parts
+                and len(chain) == len(path.parts)
+                and all(not stat.S_ISLNK(row[4]) for row in chain)
+            ):
+                self._protected_ids.add((chain[0][1], chain[0][2]))
+            else:
+                self._indirect_inputs.append(path)
             if len(chain) == len(path.parents) + 1:
                 for row in chain:
                     existing = protected_nodes.get(row[0])
@@ -1402,66 +1997,139 @@ class _RuntimeNamespaceView:
             protected_nodes.items()
         )
         self._partial_protected_chains = tuple(partial_protected)
-        ignored = {".git", ".zscope_bc", "clang_batch_cache", "__pycache__"}
-        excluded_resolved = [p.resolve() for p in self.excludes]
-        excluded_strs = {str(p) for p in excluded_resolved}
-        excluded_parents_set = {str(par) for p in excluded_resolved for par in p.parents}
-        self._root_chains: dict[str, tuple[tuple[str, int, int, int, int, str], ...]] = {}
-        root_symlinks: dict[str, set[str]] = {}
-        valid_roots: list[tuple[str, Path]] = []
-        for root_str, (digest, entries) in self.baseline.items():
-            if digest in {"missing", "not_directory", "absent"}:
-                continue
-            rpath = Path(root_str)
-            self._root_chains[root_str] = _physical_chain(rpath)
-            root_symlinks[root_str] = {rel for rel, target in entries if target}
-            valid_roots.append((root_str, rpath))
-        covered_by_root: dict[str, list[tuple[Path, tuple[Any, ...]]]] = {}
-        always_candidates: list[tuple[Path, tuple[Any, ...]]] = []
-        for path, state in self.candidate_states.items():
-            if state[0] != "absent" or state[1] != str(path):
-                always_candidates.append((path, state))
-                continue
-            covered_root: Optional[str] = None
-            for root_str, rpath in valid_roots:
+
+    def capture_view(
+        self, raw: Mapping[str, str], excludes: tuple[Path, ...]
+    ) -> dict[str, _Membership]:
+        if self._capture is None:
+            raise ValueError("job_runtime_output_namespace_already_issued")
+        baseline = self._capture.search_membership(raw, exclude_paths=excludes)
+        if {path: value[0] for path, value in baseline.items()} != raw:
+            raise ValueError("job_runtime_output_raw_namespace_changed_before_issuance")
+        if not raw or any(value in {"missing", "not_directory"} for value in raw.values()):
+            raise ValueError("job_runtime_output_raw_namespace_unverifiable")
+        return baseline
+
+    def capture_candidates(self) -> None:
+        """Partition the job-wide union once, independent of the number of views."""
+        if self._capture is None:
+            raise ValueError("job_runtime_output_namespace_already_issued")
+
+        @lru_cache(maxsize=8192)
+        def existing_parent(directory: str) -> str | None:
+            while directory:
                 try:
-                    rel = path.relative_to(rpath)
-                except ValueError:
+                    return directory if stat.S_ISDIR(os.lstat(directory).st_mode) else None
+                except FileNotFoundError:
+                    parent = os.path.dirname(directory)
+                    if parent == directory:
+                        break
+                    directory = parent
+                except OSError:
+                    break
+            return None
+
+        groups: dict[str, list[Path]] = {}
+        for path in self.candidates:
+            if path.anchor == os.sep and ".." not in path.parts:
+                directory = existing_parent(os.path.dirname(str(path)))
+                if directory is not None:
+                    groups.setdefault(directory, []).append(path)
                     continue
-                parts = rel.parts
-                if not parts or any(part in ignored or part.startswith(".zscope") for part in parts):
-                    continue
-                if any(
-                    str(anc) in excluded_strs
-                    for anc in (path, *path.parents)
-                    if len(str(anc)) >= len(root_str)
-                ):
-                    continue
-                if str(path) in excluded_parents_set:
-                    continue
-                syms = root_symlinks[root_str]
-                if syms:
-                    prefix = ""
-                    hit_sym = False
-                    for part in parts:
-                        prefix = f"{prefix}/{part}" if prefix else part
-                        if prefix in syms:
-                            hit_sym = True
-                            break
-                    if hit_sym:
-                        continue
-                covered_root = root_str
-                break
-            if covered_root is not None:
-                covered_by_root.setdefault(covered_root, []).append((path, state))
-            else:
-                always_candidates.append((path, state))
-        self._root_covered_absent: dict[str, tuple[tuple[Path, tuple[Any, ...]], ...]] = {
-            k: tuple(v) for k, v in covered_by_root.items()
-        }
-        self._always_checked_candidates: tuple[tuple[Path, tuple[Any, ...]], ...] = tuple(
-            always_candidates
+            self._exact[path] = _lookup_path_state(path)
+        for name, paths in groups.items():
+            if (
+                len(paths) == 1
+                and os.path.dirname(str(paths[0])) == name
+                and self._capture.plain_directory(name)
+                and _AbsentDirectory.missing_name(paths[0])
+            ):
+                self._single_names.append((name, paths[0]))
+                continue
+            group = _AbsentDirectory(name, self._capture) if len(paths) > 1 else None
+            if group is None or not group.has_plain_parents():
+                for path in paths:
+                    self._exact[path] = _lookup_path_state(path)
+                continue
+            for path in paths:
+                if group.missing_name(path):
+                    group.add(path)
+                else:
+                    self._exact[path] = _lookup_path_state(path)
+            if group.count:
+                self._absent.append(group)
+        # Only large searches can amortize the per-job watch setup.
+        self._watch_search = (
+            len(self.candidates) >= 65_536
+            or sum(1 + len(rows.rows) for _, rows in self._capture.search_rows.items()) >= 4096
         )
+        self._capture = None
+
+    def close(self) -> None:
+        if self._search is not None:
+            self._search.journal.close()
+            self._search = None
+        self._watch_search = False
+        self._drop_footprint()
+        self._watch_footprint = False
+
+    def _drop_footprint(self) -> None:
+        if self._footprint is not None:
+            self._footprint.journal.close()
+            self._footprint = None
+
+    def active_current(
+        self, views: tuple[_RuntimeNamespaceView, ...], cache: _ValidationPassCache
+    ) -> bool:
+        """Validate the fixed active set. Navigation receipts stay independent."""
+        if not views:
+            return self.current(cache)
+        if self._search is not None:
+            if self._search.accepts(self, cache):
+                return self.current(cache)
+            self._search = None
+        journal = DirectoryJournal.open() if self._watch_search else None
+        if journal is None:
+            self._watch_search = False
+            return all(view.current(view.raw) for view in views)
+        # Arm before observing each directory. Only a successful complete
+        # validation can authorize subsequent incremental checks.
+        cache.search_rows.before_read = journal.watch_directory
+        try:
+            # Observe the job-wide candidate union only after the last active
+            # root has been armed, including roots private to later views.
+            if not all(view._search_current(cache) for view in views) or not self.current(cache):
+                return False
+            if journal.active and all(
+                root.resolved == raw for raw, root in cache.memberships.items()
+            ):
+                self._search = _WatchedSearch(journal, views, cache)
+            else:
+                self._watch_search = False
+            return True
+        finally:
+            cache.search_rows.before_read = None
+            if self._search is None:
+                journal.close()
+
+    def check_temporary_paths(
+        self, directories: Mapping[Path, str], reports: Sequence[Path]
+    ) -> None:
+        """Reject collisions without materializing another union or all path ancestors."""
+        prefixes = tuple(os.path.normcase(str(root)) + os.sep for root in directories)
+        report_parents = {report.parent for report in reports}
+        for path in chain(self.protected, self.candidates):
+            if path in directories or os.path.normcase(str(path)).startswith(prefixes):
+                for root, kind in directories.items():
+                    if path.is_relative_to(root):
+                        raise ValueError(f"job_runtime_output_lookup_{kind}_directory_overlap")
+            if (
+                report_parents
+                and path.name.startswith(".report-")
+                and path.name.endswith(".tmp")
+                and path.parent in report_parents
+            ):
+                raise ValueError("job_runtime_output_lookup_report_temporary_overlap")
 
     def declare(self, path: Path, *, directory: bool = False) -> None:
         if not path.is_absolute() or ".." in path.parts:
@@ -1470,115 +2138,142 @@ class _RuntimeNamespaceView:
             raise ValueError("job_runtime_output_symlink_path")
         if path.resolve() != path:
             raise ValueError("job_runtime_output_physical_path_not_exact")
-        for protected in self.protected:
-            if path == protected or path.resolve() == protected.resolve():
+        if path in self.protected:
+            raise ValueError("job_runtime_output_input_overlap")
+        try:
+            observed = path.lstat()
+        except FileNotFoundError:
+            observed = None
+        if observed is not None:
+            if stat.S_ISLNK(observed.st_mode):
+                raise ValueError("job_runtime_output_symlink_path")
+            if (observed.st_dev, observed.st_ino) in self._protected_ids:
                 raise ValueError("job_runtime_output_input_overlap")
-            if _same_entry(path, protected):
+            if (
+                not directory
+                and observed.st_nlink > 1
+                and any(_same_entry(path, protected) for protected in self.protected)
+            ):
+                # An input could have been replaced with a different hard
+                # link between the pre-publication check and registration.
+                raise ValueError("job_runtime_output_input_overlap")
+        for protected in self._indirect_inputs:
+            if path == protected.resolve() or (
+                observed is not None and _same_entry(path, protected)
+            ):
                 raise ValueError("job_runtime_output_input_overlap")
         if path in self.candidates:
             raise ValueError("job_runtime_output_lookup_conflict")
-        if path.exists() and (path.is_dir() != directory):
+        if observed is not None and stat.S_ISDIR(observed.st_mode) != directory:
             raise ValueError("job_runtime_output_path_kind_conflict")
         if path in self.files or path in self.directories:
             if (path in self.directories) != directory:
                 raise ValueError("job_runtime_output_redeclared_kind")
             return
-        if directory and not path.exists():
+        parent = path if directory else path.parent
+        chain = _physical_chain(parent)
+        previous = self._parents.get(parent)
+        if previous is not None and previous != chain:
+            # A previously absent directory can now exist. Never replace the
+            # recorded identity of any component that already existed.
+            if not set(previous).issubset(chain):
+                raise ValueError("job_runtime_output_parent_changed_during_publish")
+        if directory and observed is None:
             self.uncreated_directories.add(path)
         (self.directories if directory else self.files).add(path)
-        self.output_chains[path] = _physical_chain(path if directory else path.parent)
+        if previous != chain:
+            self._parents[parent] = chain
+        self._output_paths[str(path)] = path
+        self.output_chains[path] = self._parents[parent]
+        if not directory and path.parent == self._result_directory:
+            self._history_files.add(path)
+            if self._footprint is not None:
+                self._footprint.pending.add(path)
+        else:
+            self._fixed_outputs.add(path)
 
     def seal_created_directories(self) -> None:
         for path in tuple(self.uncreated_directories):
             if path.exists():
                 if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.geteuid():
                     raise ValueError("job_runtime_output_directory_identity_unverifiable")
-                current = {row[0]: row[1:] for row in _physical_chain(path)}
-                if any(current.get(row[0]) != row[1:] for row in self.output_chains[path]):
+                chain = _physical_chain(path)
+                if not set(self.output_chains[path]).issubset(chain):
                     raise ValueError("job_runtime_output_parent_changed_during_publish")
-                self.output_chains[path] = _physical_chain(path)
+                self._parents[path] = self.output_chains[path] = chain
                 self.uncreated_directories.remove(path)
 
-    def current(self, expected: Any) -> bool:
-        if expected != self.raw:
-            return False
-        cache = _ACTIVE_PASS_CACHE.get()
-        if cache is not None:
-            cached_result = cache.verified_views.get(id(self))
-            if cached_result is not None:
-                return cached_result
-        ok = self._current_uncached(cache)
-        if cache is not None:
-            cache.verified_views[id(self)] = ok
-        return ok
+    def current(self, cache: _ValidationPassCache) -> bool:
+        if self._capture is not None:
+            raise ValueError("job_runtime_output_namespace_not_issued")
+        if self not in cache.verified_views:
+            valid = False
+            try:
+                valid = self._current_uncached(cache)
+            finally:
+                # Never consume a change from the queue without completing all
+                # associated identity checks, even if a later check raises.
+                if not valid:
+                    self._drop_footprint()
+            cache.verified_views[self] = valid
+        return cache.verified_views[self]
 
-    def _current_uncached(self, cache: _ValidationPassCache | None) -> bool:
-        def lookup_state(path: Path) -> tuple[Any, ...]:
-            if cache is None:
-                return _lookup_path_state(path)
-            hit = cache.lookup_states.get(path)
-            if hit is not None:
-                return hit
-            val = _lookup_path_state(path)
-            cache.lookup_states[path] = val
-            return val
-
-        def physical_chain(path: Path) -> tuple[tuple[str, int, int, int, int, str], ...]:
-            if cache is None:
-                return _physical_chain(path)
-            hit = cache.physical_chains.get(path)
-            if hit is not None:
-                return hit
-            val = _physical_chain(path)
-            cache.physical_chains[path] = val
-            return val
-
-        def search_membership(
-            roots: Iterable[Path], *, exclude_paths: Iterable[Path] = (), include_all_names: bool = False
-        ) -> dict[str, tuple[str, tuple[tuple[str, str], ...]]]:
-            if cache is None:
-                return _search_membership(
-                    roots, exclude_paths=exclude_paths, include_all_names=include_all_names
+    def _outputs_to_check(self, cache: _ValidationPassCache) -> Iterable[Path] | None:
+        if self._footprint is not None:
+            dirty = self._footprint.changed_outputs(self._output_paths, self._history_files, cache)
+            if dirty is not None:
+                return chain(self._fixed_outputs, dirty)
+            self._drop_footprint()
+        if self._watch_footprint and (
+            len(self._history_files) >= 16
+            or len(self.footprint_baseline[str(self.footprint_roots[0])][1]) >= 256
+        ):
+            root = self.footprint_roots[0]
+            journal = DirectoryJournal.open() if cache.plain_directory(str(root)) else None
+            if journal is None:
+                self._watch_footprint = False
+            else:
+                self._footprint = _WatchedFootprint(
+                    root,
+                    self.footprint_baseline[str(root)],
+                    self.directories,
+                    self._history_files,
+                    journal,
                 )
-            excl_list = tuple(exclude_paths)
-            excl_key = tuple(sorted(str(e) for e in excl_list))
-            result: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {}
-            missing_roots: list[Path] = []
-            for root in roots:
-                root_resolved = Path(root).resolve()
-                root_str = str(root_resolved)
-                mkey = (root_str, excl_key, include_all_names)
-                hit = cache.memberships.get(mkey)
-                if hit is not None:
-                    result[root_str] = hit
-                else:
-                    missing_roots.append(root_resolved)
-            if missing_roots:
-                computed = _search_membership(
-                    missing_roots, exclude_paths=excl_list, include_all_names=include_all_names
-                )
-                for root_str, entry in computed.items():
-                    cache.memberships[(root_str, excl_key, include_all_names)] = entry
-                    result[root_str] = entry
-            return result
+        footprint = _search_membership(self.footprint_roots, include_all_names=True)
+        if not self.accepts(self.footprint_baseline, footprint, cache):
+            return None
+        if self._footprint is not None:
+            if not self._footprint.covers(footprint[str(self._footprint.root)]):
+                self._watch_footprint = False
+                self._drop_footprint()
+        return self.output_chains
 
-        raw_observed = search_membership((Path(path) for path in self.raw), exclude_paths=self.excludes)
-        footprint_observed = search_membership(self.footprint_roots, include_all_names=True)
-        unchanged_roots: set[str] = set()
-        for root_str, obs in raw_observed.items():
-            if obs == self.baseline.get(root_str):
-                expected_chain = self._root_chains.get(root_str)
-                if expected_chain is not None and physical_chain(Path(root_str)) == expected_chain:
-                    unchanged_roots.add(root_str)
-
-        if any(lookup_state(path) != value for path, value in self._always_checked_candidates):
+    def _current_uncached(self, cache: _ValidationPassCache) -> bool:
+        outputs = self._outputs_to_check(cache)
+        if outputs is None:
             return False
-        for root_str, covered_items in self._root_covered_absent.items():
-            if root_str in unchanged_roots:
+        if any(_lookup_path_state(path) != state for path, state in self._exact.items()):
+            return False
+        for directory, path in self._single_names:
+            if cache.plain_directory(directory):
+                if not _AbsentDirectory.missing_name(path):
+                    return False
+            elif not _AbsentDirectory._still_absent(path):
+                return False
+        watched = self._search
+        for group in self._absent:
+            if (
+                watched is not None
+                and cache.verified_views.get(watched)
+                and str(group.directory) in watched.clean_absences
+                and cache.physical_chain(group.directory) == group.parents
+            ):
                 continue
-            if any(lookup_state(path) != value for path, value in covered_items):
+            if not group.current(cache):
                 return False
 
+        physical_chain = cache.physical_chain
         lstat = os.lstat
         readlink = os.readlink
         is_lnk = stat.S_ISLNK
@@ -1599,7 +2294,10 @@ class _RuntimeNamespaceView:
         if any(physical_chain(path) != chain for path, chain in self._partial_protected_chains):
             return False
         for path, chain in self.provenance_chains.items():
-            current_chain = {row[0]: row[1:] for row in physical_chain(path)}
+            observed_chain = physical_chain(path)
+            if observed_chain == chain:
+                continue
+            current_chain = {row[0]: row[1:] for row in observed_chain}
             if any(current_chain.get(row[0]) != row[1:] for row in chain):
                 return False
             if path.is_symlink() and not any(row[0] == str(path) and row[-1] for row in chain):
@@ -1607,94 +2305,169 @@ class _RuntimeNamespaceView:
         if any(path.exists() for path in self.uncreated_directories):
             return False
 
-        def stat_id(path: Path) -> Optional[tuple[int, int]]:
-            if cache is not None and path in cache.stat_ids:
-                return cache.stat_ids[path]
+        # Parent links and identities are properties of the directory, not
+        # of each child result. A new link in a formerly missing component
+        # must also invalidate the publication.
+        for parent, expected in self._parents.items():
+            current = physical_chain(parent)
+            if any(stat.S_ISLNK(row[4]) for row in current):
+                return False
+            if current != expected and not set(expected).issubset(current):
+                return False
+
+        indirect_ids: set[tuple[int, int]] = set()
+        for path in self._indirect_inputs:
             try:
                 st = path.stat()
-                val: Optional[tuple[int, int]] = (st.st_dev, st.st_ino)
             except OSError:
-                val = None
-            if cache is not None:
-                cache.stat_ids[path] = val
-            return val
-
-        protected_ids: Optional[set[tuple[int, int]]] = None
-        for output, chain in self.output_chains.items():
-            if any(parent.is_symlink() for parent in (output, *output.parents)):
-                return False
-            current = dict(
-                (row[0], row[1:])
-                for row in physical_chain(output if output in self.directories else output.parent)
-            )
-            if any(current.get(row[0]) != row[1:] for row in chain):
-                return False
-            try:
-                out_stat = output.lstat()
-            except FileNotFoundError:
                 continue
+            indirect_ids.add((st.st_dev, st.st_ino))
+        uid = os.geteuid()
+        if self._last_indirect_ids != indirect_ids:
+            outputs = self.output_chains
+        for output in outputs:
+            try:
+                out_stat = cache.output_stat(output)
             except OSError:
                 return False
+            if out_stat is None:
+                continue
             if stat.S_ISLNK(out_stat.st_mode):
                 return False
             if stat.S_ISDIR(out_stat.st_mode) != (output in self.directories):
                 return False
-            if out_stat.st_uid != os.geteuid():
+            if out_stat.st_uid != uid:
                 return False
-            if protected_ids is None:
-                protected_ids = {
-                    pid for path in self.protected if (pid := stat_id(path)) is not None
-                }
-            if (out_stat.st_dev, out_stat.st_ino) in protected_ids:
+            physical_id = (out_stat.st_dev, out_stat.st_ino)
+            if physical_id in self._protected_ids or physical_id in indirect_ids:
                 return False
-        observations = (
-            (self.baseline, raw_observed),
-            (self.footprint_baseline, footprint_observed),
-        )
-        for baseline, observed in observations:
-            if set(observed) != set(baseline):
-                return False
-            for root, (digest, entries) in observed.items():
-                old_digest, old_entries = baseline[root]
-                if digest in {"missing", "not_directory"}:
-                    return False
-                if digest == old_digest and entries == old_entries:
-                    continue
-                old = dict(old_entries)
-                current_entries = dict(entries)
-                if any(current_entries.get(name) != target for name, target in old.items()):
-                    return False
-                if old_digest != "absent" and digest == "absent":
-                    return False
-                if (
-                    old_digest == "absent"
-                    and digest != "absent"
-                    and Path(root) not in self.directories
-                ):
-                    return False
-                for name, target in entries:
-                    if name in old:
-                        continue
-                    path = Path(root) / name
-                    if target:
-                        return False
-                    if path in self.files:
-                        try:
-                            entry_stat = path.lstat()
-                        except FileNotFoundError:
-                            # Declared transient file (e.g. owner.json.tmp / pending.json.tmp)
-                            # atomically renamed away after directory enumeration.
-                            continue
-                        except OSError:
-                            return False
-                        if not stat.S_ISREG(entry_stat.st_mode):
-                            return False
-                    elif path in self.directories:
-                        if not path.is_dir() or path.is_symlink():
-                            return False
-                    else:
-                        return False
+        self._last_indirect_ids = indirect_ids
         return True
+
+    def accepts(
+        self,
+        baseline: dict[str, _Membership],
+        observed: dict[str, _Membership],
+        cache: _ValidationPassCache,
+    ) -> bool:
+        return baseline.keys() == observed.keys() and all(
+            self.accepts_root(root, baseline[root], entry, cache)
+            for root, entry in observed.items()
+        )
+
+    def accepts_root(
+        self, root: str, baseline: _Membership, observed: _Membership, cache: _ValidationPassCache
+    ) -> bool:
+        # Overlapping views share the exact captured and observed objects. Avoid
+        # comparing a large directory listing once per view, even on a cache hit.
+        key = (self, root, id(baseline))
+        if cache.accepted_memberships.get(key) is observed:
+            return True
+        if observed[0] in {"missing", "not_directory"}:
+            return False
+        if observed != baseline and not self._only_declared_additions(
+            root, baseline, observed, cache
+        ):
+            return False
+        cache.accepted_memberships[key] = observed
+        return True
+
+    def _only_declared_additions(
+        self, root: str, baseline: _Membership, observed: _Membership, cache: _ValidationPassCache
+    ) -> bool:
+        old_digest, old_entries = baseline
+        digest, entries = observed
+        if old_digest != "absent" and digest == "absent":
+            return False
+        if old_digest == "absent" and digest != "absent" and Path(root) not in self.directories:
+            return False
+        previous_rows: Iterable[tuple[str, str]] = old_entries
+        current_rows: Iterable[tuple[str, str]] = entries
+        if isinstance(old_entries, DirectoryListing) and isinstance(entries, DirectoryListing):
+            previous_rows, current_rows = old_entries.differences(entries)
+        old = dict(previous_rows)
+        for name, target in current_rows:
+            previous = old.pop(name, None)
+            if previous is not None:
+                if previous != target:
+                    return False
+                continue
+            path = self._output_paths.get(os.path.join(root, name))
+            if path is None or target:
+                return False
+            try:
+                entry_stat = cache.output_stat(path)
+            except OSError:
+                return False
+            if path in self.files:
+                if entry_stat is not None and not stat.S_ISREG(entry_stat.st_mode):
+                    return False
+            elif entry_stat is None or not stat.S_ISDIR(entry_stat.st_mode):
+                return False
+        return not old
+
+
+class _RuntimeNamespaceView:
+    """A build's original search receipt and its job's shared path observations."""
+
+    def __init__(
+        self,
+        raw: Mapping[str, str],
+        excludes: Iterable[Path],
+        protected: Iterable[Path] = (),
+        candidates: Iterable[Path] = (),
+        *,
+        provenance: Iterable[Path] = (),
+        footprint_roots: Iterable[Path] = (),
+        namespace: _RuntimeNamespace | None = None,
+    ) -> None:
+        self.raw = dict(raw)
+        self.excludes = tuple(excludes)
+        if namespace is None:
+            self.namespace = _RuntimeNamespace(
+                protected, candidates, provenance=provenance, footprint_roots=footprint_roots
+            )
+        else:
+            if protected or candidates or provenance or footprint_roots:
+                raise ValueError("job_runtime_output_conflicting_namespace")
+            self.namespace = namespace
+        self.baseline = self.namespace.capture_view(self.raw, self.excludes)
+        if namespace is None:
+            self.namespace.capture_candidates()
+
+    @property
+    def files(self) -> set[Path]:
+        return self.namespace.files
+
+    def declare(self, path: Path, *, directory: bool = False) -> None:
+        self.namespace.declare(path, directory=directory)
+
+    def seal_created_directories(self) -> None:
+        self.namespace.seal_created_directories()
+
+    def _search_current(self, cache: _ValidationPassCache) -> bool:
+        cache.search_rows.baseline = self.namespace._baseline_rows
+        observed = cache.search_membership(
+            self.raw, exclude_paths=self.excludes, baseline=self.baseline
+        )
+        return self.namespace.accepts(self.baseline, observed, cache)
+
+    def current(self, expected: Any) -> bool:
+        if expected != self.raw:
+            return False
+        cache = _ACTIVE_PASS_CACHE.get() or _ValidationPassCache()
+        if self not in cache.verified_views:
+            watched = self.namespace._search
+            if (
+                watched is not None
+                and id(self) in watched.views
+                and watched.accepts(self.namespace, cache)
+            ):
+                return self.namespace.current(cache)
+            cache.verified_views[self] = self._search_current(cache) and self.namespace.current(
+                cache
+            )
+        return cache.verified_views[self]
 
 
 class _RuntimeInputValidator(InputValidator):

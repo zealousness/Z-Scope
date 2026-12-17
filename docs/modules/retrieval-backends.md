@@ -14,6 +14,8 @@ sources:
   - zscope/retrieval/clang_backend.py
   - zscope/retrieval/clang_batch.py
   - zscope/retrieval/indexing_identity.py
+  - zscope/retrieval/directory_membership.py
+  - zscope/retrieval/directory_changes.py
   - zscope/retrieval/build_context.py
   - zscope/retrieval/link_targets.py
   - zscope/retrieval/indexing_inventory.py
@@ -66,6 +68,7 @@ tests:
   - tests/test_indexing_pipeline.py
   - tests/test_incremental_replay.py
   - tests/test_indexing_performance_audit.py
+  - tests/test_runtime_namespace_scaling.py
   - tests/test_clang_derived_reference_resolution.py
   - tests/test_clang_usr_resolution.py
   - tests/test_clang_lsp_transport.py
@@ -320,6 +323,14 @@ fast 缓存不另造事实：函数命中身份包含完整当前 program facts 
 Clang 精确构建事实使用提取器的 `source_root` 相对路径；`CodeIndex` 的构建列表、函数构建归属、program facts 和 compilation facts 查询先解析真实文件，再转换到该命名空间。导航输出仍按项目根目录表示。源码根是项目子目录时，项目相对路径、源码相对路径与绝对路径可查询同一真实实例；另一个同名文件和源码根外路径不能退化为 basename 匹配。`tests/test_native_source_roots.py` 使用真实 native 双编译变体与 ALT 独有 double_free 候选核对此边界，不代表完整 ScanSession、全消费者或真实项目效果验收。
 
 ### 原生热复用的观测范围
+
+同一任务的构建视图各自核对搜索目录收据。重叠搜索根共享同一物理目录的有序条目，每个视图单独处理根相对路径、排除规则和摘要顺序。根外排除项也可能命中目录符号链接的目标，首个视图已过滤的链接仍需记录。普通输入校验按轮次复用摘要，暂存的目录条目有上限。覆盖统计始终开启新一轮校验。
+
+运行时先按当前构建验证每条查询，再按搜索根合并已处理的名称。负向探测先区分绝对路径、引号包含和 `include_next` 的起点。缺失路径按最近的现存目录和首个缺失分量分组。父目录出现后只细分受影响的分支，遇到链接、别名或无法枚举的目录时逐条核对。
+
+任务统一记录运行目录的完整清单、受保护输入的路径和文件身份、候选路径与已声明的输出。普通输出按路径、设备和 inode 判断冲突，链接及不完整的父链另行核实。首次打开作业库前统一复核，后续发布前后分别检查。运行目录的完整清单始终独立于编译器的过滤规则，原有成员不能消失，新增成员必须与声明相符。
+
+在支持的 Linux 本地文件系统上，大型搜索目录和连续发布的结果可在完整核验后使用任务内的变化通知。各次复核仍检查挂载、目录身份、通知队列和相关链接。通知缺失、监听额度不足、目录替换或环境不支持时恢复完整读取。该机制只用于成员和文件身份判断，输入字节仍按原有摘要复核，任务之间不共享结果。详见[回归测试](../../tests/test_runtime_namespace_scaling.py)与[大仓复测](../reports/2026-12-17-runtime-namespace-fixes.md)。
 
 逐实例语义与结果恢复同时核对当前 CDB、依赖、include 查询及精确 native 入口事实，不能复用 scoped facade 早前缓存的成功探针来授权新消费。文件字节变化即使保持原 mtime/大小也使快照失效；同名文件、另一 BuildContext 或保存的结果不能补造当前 USR。索引提取覆盖、候选消费者覆盖和扫描完成保持独立统计。
 

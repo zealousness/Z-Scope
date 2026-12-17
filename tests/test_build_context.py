@@ -110,7 +110,7 @@ def test_native_include_probes_bind_missing_absolute_and_relative_files(tmp_path
 
 
 def test_include_next_negative_probe_skips_the_origin_search_directory(tmp_path):
-    from zscope.retrieval.indexing_identity import include_probes_current
+    from zscope.retrieval.indexing_identity import include_probes_current, validation_pass_cache
 
     high = tmp_path / "high"
     low = tmp_path / "low"
@@ -138,7 +138,11 @@ def test_include_next_negative_probe_skips_the_origin_search_directory(tmp_path)
         "search_directories": [{"path": str(high)}, {"path": str(low)}],
         "probe_lookups": [{**query, "operator": "__has_include_next"}],
     }
-    assert include_probes_current(probes, lookups)
+    with validation_pass_cache():
+        assert include_probes_current(probes, lookups)
+        # The cached negative query only covered the directory after high.
+        assert not include_probes_current(probes)
+        assert include_probes_current(probes, lookups)
     (low / "probe.h").write_text("/* now visible to include-next */\n", encoding="utf-8")
     assert not include_probes_current(probes, lookups)
 
@@ -586,3 +590,40 @@ def test_coverage_currentness_honors_each_context_search_excludes(tmp_path):
 
     assert coverage["instance_input_status"] == {"a": "current"}
     assert coverage["uncurrent_instances"] == []
+
+
+def test_coverage_shares_only_equivalent_searches_and_refreshes_each_call(tmp_path, monkeypatch):
+    from zscope.retrieval import indexing_identity as identity
+    from zscope.retrieval.build_context import scan_build_coverage
+
+    (tmp_path / "unit.c").touch()
+    (tmp_path / "compile_commands.json").write_text("[]", encoding="utf-8")
+    header = tmp_path / "unit.h"
+    header.touch()
+    context = _measured_coverage_context(tmp_path, "a", header)
+    generated = tmp_path / "generated"
+    rows = [
+        {**context, "build_context_id": key, "search_excludes": [str(path)]}
+        for key, path in (
+            ("a", tmp_path.parent / "cache-a"),
+            ("b", tmp_path.parent / "cache-b"),
+            ("c", generated),
+        )
+    ]
+    index = SimpleNamespace(get_build_contexts=lambda: rows)
+    walks = []
+    original = identity._walk_membership_root
+
+    def counted(directory, *args):
+        walks.append(directory)
+        return original(directory, *args)
+
+    monkeypatch.setattr(identity, "_walk_membership_root", counted)
+    with identity.validation_pass_cache():
+        assert scan_build_coverage(index)["uncurrent_instances"] == []
+        # The excluded direct child is absent in this pass.
+        assert walks == [tmp_path]
+        generated.mkdir()
+        (generated / "new.h").touch()
+        assert scan_build_coverage(index)["uncurrent_instances"] == ["a", "b"]
+        assert walks == [tmp_path] * 3

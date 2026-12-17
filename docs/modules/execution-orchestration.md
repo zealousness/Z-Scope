@@ -28,6 +28,7 @@ sources:
   - zscope/orchestration/entry_instances.py
   - zscope/orchestration/jobs/session_scheduler.py
   - zscope/orchestration/jobs/scan_work.py
+  - zscope/orchestration/jobs/instance_results.py
   - zscope/orchestration/jobs/prevalidation_plan.py
   - zscope/orchestration/validation_store.py
   - zscope/orchestration/validation_payloads.py
@@ -57,6 +58,7 @@ tests:
   - tests/test_workflow_specs.py
   - tests/test_scan_session_resume_svf.py
   - tests/test_instance_analysis.py
+  - tests/test_instance_result_recovery.py
   - tests/test_job_session_scheduler.py
   - tests/test_scan_session_instances.py
   - tests/test_scan_session_jobs.py
@@ -278,6 +280,8 @@ owner 按当前 job/run 的 `session_scheduler_started` SQL 事件选择实际�
 每次 attempt 使用独立队列，owner 从该 run 的真实 scheduler 收据读取全部状态；canonical 队列及 sidecar 保留。生产实例路径不再通过旧整体检查点跳过当前集中验证；`trusted_completion` 等兼容接口不授予新 attempt 的验证完成权限。
 
 ### 有界逐实例结果与结算
+
+逐实例结果在进入写入事务前完成整份校验、大小限制检查、规范编码和摘要计算。运行时用同一份不可变字节确定文件名并发布，保留临时文件、无覆盖链接、读回校验和目录同步。写入前后各自核对[运行目录与输入](retrieval-backends.md#原生热复用的观测范围)。只有后续结算成功才能产生可恢复的收据。
 
 持久队列按 `concurrency.entry_workers` 和计划入口数限制在途工作。已有项目级结果的构建可并发准备入口归因和产物，仍需单独执行的回退路径串行运行。首次恢复查询按本轮计划批量读取收据，逐条使用时仍验证产物，结算时重新核对当前收据。调度器在单一写入线程中根据已提交的回执判断哪个入口是最后一个，并将集中验证任务与该入口一起提交。并发完成、重试或拒收都不能提前放行集中验证。
 

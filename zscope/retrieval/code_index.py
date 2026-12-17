@@ -1862,6 +1862,7 @@ class CodeIndex:
         try:
             scope.capture_binding()
         except BaseException:
+            scope._namespace.close()
             self._job_runtime_outputs = None
             raise
         return scope
@@ -5083,6 +5084,10 @@ class CodeIndex:
 
     def close(self):
         """Close backend resources."""
+        runtime = getattr(self, "_job_runtime_outputs", None)
+        if runtime is not None:
+            with runtime._lock:
+                runtime._namespace.close()
         with self._cache_lock:
             self._file_lines_cache.clear()
             self._function_impl_cache.clear()
@@ -5136,11 +5141,7 @@ class _JobRuntimeOutputs:
         from ..orchestration.instance_semantics_context import _native_inputs_current
         from ..orchestration.jobs.scheduler_hook import SessionJobContext
         from .build_context import context_input_status, input_validation_pass
-        from .indexing_identity import (
-            _RuntimeNamespaceView,
-            _runtime_lookup_candidates,
-            digest_json,
-        )
+        from .indexing_identity import _RuntimeLookupPaths
         from .instance_index import instance_scope_from_entry_instance
 
         if issuer is not _JOB_RUNTIME_ISSUER or not isinstance(index, CodeIndex):
@@ -5187,11 +5188,9 @@ class _JobRuntimeOutputs:
             raise ValueError("job_runtime_output_native_fact_database_required")
         self._native_db = native_db
         verified_blobs: set[str] = set()
-        self._views: Dict[str, Any] = {}
         protected: set[Path] = set()
         provenance: set[Path] = set()
-        candidates: set[Path] = set()
-        lookup_path_caches: Dict[str, Dict[Any, Any]] = {}
+        lookups = _RuntimeLookupPaths()
         all_contexts = index.get_build_contexts()
         contexts_by_id: Dict[str, List[Dict[str, Any]]] = {}
         for context_row in all_contexts:
@@ -5238,9 +5237,7 @@ class _JobRuntimeOutputs:
                     self._native_rows[cid] = self._native_db.verify_and_digest_compilation_facts(
                         cid, verified_blobs=verified_blobs
                     )
-                    candidates.update(
-                        _runtime_lookup_candidates(row, path_caches=lookup_path_caches)
-                    )
+                    lookups.add(row)
                     for lookup_root in (
                         row["include_lookups"]["search_directories"]
                         + row["include_lookups"]["configured_directories"]
@@ -5274,7 +5271,9 @@ class _JobRuntimeOutputs:
             len(self._contexts) + len(self._navigation_contexts)
         )
         for row in self._navigation_contexts.values():
-            candidates.update(_runtime_lookup_candidates(row, path_caches=lookup_path_caches))
+            lookups.add(row)
+        candidates = lookups.paths
+        del lookups
         for row in all_contexts:
             dependencies = row.get("dependencies")
             if not isinstance(dependencies, dict):
@@ -5292,27 +5291,8 @@ class _JobRuntimeOutputs:
         self._unselected_inputs = frozenset(unselected_inputs)
         self._protected = frozenset(protected)
         self._candidates = frozenset(candidates)
-        identical_views: Dict[str, Any] = {}
-        self._navigation_views: dict[str, Any] = {}
-        for key, row in {**self._contexts, **self._navigation_contexts}.items():
-            view_key = digest_json([row["search_directories"], row["search_excludes"]])
-            if view_key not in identical_views:
-                try:
-                    identical_views[view_key] = _RuntimeNamespaceView(
-                        row["search_directories"],
-                        (Path(name) for name in row["search_excludes"]),
-                        protected,
-                        candidates,
-                        provenance=provenance,
-                        footprint_roots=(self._run_dir,),
-                    )
-                except ValueError:
-                    if key in self._contexts:
-                        raise
-                    continue
-            views = self._views if key in self._contexts else self._navigation_views
-            views[key] = identical_views[view_key]
-        self._all_namespace_views = tuple(identical_views.values())
+        del candidates, protected
+        self._bind_namespace_views(provenance)
         from ..orchestration.validation_store import validation_path
 
         validation_db_path = validation_path(self._store_path.parent, self._job_id)
@@ -5351,26 +5331,49 @@ class _JobRuntimeOutputs:
         # The codec's UUID temporary is unregistered and exists only under the
         # shared writer lock; an input anywhere in its publishing directory is
         # refused before the original codec can open an unpredictable name.
-        result_root = self._run_dir / "instance-results"
-        plan_root = self._run_dir / "prevalidation-plan"
-        for path in protected | candidates:
-            if path == result_root or result_root in path.parents:
-                raise ValueError("job_runtime_output_lookup_result_directory_overlap")
-            if path == plan_root or plan_root in path.parents:
-                raise ValueError("job_runtime_output_lookup_plan_directory_overlap")
-            if path == backup_root or backup_root in path.parents:
-                raise ValueError("job_runtime_output_lookup_backup_directory_overlap")
-            if path == semantics_cache_root or semantics_cache_root in path.parents:
-                raise ValueError("job_runtime_output_lookup_semantics_cache_directory_overlap")
-        for report in report_paths:
-            for path in protected | candidates:
-                if (
-                    path.parent == report.parent
-                    and path.name.startswith(".report-")
-                    and path.name.endswith(".tmp")
-                ):
-                    raise ValueError("job_runtime_output_lookup_report_temporary_overlap")
+        self._namespace.check_temporary_paths(
+            {
+                self._run_dir / "instance-results": "result",
+                self._run_dir / "prevalidation-plan": "plan",
+                backup_root: "backup",
+                semantics_cache_root: "semantics_cache",
+            },
+            report_paths,
+        )
         self._store_identity = self._physical_store()
+
+    def _bind_namespace_views(self, provenance: set[Path]) -> None:
+        """Bind per-context receipts to one job-wide set of physical paths."""
+        from .indexing_identity import _RuntimeNamespace, _RuntimeNamespaceView, digest_json
+
+        self._namespace = _RuntimeNamespace(
+            self._protected,
+            self._candidates,
+            provenance=provenance,
+            footprint_roots=(self._run_dir,),
+            result_directory=self._run_dir / "instance-results",
+        )
+        identical_views: dict[str, _RuntimeNamespaceView] = {}
+        self._views: dict[str, _RuntimeNamespaceView] = {}
+        self._navigation_views: dict[str, _RuntimeNamespaceView] = {}
+        for key, row in {**self._contexts, **self._navigation_contexts}.items():
+            view_key = digest_json([row["search_directories"], row["search_excludes"]])
+            if view_key not in identical_views:
+                try:
+                    identical_views[view_key] = _RuntimeNamespaceView(
+                        row["search_directories"],
+                        (Path(name) for name in row["search_excludes"]),
+                        namespace=self._namespace,
+                    )
+                except ValueError:
+                    if key in self._contexts:
+                        raise
+                    continue
+            views = self._views if key in self._contexts else self._navigation_views
+            views[key] = identical_views[view_key]
+        self._all_namespace_views = tuple(identical_views.values())
+        self._active_namespace_views = tuple(dict.fromkeys(self._views.values()))
+        self._namespace.capture_candidates()
 
     @property
     def input_revision(self) -> str:
@@ -5393,18 +5396,23 @@ class _JobRuntimeOutputs:
             if parent.exists():
                 break
             missing.append(parent)
-        for view in self._all_namespace_views:
-            for parent in reversed(missing):
-                view.declare(parent, directory=True)
-            view.declare(path, directory=directory)
+        for parent in reversed(missing):
+            self._namespace.declare(parent, directory=True)
+        self._namespace.declare(path, directory=directory)
 
     def capture_binding(self) -> str:
         from ..orchestration.jobs.models import JobError
         from ..orchestration.jobs.store import JobStore
+        from .indexing_identity import validation_pass_cache
 
         self._issued()
         if self._input_revision:
             raise ValueError("job_runtime_output_binding_already_captured")
+        # Recheck the shared physical identities after the whole batch of
+        # declarations, before the first connection can create WAL/SHM files.
+        with validation_pass_cache(fresh=True) as cache:
+            if not self._namespace.current(cache):
+                raise ValueError("job_runtime_output_namespace_changed_before_binding")
         store = JobStore(self._store_path)
         job = store.get_job(self._job_id)
         revision = job.get("input_revision") if isinstance(job, dict) else None
@@ -5616,11 +5624,10 @@ class _JobRuntimeOutputs:
     def _namespace_current(self) -> bool:
         from .indexing_identity import validation_pass_cache
 
-        with validation_pass_cache():
-            return all(
-                view.current(view.raw)
-                for view in {id(view): view for view in self._views.values()}.values()
-            )
+        # A publication boundary needs its own reads even inside a surrounding
+        # input-validation pass. Only views on the same side share observations.
+        with validation_pass_cache(fresh=True) as cache:
+            return self._namespace.active_current(self._active_namespace_views, cache)
 
     def activate(self, semantics: Any) -> None:
         from ..orchestration.instance_semantics_context import InstanceSemanticsContext
@@ -5689,8 +5696,7 @@ class _JobRuntimeOutputs:
                 self._writer_frames[thread] = object()
                 try:
                     yield
-                    for view in self._all_namespace_views:
-                        view.seal_created_directories()
+                    self._namespace.seal_created_directories()
                     if not self._namespace_current():
                         raise ValueError("job_runtime_output_publisher_changed_unowned_namespace")
                 finally:
@@ -5719,15 +5725,12 @@ class _JobRuntimeOutputs:
         # Refusal deliberately propagates before the best-effort copy handler.
         self._declare(path)
         parents: Dict[str, Tuple[int, int, int, int]] = {}
-        for view in self._all_namespace_views:
-            # The backup directory was declared at issuance, before any output
-            # write. Reuse that original chain instead of capturing a new one
-            # after a possible parent rename.
-            for name, device, inode, uid, mode, link in view.output_chains[path.parent]:
-                identity = (device, inode, uid, mode)
-                if link or (name in parents and parents[name] != identity):
-                    raise ValueError("job_runtime_output_backup_parent_conflict")
-                parents[name] = identity
+        # Reuse the chain declared at issuance, before any output write.
+        for name, device, inode, uid, mode, link in self._namespace.output_chains[path.parent]:
+            identity = (device, inode, uid, mode)
+            if link or (name in parents and parents[name] != identity):
+                raise ValueError("job_runtime_output_backup_parent_conflict")
+            parents[name] = identity
         return parents
 
     @contextmanager
@@ -5770,33 +5773,14 @@ class _JobRuntimeOutputs:
             or payload.instance_semantics_digest != snapshot.digest
         ):
             raise ValueError("job_runtime_output_result_binding_mismatch")
-        try:
-            codec._require_absolute_run_dir(self._run_dir, "producer_run_dir")
-            document = codec._validated_document(payload)
-            codec._inspect_json_value(document)
-            raw = codec._canonical_bytes(document)
-            if len(raw) > codec._MAX_JSON_BYTES:
-                raise ValueError("assembled artifact document exceeds the byte limit")
-            content_sha256 = codec._sha256_hex(raw)
-            target = (
-                self._run_dir
-                / codec.ARTIFACT_DIR_NAME
-                / codec._artifact_name(payload.instance.identity, content_sha256)
-            )
-        except (OSError, ValueError) as error:
-            return codec.RecoveryMiss(instance=payload.instance, reason=str(error))
-        with self.writer(builds={snapshot.scope.build_context_id}):
-            # This is the only post-issuance path registration. The complete
-            # original codec helpers derive it from the real immutable export.
-            self._declare(target)
-            encoded = codec.prepare_instance_result(payload, producer_run_dir=self._run_dir)
-            if isinstance(encoded, codec.PreparedInstanceResult) and (
-                encoded.artifact_path != target
-                or encoded.content_sha256 != content_sha256
-                or encoded.byte_count != len(raw)
-            ):
-                raise ValueError("job_runtime_output_codec_path_disagreement")
+        encoded = codec._encode_instance_result(payload, producer_run_dir=self._run_dir)
+        if isinstance(encoded, codec.RecoveryMiss):
             return encoded
+        with self.writer(builds={snapshot.scope.build_context_id}):
+            # Register and publish the same validated bytes. Encoding stays
+            # outside the SQL and namespace locks.
+            self._declare(encoded.artifact_path)
+            return encoded.publish()
 
     def prepare_prevalidation_plan(self, payload: Any) -> Any:
         """Encode and publish a RecoveryIdentity-bound neutral pre-validation plan."""

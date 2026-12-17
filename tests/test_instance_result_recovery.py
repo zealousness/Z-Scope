@@ -392,6 +392,60 @@ def test_prepare_publishes_canonical_artifact_with_hashed_basename(scenario):
     ] == []
 
 
+def test_runtime_registers_and_publishes_one_validated_encoding(scenario, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from zscope.retrieval.code_index import _JobRuntimeOutputs
+
+    codec = instance_results_module
+    payload = scenario.payload
+    snapshot = SimpleNamespace(scope=payload.instance, digest=payload.instance_semantics_digest)
+    events = []
+    validated, canonical = codec._validated_document, codec._canonical_bytes
+
+    def validate(item):
+        events.append("validate")
+        return validated(item)
+
+    def encode(document):
+        if isinstance(document, dict) and "recovery_policy" in document:
+            events.append("encode")
+        return canonical(document)
+
+    @contextmanager
+    def writer(*, builds):
+        assert builds == {payload.instance.build_context_id}
+        events.append("enter")
+        yield
+        events.append("leave")
+
+    monkeypatch.setattr(codec, "_validated_document", validate)
+    monkeypatch.setattr(codec, "_canonical_bytes", encode)
+    job = SimpleNamespace(
+        _active=True,
+        _semantics=SimpleNamespace(
+            snapshots={payload.instance.identity: snapshot},
+            manifest_digest=lambda: payload.identity.semantics_digest,
+        ),
+        _run_id=payload.producer_run_id,
+        _job_id=payload.identity.job_id,
+        _input_revision=payload.identity.input_revision,
+        _run_dir=tmp_path / "registered",
+        writer=writer,
+        _declare=events.append,
+    )
+    result = _JobRuntimeOutputs.prepare_result(job, payload)
+    assert isinstance(result, PreparedInstanceResult)
+    assert events == ["validate", "encode", "enter", result.artifact_path, "leave"]
+    assert result.content_sha256 == scenario.prepared.content_sha256
+    assert result.artifact_path.read_bytes() == scenario.prepared.artifact_path.read_bytes()
+    events.clear()
+    invalid = dataclasses.replace(payload, outcome_json=FrozenJSON(b"{}"))
+    assert isinstance(_JobRuntimeOutputs.prepare_result(job, invalid), codec.RecoveryMiss)
+    assert events == ["validate"]
+
+
 def test_prepare_is_idempotent_for_identical_content(scenario):
     again = prepare_instance_result(scenario.payload, producer_run_dir=scenario.run_dir)
     assert isinstance(again, PreparedInstanceResult)

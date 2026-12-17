@@ -2,6 +2,8 @@
 
 本目录保存有明确日期或运行身份的评测、成本分析和源码审查资料。结果只对应当次输入、配置与方法，不代表当前版本的默认成绩。
 
+- [大仓路径处理与连续写入的修复复测（2026-12-17）](2026-12-17-runtime-namespace-fixes.md) · [复测计数](2026-12-17-runtime-namespace-fixes.jsonl)
+- [大仓路径处理与连续写入的性能排查（2026-12-17）](2026-12-17-runtime-namespace-performance.md) · [原始计数](2026-12-17-runtime-namespace-performance.jsonl)
 - [大规模报告、离线复核与验证库性能排查（2026-12-15）](2026-12-15-large-report-performance.md)
 - [全类别接口与独立宏评测（2026-12-14）](2026-12-14-api-directory.md) · [覆盖矩阵](2026-12-14-api-directory-matrix.md) · [逐项核对和用量明细](2026-12-14-api-directory.json)
 - [项目原语资源目录与外部模型对照（2026-12-13）](2026-12-13-resource-catalog.md) · [配对、调用覆盖和用量明细](2026-12-13-resource-catalog.json)

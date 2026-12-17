@@ -45,7 +45,8 @@ cache.close()
 
 def test_slow_directory_validation_does_not_block_other_file_hashes(tmp_path, monkeypatch):
     entered, release = threading.Event(), threading.Event()
-    original = identity.search_directories_snapshot
+    # Pause at the validator's directory call, outside the leaf filesystem I/O gate.
+    original = identity._search_membership_by_raw
 
     def slow(*args, **kwargs):
         entered.set()
@@ -56,7 +57,7 @@ def test_slow_directory_validation_does_not_block_other_file_hashes(tmp_path, mo
     source.write_text("int a;\n")
     digest = identity.file_digest(source)
     validator = identity.InputValidator()
-    monkeypatch.setattr(identity, "search_directories_snapshot", slow)
+    monkeypatch.setattr(identity, "_search_membership_by_raw", slow)
     with ThreadPoolExecutor(2) as workers:
         first = workers.submit(validator.directories, [tmp_path])
         try:
@@ -293,14 +294,14 @@ def test_input_validation_pass_shares_checks_and_detects_post_pass_edits(tmp_pat
     }
 
     walks = 0
-    orig_snapshot = identity.search_directories_snapshot
+    original_walk = identity._walk_membership_root
 
-    def counted_snapshot(*args, **kwargs):
+    def counted_walk(*args, **kwargs):
         nonlocal walks
         walks += 1
-        return orig_snapshot(*args, **kwargs)
+        return original_walk(*args, **kwargs)
 
-    monkeypatch.setattr(identity, "search_directories_snapshot", counted_snapshot)
+    monkeypatch.setattr(identity, "_walk_membership_root", counted_walk)
     with input_validation_pass():
         for _ in range(10):
             assert context_input_status(context) == "current"
@@ -319,25 +320,46 @@ def test_compilation_facts_owner_usr_and_symbol_queries_use_dedicated_indexes(tm
 
     db = KnowledgeDB(str(tmp_path / "knowledge.db"))
     try:
-        conn = db._connect()
-        plan_usr = " ".join(
-            str(row[3])
-            for row in conn.execute(
-                "EXPLAIN QUERY PLAN SELECT kind, symbol, data FROM compilation_facts "
-                "WHERE context_id = ? AND owner_usr = ? "
-                "AND kind IN (?, ?) ORDER BY sequence",
-                ("bc-1", "c:@F@foo", "call", "call_summary"),
-            ).fetchall()
-        )
-        plan_sym = " ".join(
-            str(row[3])
-            for row in conn.execute(
-                "EXPLAIN QUERY PLAN SELECT kind, symbol, data FROM compilation_facts "
-                "WHERE context_id = ? AND symbol = ? AND kind IN (?, ?) ORDER BY sequence",
-                ("bc-1", "foo", "function", "program_function"),
-            ).fetchall()
-        )
-        assert "idx_compilation_fact_context_usr_seq" in plan_usr
-        assert "idx_compilation_fact_context_sym_seq" in plan_sym
+        conn = db._conn
+        for context in ("bc-1", "bc-2"):
+            conn.execute(
+                "INSERT INTO compilation_instances(context_id,command_id,source,manifest) "
+                "VALUES(?,?,?,?)",
+                (context, context, "src.c", "{}"),
+            )
+            conn.executemany(
+                "INSERT INTO compilation_facts "
+                "(context_id,sequence,kind,file_path,symbol,owner_usr,data) VALUES(?,?,?,?,?,?,?)",
+                (
+                    (
+                        context,
+                        i,
+                        "program_function" if i % 2 == 0 else "program_access",
+                        "src.c",
+                        f"f{i // 2}",
+                        f"c:@F@f{i // 2}",
+                        json.dumps({"context": context, "sequence": i}),
+                    )
+                    for i in range(1000)
+                ),
+            )
+
+        # Exercise the real query on a freshly published database without ANALYZE.
+        for symbol, field in (("c:@F@f123", "owner_usr"), ("f123", "symbol")):
+            statements = []
+            conn.set_trace_callback(statements.append)
+            try:
+                records = db.get_compilation_facts(
+                    "bc-1", symbol=symbol, kinds=("program_access", "program_function")
+                )
+            finally:
+                conn.set_trace_callback(None)
+            assert records == [
+                {"context": "bc-1", "sequence": 246},
+                {"context": "bc-1", "sequence": 247},
+            ]
+            query = next(sql for sql in statements if "FROM compilation_facts" in sql)
+            plan = " ".join(str(row[3]) for row in conn.execute("EXPLAIN QUERY PLAN " + query))
+            assert f"{field}=?" in plan, plan
     finally:
         db.close()

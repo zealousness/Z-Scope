@@ -1505,7 +1505,37 @@ def prepare_instance_result(
     the current attempt.  Malformed input of any shape is a typed
     :class:`RecoveryMiss`, never an exception escaping this boundary.
     """
+    encoded = _encode_instance_result(payload, producer_run_dir=producer_run_dir)
+    return encoded if isinstance(encoded, RecoveryMiss) else encoded.publish()
 
+
+@dataclass(frozen=True)
+class _EncodedInstanceResult:
+    """One validated byte string, ready for exact path registration and publication."""
+
+    payload: InstanceResultPayload
+    artifact_path: Path
+    content_sha256: str
+    raw: bytes = field(repr=False)
+
+    def publish(self) -> PreparedInstanceResult | RecoveryMiss:
+        try:
+            reason = _publish_immutable(self.artifact_path, self.raw)
+        except (OSError, ValueError) as error:
+            reason = f"artifact publication failed: {error}"
+        if reason:
+            return RecoveryMiss(instance=self.payload.instance, reason=reason)
+        return PreparedInstanceResult(
+            payload=self.payload,
+            artifact_path=self.artifact_path,
+            content_sha256=self.content_sha256,
+            byte_count=len(self.raw),
+        )
+
+
+def _encode_instance_result(
+    payload: InstanceResultPayload, *, producer_run_dir: Path
+) -> _EncodedInstanceResult | RecoveryMiss:
     miss_instance = (
         payload.instance
         if isinstance(payload, InstanceResultPayload) and isinstance(payload.instance, InstanceKey)
@@ -1532,15 +1562,7 @@ def prepare_instance_result(
         target = (
             run_dir / ARTIFACT_DIR_NAME / _artifact_name(payload.instance.identity, content_sha256)
         )
-        reason = _publish_immutable(target, raw)
-        if reason:
-            return RecoveryMiss(instance=payload.instance, reason=reason)
-        return PreparedInstanceResult(
-            payload=payload,
-            artifact_path=target,
-            content_sha256=content_sha256,
-            byte_count=len(raw),
-        )
+        return _EncodedInstanceResult(payload, target, content_sha256, raw)
     except _ValidationError as error:
         return RecoveryMiss(instance=miss_instance, reason=str(error))
     except (OSError, ValueError) as error:

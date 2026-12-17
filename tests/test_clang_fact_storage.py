@@ -3,6 +3,7 @@
 import json
 import os
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -238,6 +239,9 @@ def test_corrupted_blob_is_rechecked_between_native_current_calls(project):
     index = CodeIndex(root, cdb, backend=backend)
     binding = object.__new__(_JobRuntimeOutputs)
     binding._issued = lambda: None
+    binding._lock = threading.RLock()
+    binding._stamp_epoch = 0
+    binding._conn_watermarks = {}
     binding._native_db = db
     binding._index = index
     binding._contexts = {context: db.get_build_context(context)}

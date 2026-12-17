@@ -303,34 +303,33 @@ def scan_build_coverage(code_index: Any) -> dict[str, Any]:
     failed = []
     uncurrent: list[str] = []
     input_status: dict[str, str] = {}
-    # One validator per coverage pass: parallel instances usually share the same
-    # headers, so each content digest is computed once.
+    # Start a fresh coverage pass even inside a longer read. Keep each view's
+    # filters, sharing file and directory digests where the observations agree.
     validators: dict[tuple[str, ...], InputValidator] = {}
-    for context in contexts:
-        source = str(context.get("source") or "")
-        sources[source] = sources.get(source, 0) + 1
-        build = str(context.get("build_context_id") or "")
-        if context.get("status") != "indexed" or not context.get("dependencies_complete"):
-            failed.append(build)
-            continue
-        if not _context_carries_receipt(context):
-            input_status[build] = "unmeasured"
-            continue
-        search_excludes = tuple(
-            sorted(
-                str(path)
-                for path in (context.get("search_excludes") or [])
-                if isinstance(path, str) and path
+    with validation_pass_cache(fresh=True):
+        for context in contexts:
+            source = str(context.get("source") or "")
+            sources[source] = sources.get(source, 0) + 1
+            build = str(context.get("build_context_id") or "")
+            if context.get("status") != "indexed" or not context.get("dependencies_complete"):
+                failed.append(build)
+                continue
+            if not _context_carries_receipt(context):
+                input_status[build] = "unmeasured"
+                continue
+            search_excludes = tuple(
+                sorted(
+                    path
+                    for path in (context.get("search_excludes") or [])
+                    if isinstance(path, str) and path
+                )
             )
-        )
-        validator = validators.setdefault(
-            search_excludes,
-            InputValidator(Path(path) for path in search_excludes),
-        )
-        currency = context_input_status(context, validator=validator)
-        input_status[build] = currency
-        if currency != "current":
-            uncurrent.append(build)
+            if search_excludes not in validators:
+                validators[search_excludes] = InputValidator(Path(path) for path in search_excludes)
+            currency = context_input_status(context, validator=validators[search_excludes])
+            input_status[build] = currency
+            if currency != "current":
+                uncurrent.append(build)
     variants = {source: count for source, count in sources.items() if count > 1}
     reasons = []
     if failed:
