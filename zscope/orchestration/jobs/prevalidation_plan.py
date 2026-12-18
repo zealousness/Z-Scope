@@ -544,7 +544,7 @@ def _sha256_file(path: Path) -> str:
 def _stream_encode_prevalidation_plan(
     payload: PreValidationPlanPayload,
     *,
-    staging_dir: Path | None = None,
+    staging_path: Path | None = None,
 ) -> _StreamedPreValidationPlan:
     """Stream canonical JSON -> SHA-256 -> gzip directly to a temp file.
 
@@ -554,9 +554,9 @@ def _stream_encode_prevalidation_plan(
     """
     document = _build_validated_document(payload)
     manifest = document["manifest"]
-    if staging_dir is not None:
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        tmp_path = staging_dir / f".plan-{uuid.uuid4().hex}.tmp"
+    if staging_path is not None:
+        tmp_path = staging_path
+        tmp_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     else:
         fd, tmp_name = tempfile.mkstemp(prefix=".zscope-preval-", suffix=".tmp")
@@ -751,7 +751,9 @@ def prepare_prevalidation_plan(
                 entry_result_count=int(manifest["entry_result_count"]),
             )
         plan_dir = run_dir / PREVALIDATION_ARTIFACT_DIR
-        streamed = _stream_encode_prevalidation_plan(payload, staging_dir=plan_dir)
+        streamed = _stream_encode_prevalidation_plan(
+            payload, staging_path=plan_dir / f".plan-{uuid.uuid4().hex}.tmp"
+        )
         owned_staging = streamed.staging_path
         target = prevalidation_plan_artifact_path(run_dir, streamed.content_sha256)
         _publish_staged_file(streamed.staging_path, target, streamed.compressed_sha256)

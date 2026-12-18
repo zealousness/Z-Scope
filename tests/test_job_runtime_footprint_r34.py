@@ -387,6 +387,7 @@ def test_original_namespace_members_cannot_be_removed_by_filter(project, monkeyp
 
 def test_old_tool_without_ordinary_lookup_receipt_cannot_authorize_outputs(project, monkeypatch):
     root, _store = project
+    config = _config(root)
     original = CodeIndex.get_build_contexts
     observed = []
 
@@ -408,7 +409,7 @@ def test_old_tool_without_ordinary_lookup_receipt_cannot_authorize_outputs(proje
     monkeypatch.setattr(CodeIndex, "get_build_contexts", old_capability)
     before = _files(_run_dir(root))
     with pytest.raises(ValueError, match="include_lookup_version=1 required; rebuild"):
-        ScanSessionRunner(_config(root), task_id="footprint/old-tool").run()
+        ScanSessionRunner(config, task_id="footprint/old-tool").run()
     assert observed, "actual native contexts must reach the capability rejection gate"
     assert _files(_run_dir(root)) == before
 
@@ -691,8 +692,8 @@ def test_real_codec_temporary_file_blocks_concurrent_guard_and_closes_queue(proj
         assert temporary.is_file(), "the original codec temporary remains visible"
         return original_link(source, target, *args, **kwargs)
 
-    def prepare(handlers, batch, identity):
-        request = original_prepare(handlers, batch, identity)
+    def prepare(handlers, batch, scope, guard):
+        request = original_prepare(handlers, batch, scope, guard)
         for observation in observations:
             observation["worker"].join(10)
             assert not observation["worker"].is_alive(), "guard must finish after publication"

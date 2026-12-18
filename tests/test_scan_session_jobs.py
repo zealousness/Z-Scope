@@ -28,6 +28,7 @@ from test_scan_session_instances import (
     _forbid_global_modeling,
     _instance_analysis,
     _read_report,
+    _remove_fast_resume_plan,
     _write_project,
 )
 from zscope.orchestration.jobs.models import JobError, utc_now_iso
@@ -346,6 +347,8 @@ def test_checkpoint_whose_bytes_do_not_match_its_receipt_is_rejected(
     receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
     receipt["candidate_count"] = int(receipt.get("candidate_count") or 0) + 7
     receipts[0].write_text(json.dumps(receipt), encoding="utf-8")
+
+    _remove_fast_resume_plan(_run_dir(root))
 
     from zscope.orchestration import parallel_analyzer as parallel_module
 

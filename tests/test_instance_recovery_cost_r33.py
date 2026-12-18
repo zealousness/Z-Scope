@@ -25,6 +25,7 @@ from test_scan_checkpoint_resume import (
     _session_config,
 )
 from test_scan_jobs import start_job, store_for
+from test_scan_session_instances import _remove_fast_resume_plan
 from zscope.orchestration.jobs.service import ScanJobService
 from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
 from zscope.orchestration.parallel_analyzer import _InstanceEntryLookupIndex
@@ -175,6 +176,7 @@ def test_native_recovery_preserves_history_and_charges_only_current_work(
     fixture = metric_recovery
     damaged = None
     if executed:
+        _remove_fast_resume_plan(Path(fixture["producer"]["run_dir"]))
         damaged = Path(fixture["receipts"][0]["artifact_path"])
         damaged.write_bytes(damaged.read_bytes() + b"\n")
     fixture["phase"]["validation_cost"] = validation_cost

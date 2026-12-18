@@ -245,7 +245,9 @@ Deep 分层摘要在当前 native 清单上构建稳定的模型任务视图，�
 
 ## 2026-10-14 当前持久作业与只读准备切片
 
-`jobs` 持有项目侧 SQLite、独立 owner、每次 attempt 的输入和报告绑定；控制面复用同一 service，不依赖旧内存 scan 状态。取消/崩溃/重试按精确启动身份核验，PID 重用或 zombie 不授权重复扫描。owner 在监控运行中的扫描器期间对瞬态 SQLite 锁/磁盘 I/O 错误执行有界退避重试和宽限窗口，避免瞬时 I/O 抖动导致 owner 退出并遗弃扫描器；非瞬态接管或元数据失配仍立即 fail-closed 退出。每次新 attempt 重算真实源/构建输入，配置 stat 缓存只定位 store；持久报告通过正式 shared-json reader 读取，不恢复确认资格。owner 发布终态时，job 与对应 attempt 在同一事务提交；attempt 写入失败则回滚，读取终态后无需等待另一次写入。
+`jobs` 持有项目侧 SQLite、独立 owner、每次 attempt 的输入和报告绑定；控制面复用同一 service，不依赖旧内存 scan 状态。取消/崩溃/重试按精确启动身份核验，PID 重用或 zombie 不授权重复扫描。每次新 attempt 重算真实源/构建输入，配置 stat 缓存只定位 store；持久报告通过正式 shared-json reader 读取，不恢复确认资格。owner 发布终态时，job 与对应 attempt 在同一事务提交；attempt 写入失败则回滚，读取终态后无需等待另一次写入。
+
+扫描进程启动后，owner 按作业、run 和 owner token 写心跳。遇到瞬态 SQLite 锁或 I/O 错误，从首次失败起最多重试 600 秒。轮询只读控制字段，单次心跳等待写锁最多 500 毫秒。恢复读取或略过一次心跳都不会重置计时，必须成功提交心跳。窗口内仍处理终止信号、取消和截止时间。超过宽限期、作业已终止、归属变化或 owner 异常退出时，先清理本次扫描进程组，再尝试记录失败。数据库持续不可写时保留 owner 日志，后续服务核对进程身份并将失去 owner 的活动作业标为 `lost`。已失败的作业可回收经核实的遗留进程，原失败原因保留。
 
 `entry_instances` 在索引后枚举精确 BuildContext+USR 并拒绝外来身份/错误文件；metadata 分开 planned_instances 和 scheduled_instances（未接入时 null）。`ParallelAnalyzer.analyze_entry_instances` 已提供逐实例实际 Analyzer/候选/共享验证入口；验证按唯一精确实例选择 scoped index，不允许无身份或多个身份的候选借用全局语义，无法绑定的义务保持 needs_review。批次仍沿用一次冻结及集中裁决。普通 C/C++ `ScanSessionRunner` 在当前 native 计划可核验时实际进入逐实例 Analyzer，单入口、批量和恢复共用这条路径；无法核验的实例保留缺口，不回退名称报告。计划枚举、实际分析和全扫描覆盖分别报告，当前全扫描覆盖仍为 false。
 
@@ -261,7 +263,7 @@ owner 截止先触发当前扫描令牌的合作停止，调度器停止领取�
 
 `WorkQueue.settle` 在同一事务内核对当前 claim/input、提交父项 verdict 与子发现；结果内及已有身份的重复项去重，入队失败回滚父项。批次或容量上限留下有原因的持久未决父项；该驻留状态进入真实 remaining，同输入恢复不将它误作 attempts 耗尽，也不忙循环。输入变化仍通过 recovery 撤销旧完成与驻留前提，重新核验；普通 handler 失败与延期保持原尝试上限。
 
-owner 向 scanner 传递当前作业的五项绑定环境，截止或取消时先给有界合作收尾窗口，再由 watchdog 终止未退出的进程。session 已保存的真实 pending 不被 owner 空占位覆盖；未测进度分母保留 unknown。生产 ScanSession 已通过 `scan_work` 登记实际实例分析、扫描范围集中验证和整体检查点三个阶段，消费该持久调度接口；同一扫描复用 CandidateLedger、验证缓存与一次集中裁决。取消与截止的在途停止已接入该路径，完整持续调度、公平续跑及逐实例 durable 恢复仍单独保留。
+owner 向 scanner 传递当前作业的五项绑定环境以及 owner 的 PID 和启动时刻。会话从启动时监测 owner，原生路径校验期间通过非阻塞本地套接字将进度交给 owner，避免扫描进程提前打开 SQLite 并创建边文件。取得作业库访问资格后，会话持续检查作业终态、run、owner 和已绑定的输入版本。确认失效就取消共享令牌并停止领取工作，瞬态读取失败保留上次观测。普通截止或取消仍给队列有界合作收尾窗口，再由 watchdog 终止未退出的进程。session 已保存的真实 pending 不被 owner 空占位覆盖；未测进度分母保留 unknown。生产 ScanSession 已通过 `scan_work` 登记实际实例分析、扫描范围集中验证和整体检查点三个阶段，消费该持久调度接口；同一扫描复用 CandidateLedger、验证缓存与一次集中裁决。取消与截止的在途停止已接入该路径，完整持续调度、公平续跑及逐实例 durable 恢复仍单独保留。
 
 owner 收尾时通过只读 SQL 核对当前 job/input 对应队列的实际计数，`pending_count` 只包括 pending、active、deferred；业务问题单独由 questions 提供。缺失、损坏或绑定不同的队列保持未知，不把问题数或截断的 pending JSON 样本作为剩余总数。实际队列尚有剩余或 failed 工作时，即使 scanner 退出 0，也保留 partial 和可恢复状态。该计数不授予 checkpoint 或验证完成权限。
 
@@ -293,7 +295,7 @@ owner 按当前 job/run 的 `session_scheduler_started` SQL 事件选择实际�
 
 收集操作或当前性复核失败时，先记录 `cancelled`/`error` 和实际原因，再传播同一原始异常，不能把阶段留在 `running`。关闭后的恢复摘要返回独立 JSON 映射；调用方改动嵌套容器不会回写内部计量，非映射根对象被拒绝。
 
-`JobStore` 以 store→queue 锁序核对当前 job/run/owner/input、实际 claim 和实例资格。只有队列接受本次结算后，才在同一 Store 事务发布 `instance_result_persisted` 事件及绑定收据；普通事件接口不能伪造该种绑定。恢复 reader 联合核对事件、receipt、attempt 和 producer 文件坐标，最新坏关联不能回退旧好收据。队列已提交而收据事务失败时不产生可复用结果；下一 attempt 重新分析，不宣称两个数据库之间存在分布式原子提交。
+`JobStore` 以 store→queue 锁序核对当前 job/run/owner/input、实际 claim 和实例资格。实例文件解码、摘要和输入校验在写事务外执行。队列结算前持有短暂的 Store 写锁并复核绑定和产物身份。队列接受后释放写锁，重新检查输入，再在新的 Store 事务内复核同一 attempt 和产物，原子发布 `instance_result_persisted` 事件及绑定收据。普通事件接口不能伪造该种绑定。恢复 reader 联合核对事件、receipt、attempt 和 producer 文件坐标，最新坏关联不能回退旧好收据。队列已提交而收据事务失败时不产生可复用结果；下一 attempt 重新分析，不宣称两个数据库之间存在分布式原子提交。
 
 提交后观察者才计量恢复集合 R、本轮执行集合 E 与计划集合 P，要求 R∩E 为空、已结算集合 R∪E 是 P 的子集；全部计划实例成功结算时才有 R∪E=P。即使全部实例恢复，本轮也必须重新登记当前义务并进入集中验证。集中验证完成且待验数为零后，才能写新检查点和正式报告。
 

@@ -17,7 +17,13 @@ from typing import Any, Dict, List
 import pytest
 import yaml
 
-from test_scan_session_instances import _config, _instance_analysis, _read_report, _write_project
+from test_scan_session_instances import (
+    _config,
+    _instance_analysis,
+    _read_report,
+    _remove_fast_resume_plan,
+    _write_project,
+)
 from test_scan_jobs import CONFIG_TEMPLATE, start_job, store_for
 from zscope.orchestration import parallel_analyzer as parallel_module
 from zscope.orchestration.instance_semantics_context import SEMANTICS_POLICY
@@ -178,6 +184,7 @@ def test_same_input_new_run_reuses_the_persisted_completion(monkeypatch, tmp_pat
     )
     job = report["metadata"]["job"]
     assert job["restored_from_run_id"] == row["run_id"]
+    assert job["instance_recovery"]["prevalidation_plan_restored"] is True
     assert job["cached_instances"] == 2
     assert job["executed_instances"] == 0
 
@@ -314,6 +321,7 @@ def test_tampered_checkpoint_bytes_are_not_reused(monkeypatch, tmp_path) -> None
     tampered_bytes = producer_checkpoint.read_bytes()
     assert tampered_bytes != original_bytes
     assert hashlib.sha256(tampered_bytes).digest() != hashlib.sha256(original_bytes).digest()
+    _remove_fast_resume_plan(Path(row["run_dir"]))
 
     resumed = _resume(service, store, row)
     assert resumed["input_revision"] == row["input_revision"]
@@ -358,12 +366,15 @@ def test_tampered_checkpoint_bytes_are_not_reused(monkeypatch, tmp_path) -> None
                 for current, expected, targets, receipts in trusted_reads
                 if current.run_id == resumed["run_id"] and receipt in receipts
             ]
-            assert matching_reads, "a real bound SQL lookup must precede each actual restore"
+            # The plan performs one bound lookup for all instances. Each
+            # admitted result must have exactly one key in that batch.
+            assert len(matching_reads) == 1
             current, expected, targets = matching_reads[0]
             assert current.job_id == row["job_id"]
             assert current.input_revision == resumed["input_revision"]
             assert current.run_dir.resolve() == Path(resumed["run_dir"]).resolve()
-            (target,) = targets
+            assert {item.key.identity for item in targets} == planned
+            (target,) = (item for item in targets if item.key.identity == scope.identity)
             assert target.key == receipt.instance and target.semantics_digest == scope_digest
             assert expected == receipt.identity == admitted.payload.identity
             verified = verify_instance_result(receipt, expected=expected, instance=target)

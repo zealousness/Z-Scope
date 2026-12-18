@@ -419,6 +419,40 @@ def test_current_input_guard_runs_before_queue_and_again_before_receipt(settled_
     assert trusted(settled_context) == ()
 
 
+@pytest.mark.parametrize("switch_at", [None, 2, 3])
+def test_heartbeat_can_commit_during_guards_and_takeover_revokes_receipt(
+    settled_context, switch_at
+):
+    _, store, job, attempt, _, _, _, queue, claim = settled_context
+    observed = []
+
+    def guard():
+        assert store.heartbeat(
+            job["job_id"], owner_token=attempt.owner_token, at="test-beat", busy_timeout_ms=20
+        )
+        observed.append(queue_status(queue, claim))
+        if len(observed) == switch_at:
+            current = store.get_job(job["job_id"])
+            store.update_job(
+                job["job_id"],
+                expected_revision=current["revision"],
+                updates={"owner_token": "new-owner"},
+            )
+
+    if switch_at is None:
+        assert settle(settled_context, input_current_guard=guard).committed
+        assert observed == ["active", "active", "completed"]
+        assert len(trusted(settled_context)) == 1
+    else:
+        with pytest.raises(JobError) as exc:
+            settle(settled_context, input_current_guard=guard)
+        assert exc.value.code == "owner_token_mismatch"
+        assert queue_status(queue, claim) == ("active" if switch_at == 2 else "completed")
+        assert not store.latest_event(
+            job["job_id"], run_id=attempt.run_id, kind="instance_result_persisted"
+        )
+
+
 def test_tampered_artifact_is_rejected_before_queue_settlement(settled_context):
     prepared = settled_context[6]
     prepared.artifact_path.write_bytes(prepared.artifact_path.read_bytes() + b"\n")
@@ -612,6 +646,46 @@ def test_real_resumed_attempt_settles_prior_receipt_without_republishing(settled
         assert (
             connection.execute("SELECT COUNT(*) FROM bound_event_receipts").fetchone()[0] == before
         )
+
+
+@pytest.mark.parametrize("revoke", [False, True])
+def test_restore_history_read_allows_heartbeat_and_detects_racing_delete(
+    settled_context, monkeypatch, revoke
+):
+    context, receipt = resumed_context(settled_context)
+    store = context[1]
+    original = store._trusted_instance_results_on
+    observed = []
+
+    def read_history(connection, **kwargs):
+        rows = original(connection, **kwargs)
+        if kwargs.get("event_seq") is None:
+            observed.append(rows)
+            if len(observed) == 1:
+                assert rows == (receipt,)
+                assert store.heartbeat(
+                    context[3].job_id,
+                    owner_token=context[3].owner_token,
+                    at="beat",
+                    busy_timeout_ms=30,
+                )
+                if revoke:
+                    with sqlite3.connect(store.db_path, timeout=0.03) as writer:
+                        writer.execute(
+                            "DELETE FROM bound_event_receipts WHERE event_seq=?",
+                            (receipt.event_seq,),
+                        )
+        return rows
+
+    monkeypatch.setattr(store, "_trusted_instance_results_on", read_history)
+    options = dict(mode="restored", prepared=None, restored_receipt=receipt, now=2001.0)
+    if revoke:
+        with pytest.raises(JobError, match="restore receipt no longer current"):
+            settle(context, **options)
+        assert queue_status(context[7], context[8]) == "active"
+    else:
+        assert settle(context, **options).committed
+    assert len(observed) == 2
 
 
 @pytest.mark.parametrize("damage", ["receipt_deleted", "artifact_tampered", "event_kind_changed"])

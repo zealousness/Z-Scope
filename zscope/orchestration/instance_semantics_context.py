@@ -49,6 +49,7 @@ from ..semantics.instance_semantics import (
     reissue_instance_semantics_snapshot,
     serialize_instance_semantics_snapshot,
 )
+from .jobs.scheduler_hook import check_job_binding
 
 SEMANTICS_POLICY = "builtin_current_automatic_native_confirmed_project.v3"
 SEMANTICS_CACHE_SCHEMA = "zscope.instance-semantics-cache.v1"
@@ -483,7 +484,7 @@ def _batch_input_admissions(
     # A fresh validation snapshot must use the same bound output namespace as
     # require_current(). Ordinary directory census would mistake this job's
     # newly registered queue/checkpoint files for changed compiler inputs.
-    with active.binding() if active is not None else nullcontext():
+    with active.checked_read() if active is not None else nullcontext():
         return _batch_input_admissions_bound(code_index, scopes, active)
 
 
@@ -524,6 +525,7 @@ def _batch_input_admissions_bound(
     tool_status: dict[str, bool] = {}
     context_receipts_by_build: dict[str, FrozenJSON] = {}
     for build in sorted(builds):
+        check_job_binding()
         if runtime is not None and not runtime.native_current({build}):
             build_status[build] = "native_inputs_not_current"
             continue
@@ -550,6 +552,7 @@ def _batch_input_admissions_bound(
     from ..semantics.instance_semantics import _canonical_bytes as _canon_frozen_json
 
     for scope in scopes:
+        check_job_binding()
         context = contexts.get(scope.build_context_id)
         status = build_status.get(scope.build_context_id, "unknown_build_context")
         if context is None or status != "current":
@@ -601,7 +604,7 @@ def _stream_post_freeze_verification(
     runtime = code_index._job_runtime_outputs if isinstance(code_index, CodeIndex) else None
     active = runtime if isinstance(runtime, _JobRuntimeOutputs) and runtime._active else None
     removed: dict[str, str] = {}
-    with active.binding() if active is not None else nullcontext():
+    with active.checked_read() if active is not None else nullcontext():
         try:
             contexts = {
                 str(row.get("build_context_id") or ""): dict(row)
@@ -624,6 +627,7 @@ def _stream_post_freeze_verification(
             {snap.scope.build_context_id for snap in snapshots.values() if snap.scope.build_context_id}
         )
         for build in needed_builds:
+            check_job_binding()
             if active is not None and not active.native_current({build}):
                 build_status[build] = "native_inputs_not_current"
                 continue
@@ -650,6 +654,7 @@ def _stream_post_freeze_verification(
                 receipt_bytes_by_build[build] = canonical_bytes([context])
 
         for identity in list(snapshots):
+            check_job_binding()
             scope = snapshots[identity].scope
             build = scope.build_context_id
             status = build_status.get(build, "unknown_build_context")
@@ -921,8 +926,9 @@ class InstanceSemanticsContext:
             if runtime_active:
                 assert runtime is not None
                 with runtime.binding():
-                    if not runtime.native_current(builds):
-                        raise ValueError("instance_semantics_native_membership_changed")
+                    pass
+                if not runtime.native_current(builds):
+                    raise ValueError("instance_semantics_native_membership_changed")
             db_stamp = runtime._db_mutation_stamp() if runtime_active and runtime is not None else None
             if current_dependencies(self.config) != self.dependencies:
                 raise ValueError("instance_semantics_dependencies_changed")
@@ -1077,9 +1083,10 @@ class InstanceSemanticsContext:
                         raise ValueError("instance_semantics_standard_headers_changed")
             if runtime_active:
                 assert runtime is not None
+                if not runtime.native_current(builds):
+                    raise ValueError("instance_semantics_native_membership_changed")
                 with runtime.binding():
-                    if not runtime.native_current(builds):
-                        raise ValueError("instance_semantics_native_membership_changed")
+                    pass
             object.__setattr__(self, "_require_all_std_headers", cached_std_headers)
             if db_stamp is not None:
                 if db_stamp != cached_stamp:
@@ -1399,6 +1406,7 @@ def _try_reissue_frozen_context(
 
             admissions, admission_failures = _batch_input_admissions(code_index, scopes)
             for scope in scopes:
+                check_job_binding()
                 if scope.identity in persisted_unavail:
                     if scope.identity in admissions:
                         return _miss("unavailable_scope_now_available")
@@ -1511,6 +1519,7 @@ def freeze_instance_context(
         allow_unbound_primitive_proposals=allow_unbound_primitive_proposals,
         cache_key=cache_key,
     )
+    check_job_binding()
     if reissued_context is not None:
         runtime = code_index._job_runtime_outputs if isinstance(code_index, CodeIndex) else None
         if isinstance(runtime, _JobRuntimeOutputs):
@@ -1593,6 +1602,7 @@ def freeze_instance_context(
         templates_by_build: dict[str, InstanceSemanticsSnapshot] = {}
         total_scopes = len(scopes)
         for index, scope in enumerate(scopes, start=1):
+            check_job_binding()
             if scope.identity in snapshots or scope.identity in unavailable:
                 raise ValueError("instance_semantics_duplicate_instance_identity")
             if progress is not None and (index == 1 or index == total_scopes or index % 25 == 0):

@@ -620,20 +620,31 @@ def test_lexical_alias_drift_does_not_keep_the_old_frame(binding, tmp_path, alia
             store.db_path = original_path
 
 
-def test_original_checkpoint_callback_borrows_the_actual_owner(binding, observe_sql):
-    _, store, job = binding
+def check_guard_transaction(store, job):
+    # The slow callback runs independently of publication. An explicit nested
+    # binding still borrows exactly the guard's own short transaction.
     active = accessor(store)
+    with pytest.raises(JobError, match="no current verified Store"):
+        active()
+    with store.bound_attempt(**arguments(job)):
+        connection = active()
+        wrapper = JobStore(store.db_path)
+        with wrapper.bound_attempt(**arguments(job)):
+            assert active() is accessor(wrapper)() is connection
+    with pytest.raises(JobError, match="no current verified Store"):
+        active()
+    return connection
+
+
+def test_checkpoint_guard_releases_its_transaction_before_receipt(binding, observe_sql):
+    _, store, job = binding
     events, _ = observe_sql
     observed = []
     before = counts(store)
     events.clear()
 
     def guard():
-        connection = active()
-        wrapper = JobStore(store.db_path)
-        with wrapper.bound_attempt(**arguments(job)):
-            assert active() is accessor(wrapper)() is connection
-            observed.append(id(connection))
+        observed.append(check_guard_transaction(store, job))
 
     event = store.append_bound_event(
         job["job_id"],
@@ -662,29 +673,30 @@ def test_original_checkpoint_callback_borrows_the_actual_owner(binding, observe_
     assert event["job_id"] == job["job_id"]
     assert event["run_id"] == job["run_id"]
     assert event["input_revision"] == job["input_revision"]
-    assert len(observed) == 1 and len(begins(events, store)) == 1
+    assert len(observed) == 1 and len(begins(events, store)) == 2
+    assert begins(events, store)[0][1] == id(observed[0])
+    assert begins(events, store)[1][1] != id(observed[0])
     assert counts(store) == (before[0] + 1, before[1] + 1)
 
 
-def test_original_settlement_callbacks_borrow_and_commit_actual_queue_receipt(
+def test_settlement_guards_are_separate_from_queue_and_receipt_commits(
     settled_context, observe_sql
 ):
     store = settled_context[1]
     job = settled_context[2]
-    active = accessor(store)
     events, _ = observe_sql
     observed = []
 
     def guard():
-        connection = active()
-        wrapper = JobStore(store.db_path)
-        with wrapper.bound_attempt(**arguments(job)):
-            assert active() is accessor(wrapper)() is connection
-            observed.append(id(connection))
+        observed.append(check_guard_transaction(store, job))
 
     ack = settle(settled_context, input_current_guard=guard)
     assert ack.committed
-    assert len(observed) == 3 and len(set(observed)) == 1
-    assert len(begins(events, store)) == 1
+    assert len(observed) == 3 and len(set(observed)) == 3
+    # The first two guards precede queue settlement. The last follows its
+    # commit and precedes publication of the trusted SQL receipt.
+    writes = begins(events, store)
+    assert len(writes) == 5
+    assert [writes[i][1] for i in (0, 1, 3)] == list(map(id, observed))
     assert queue_status(settled_context[7], settled_context[8]) == "completed"
     assert len(trusted(settled_context)) == 1

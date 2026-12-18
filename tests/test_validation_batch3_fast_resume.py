@@ -826,7 +826,17 @@ def test_frozen_semantics_bundle_cache_reissue_and_tamper_fallback(
     repaired = load()
     assert repaired is not None
     _verify_factory_issued(repaired.snapshots[scope.identity])
-    assert declared == ([bundle_path, bundle_path] if job_runtime else [])
+    if job_runtime:
+        # Both successful publications register the exact temporary and
+        # recheck both names immediately before replacing the bundle.
+        assert len(declared) == 8
+        assert declared[1] != declared[5]
+        for i in (0, 4):
+            temporary = declared[i + 1]
+            assert temporary.parent == bundle_path.parent and temporary.match(".bundle-*.tmp")
+            assert declared[i : i + 4] == [bundle_path, temporary, bundle_path, temporary]
+    else:
+        assert not declared
     assert not list(bundle_path.parent.glob(".bundle-*.tmp"))
 
 

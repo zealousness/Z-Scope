@@ -849,11 +849,13 @@ def test_owner_spawn_scanner_defaults_malloc_arena_max_on_linux(tmp_path, monkey
     inst._update = lambda *a, **kw: None
     inst._spawn_scanner()
     assert captured_envs[-1]["MALLOC_ARENA_MAX"] == "4"
+    inst._progress_reader.close()
 
     # Explicit user override must be preserved.
     monkeypatch.setenv("MALLOC_ARENA_MAX", "8")
     inst._spawn_scanner()
     assert captured_envs[-1]["MALLOC_ARENA_MAX"] == "8"
+    inst._progress_reader.close()
 
 
 def test_persist_checkpoint_compresses_large_payload_and_verifies_roundtrip(tmp_path, monkeypatch):
@@ -974,9 +976,13 @@ def test_owner_retries_transient_sqlite_io_errors_without_crashing(tmp_path, mon
             if self.get_calls <= 2:
                 cause = sqlite3.OperationalError("disk I/O error")
                 raise JobError("store_error", f"cannot read job store: {cause}", status_code=500) from cause
-            return {"job_id": job_id, "run_id": "run_1", "status": "running", "revision": 1}
+            return {
+                "job_id": job_id, "run_id": "run_1", "owner_token": "tok-1",
+                "status": "running", "revision": 1,
+            }
 
-        def heartbeat(self, job_id: str, *, owner_token: str, at: str) -> bool:
+        def heartbeat(self, job_id: str, *, run_id: str, owner_token: str, at: str) -> bool:
+            assert run_id == "run_1" and owner_token == "tok-1"
             self.hb_calls += 1
             if self.hb_calls <= 2:
                 raise sqlite3.OperationalError("disk I/O error")

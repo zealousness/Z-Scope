@@ -15,6 +15,7 @@ import time
 from pathlib import Path, PureWindowsPath
 from typing import Any, Callable, Dict, List, Optional
 
+from .identity import read_process_start_ticks
 from .models import JobError, LAUNCH_SCHEMA_VERSION
 
 ScanCommandBuilder = Callable[[Path, Optional[str], str], List[str]]
@@ -142,11 +143,25 @@ def write_launch_file(
     os.replace(tmp, path)
 
 
+def scanner_group_present(pid: int, start_ticks: Optional[int]) -> bool:
+    """Follow an already verified scanner group even after its leader exits."""
+    if os.name != "posix" or pid <= 1 or start_ticks is None:
+        return False
+    try:
+        os.killpg(pid, 0)
+    except OSError:
+        return False
+    # A surviving group reserves its PGID. If the number has been recycled
+    # for a new leader, this is no longer our group.
+    return read_process_start_ticks(pid) in (None, start_ticks)
+
+
 def terminate_process_group(
     process: Any,
     *,
     grace_seconds: float = 10.0,
     poll_interval: float = 0.1,
+    start_ticks: Optional[int] = None,
 ) -> str:
     """SIGTERM then SIGKILL the *scanner's own* process group, bounded.
 
@@ -155,11 +170,16 @@ def terminate_process_group(
     outcome label for events: ``already_exited``, ``terminated`` or ``killed``.
     """
 
-    if process.poll() is not None:
-        return "already_exited"
     pid = int(process.pid)
+    if process.poll() is not None:
+        if not scanner_group_present(pid, start_ticks):
+            return "already_exited"
+    elif start_ticks is None:
+        start_ticks = read_process_start_ticks(pid)
+    group_signalled = False
     try:
         os.killpg(pid, signal.SIGTERM)
+        group_signalled = True
     except (ProcessLookupError, PermissionError, OSError):
         try:
             process.terminate()
@@ -168,10 +188,18 @@ def terminate_process_group(
     deadline = time.monotonic() + max(0.0, grace_seconds)
     while time.monotonic() < deadline:
         if process.poll() is not None:
-            return "terminated"
+            # The group leader can exit while a worker ignores SIGTERM.
+            # Only follow the group we actually signalled, never a bare PID.
+            if not group_signalled or not scanner_group_present(pid, start_ticks):
+                return "terminated"
         time.sleep(poll_interval)
+    if process.poll() is not None and not scanner_group_present(pid, start_ticks):
+        return "terminated"
     try:
-        os.killpg(pid, signal.SIGKILL)
+        if group_signalled:
+            os.killpg(pid, signal.SIGKILL)
+        else:
+            process.kill()
     except (ProcessLookupError, PermissionError, OSError):
         try:
             process.kill()

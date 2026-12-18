@@ -38,6 +38,7 @@ def publish(store, job, **kwargs):
         kind="instance_checkpoint_persisted",
         message="controlled completion receipt",
         data=kwargs.get("data", payload(job)),
+        input_current_guard=kwargs.get("input_current_guard"),
     )
 
 
@@ -71,6 +72,22 @@ def test_current_bound_receipt_and_exact_plan(binding):
     assert saved["seq"] == receipt["seq"] and saved["run_id"] == job["run_id"]
     assert saved["input_revision"] == job["input_revision"] and saved["data"] == payload(job)
     assert read(store, job, "different-plan") is None
+
+
+def test_checkpoint_guard_allows_heartbeat_and_revalidates_before_publish(binding):
+    _, store, job = binding
+    before = counts(store)
+
+    def handoff():
+        assert store.heartbeat(
+            job["job_id"], owner_token=job["owner_token"], at="guard", busy_timeout_ms=20
+        )
+        update(store, job, owner_token="replacement")
+
+    with pytest.raises(JobError) as error:
+        publish(store, job, input_current_guard=handoff)
+    assert error.value.code == "owner_token_mismatch"
+    assert counts(store) == before
 
 
 @pytest.mark.parametrize(

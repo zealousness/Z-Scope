@@ -617,24 +617,26 @@ def persist_checkpoint(
         # atomic rename fence.
         if input_current_guard is not None:
             input_current_guard()
-        with JobStore(store_path).bound_attempt(
-            job_id=job_id,
-            run_id=run_id,
-            owner_token=owner_token,
-            expected_input_revision=input_revision,
-        ) as job:
-            if job.get("run_dir") != str(Path(run_dir)) or Path(run_dir).resolve() != Path(run_dir):
-                tmp.unlink(missing_ok=True)
-                return None
-            fence = (
-                runtime_outputs.writer()
-                if isinstance(runtime_outputs, _JobRuntimeOutputs)
-                else nullcontext()
-            )
-            with fence:
+        if isinstance(runtime_outputs, _JobRuntimeOutputs):
+            # The scope rechecks this exact job/run, attempt, directory and
+            # revision under its own short publication transaction.
+            with runtime_outputs.writer():
                 os.replace(tmp, target)
-            if input_current_guard is not None:
-                input_current_guard()
+        else:
+            with JobStore(store_path).bound_attempt(
+                job_id=job_id,
+                run_id=run_id,
+                owner_token=owner_token,
+                expected_input_revision=input_revision,
+            ) as job:
+                if job.get("run_dir") != str(Path(run_dir)) or Path(run_dir).resolve() != Path(
+                    run_dir
+                ):
+                    tmp.unlink(missing_ok=True)
+                    return None
+                os.replace(tmp, target)
+        if input_current_guard is not None:
+            input_current_guard()
     except OSError:
         try:
             tmp.unlink(missing_ok=True)
@@ -1005,7 +1007,7 @@ class InstanceWorkHandlers:
             PreparedInstanceResult,
             RecoveryAccepted,
             RecoveryMiss,
-            prepare_instance_result,
+            _encode_instance_result,
             verify_instance_result,
         )
 
@@ -1071,6 +1073,8 @@ class InstanceWorkHandlers:
             if isinstance(runtime_outputs, _JobRuntimeOutputs):
                 encoded = runtime_outputs.prepare_result(exported)
             else:
+                guard()
+                staged = _encode_instance_result(exported, producer_run_dir=self.run_dir)
                 with JobStore(self.store_path).bound_attempt(
                     job_id=self.job_id,
                     run_id=self.run_id,
@@ -1079,9 +1083,8 @@ class InstanceWorkHandlers:
                 ) as job:
                     if job.get("run_dir") != str(self.run_dir):
                         raise ValueError("instance_result_physical_run_directory_mismatch")
-                    guard()
-                    encoded = prepare_instance_result(exported, producer_run_dir=self.run_dir)
-                    guard()
+                    encoded = staged if isinstance(staged, RecoveryMiss) else staged.publish()
+                guard()
             if isinstance(encoded, PreparedInstanceResult):
                 prepared = encoded
         return InstanceCompletionRequest(
@@ -1340,15 +1343,14 @@ class InstanceWorkHandlers:
         from ...retrieval.code_index import _JobRuntimeOutputs
 
         runtime_outputs = getattr(self.analyzer.code_index, "_job_runtime_outputs", None)
-        fence = (
-            runtime_outputs.writer()
-            if isinstance(runtime_outputs, _JobRuntimeOutputs)
-            else nullcontext()
-        )
-        with fence:
-            markdown = self.analyzer.generate_combined_markdown_report(
-                results, self.run_dir / "instance-report.md"
-            )
+        markdown_path = self.run_dir / "instance-report.md"
+        if isinstance(runtime_outputs, _JobRuntimeOutputs):
+            with runtime_outputs.staged_reports([markdown_path]) as staged:
+                markdown = self.analyzer.generate_combined_markdown_report(
+                    results, staged[markdown_path]
+                )
+        else:
+            markdown = self.analyzer.generate_combined_markdown_report(results, markdown_path)
         registry = registry_fingerprint()
         if registry is None:
             # Without a verifiable contract/registry dependency the completion

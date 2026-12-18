@@ -121,6 +121,15 @@ def _config(tmp_path: Path, *, single: bool = True, entry_list: bool = False):
     return config
 
 
+def _remove_fast_resume_plan(run_dir: Path) -> None:
+    """Exercise individual result recovery without the independently verified plan."""
+    from zscope.orchestration.jobs.prevalidation_plan import PREVALIDATION_ARTIFACT_DIR
+
+    plans = list((run_dir / PREVALIDATION_ARTIFACT_DIR).glob("plan.*.json.gz"))
+    assert len(plans) == 1
+    plans[0].unlink()
+
+
 def _prepare_native_semantics(config):
     """Complete real native onboarding before testing the scan execution path.
 
@@ -128,13 +137,17 @@ def _prepare_native_semantics(config):
     custom contracts instead of granting synthetic authority to the scanner.
     """
     from zscope.config.project_semantics import ProjectSemanticsStore
-    from zscope.config.semantics_workflow import complete_review, revision
+    from zscope.config.semantics_workflow import complete_review, revision, workflow_status
     from zscope.orchestration.primitive_discovery import discover_project_primitives
     from zscope.retrieval.code_index import CodeIndex
 
     store = ProjectSemanticsStore(config.project.semantics_file)
     document = store.read()
-    if document.get("discovery_receipt", {}).get("human_review"):
+    root = config.project.project_root
+    if document.get("discovery_receipt", {}).get("human_review") or (
+        document.get("discovery_receipt", {}).get("review_policy")
+        and workflow_status(document, root, None)["automatic_ready"]
+    ):
         return
     document["discovery_receipt"] = {"declaration": "none_known"}
     store.write(document)
@@ -155,6 +168,10 @@ def _prepare_native_semantics(config):
         for row in document[collection]:
             row.update(status="rejected", review_note="Fixture exercises built-in detectors only.")
     store.write(document)
+    # A fixture with no disputed rows can already be auto-approved. The
+    # production workflow intentionally refuses a second, manual approval.
+    if workflow_status(document, root, None)["automatic_ready"]:
+        return
     complete_review(
         store.path,
         root=config.project.project_root,

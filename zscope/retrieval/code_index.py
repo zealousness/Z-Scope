@@ -11,6 +11,7 @@ import re
 import threading
 import time
 import sys
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from bisect import bisect_right
@@ -5111,8 +5112,6 @@ _JOB_RUNTIME_ISSUER = object()
 
 def _publish_semantics_cache(target: Path, raw: bytes) -> None:
     """Publish a rebuilt bundle atomically, including after a same-key cache miss."""
-    import uuid
-
     if target.is_symlink():
         raise ValueError("semantics_cache_symlink")
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -5157,6 +5156,7 @@ class _JobRuntimeOutputs:
         self._store_path = Path(context.store_path)
         self._run_dir = Path(context.run_dir)
         self._queue_path = queue_path
+        self._report_paths = frozenset((*report_paths, self._run_dir / "instance-report.md"))
         if queue_path.parent != self._run_dir or not re.fullmatch(
             r"work-queue\.db\.[0-9a-f]{32}", queue_path.name
         ):
@@ -5328,9 +5328,8 @@ class _JobRuntimeOutputs:
         semantics_cache_root = index.project_root / ".zscope_knowledge" / "semantics_cache"
         self._declare(semantics_cache_root, directory=True)
         # This is a conservative collision veto, never a subtree allowance.
-        # The codec's UUID temporary is unregistered and exists only under the
-        # shared writer lock; an input anywhere in its publishing directory is
-        # refused before the original codec can open an unpredictable name.
+        # Reject collisions before any codec opens a temporary. Long encodes
+        # also register the exact staging name before leaving the writer.
         self._namespace.check_temporary_paths(
             {
                 self._run_dir / "instance-results": "result",
@@ -5476,6 +5475,15 @@ class _JobRuntimeOutputs:
         ) as job:
             self._check_bound(store, job, self._input_revision)
             yield
+
+    @contextmanager
+    def checked_read(self) -> Iterator[None]:
+        """Bracket expensive observations with fresh attempt checks, never a write lease."""
+        with self.binding():
+            pass
+        yield
+        with self.binding():
+            pass
 
     def _db_mutation_stamp(self) -> Optional[Tuple[Any, ...]]:
         """Capture a conservative database-wide stamp across all threads/connections.
@@ -5647,12 +5655,12 @@ class _JobRuntimeOutputs:
         # require_current() calls without re-hashing unchanged compilation_facts.
         if not self.native_current():
             raise ValueError("job_runtime_output_native_membership_changed")
+        with self._lock:
+            if not self._namespace_current():
+                raise ValueError("job_runtime_output_namespace_changed_before_activation")
         with self.binding():
-            with self._lock:
-                if not self._namespace_current():
-                    raise ValueError("job_runtime_output_namespace_changed_before_activation")
-                self._semantics = semantics
-                self._active = True
+            self._semantics = semantics
+            self._active = True
 
     def validator(self, context: Any) -> Any:
         from .indexing_identity import _RuntimeInputValidator
@@ -5676,36 +5684,82 @@ class _JobRuntimeOutputs:
 
     @contextmanager
     def writer(self, *, builds: set[str] | None = None) -> Iterator[None]:
-        # The SQL fence is always acquired before any filesystem publication,
-        # and no SQL or callbacks are permitted inside the pure filesystem
-        # publisher's namespace block.
-        #
-        # The expensive native/semantics currency verification (per-instance
-        # receipts, dependency digests) must not run while the jobs.db write
-        # lock is held: it takes seconds, and it starves every other writer —
-        # including the owner heartbeat, which then aborts the job. Verify
-        # before the fence, then verify again inside it after publishing, so an
-        # input change in between still aborts before anything is accepted.
+        # A cold namespace walk can take minutes. Never wait behind another
+        # walk with BEGIN IMMEDIATE held. Preserve Store -> namespace order at
+        # the actual publication and recheck before accepting its result.
         self.require_current(builds)
-        with self.binding():
+        while True:
             with self._lock:
                 if not self._namespace_current():
                     raise ValueError("job_runtime_output_namespace_not_current")
+            with self.binding():
+                if not self._lock.acquire(blocking=False):
+                    continue
                 thread = threading.get_ident()
                 previous = self._writer_frames.get(thread)
                 self._writer_frames[thread] = object()
                 try:
                     yield
                     self._namespace.seal_created_directories()
-                    if not self._namespace_current():
-                        raise ValueError("job_runtime_output_publisher_changed_unowned_namespace")
                 finally:
                     self._writer_frames.pop(thread, None)
                     if previous is not None:
                         self._writer_frames[thread] = previous
-            self.require_current(builds)
+                    self._lock.release()
+            break
+        with self._lock:
+            if not self._namespace_current():
+                raise ValueError("job_runtime_output_publisher_changed_unowned_namespace")
+        self.require_current(builds)
 
-    def prepare_backup(self, path: Path) -> Dict[str, Tuple[int, int, int, int]]:
+    @contextmanager
+    def staged_reports(self, targets: Sequence[Path]) -> Iterator[Dict[Path, Path]]:
+        """Render into exact private siblings, then publish under the current attempt.
+
+        A failed renderer, changed input, or superseded attempt must not touch
+        the previous report. Only the final renames share a jobs.db transaction.
+        The report codec derives its timing sidecar from the JSON name.
+        """
+        if not targets or not self._report_paths.issuperset(targets):
+            raise ValueError("job_runtime_output_unissued_report")
+        staged: Dict[Path, Path] = {}
+        for target in targets:
+            temporary = target.parent / f".report-{uuid.uuid4().hex}.tmp"
+            staged[target] = temporary
+            if target.suffix == ".json":
+                staged[target.with_suffix(".timings.json")] = temporary.with_suffix(".timings.json")
+        reserved: List[Path] = []
+        try:
+            with self.writer():
+                for temporary in staged.values():
+                    self._declare(temporary)
+                    temporary.touch(mode=0o600, exist_ok=False)
+                    reserved.append(temporary)
+            yield staged
+            with self.writer():
+                for target, temporary in staged.items():
+                    # Recheck every exact target before replacing the first one.
+                    self._declare(target)
+                    self._declare(temporary)
+                    if not temporary.is_file() or not temporary.stat().st_size:
+                        raise ValueError("job_runtime_output_report_not_rendered")
+                for target, temporary in staged.items():
+                    os.replace(temporary, target)
+                    reserved.remove(temporary)
+            if os.name == "posix":
+                for parent in {path.parent for path in staged}:
+                    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+        finally:
+            for path in reserved:
+                path.unlink(missing_ok=True)
+
+    def prepare_backup(
+        self, path: Path, temporary: str
+    ) -> Dict[str, Tuple[int, int, int, int]]:
         """Register the producer's exact target inside its real writer fence.
 
         The surrounding writer already holds the real SQL binding followed by
@@ -5720,10 +5774,11 @@ class _JobRuntimeOutputs:
             or re.fullmatch(r"zscope_batch_report_[0-9]{8}_[0-9]{6}\.json", path.name) is None
         ):
             raise ValueError("job_runtime_output_live_backup_writer_required")
-        if not self._namespace_current():
-            raise ValueError("job_runtime_output_backup_namespace_not_current")
+        if not re.fullmatch(r"\.batch-backup-[0-9a-f]{32}\.tmp", temporary):
+            raise ValueError("job_runtime_output_backup_temporary_invalid")
         # Refusal deliberately propagates before the best-effort copy handler.
         self._declare(path)
+        self._declare(path.parent / temporary)
         parents: Dict[str, Tuple[int, int, int, int]] = {}
         # Reuse the chain declared at issuance, before any output write.
         for name, device, inode, uid, mode, link in self._namespace.output_chains[path.parent]:
@@ -5736,19 +5791,16 @@ class _JobRuntimeOutputs:
     @contextmanager
     def sql_writer(self) -> Iterator[None]:
         """Only fixed proved queue names; never hold namespace across SQL."""
-        # Pre-check outside the jobs.db write lock (just like writer()) so a
-        # cold currentness pass never starves the owner heartbeat; post-yield
-        # re-verifies inside the lock before the fence closes.
         self.require_current()
+        with self._lock:
+            if not self._namespace_current():
+                raise ValueError("job_runtime_output_namespace_not_current")
         with self.binding():
-            with self._lock:
-                if not self._namespace_current():
-                    raise ValueError("job_runtime_output_namespace_not_current")
             yield
-            with self._lock:
-                if not self._namespace_current():
-                    raise ValueError("job_runtime_output_sql_writer_changed_unowned_namespace")
-            self.require_current()
+        with self._lock:
+            if not self._namespace_current():
+                raise ValueError("job_runtime_output_sql_writer_changed_unowned_namespace")
+        self.require_current()
 
     def prepare_result(
         self, payload: "InstanceResultPayload"
@@ -5796,9 +5848,15 @@ class _JobRuntimeOutputs:
             or payload.identity.semantics_digest != self._semantics.manifest_digest()
         ):
             raise ValueError("job_runtime_output_prevalidation_plan_binding_mismatch")
-        streamed: Any = None
+        # Staging under the checked target directory avoids a cross-device
+        # copy of a potentially gigabyte-sized plan inside the write fence.
+        directory = self._run_dir / codec.PREVALIDATION_ARTIFACT_DIR
+        temporary = directory / f".plan-{uuid.uuid4().hex}.tmp"
+        with self.writer():
+            self._declare(temporary)
+            directory.mkdir(parents=True, exist_ok=True)
         try:
-            streamed = codec._stream_encode_prevalidation_plan(payload)
+            streamed = codec._stream_encode_prevalidation_plan(payload, staging_path=temporary)
             content_sha256 = streamed.content_sha256
             compressed_sha256 = streamed.compressed_sha256
             target = codec.prevalidation_plan_artifact_path(self._run_dir, content_sha256)
@@ -5820,11 +5878,7 @@ class _JobRuntimeOutputs:
                     raise ValueError("job_runtime_output_prevalidation_plan_path_disagreement")
                 return encoded
         finally:
-            if streamed is not None:
-                try:
-                    streamed.staging_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            streamed.staging_path.unlink(missing_ok=True)
 
     def write_semantics_cache(self, target: Path, raw: bytes) -> bool:
         """Atomically persist a verifiable semantics bundle inside the runtime fence."""
@@ -5838,7 +5892,19 @@ class _JobRuntimeOutputs:
             or re.fullmatch(r"bundle_[0-9a-f]{24}\.json\.gz", resolved_target.name) is None
         ):
             raise ValueError("job_runtime_output_semantics_cache_path_untrusted")
+        temporary = resolved_target.parent / f".bundle-{uuid.uuid4().hex}.tmp"
         with self.writer():
             self._declare(resolved_target)
-            _publish_semantics_cache(resolved_target, raw)
+            self._declare(temporary)
+            resolved_target.parent.mkdir(parents=True, exist_ok=True)
+        with temporary.open("xb") as stream:
+            try:
+                stream.write(raw)
+                stream.flush()
+                with self.writer():
+                    self._declare(resolved_target)
+                    self._declare(temporary)
+                    os.replace(temporary, resolved_target)
+            finally:
+                temporary.unlink(missing_ok=True)
         return True

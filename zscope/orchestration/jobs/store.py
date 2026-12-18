@@ -466,6 +466,17 @@ _JOB_COLUMNS = (
 )
 
 
+def _job_control_on(connection: sqlite3.Connection, job_id: str) -> Optional[Dict[str, Any]]:
+    """Read the attempt and window coordinates without parsing large JSON manifests."""
+    row = connection.execute(
+        "SELECT job_id, run_id, run_dir, owner_token, owner_start_ticks, owner_boot_id, "
+        "status, phase, revision, input_revision, started_at, cancel_requested_at, "
+        "stop_at_epoch, resolved_stop_time FROM jobs WHERE job_id = ?",
+        (job_id,),
+    ).fetchone()
+    return dict(row) if row is not None else None
+
+
 def _row_to_job(row: sqlite3.Row) -> Dict[str, Any]:
     job: Dict[str, Any] = {}
     for column in _JOB_COLUMNS:
@@ -606,10 +617,13 @@ class JobStore:
 
     # -- connection plumbing -------------------------------------------------
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(str(self.db_path), timeout=30.0, factory=_StoreConnection)
+    def _connect(self, *, busy_timeout_ms: Optional[int] = None) -> sqlite3.Connection:
+        timeout_ms = 30000 if busy_timeout_ms is None else max(0, int(busy_timeout_ms))
+        connection = sqlite3.connect(
+            str(self.db_path), timeout=timeout_ms / 1000, factory=_StoreConnection
+        )
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 30000")
+        connection.execute(f"PRAGMA busy_timeout = {timeout_ms}")
         db_key: tuple[int, int] | None = None
         try:
             st = self.db_path.stat()
@@ -635,11 +649,39 @@ class JobStore:
         return connection
 
     @contextmanager
-    def _write(self) -> Iterator[sqlite3.Connection]:
+    def _write(
+        self,
+        *,
+        busy_timeout_ms: Optional[int] = None,
+        check_snapshot: Optional[Callable[[sqlite3.Connection], None]] = None,
+    ) -> Iterator[sqlite3.Connection]:
         before_open = _main_database_identity(self.db_path)
-        connection = self._connect()
+        connection = (
+            self._connect()
+            if busy_timeout_ms is None
+            else self._connect(busy_timeout_ms=busy_timeout_ms)
+        )
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            if check_snapshot is None:
+                connection.execute("BEGIN IMMEDIATE")
+            else:
+                # The receipt history can contain thousands of events. Read it
+                # without a writer reservation, then compare data_version on
+                # this *same* connection once we own the write lock. Retry one
+                # racing commit before falling back to an in-lock recheck.
+                for retry in (True, False):
+                    version = connection.execute("PRAGMA data_version").fetchone()
+                    check_snapshot(connection)
+                    connection.execute("BEGIN IMMEDIATE")
+                    if (
+                        version is not None
+                        and version == connection.execute("PRAGMA data_version").fetchone()
+                    ):
+                        break
+                    if not retry:
+                        check_snapshot(connection)
+                        break
+                    connection.rollback()
             with _issued_write_scope(self, connection, before_open):
                 yield connection
             connection.commit()
@@ -688,12 +730,23 @@ class JobStore:
         return frame.connection
 
     @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection]:
-        connection = self._connect()
+    def _read(self, *, busy_timeout_ms: Optional[int] = None) -> Iterator[sqlite3.Connection]:
+        connection = (
+            self._connect()
+            if busy_timeout_ms is None
+            else self._connect(busy_timeout_ms=busy_timeout_ms)
+        )
         try:
             yield connection
         finally:
             connection.close()
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """One consistent view of a binding and its receipts, without reserving a writer."""
+        with self._read() as connection:
+            connection.execute("BEGIN")
+            yield connection
 
     @contextmanager
     def bound_attempt(
@@ -730,7 +783,8 @@ class JobStore:
         SQL binding checks without acquiring or finishing another transaction.
         Other threads retain the original independent BEGIN/lock protocol.
 
-        The transaction writes nothing; committing merely releases the lock.
+        Yields only the attempt and window coordinates. The transaction
+        writes nothing; committing merely releases the lock.
         Raises :class:`JobError` (409/404) with the same reason codes the
         session-side hook reports — ``job_missing``, ``run_superseded``,
         ``owner_token_mismatch``, ``job_terminal``, ``input_revision_changed``
@@ -747,14 +801,11 @@ class JobStore:
                 if owns_connection:
                     connection.execute("BEGIN IMMEDIATE")
                     locked = True
-                row = connection.execute(
-                    "SELECT * FROM jobs WHERE job_id = ?", (job_id,)
-                ).fetchone()
-                if row is None:
+                job = _job_control_on(connection, job_id)
+                if job is None:
                     raise JobError(
                         "job_missing", f"no job row {job_id!r} in the job store", status_code=404
                     )
-                job = _row_to_job(row)
                 if job["run_id"] != run_id:
                     raise JobError(
                         "run_superseded",
@@ -950,6 +1001,16 @@ class JobStore:
         assert job is not None  # nosec - row was just inserted
         return job
 
+    def get_job_control(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """Poll liveness without repeatedly loading a large input or report manifest."""
+        try:
+            with self._read(busy_timeout_ms=500) as connection:
+                return _job_control_on(connection, job_id)
+        except sqlite3.Error as exc:
+            raise JobError(
+                "store_unavailable", f"cannot read job store: {exc}", status_code=503
+            ) from exc
+
     def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         try:
             with self._read() as connection:
@@ -1021,6 +1082,7 @@ class JobStore:
         updates: Dict[str, Any],
         bump_revision: bool = True,
         attempt_fields: Optional[Dict[str, Any]] = None,
+        busy_timeout_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Optimistic update, optionally publishing its terminal attempt atomically."""
 
@@ -1047,7 +1109,7 @@ class JobStore:
             f"UPDATE jobs SET {', '.join(assignments)} "
             "WHERE job_id = :job_id AND revision = :expected_revision"
         )
-        with self._write() as connection:
+        with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
             cursor = connection.execute(sql, params)
             if cursor.rowcount != 1:
                 raise JobError(
@@ -1120,13 +1182,65 @@ class JobStore:
         assert job is not None
         return job
 
-    def heartbeat(self, job_id: str, *, owner_token: str, at: str) -> bool:
+    def record_preflight_progress(
+        self,
+        job_id: str,
+        *,
+        run_id: str,
+        owner_token: str,
+        previous_phase: str,
+        phase: str,
+        progress: Dict[str, Any],
+        message: str,
+    ) -> bool:
+        """Relay native progress without overwriting a later scheduler phase."""
+        with self._write(busy_timeout_ms=0) as connection:
+            changed = connection.execute(
+                "UPDATE jobs SET phase=?,progress_json=?,revision=revision+1,updated_at=? "
+                "WHERE job_id=? AND run_id=? AND owner_token=? AND status='running' AND phase=?",
+                (
+                    phase,
+                    json.dumps(progress),
+                    utc_now_iso(),
+                    job_id,
+                    run_id,
+                    owner_token,
+                    previous_phase,
+                ),
+            )
+            if changed.rowcount != 1:
+                return False
+            if phase != previous_phase:
+                _append_event_on(
+                    connection,
+                    job_id,
+                    run_id=run_id,
+                    kind="phase_changed",
+                    message=message or f"entered phase {phase}",
+                    data={
+                        "phase": phase,
+                        "total": progress.get("total"),
+                        "unit": progress.get("unit"),
+                    },
+                )
+            return True
+
+    def heartbeat(
+        self,
+        job_id: str,
+        *,
+        owner_token: str,
+        at: str,
+        busy_timeout_ms: Optional[int] = None,
+        run_id: Optional[str] = None,
+    ) -> bool:
         """Token-guarded liveness write; never bumps the public revision."""
 
-        with self._write() as connection:
+        with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
             cursor = connection.execute(
-                "UPDATE jobs SET owner_heartbeat_at = ? WHERE job_id = ? AND owner_token = ?",
-                (at, job_id, owner_token),
+                "UPDATE jobs SET owner_heartbeat_at = ? WHERE job_id = ? AND owner_token = ? "
+                "AND (? IS NULL OR run_id = ?) AND status IN ('queued', 'running', 'stopping')",
+                (at, job_id, owner_token, run_id, run_id),
             )
             return cursor.rowcount == 1
 
@@ -1194,8 +1308,19 @@ class JobStore:
         kind: str,
         message: str,
         data: Optional[Dict[str, Any]] = None,
+        busy_timeout_ms: Optional[int] = None,
+        owner_token: Optional[str] = None,
+        expected_input_revision: Optional[str] = None,
     ) -> int:
-        with self._write() as connection:
+        with self._write(busy_timeout_ms=busy_timeout_ms) as connection:
+            if owner_token is not None:
+                self._checked_bound_job(
+                    connection,
+                    job_id=job_id,
+                    run_id=run_id,
+                    owner_token=owner_token,
+                    input_revision=expected_input_revision,
+                )
             return _append_event_on(
                 connection, job_id, run_id=run_id, kind=kind, message=message, data=data
             )
@@ -1209,7 +1334,7 @@ class JobStore:
         owner_token: str,
         input_revision: Optional[str],
     ) -> Dict[str, Any]:
-        job = self.get_job_for_update(connection, job_id)
+        job = _job_control_on(connection, job_id)
         if job is None:
             raise JobError("job_missing", "the job does not exist", status_code=404)
         if job["run_id"] != run_id:
@@ -1292,6 +1417,10 @@ class JobStore:
                 "invalid_checkpoint_binding", "invalid plan fingerprint", status_code=409
             )
         try:
+            if input_current_guard is not None:
+                # The guard can re-read thousands of native inputs. A fresh
+                # SQL binding check still precedes the actual insert below.
+                input_current_guard()
             with self._write() as connection:
                 job = self._checked_bound_job(
                     connection,
@@ -1325,8 +1454,6 @@ class JobStore:
                         "prevalidation plan coordinates do not match the run",
                         status_code=409,
                     )
-                if input_current_guard is not None:
-                    input_current_guard()
                 seq = _append_event_on(
                     connection, job_id, run_id=run_id, kind=kind, message=message, data=payload
                 )
@@ -1399,6 +1526,7 @@ class JobStore:
         current: "CurrentAttempt",
         expected: "RecoveryIdentity",
         instances: Tuple["ExpectedInstance", ...],
+        event_seq: Optional[int] = None,
     ) -> Tuple["TrustedInstanceResultReceipt", ...]:
         from .instance_results import TrustedInstanceResultReceipt
 
@@ -1411,6 +1539,15 @@ class JobStore:
             raise JobError(
                 "invalid_instance_binding", "incomplete expected instance set", status_code=409
             )
+        # A single receipt may be preflighted before opening its artifact.
+        # Final settlement still checks the newest matching receipt.
+        parameters: Tuple[Any, ...] = (
+            current.job_id,
+            expected.input_revision,
+            expected.plan_fingerprint,
+        )
+        if event_seq is not None:
+            parameters += (event_seq,)
         rows = connection.execute(
             "SELECT e.seq,e.kind,e.job_id AS event_job_id,e.run_id,e.data_json,"
             "r.run_id AS receipt_run_id,r.run_dir,r.input_revision,r.plan_fingerprint,"
@@ -1418,9 +1555,10 @@ class JobStore:
             "FROM bound_event_receipts r LEFT JOIN events e ON e.seq=r.event_seq "
             "LEFT JOIN attempts a ON a.job_id=r.job_id AND a.run_id=r.run_id "
             "WHERE r.job_id=? AND r.input_revision=? AND r.plan_fingerprint=? "
-            "ORDER BY r.event_seq DESC",
-            (current.job_id, expected.input_revision, expected.plan_fingerprint),
-        ).fetchall()
+            + ("AND r.event_seq=? " if event_seq is not None else "")
+            + "ORDER BY r.event_seq DESC",
+            parameters,
+        )
         seen: set[str] = set()
         result: list["TrustedInstanceResultReceipt"] = []
         job_directory = (self.db_path.parent / current.job_id).resolve(strict=True)
@@ -1521,7 +1659,7 @@ class JobStore:
         instances: Tuple["ExpectedInstance", ...],
     ) -> Tuple["TrustedInstanceResultReceipt", ...]:
         try:
-            with self._write() as connection:
+            with self._read_snapshot() as connection:
                 return self._trusted_instance_results_on(
                     connection, current=current, expected=expected, instances=instances
                 )
@@ -1577,7 +1715,8 @@ class JobStore:
             raise JobError(
                 "invalid_instance_binding", "instance queue coordinates mismatch", status_code=409
             )
-        with self._write() as connection:
+
+        def check_attempt(connection: sqlite3.Connection) -> int:
             self._checked_instance_attempt(connection, current=current, expected=expected)
             attempt = connection.execute(
                 "SELECT attempt_no,input_revision FROM attempts WHERE job_id=? AND run_id=?",
@@ -1587,7 +1726,12 @@ class JobStore:
                 raise JobError(
                     "invalid_instance_binding", "producer attempt missing", status_code=409
                 )
-            input_current_guard()
+            return int(attempt["attempt_no"])
+
+        # Check SQL coordinates before opening any file. Decoder, digest and
+        # native input passes do not need to exclude the owner heartbeat.
+        with self._read_snapshot() as connection:
+            attempt_no = check_attempt(connection)
             receipt: Optional["TrustedInstanceResultReceipt"] = None
             if mode == "executed" and restored_receipt is not None:
                 raise JobError(
@@ -1605,6 +1749,7 @@ class JobStore:
                     current=current,
                     expected=expected,
                     instances=(ExpectedInstance(instance, semantics_digest),),
+                    event_seq=restored_receipt.event_seq,
                 )
                 if restored_receipt not in trusted:
                     raise JobError(
@@ -1626,7 +1771,7 @@ class JobStore:
                     kind="instance_result_persisted",
                     producer_run_id=current.run_id,
                     producer_run_dir=current.run_dir.resolve(strict=True),
-                    producer_attempt_no=int(attempt["attempt_no"]),
+                    producer_attempt_no=attempt_no,
                     identity=expected,
                     instance=instance,
                     instance_semantics_digest=semantics_digest,
@@ -1634,47 +1779,90 @@ class JobStore:
                     content_sha256=prepared.content_sha256,
                     byte_count=prepared.byte_count,
                 )
-            if receipt is not None:
-                verified = verify_instance_result(
-                    receipt,
-                    expected=expected,
-                    instance=ExpectedInstance(instance, semantics_digest),
+
+        def artifact_stamp() -> Tuple[int, ...]:
+            assert receipt is not None
+            try:
+                info = receipt.artifact_path.lstat()
+            except OSError as exc:
+                raise JobError(
+                    "invalid_instance_binding",
+                    "instance artifact verification failed",
+                    status_code=409,
+                ) from exc
+            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        input_current_guard()
+        stamp = artifact_stamp() if receipt is not None else None
+        if receipt is not None:
+            verified = verify_instance_result(
+                receipt,
+                expected=expected,
+                instance=ExpectedInstance(instance, semantics_digest),
+            )
+            if not isinstance(verified, RecoveryAccepted):
+                raise JobError(
+                    "invalid_instance_binding",
+                    "instance artifact verification failed",
+                    status_code=409,
                 )
-                if not isinstance(verified, RecoveryAccepted):
-                    raise JobError(
-                        "invalid_instance_binding",
-                        "instance artifact verification failed",
-                        status_code=409,
-                    )
-                if prepared is not None and verified.payload != prepared.payload:
-                    raise JobError(
-                        "invalid_instance_binding", "prepared artifact changed", status_code=409
-                    )
-            receipt_data: Optional[Dict[str, Any]] = None
-            if prepared is not None:
-                data = {
-                    "identity": asdict(expected),
-                    "instance": asdict(instance),
-                    "producer_run_id": current.run_id,
-                    "producer_attempt_no": int(attempt["attempt_no"]),
-                    "instance_semantics_digest": semantics_digest,
-                    "artifact_path": str(prepared.artifact_path),
-                    "content_sha256": prepared.content_sha256,
-                    "byte_count": prepared.byte_count,
-                }
-                # Recovery metadata must survive the real event writer's
-                # default-space, character-based bounds without truncation.
-                # Check before committing the separate queue transaction and
-                # reuse this exact normalized JSON data for the SQL insert.
-                receipt_data = bounded_event_data(data)
-                if _instance_json(receipt_data) != _instance_json(data):
-                    raise JobError(
-                        "invalid_instance_binding",
-                        "instance result receipt exceeds event bounds",
-                        status_code=409,
-                    )
-            if receipt is not None or prepared is not None:
-                input_current_guard()
+            if prepared is not None and verified.payload != prepared.payload:
+                raise JobError(
+                    "invalid_instance_binding", "prepared artifact changed", status_code=409
+                )
+        receipt_data: Optional[Dict[str, Any]] = None
+        if prepared is not None:
+            data = {
+                "identity": asdict(expected),
+                "instance": asdict(instance),
+                "producer_run_id": current.run_id,
+                "producer_attempt_no": attempt_no,
+                "instance_semantics_digest": semantics_digest,
+                "artifact_path": str(prepared.artifact_path),
+                "content_sha256": prepared.content_sha256,
+                "byte_count": prepared.byte_count,
+            }
+            # Recovery metadata must survive the real event writer's
+            # default-space, character-based bounds without truncation.
+            # Check before committing the separate queue transaction and
+            # reuse this exact normalized JSON data for the SQL insert.
+            receipt_data = bounded_event_data(data)
+            if _instance_json(receipt_data) != _instance_json(data):
+                raise JobError(
+                    "invalid_instance_binding",
+                    "instance result receipt exceeds event bounds",
+                    status_code=409,
+                )
+        if receipt is not None or prepared is not None:
+            input_current_guard()
+
+        def recheck(connection: sqlite3.Connection) -> None:
+            if check_attempt(connection) != attempt_no or (
+                stamp is not None and artifact_stamp() != stamp
+            ):
+                raise JobError(
+                    "invalid_instance_binding",
+                    "attempt or instance artifact changed",
+                    status_code=409,
+                )
+
+        def check_latest_receipt(connection: sqlite3.Connection) -> None:
+            if restored_receipt not in self._trusted_instance_results_on(
+                connection,
+                current=current,
+                expected=expected,
+                instances=(ExpectedInstance(instance, semantics_digest),),
+            ):
+                raise JobError(
+                    "invalid_instance_binding", "restore receipt no longer current", status_code=409
+                )
+
+        # Store -> queue order is unchanged. No competing run can take over
+        # between this check and the queue commit.
+        with self._write(
+            check_snapshot=check_latest_receipt if restored_receipt is not None else None
+        ) as connection:
+            recheck(connection)
             result = queue.settle(
                 claim.item_id,
                 action="complete",
@@ -1695,46 +1883,45 @@ class JobStore:
                     status_code=409,
                 )
             committed = result.get("status") == "completed"
-            if committed:
-                input_current_guard()
-            if (
-                committed
-                and prepared is not None
-                and receipt is not None
-                and receipt_data is not None
-            ):
-                seq = _append_event_on(
-                    connection,
-                    current.job_id,
-                    run_id=current.run_id,
-                    kind="instance_result_persisted",
-                    message="complete prevalidation instance result settled",
-                    data=receipt_data,
-                )
-                connection.execute(
-                    "INSERT INTO bound_event_receipts (event_seq,job_id,run_id,run_dir,input_revision,plan_fingerprint) VALUES (?,?,?,?,?,?)",
-                    (
-                        seq,
+        if committed:
+            input_current_guard()
+            # A takeover or failure after queue commit must leave no reusable
+            # SQL receipt. Never transfer the old work to the new attempt.
+            with self._write() as connection:
+                recheck(connection)
+                if prepared is not None and receipt is not None and receipt_data is not None:
+                    seq = _append_event_on(
+                        connection,
                         current.job_id,
-                        current.run_id,
-                        str(current.run_dir.resolve(strict=True)),
-                        current.input_revision,
-                        expected.plan_fingerprint,
-                    ),
-                )
-                receipt = replace(receipt, event_seq=seq)
-            return InstanceSettlementAck(
-                identity=instance.identity,
-                mode=mode,
-                committed=committed,
-                queue_result_json=FrozenJSON(_instance_json(result)),
-                receipt=receipt if committed else None,
-                reuse_unavailable_reason=(
-                    "instance_result_not_prepared"
-                    if committed and prepared is None and mode == "executed"
-                    else None
-                ),
-            )
+                        run_id=current.run_id,
+                        kind="instance_result_persisted",
+                        message="complete prevalidation instance result settled",
+                        data=receipt_data,
+                    )
+                    connection.execute(
+                        "INSERT INTO bound_event_receipts (event_seq,job_id,run_id,run_dir,input_revision,plan_fingerprint) VALUES (?,?,?,?,?,?)",
+                        (
+                            seq,
+                            current.job_id,
+                            current.run_id,
+                            str(current.run_dir.resolve(strict=True)),
+                            current.input_revision,
+                            expected.plan_fingerprint,
+                        ),
+                    )
+                    receipt = replace(receipt, event_seq=seq)
+        return InstanceSettlementAck(
+            identity=instance.identity,
+            mode=mode,
+            committed=committed,
+            queue_result_json=FrozenJSON(_instance_json(result)),
+            receipt=receipt if committed else None,
+            reuse_unavailable_reason=(
+                "instance_result_not_prepared"
+                if committed and prepared is None and mode == "executed"
+                else None
+            ),
+        )
 
     @staticmethod
     def _prevalidation_plan_data_bound(
@@ -1810,7 +1997,7 @@ class JobStore:
         expected_digest = recovery_identity_digest(expected)
         expected_identity_dict = recovery_identity_to_dict(expected)
         try:
-            with self._write() as connection:
+            with self._read_snapshot() as connection:
                 self._checked_bound_job(
                     connection,
                     job_id=current.job_id,
@@ -1890,7 +2077,7 @@ class JobStore:
         if not input_revision or not plan_fingerprint:
             raise JobError("invalid_checkpoint_binding", "unknown input or plan", status_code=409)
         try:
-            with self._write() as connection:
+            with self._read_snapshot() as connection:
                 self._checked_bound_job(
                     connection,
                     job_id=job_id,

@@ -58,7 +58,7 @@ from .models import (
     validate_request_id,
     validate_scan_depth,
 )
-from .runner import ScanCommandBuilder, build_cli_command, write_launch_file
+from .runner import ScanCommandBuilder, build_cli_command, scanner_group_present, write_launch_file
 from .store import JobStore
 
 logger = logging.getLogger(__name__)
@@ -364,7 +364,9 @@ class ScanJobService:
     def _reconcile(self, store: JobStore, job: Dict[str, Any]) -> Dict[str, Any]:
         """Mark owners that verifiably died mid-flight as lost; reap orphans."""
 
-        if job["status"] not in ACTIVE_STATUSES:
+        # A previous owner may have committed failure without stopping its
+        # scanner. Preserve the verdict, but still reconcile the old child.
+        if job["status"] not in ACTIVE_STATUSES and job["status"] != "failed":
             return job
         pid = job.get("owner_pid")
         probe = probe_process(
@@ -372,6 +374,9 @@ class ScanJobService:
             expected_start_ticks=job.get("owner_start_ticks"),
         )
         if probe is not False:
+            return job
+        if job["status"] == "failed":
+            self._reap_orphan_scanner(job)
             return job
         # The owner is verifiably gone (dead or PID recycled) while the job is
         # active: it can never legitimately complete from here.
@@ -389,6 +394,14 @@ class ScanJobService:
                         f"orphan scanner: {scanner_state}"
                     ),
                 },
+                attempt_fields={
+                    "status": "lost",
+                    "input_revision": job.get("input_revision"),
+                    "started_at": job.get("started_at"),
+                    "ended_at": utc_now_iso(),
+                    "error_code": "owner_lost",
+                    "error_message": "owner process is gone without a terminal record",
+                },
             )
         except JobError as exc:
             if exc.code == "revision_conflict":
@@ -396,16 +409,6 @@ class ScanJobService:
                 return refreshed if refreshed is not None else job
             raise
         mark_validation_interrupted(store.db_path.parent, updated)
-        store.finish_attempt(
-            job["job_id"],
-            job["run_id"],
-            {
-                "status": "lost",
-                "ended_at": utc_now_iso(),
-                "error_code": "owner_lost",
-                "error_message": "owner process is gone without a terminal record",
-            },
-        )
         store.append_event(
             job["job_id"],
             run_id=job["run_id"],
@@ -419,8 +422,10 @@ class ScanJobService:
         """Bounded-kill an orphaned scanner group, only with verified identity."""
 
         pid = job.get("scanner_pid")
-        if not isinstance(pid, int) or pid <= 0:
+        if not isinstance(pid, int) or pid <= 1:
             return "none_recorded"
+        if job.get("owner_boot_id") and job["owner_boot_id"] != system_boot_id():
+            return "unverifiable"
         probe = probe_process(pid, expected_start_ticks=job.get("scanner_start_ticks"))
         if probe is not True:
             return "not_running" if probe is False else "unverifiable"
@@ -435,9 +440,11 @@ class ScanJobService:
             return "not_running"
         deadline = time.monotonic() + self.terminate_grace
         while time.monotonic() < deadline:
-            if probe_process(pid, expected_start_ticks=job.get("scanner_start_ticks")) is not True:
+            if not scanner_group_present(pid, job.get("scanner_start_ticks")):
                 return "reaped"
             time.sleep(0.1)
+        if not scanner_group_present(pid, job.get("scanner_start_ticks")):
+            return "reaped"
         try:
             os.killpg(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):

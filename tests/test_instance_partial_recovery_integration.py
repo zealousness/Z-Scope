@@ -21,6 +21,7 @@ from test_scan_checkpoint_resume import (
     _native_project,
 )
 from test_scan_jobs import start_job, store_for
+from test_scan_session_instances import _remove_fast_resume_plan
 from zscope.orchestration.jobs.service import ScanJobService
 from zscope.orchestration.parallel_analyzer import ParallelAnalyzer
 from zscope.orchestration.scan_session import ScanSessionRunner
@@ -34,6 +35,9 @@ def native_run(monkeypatch, tmp_path):
     header.write_text("#define RECOVERY_FIXTURE_VALUE 1\n", encoding="utf-8")
     source = project / "src" / "unit.c"
     source.write_text('#include "flags.h"\n' + source.read_text(encoding="utf-8"), encoding="utf-8")
+    # Finish discovery for the changed header before the job captures the
+    # semantics file and source manifest in its input revision.
+    config = _session_config(project)
     service = ScanJobService(project / "zscope.yaml", spawn_owner=False)
     created = start_job(service, request_id="native-partial-recovery")
     store = store_for(project)
@@ -56,7 +60,7 @@ def native_run(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ParallelAnalyzer, "validate_instance_batch", spy)
     _bind_env(monkeypatch, project, store, job)
-    ScanSessionRunner(_session_config(project), task_id="recovery/first").run()
+    ScanSessionRunner(config, task_id="recovery/first").run()
     assert sum(map(len, calls)) == 2
     assert len(validation) == 1
     first = _read_report(project / "report.json")
@@ -69,6 +73,7 @@ def native_run(monkeypatch, tmp_path):
         ).fetchall()
     assert len(rows) == 2
     receipts = [(seq, json.loads(data)) for seq, data in rows]
+    _remove_fast_resume_plan(Path(job["run_dir"]))
     return project, service, store, job, calls, validation, receipts
 
 

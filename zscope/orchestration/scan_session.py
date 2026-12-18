@@ -14,10 +14,9 @@ import stat
 import threading
 import time
 import uuid
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, cast
+from typing import Any, Callable, Dict, List, Optional, Sequence, cast
 
 from ..config.config import ZScopeConfig, resolve_scan_depth
 from ..config.function_entry import FunctionEntry, FunctionListLoader
@@ -113,6 +112,7 @@ class ScanSessionRunner:
         self.exit_policy = normalized_exit_policy
         self._budget_exhaustion_policy = "observe"
         self._cancellation_token = CancellationToken()
+        self._job_queue_active = threading.Event()
         from ..core.validation.reproduction_planner import SessionReproductionPlanner
 
         self.reproduction_service = SessionReproductionPlanner(config)
@@ -197,10 +197,23 @@ class ScanSessionRunner:
     def _run_locked(self) -> ScanSessionResult:
         from .jobs.scheduler_hook import bind_active_job_hook, job_window_hook_from_environment
 
-        with bind_active_job_hook(job_window_hook_from_environment()):
-            return self._run_locked_body()
+        with bind_active_job_hook(job_window_hook_from_environment()) as hook:
+            if hook is None:
+                return self._run_locked_body()
+            if self.config.project.language != "java":
+                hook.begin_native_preflight()
+            watcher = self._start_job_window_monitor(
+                hook, self._cancellation_token, self._job_queue_active
+            )
+            try:
+                return self._run_locked_body()
+            finally:
+                self._stop_job_window_monitor(watcher)
+                hook.close_progress_relay()
 
     def _run_locked_body(self) -> ScanSessionResult:
+        from .jobs.scheduler_hook import check_job_binding
+
         if str(getattr(self.config.project, "language", "")) != "java":
             from ..config.project_semantics import require_project_semantics_ready
 
@@ -223,8 +236,10 @@ class ScanSessionRunner:
                 return self._report_trivial_diff(state)
             steps = self._selected_workflow_steps()
             self.session_executor.execute(state, steps)
+            check_job_binding()
             self._ensure_batch_entries(state)
             self._plan_entry_instances(state)
+            check_job_binding()
             state["instance_execution_mode"] = self._instance_execution_mode(state)
             if state["instance_execution_mode"] == "legacy":
                 self._ensure_semantic_phase(state)
@@ -1291,7 +1306,7 @@ class ScanSessionRunner:
             compute_plan_fingerprint,
             instance_work_items,
         )
-        from .jobs.scheduler_hook import JobWindowHook
+        from .jobs.scheduler_hook import JobWindowHook, active_job_hook
         from .jobs.session_scheduler import WORK_QUEUE_FILENAME, SessionWorkScheduler
 
         plan = state.get("entry_instance_plan")
@@ -1318,7 +1333,7 @@ class ScanSessionRunner:
             context=context, plan=plan, queue_path=queue_path, report_paths=report_paths
         )
         input_revision = runtime_outputs.input_revision
-        hook = JobWindowHook(
+        hook = active_job_hook() or JobWindowHook(
             context.store_path,
             job_id=context.job_id,
             run_id=context.run_id,
@@ -1481,12 +1496,12 @@ class ScanSessionRunner:
         )
         for kind, handler in handlers.handlers().items():
             scheduler.register_handler(kind, handler)
-        watcher = self._start_job_window_monitor(hook, self._cancellation_token)
+        self._job_queue_active.set()
         try:
             scheduler.submit(submit_items)
             summary = scheduler.run()
         finally:
-            self._stop_job_window_monitor(watcher)
+            self._job_queue_active.clear()
             handlers.release()
         state["job_summary"] = summary
         state["instance_analysis"] = handlers.report_payload
@@ -1566,8 +1581,10 @@ class ScanSessionRunner:
         return dict(restored)
 
     @staticmethod
-    def _start_job_window_monitor(hook: Any, token: CancellationToken) -> Any:
-        """Cooperatively cancel the scan token when the job window closes.
+    def _start_job_window_monitor(
+        hook: Any, token: CancellationToken, queue_active: threading.Event
+    ) -> Any:
+        """Observe lost attempts throughout the scan and cancel queued work at its deadline.
 
         The owner watchdog force-terminates a scanner that ignores its window;
         this watcher cancels the shared token instead, so the real
@@ -1580,6 +1597,14 @@ class ScanSessionRunner:
         def _watch() -> None:
             while not stopped.wait(0.1):
                 try:
+                    loss = hook.monitor_binding_loss()
+                    if loss:
+                        token.cancel(loss)
+                        return
+                    # The queue owns cooperative cancel/deadline receipts. Let
+                    # it start even for an already closed window.
+                    if not queue_active.is_set():
+                        continue
                     if hook.cancel_requested():
                         token.cancel("job_cancel_requested")
                         return
@@ -1587,7 +1612,7 @@ class ScanSessionRunner:
                         token.cancel("job_deadline_exceeded")
                         return
                 except Exception:
-                    return
+                    logger.debug("Transient job monitor read failed", exc_info=True)
 
         thread = threading.Thread(target=_watch, name="zscope-job-window-monitor", daemon=True)
         thread.start()
@@ -1670,27 +1695,28 @@ class ScanSessionRunner:
         if not completed:
             combined["completeness"] = "incomplete"
             combined["scan_outcome"] = "partial"
-        with self._publication_fence(context, input_revision):
-            if analyzer is not None:
-                analyzer.require_current_instance_inputs()
-            runtime_outputs = (
-                getattr(analyzer.code_index, "_job_runtime_outputs", None)
-                if analyzer is not None
-                else None
-            )
-            from ..retrieval.code_index import _JobRuntimeOutputs
-
-            if not isinstance(runtime_outputs, _JobRuntimeOutputs):
-                raise ValueError("job_runtime_output_publication_scope_missing")
-            with runtime_outputs.writer():
-                report_paths = self._publish_instance_reports(
-                    batch=batch,
-                    combined=combined,
-                    results=results,
-                    analyzer=analyzer,
-                    restored_markdown=None,
-                    runtime_outputs=runtime_outputs,
-                )
+        runtime_outputs = (
+            getattr(analyzer.code_index, "_job_runtime_outputs", None)
+            if analyzer is not None else None
+        )
+        if not isinstance(runtime_outputs, _JobRuntimeOutputs) or analyzer is None:
+            raise ValueError("job_runtime_output_publication_scope_missing")
+        if (
+            runtime_outputs.input_revision != input_revision
+            or runtime_outputs._job_id != context.job_id
+            or runtime_outputs._run_id != context.run_id
+            or runtime_outputs._owner_token != context.owner_token
+            or runtime_outputs._store_path != Path(context.store_path)
+        ):
+            raise ValueError("job_runtime_output_publication_scope_mismatch")
+        analyzer.require_current_instance_inputs()
+        report_paths = self._publish_instance_reports(
+            batch=batch,
+            combined=combined,
+            results=results,
+            analyzer=analyzer,
+            runtime_outputs=runtime_outputs,
+        )
         issues_count = int(combined.get("summary", {}).get("total_issues") or 0)
         return ScanSessionResult(
             is_batch=batch,
@@ -1711,77 +1737,40 @@ class ScanSessionRunner:
             task_slug=self.task_slug,
         )
 
-    @contextmanager
-    def _publication_fence(self, context: Any, input_revision: str) -> Iterator[None]:
-        """Hold the job row's write lock across the whole report publication.
-
-        A check-only transaction is not a fence: the owner can hand the attempt
-        to a newer run between an empty check and the actual file writes.  This
-        keeps the same ``BEGIN IMMEDIATE`` lock (``store.bound_attempt``) open
-        while the current/task JSON and Markdown are published, so a competing
-        job-store writer is blocked or, if it already won, this publication is
-        refused with ``JobError`` instead of rewriting the new run's report.
-        The attempt ``input_revision`` captured when this run was bound is used
-        as-is (never re-read here), and no scanner/model work runs in the block.
-        """
-
-        if context is None:
-            yield
-            return
-        from .jobs.store import JobStore
-
-        with JobStore(context.store_path).bound_attempt(
-            job_id=context.job_id,
-            run_id=context.run_id,
-            owner_token=context.owner_token,
-            expected_input_revision=input_revision or None,
-        ):
-            yield
-
     def _publish_instance_reports(
         self,
         *,
         batch: bool,
         combined: Dict[str, Any],
         results: Dict[str, ParallelAnalysisResult],
-        analyzer: Optional[ParallelAnalyzer],
-        restored_markdown: Optional[str],
-        runtime_outputs: Optional[_JobRuntimeOutputs] = None,
+        analyzer: ParallelAnalyzer,
+        runtime_outputs: _JobRuntimeOutputs,
     ) -> List[Path]:
-        """Write the current, task and Markdown reports (inside the fence)."""
-
-        report_paths: List[Path] = []
+        """Render once outside jobs.db; publish current and task files together."""
+        root = self.config.project.project_root
         if batch:
-            json_report_path = self._report_path("zscope_batch_report", ".json")
-            md_report_path = self._report_path("zscope_batch_report", ".md")
-            self._backup_existing_batch_report(json_report_path, runtime_outputs=runtime_outputs)
-            if analyzer is not None:
-                analyzer.generate_combined_markdown_report(results, md_report_path)
-            elif restored_markdown:
-                md_report_path.write_text(restored_markdown, encoding="utf-8")
-            self._attach_profile(combined)
-            write_report_atomic(json_report_path, combined)
-            report_paths = [json_report_path, md_report_path]
+            report = self._report_path("zscope_batch_report", ".json")
+            self._backup_existing_batch_report(report, runtime_outputs=runtime_outputs)
         else:
-            json_report_path = self.config.project.project_root / "report.json"
-            md_report_path = self.config.project.project_root / "report.md"
-            if analyzer is not None:
-                analyzer.generate_combined_markdown_report(results, md_report_path)
-            elif restored_markdown:
-                md_report_path.write_text(restored_markdown, encoding="utf-8")
+            report = root / "report.json"
+        markdown = report.with_suffix(".md")
+        targets = [report, markdown]
+        if not batch and self.task_slug:
+            targets.extend(self._report_path("report", suffix) for suffix in (".json", ".md"))
+        with runtime_outputs.staged_reports(targets) as staged:
+            analyzer.generate_combined_markdown_report(results, staged[markdown])
             self._attach_profile(combined)
-            write_report_atomic(json_report_path, combined)
-            report_paths = [json_report_path, md_report_path]
-            if self.task_slug:
-                task_json = self._report_path("report", ".json")
-                write_report_atomic(task_json, combined)
-                task_md = self._report_path("report", ".md")
-                if md_report_path.is_file():
-                    shutil.copy2(md_report_path, task_md)
-                    report_paths = [task_json, task_md]
-                else:
-                    report_paths = [task_json]
-        return report_paths
+            write_report_atomic(staged[report], combined)
+            if len(targets) > 2:
+                task_report, task_markdown = targets[-2:]
+                shutil.copyfile(staged[report], staged[task_report])
+                shutil.copyfile(staged[markdown], staged[task_markdown])
+                shutil.copyfile(
+                    staged[report.with_suffix(".timings.json")],
+                    staged[task_report.with_suffix(".timings.json")],
+                )
+            analyzer.require_current_instance_inputs()
+        return targets[-2:]
 
     def _run_single_instances(self, state: Dict[str, Any]) -> ScanSessionResult:
         plan = state.get("entry_instance_plan")
@@ -2037,8 +2026,7 @@ class ScanSessionRunner:
             backup_path = backup_dir / f"zscope_batch_report_{timestamp}.json"
             # A live job's precise target is checked by the original factory
             # declaration before any copy or best-effort exception handler.
-            parents = runtime_outputs.prepare_backup(backup_path)
-            self._copy_job_batch_backup(json_report_path, backup_path, parents)
+            self._copy_job_batch_backup(json_report_path, backup_path, runtime_outputs)
             logger.info("Created failsafe backup of previous batch report at %s", backup_path)
             return
         try:
@@ -2056,52 +2044,61 @@ class ScanSessionRunner:
 
     @staticmethod
     def _copy_job_batch_backup(
-        source: Path, target: Path, parents: Dict[str, tuple[int, int, int, int]]
+        source: Path, target: Path, runtime_outputs: _JobRuntimeOutputs
     ) -> None:
         """Publish through checked directory descriptors without following links.
 
-        This pure filesystem block runs inside the existing Store -> namespace
-        writer. Unpredictable temporary names remain inside that same fence;
-        they are neither registered nor ignored by a namespace wildcard.
+        Register the exact temporary and open its checked parent under a
+        short fence. Copy and fsync outside jobs.db, then recheck the visible
+        directory and current attempt before the descriptor-relative rename.
         """
         directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+        def stamp(info: os.stat_result) -> tuple[int, ...]:
+            return (
+                info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns, info.st_mode, info.st_uid, info.st_nlink,
+            )
+
         directory_fd = os.open(target.anchor, directory_flags)
         temporary = f".batch-backup-{uuid.uuid4().hex}.tmp"
         temporary_created = False
         try:
-            current = Path(target.anchor)
-            for component in target.parent.parts:
-                if component == target.anchor:
-                    continue
-                current /= component
-                expected = parents.get(str(current))
-                created = False
-                try:
-                    child_fd = os.open(component, directory_flags, dir_fd=directory_fd)
-                except FileNotFoundError:
-                    if expected is not None:
-                        raise ValueError("job_runtime_output_backup_parent_disappeared")
-                    os.mkdir(component, mode=0o700, dir_fd=directory_fd)
-                    created = True
-                    child_fd = os.open(component, directory_flags, dir_fd=directory_fd)
-                child = os.fstat(child_fd)
-                actual = (child.st_dev, child.st_ino, child.st_uid, child.st_mode)
-                if (expected is not None and expected != actual) or (
-                    expected is None and (not created or child.st_uid != os.geteuid())
+            with runtime_outputs.writer():
+                parents = runtime_outputs.prepare_backup(target, temporary)
+                current = Path(target.anchor)
+                for component in target.parent.parts:
+                    if component == target.anchor:
+                        continue
+                    current /= component
+                    expected = parents.get(str(current))
+                    created = False
+                    try:
+                        child_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+                    except FileNotFoundError:
+                        if expected is not None:
+                            raise ValueError("job_runtime_output_backup_parent_disappeared")
+                        os.mkdir(component, mode=0o700, dir_fd=directory_fd)
+                        created = True
+                        child_fd = os.open(component, directory_flags, dir_fd=directory_fd)
+                    child = os.fstat(child_fd)
+                    actual = (child.st_dev, child.st_ino, child.st_uid, child.st_mode)
+                    if (expected is not None and expected != actual) or (
+                        expected is None and (not created or child.st_uid != os.geteuid())
+                    ):
+                        os.close(child_fd)
+                        raise ValueError("job_runtime_output_backup_parent_changed")
+                    os.close(directory_fd)
+                    directory_fd = child_fd
+                actual_directory = os.fstat(directory_fd)
+                visible_directory = target.parent.lstat()
+                if (
+                    actual_directory.st_dev != visible_directory.st_dev
+                    or actual_directory.st_ino != visible_directory.st_ino
+                    or not stat.S_ISDIR(visible_directory.st_mode)
+                    or actual_directory.st_uid != os.geteuid()
                 ):
-                    os.close(child_fd)
-                    raise ValueError("job_runtime_output_backup_parent_changed")
-                os.close(directory_fd)
-                directory_fd = child_fd
-            actual_directory = os.fstat(directory_fd)
-            visible_directory = target.parent.lstat()
-            if (
-                actual_directory.st_dev != visible_directory.st_dev
-                or actual_directory.st_ino != visible_directory.st_ino
-                or not stat.S_ISDIR(visible_directory.st_mode)
-                or actual_directory.st_uid != os.geteuid()
-            ):
-                raise ValueError("job_runtime_output_backup_directory_not_current")
+                    raise ValueError("job_runtime_output_backup_directory_not_current")
             source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
             with os.fdopen(source_fd, "rb") as original:
                 before = os.fstat(original.fileno())
@@ -2118,34 +2115,28 @@ class ScanSessionRunner:
                     shutil.copyfileobj(original, backup)
                     backup.flush()
                     after = os.fstat(original.fileno())
-                    if (
-                        before.st_dev,
-                        before.st_ino,
-                        before.st_size,
-                        before.st_mtime_ns,
-                        before.st_ctime_ns,
-                        before.st_mode,
-                        before.st_uid,
-                    ) != (
-                        after.st_dev,
-                        after.st_ino,
-                        after.st_size,
-                        after.st_mtime_ns,
-                        after.st_ctime_ns,
-                        after.st_mode,
-                        after.st_uid,
-                    ):
+                    if stamp(before) != stamp(after):
                         raise ValueError("job_runtime_output_backup_source_changed")
                     os.fchmod(backup.fileno(), stat.S_IMODE(before.st_mode))
                     os.utime(backup.fileno(), ns=(before.st_atime_ns, before.st_mtime_ns))
                     os.fsync(backup.fileno())
-                os.replace(
-                    temporary,
-                    target.name,
-                    src_dir_fd=directory_fd,
-                    dst_dir_fd=directory_fd,
-                )
-                temporary_created = False
+                    staged = os.fstat(backup.fileno())
+                with runtime_outputs.writer():
+                    visible = target.parent.lstat()
+                    staged_now = os.stat(temporary, dir_fd=directory_fd, follow_symlinks=False)
+                    if (
+                        not os.path.samestat(visible, actual_directory)
+                        or stamp(staged_now) != stamp(staged)
+                        or stamp(source.lstat()) != stamp(before)
+                    ):
+                        raise ValueError("job_runtime_output_backup_changed_before_rename")
+                    os.replace(
+                        temporary,
+                        target.name,
+                        src_dir_fd=directory_fd,
+                        dst_dir_fd=directory_fd,
+                    )
+                    temporary_created = False
         finally:
             try:
                 if temporary_created:
