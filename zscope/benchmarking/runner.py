@@ -1540,7 +1540,14 @@ def _archive_scan_extras(
             relative = Path(_relative_posix_within(path, resolved_root))
             if origin == "execution_root" and relative.as_posix() in sealed:
                 continue
-            if relative.parts and relative.parts[0] in _SCAN_EXTRA_EXCLUDED_ROOTS:
+            if relative.parts and (
+                relative.parts[0] in _SCAN_EXTRA_EXCLUDED_ROOTS
+                or (
+                    len(relative.parts) >= 2
+                    and relative.parts[0] == ".zscope"
+                    and relative.parts[1] == "cache"
+                )
+            ):
                 continue
             archived_relative = relative if prefix == Path() else prefix / relative
             target = destination / archived_relative
@@ -1561,9 +1568,10 @@ def _archive_scan_extras(
         "manifest": _SCAN_EXTRAS_MANIFEST_NAME,
         "file_count": len(files),
         "conversation_present": any(
-            str(row["path"]) == ".zscope_conversations"
-            or str(row["path"]).startswith(".zscope_conversations/")
+            str(row["path"]) in {".zscope_conversations", ".zscope/conversations"}
+            or str(row["path"]).startswith((".zscope_conversations/", ".zscope/conversations/"))
             or "/.zscope_conversations/" in str(row["path"])
+            or "/.zscope/conversations/" in str(row["path"])
             for row in files
         ),
         "excluded_roots": sorted(_SCAN_EXTRA_EXCLUDED_ROOTS),
@@ -1582,6 +1590,7 @@ def _source_line_metrics(scan_root: Path, language: str) -> Dict[str, Any]:
     excluded_parts = {
         "build",
         ".git",
+        ".zscope",
         ".zscope_cache",
         ".zscope_snapshots",
         ".zscope_knowledge",
@@ -2197,8 +2206,18 @@ def _run_trial(
             runtime_root = workspace / "cache" / "project"
             if not runtime_root.is_dir():
                 runtime_root = workspace / "scan-input"
-            snapshot_root = runtime_root / ".zscope_snapshots"
-            semantics_root = snapshot_root / "semantics"
+            from ..common.layout import (
+                DEFAULT_SEMANTICS_DIR_REL,
+                DEFAULT_SNAPSHOTS_REL,
+                resolve_existing_or_new,
+            )
+
+            snapshot_root = resolve_existing_or_new(
+                runtime_root, DEFAULT_SNAPSHOTS_REL, ".zscope_snapshots"
+            )
+            semantics_root = resolve_existing_or_new(
+                runtime_root, DEFAULT_SEMANTICS_DIR_REL, ".zscope_snapshots/semantics"
+            )
             if semantics_root.is_dir():
                 shutil.copytree(
                     semantics_root, run_dir / "semantic-preparation", dirs_exist_ok=True
@@ -2651,6 +2670,7 @@ def run_benchmark(
 _STANDARD_CLEAN_NAMES = {
     "build",
     "target",
+    ".zscope",
     ".zscope_knowledge",
     ".zscope_snapshots",
     ".zscope_svf",

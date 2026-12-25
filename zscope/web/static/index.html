@@ -2194,6 +2194,7 @@
                         this.viewSummary = null;
                     }
                     this.findingsPartial = data.partial === true;
+                    this.rescheduleJobPollIfFaster?.();
                     this.findingsMissing = data.report_status === 'missing';
                     this.findingsRunId = data.run_id || '';
                     this.findingsValidationProgress = data.validation_progress || null;

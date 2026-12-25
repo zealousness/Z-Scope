@@ -3400,8 +3400,11 @@ def build_cost_metrics(
 
 def copy_conversation_trajectory(project_root: Path, run_dir: Path) -> List[str]:
     """Copy the latest verbose conversation recorder output into the run dir."""
+    from ..common.layout import DEFAULT_CONVERSATIONS_DIR_REL, resolve_existing_or_new
 
-    source_root = project_root / ".zscope_conversations"
+    source_root = resolve_existing_or_new(
+        project_root, DEFAULT_CONVERSATIONS_DIR_REL, ".zscope_conversations"
+    )
     if not source_root.exists():
         return []
     run_dirs = [path for path in source_root.iterdir() if path.is_dir()]

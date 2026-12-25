@@ -52,13 +52,27 @@ class ProjectContext:
                 config = None
             if config is not None:
                 project = config.project
+                snapshot_dir = Path(config.analysis.snapshot_dir)
+                default_snapshot_dir = (path.parent / ".zscope" / "snapshots").resolve()
+                legacy_snapshot_dir = (path.parent / ".zscope_snapshots").resolve()
+                if (
+                    snapshot_dir.resolve() == default_snapshot_dir
+                    and not (snapshot_dir / "snapshots.db").is_file()
+                    and (legacy_snapshot_dir / "snapshots.db").is_file()
+                ):
+                    snapshot_dir = legacy_snapshot_dir
+                user_cfg_target = (
+                    Path(config.analysis.user_config_db)
+                    if config.analysis.user_config_db
+                    else snapshot_dir
+                )
                 store = UserConfigStore(
-                    Path(config.analysis.user_config_db or config.analysis.snapshot_dir),
+                    user_cfg_target,
                     project_root=path.parent,
                 )
-                snapshot_db = Path(config.analysis.snapshot_dir) / "snapshots.db"
+                snapshot_db = snapshot_dir / "snapshots.db"
                 resolve_project_state_root(path.parent, snapshot_db.relative_to(path.parent))
-                snapshots = SnapshotStore.from_config(config)
+                snapshots = SnapshotStore(snapshot_dir)
         knowledge_config: Any = config
         if raw and config is None:
             # Offline documents and settings remain available before LLM credentials are supplied.

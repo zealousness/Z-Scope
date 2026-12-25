@@ -99,7 +99,7 @@ def test_actual_report_and_input_checks_leave_the_heartbeat_writable(project, mo
     assert published == expected
     assert _read_report(report)["metadata"]["job"]["checkpointed"]
     assert all(path.stat().st_size for path in expected)
-    backups = list((root / ".zscope_knowledge" / "backups").glob("zscope_batch_report_*.json"))
+    backups = list((root / ".zscope" / "knowledge" / "backups").glob("zscope_batch_report_*.json"))
     assert [item.read_bytes() for item in backups] == [b'{"previous":true}']
     assert not list(root.rglob(".report-*"))
     assert not list(root.rglob(".plan-*.tmp"))

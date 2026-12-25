@@ -809,6 +809,14 @@ class SnapshotReader:
             match = _HEADER.match(stream.read(256))
             if match is None:
                 stream.seek(0)
+                if before.st_size < LARGE_REPORT_BYTES:
+                    raw = stream.read()
+                    digest = hashlib.sha256(raw).hexdigest()
+                    if expected and digest != expected:
+                        raise SnapshotMismatch
+                    if os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns:
+                        raise SnapshotMismatch
+                    return decode_storage(json.loads(raw)), digest
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 if expected and digest != expected:
                     raise SnapshotMismatch

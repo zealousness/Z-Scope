@@ -50,15 +50,36 @@ def model_evaluation_complete(
 
 def archive_semantic_state(project: Path, output: Path) -> dict[str, Any]:
     """Retain partial discoveries and failed HTTP attempts as well as successes."""
+    from ..common.layout import (
+        DEFAULT_SEMANTICS_DIR_REL,
+        DEFAULT_SNAPSHOTS_REL,
+        resolve_existing_or_new,
+        snapshots_dir,
+    )
+
     path = project / "zscope.semantics.yaml"
     if path.is_file():
         shutil.copy2(path, output / "zscope.semantics.yaml")
-    snapshot = project / ".zscope_snapshots" / "semantics"
+    snapshot = resolve_existing_or_new(
+        project, DEFAULT_SEMANTICS_DIR_REL, ".zscope_snapshots/semantics"
+    )
     if snapshot.is_dir():
         shutil.copytree(snapshot, output / "evidence", dirs_exist_ok=True)
     artifacts: list[dict[str, Any]] = []
     events: dict[str, dict[str, Any]] = {}
-    for path in sorted((project / ".zscope_snapshots").glob("llm_usage_events_*.jsonl")):
+    usage_roots: list[Path] = []
+    for candidate_root in (snapshots_dir(project), project / ".zscope_snapshots"):
+        if candidate_root.is_dir() and candidate_root not in usage_roots:
+            usage_roots.append(candidate_root)
+    usage_files = sorted(
+        (
+            file_path
+            for root_dir in usage_roots
+            for file_path in root_dir.glob("llm_usage_events_*.jsonl")
+        ),
+        key=lambda item: item.as_posix(),
+    )
+    for path in usage_files:
         if not path.stat().st_size:
             continue
         rows = _read_usage_events_jsonl(path)

@@ -138,7 +138,7 @@ def test_batch_backup_link_to_actual_input_is_refused_before_copy(
     actual_input = source if input_kind == "source" else header
     report_path = root / "zscope_batch_report_prewrite_backup.json"
     report_path.write_text('{"existing_report":true}\n', encoding="utf-8")
-    backup_dir = root / ".zscope_knowledge" / "backups"
+    backup_dir = root / ".zscope" / "knowledge" / "backups"
     backup_dir.mkdir(parents=True)
     backup_path = backup_dir / "zscope_batch_report_20400102_030405.json"
     if link_kind == "hardlink":

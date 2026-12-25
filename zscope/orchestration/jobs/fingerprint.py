@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import stat as stat_module
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Mapping, Optional
 
@@ -234,6 +235,8 @@ def _source_manifest(
                     try:
                         stat = full.stat()
                     except OSError:
+                        continue
+                    if not stat_module.S_ISREG(stat.st_mode):
                         continue
                     try:
                         rel = full.relative_to(source_root).as_posix()

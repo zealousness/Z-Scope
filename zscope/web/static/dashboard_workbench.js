@@ -3,7 +3,7 @@ window.ZScopeWorkbench = {
   jobs: [], job: null, jobLimit: 30, jobsReady: false, jobsLoading: false, jobsError: '',
   jobCapabilities: {}, jobRequest: 0, jobListRequest: 0, jobBusy: false,
   jobEvents: [], jobEventSeq: 0, jobEventsError: '', jobResultError: '',
-  jobActionError: '', jobCommand: null, jobTimer: null, jobDestroyed: false,
+  jobActionError: '', jobCommand: null, jobTimer: null, jobPollDelay: null, jobDestroyed: false,
   workbenchDepth: '', workbenchStopAt: '',
   acceptanceReportId: '', acceptanceCoverage: null, acceptanceLoaded: false,
   acceptanceLoading: false, acceptanceError: '', acceptanceRequest: 0,
@@ -81,11 +81,22 @@ window.ZScopeWorkbench = {
     const percent = Math.min(99,Math.floor(100*progress.processed/progress.total));
     return '正在核对'+(snapshot?'任务快照':'报告')+' · '+percent+'%（'+Math.floor(progress.processed/1048576)+' / '+Math.ceil(progress.total/1048576)+' MiB）';
   },
+  desiredJobPollDelay() {
+    const active = Array.isArray(this.jobs) && this.jobs.some(item => ['starting','running','stopping','queued'].includes(item.status));
+    return this.jobsError ? 15000 : ((active || this.findingsPartial) ? 5000 : 20000);
+  },
+  rescheduleJobPollIfFaster() {
+    if (this.jobDestroyed) return;
+    const nextDelay = this.desiredJobPollDelay();
+    if (!this.jobTimer || (typeof this.jobPollDelay === 'number' && nextDelay < this.jobPollDelay)) {
+      this.scheduleJobPoll();
+    }
+  },
   scheduleJobPoll() {
     clearTimeout(this.jobTimer);
     if (this.jobDestroyed) return;
-    const active = Array.isArray(this.jobs) && this.jobs.some(item => ['starting','running','stopping','queued'].includes(item.status));
-    const delay = this.jobsError ? 15000 : ((active || this.findingsPartial) ? 5000 : 20000);
+    const delay = this.desiredJobPollDelay();
+    this.jobPollDelay = delay;
     this.jobTimer = setTimeout(async () => {
       if (!document.hidden && !this.jobBusy && !this.jobsLoading && this.usesJobs(this.activeTab)) {
         await this.loadJobs({quiet: true});
@@ -209,6 +220,7 @@ window.ZScopeWorkbench = {
       if ((selectLatest || (this.activeTab==='jobs' && !this.navigationRestoring)) && !this.job && data.latest_job_id) {
         await this.loadJob(data.latest_job_id);
       }
+      this.rescheduleJobPollIfFaster();
     } catch (error) {
       if (request !== this.jobListRequest) return;
       this.jobsReady = false; this.jobCapabilities = {}; this.jobsError = error.code === 'config_unavailable' ? '已保存配置暂不支持启动，请核对准备页的目标与诊断。' : error.message;
@@ -228,6 +240,7 @@ window.ZScopeWorkbench = {
     this.job = job;
     if (changedRun) { this.jobEvents = []; this.jobEventSeq = 0; this.jobEventsError = ''; this.jobResultError = ''; }
     this.jobs = [job, ...this.jobs.filter(item => item.job_id !== job.job_id)];
+    this.rescheduleJobPollIfFaster();
   },
   async loadJob(id, {quiet = false} = {}) {
     // Background refresh must not supersede a pending command's navigation.

@@ -144,6 +144,7 @@ class Owner:
         self._stop_signal: Optional[int] = None
         self._scanner: Optional[subprocess.Popen[bytes]] = None
         self._scanner_ticks: Optional[int] = None
+        self._offline_stop_outcome: Optional[tuple[str, str]] = None
         self._last_heartbeat = 0.0
         self._transient_store_since: Optional[float] = None
         self._progress_reader: Optional[socket.socket] = None
@@ -257,8 +258,23 @@ class Owner:
                 if updates.get("phase") == PHASE_STOPPING:
                     # The watchdog must not wait to advertise that it is stopping.
                     return self.job
-                if self._stop_signal and self._scanner is not None and self._scanner.poll() is None:
-                    self._stop_scanner_offline(f"signal:{self._stop_signal}")
+                if self._scanner is not None and self._scanner.poll() is None:
+                    raw_stop = self.launch.get("stop_at_epoch")
+                    if raw_stop is None:
+                        raw_stop = self.job.get("stop_at_epoch")
+                    stop_at = float(raw_stop) if raw_stop is not None else None
+                    if self._stop_signal:
+                        self._stop_scanner_offline(f"signal:{self._stop_signal}")
+                    elif self.job.get("cancel_requested_at"):
+                        self._await_scanner_exit(
+                            self.cancel_finalize_grace, interrupt_on_cancel=False
+                        )
+                        self._stop_scanner_offline("cancel during store outage")
+                    elif stop_at is not None and time.time() >= stop_at:
+                        self._await_scanner_exit(
+                            self.window_finalize_grace, interrupt_on_cancel=True
+                        )
+                        self._stop_scanner_offline("stop window during store outage")
                 time.sleep(self._STORE_RETRY_BASE_SLEEP)
         raise _OwnerFailure("store_conflict", f"failed to update job after retries: {last_error}")
 
@@ -876,6 +892,8 @@ class Owner:
         # Do not repeatedly signal an already-terminated group whose last
         # worker is waiting to be reaped by its new parent.
         self._scanner_ticks = None
+        if outcome in {"terminated", "killed"} and self._offline_stop_outcome is None:
+            self._offline_stop_outcome = (reason, outcome)
         self._log(f"scanner group {outcome}: {reason}")
         return outcome
 
@@ -1022,6 +1040,29 @@ class Owner:
                         {"outcome": outcome},
                     )
                     self._terminate_scanner(reason="stop_window")
+                elif self._offline_stop_outcome is not None:
+                    _, offline_outcome = self._offline_stop_outcome
+                    self._event(
+                        "window_watchdog",
+                        "session did not finish within the cooperative window; "
+                        "watchdog teardown during store contention",
+                        {"outcome": outcome},
+                    )
+                    exit_code = self._scanner.poll()
+                    self._event(
+                        "scan_terminated",
+                        f"scanner group {offline_outcome} after stop_window",
+                        {
+                            "outcome": offline_outcome,
+                            "reason": "stop_window",
+                            "exit_code": exit_code,
+                            "signal": (
+                                -exit_code
+                                if isinstance(exit_code, int) and exit_code < 0
+                                else None
+                            ),
+                        },
+                    )
                 else:
                     self._event(
                         "window_cooperative_exit",

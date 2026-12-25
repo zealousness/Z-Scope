@@ -19,6 +19,7 @@ import posixpath
 import shlex
 import socket
 import sqlite3
+import stat as stat_module
 import tempfile
 from contextlib import closing
 from pathlib import Path, PurePosixPath
@@ -135,6 +136,8 @@ class LocalContentHashCache:
             return None
 
     def digest(self, path: Path, rel_path: str, stat_result: os.stat_result) -> Optional[str]:
+        if not stat_module.S_ISREG(stat_result.st_mode):
+            return None
         conn = self._open()
         key = (
             self.host_id,
@@ -313,6 +316,7 @@ def _relocate_arguments(
     target_root: Path,
     *,
     rsp_out_dir: Optional[Path],
+    base_dir: Optional[Path] = None,
     seen_rsp: frozenset[str] = frozenset(),
 ) -> Tuple[List[str], int, List[str]]:
     """Relocate path arguments strictly inside ``origin_root``; never touch ``-D``/``-U``."""
@@ -338,8 +342,23 @@ def _relocate_arguments(
         if arg.startswith("@") and len(arg) > 1:
             raw_rsp = arg[1:]
             new_rsp, did_change = _replace_root_value(raw_rsp, origin_root, target_root)
-            rsp_path = Path(new_rsp)
-            if did_change and rsp_out_dir is not None and rsp_path.is_file():
+            is_relative_rsp = not Path(raw_rsp).is_absolute()
+            rsp_path: Optional[Path] = None
+            if did_change:
+                rsp_path = Path(new_rsp)
+            elif is_relative_rsp:
+                candidate_base = base_dir if base_dir is not None else target_root
+                try:
+                    candidate_rsp = (candidate_base / raw_rsp).resolve()
+                    candidate_rsp.relative_to(target_root.resolve())
+                    rsp_path = candidate_rsp
+                except (OSError, ValueError):
+                    rsp_path = None
+            if (
+                rsp_path is not None
+                and rsp_out_dir is not None
+                and rsp_path.is_file()
+            ):
                 key = str(rsp_path.resolve())
                 if key not in seen_rsp:
                     try:
@@ -349,6 +368,7 @@ def _relocate_arguments(
                             origin_root,
                             target_root,
                             rsp_out_dir=rsp_out_dir,
+                            base_dir=base_dir if base_dir is not None else rsp_path.parent,
                             seen_rsp=seen_rsp | {key},
                         )
                         non_portable.extend(inner_np)
@@ -612,7 +632,30 @@ def relocate_compile_commands(
         return db_path, report
     if not rows:
         return db_path, report
+    try:
+        source_sha = _file_sha256(db_path)
+    except OSError:
+        report["reasons"].append("database_unreadable")
+        return db_path, report
+    managed = compile_commands_dir(db_path, target)
+    origin_meta = managed / "relocated" / "origin.json"
     chosen_origin = Path(origin_root).resolve() if origin_root is not None else None
+    if chosen_origin is None or chosen_origin == target:
+        if origin_meta.is_file():
+            try:
+                saved_meta = json.loads(origin_meta.read_text(encoding="utf-8"))
+                saved_origin = str(saved_meta.get("origin_root") or "").strip()
+                if (
+                    isinstance(saved_meta, dict)
+                    and saved_meta.get("source_sha256") == source_sha
+                    and saved_meta.get("target_root") == str(target)
+                    and saved_origin
+                ):
+                    candidate_origin = Path(saved_origin).resolve()
+                    if candidate_origin != target:
+                        chosen_origin = candidate_origin
+            except (OSError, ValueError):
+                pass
     if chosen_origin is None or chosen_origin == target:
         inferred = infer_origin_root(rows, target)
         if inferred is None:
@@ -620,7 +663,6 @@ def relocate_compile_commands(
         chosen_origin = inferred
     if chosen_origin == target:
         return db_path, report
-    managed = compile_commands_dir(db_path, target)
     rsp_dir = managed / "relocated" / "rsp"
     relocated_rows: List[Dict[str, Any]] = []
     relocated_count = 0
@@ -635,9 +677,15 @@ def relocate_compile_commands(
                 if did_change:
                     new_row[key] = replaced
                     row_changed = True
+        row_dir_raw = new_row.get("directory")
+        row_base = (
+            Path(row_dir_raw)
+            if isinstance(row_dir_raw, str) and row_dir_raw.strip()
+            else target
+        )
         if isinstance(row.get("arguments"), list):
             new_args, arg_changed, row_np = _relocate_arguments(
-                row["arguments"], chosen_origin, target, rsp_out_dir=rsp_dir
+                row["arguments"], chosen_origin, target, rsp_out_dir=rsp_dir, base_dir=row_base
             )
             if arg_changed:
                 new_row["arguments"] = new_args
@@ -649,7 +697,7 @@ def relocate_compile_commands(
             try:
                 tokens = shlex.split(row["command"])
                 new_args, arg_changed, row_np = _relocate_arguments(
-                    tokens, chosen_origin, target, rsp_out_dir=rsp_dir
+                    tokens, chosen_origin, target, rsp_out_dir=rsp_dir, base_dir=row_base
                 )
                 if arg_changed:
                     new_row["command"] = " ".join(shlex.quote(tok) for tok in new_args)
@@ -688,12 +736,13 @@ def relocate_compile_commands(
         finally:
             tmp.unlink(missing_ok=True)
     origin_meta = out_dir / "origin.json"
-    origin_meta.write_text(
+    origin_payload = (
         json.dumps(
             {
                 "origin_root": str(chosen_origin),
                 "target_root": str(target),
                 "source_database": str(db_path),
+                "source_sha256": source_sha,
                 "relocated_database": str(out_path),
                 "relocated_entries": relocated_count,
                 "non_portable_entries": non_portable_count,
@@ -702,8 +751,17 @@ def relocate_compile_commands(
             ensure_ascii=False,
             indent=2,
         )
-        + "\n",
-        encoding="utf-8",
+        + "\n"
     )
+    fd, tmp_meta = tempfile.mkstemp(prefix=".origin-", dir=out_dir)
+    tmp_meta_path = Path(tmp_meta)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(origin_payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_meta_path, origin_meta)
+    finally:
+        tmp_meta_path.unlink(missing_ok=True)
     report["relocated"] = True
     return out_path, report

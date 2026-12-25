@@ -385,20 +385,16 @@ class SessionWorkScheduler:
                 frontier = int(self._queue.counts_snapshot()["frontier_batch"])
                 target_batch = frontier + 1
                 items_list = list(items)
-                enqueued: List[Dict[str, Any]] = []
-                duplicates: List[Dict[str, Any]] = []
-                for start in range(0, len(items_list), _MAX_ENQUEUE_ITEMS):
-                    part = self._queue.enqueue(
-                        items_list[start : start + _MAX_ENQUEUE_ITEMS],
-                        batch_no=target_batch,
-                    )
-                    enqueued.extend(part["enqueued"])
-                    duplicates.extend(part["duplicates"])
+                part = self._queue.enqueue(
+                    items_list,
+                    batch_no=target_batch,
+                    max_items=None,
+                )
                 result: Dict[str, Any] = {
                     "schema": WORK_QUEUE_SCHEMA,
                     "batch_no": target_batch,
-                    "enqueued": enqueued,
-                    "duplicates": duplicates,
+                    "enqueued": list(part["enqueued"]),
+                    "duplicates": list(part["duplicates"]),
                     "frontier_batch": frontier,
                 }
         except JobError as exc:

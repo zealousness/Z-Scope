@@ -198,7 +198,7 @@
   },
   "first_party": {
     "index.html": {
-      "sha256": "a9bea1b8f9a77b644a71495ab661336e5b5f14f80c85172b08f5b399de0befa1",
+      "sha256": "cee955e7b39e4e36e132ab1ce702ee6c504283b69eeb73ba964dc4f2130a839c",
       "license": "MIT"
     },
     "report_view.js": {
@@ -222,7 +222,7 @@
       "license": "MIT"
     },
     "dashboard_workbench.js": {
-      "sha256": "52b952084579520f6cae0b95e7dc0da616877177dd924305d0ddebfd479b2bed",
+      "sha256": "52da7a5f454aba882fc1b111c49f90791678a3b904793d3c90c6a6cdf7508adb",
       "license": "MIT"
     },
     "dashboard_workbench.css": {

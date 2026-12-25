@@ -438,6 +438,7 @@ class BatchIndexer:
                             "search_directories": relocated_searches,
                             "include_probes": relocated_probes,
                             "include_lookups": relocated_lookups,
+                            "relocated_origin_root": str(manifest.get("origin_root") or ""),
                             "reused": True,
                         }
             except (OSError, ValueError):
@@ -805,6 +806,29 @@ class BatchIndexer:
             self._native_cache = None
             self._native_sources = None
 
+    def _portable_referenced_keys(self, jobs: List[Dict[str, Any]]) -> Set[str]:
+        """Collect cache artifact keys referenced by active portable manifests."""
+        referenced: Set[str] = set()
+        for job in jobs:
+            portable_key = str(job.get("portable_key") or "")
+            if not portable_key:
+                continue
+            manifest_path = self.cache / f"p_{portable_key}.json"
+            if not manifest_path.is_file():
+                continue
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if manifest.get("portable_key") != portable_key:
+                    continue
+                artifact_name = str(manifest.get("artifact_name") or "")
+                if artifact_name.endswith(".jsonl.gz") and Path(artifact_name).name == artifact_name:
+                    stem = artifact_name[: -len(".jsonl.gz")]
+                    if re.fullmatch(r"[0-9a-f]{64}", stem):
+                        referenced.add(stem)
+            except (OSError, ValueError):
+                continue
+        return referenced
+
     def _run(self) -> bool:
         started = time.monotonic()
         self.stats["phase"] = "input_validation"
@@ -828,7 +852,8 @@ class BatchIndexer:
         if jobs:
             from ..orchestration.jobs.scheduler_hook import report_job_phase, report_job_progress
 
-            self._prune_stale_cache({job["key"] for job in jobs})
+            active_keys = {job["key"] for job in jobs} | self._portable_referenced_keys(jobs)
+            self._prune_stale_cache(active_keys)
             self.stats["phase"] = "extract"
             report_job_phase(
                 "indexing_clang",
@@ -862,6 +887,7 @@ class BatchIndexer:
 
                                     portable_manifest = {
                                         "portable_key": job["portable_key"],
+                                        "origin_root": str(self.root),
                                         "artifact_name": Path(package["artifact"]).name,
                                         "artifact_sha256": package["artifact_sha256"],
                                         "dependencies_complete": True,
@@ -1718,9 +1744,25 @@ class BatchIndexer:
                 version = _artifact_version(artifact)
                 if version != package.get("artifact_version") and file_digest(artifact) != artifact_sha:
                     raise ValueError("native package changed before import: " + str(artifact))
+                old_root = str(package.get("relocated_origin_root") or "").rstrip("/")
+                new_root = str(self.root).rstrip("/")
+                needs_remap = bool(old_root and old_root != new_root)
+                old_prefix = old_root + "/" if needs_remap else ""
+                remapped_files_count = 0
                 for sequence, (row, dictionary) in enumerate(wire_records(artifact)):
                     if dictionary is None:
                         raise ValueError("v3 compilation package is missing its dictionary")
+                    if needs_remap:
+                        files_tbl = dictionary.tables["files"]
+                        if len(files_tbl) > remapped_files_count:
+                            for idx in range(remapped_files_count, len(files_tbl)):
+                                entry = files_tbl[idx]
+                                if isinstance(entry, str):
+                                    if entry == old_root:
+                                        files_tbl[idx] = new_root
+                                    elif entry.startswith(old_prefix):
+                                        files_tbl[idx] = new_root + entry[len(old_root) :]
+                            remapped_files_count = len(files_tbl)
                     absolute, symbol, usr = dictionary.route(row)
                     relative = local_paths.get(absolute)
                     if relative is None:

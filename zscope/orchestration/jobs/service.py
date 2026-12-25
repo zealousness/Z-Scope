@@ -194,12 +194,21 @@ class ScanJobService:
         self._locate_cache_key = self._config_signature()
         return fingerprint
 
+    def _resolve_store_dir(self, project_root: Path) -> Path:
+        if self.store_root_override is not None:
+            return self.store_root_override
+        new_dir = project_root / STORE_DIR_NAME
+        legacy_dir = project_root / ".zscope_jobs"
+        if not (new_dir / STORE_DB_NAME).is_file() and (legacy_dir / STORE_DB_NAME).is_file():
+            return legacy_dir
+        return new_dir
+
     def _store(self, fingerprint: Optional[Dict[str, Any]] = None) -> JobStore:
         if self.store_root_override is not None:
             root = self.store_root_override
         else:
             fp = fingerprint or self._locate_fingerprint()
-            root = Path(fp["project_root"]) / STORE_DIR_NAME
+            root = self._resolve_store_dir(Path(fp["project_root"]))
         return JobStore(root / STORE_DB_NAME)
 
     def _store_and_fingerprint(
@@ -254,7 +263,7 @@ class ScanJobService:
         must not prevent cancelling an already-owned paid scanner. Starts and
         resumes still recompute and validate the full input fingerprint.
         """
-        root = self.store_root_override or self.config_path.resolve().parent / STORE_DIR_NAME
+        root = self._resolve_store_dir(self.config_path.resolve().parent)
         return JobStore(root / STORE_DB_NAME)
 
     def validation_snapshot(
@@ -712,7 +721,10 @@ class ScanJobService:
             "resolved_stop_time": None,
             "stop_at_epoch": None,
             "scan_depth": scan_depth,
+            "config_path": str(self.config_path.resolve()),
             "config_sha256": fingerprint["config_sha256"],
+            "project_root": fingerprint["project_root"],
+            "working_directory": str(Path.cwd()),
             "run_dir": run_dir,
             "progress_json": null_progress(),
             "coverage_json": null_coverage(),
@@ -1375,16 +1387,20 @@ class ScanJobService:
         verified = None
         if report_available:
             bound = self.load_bound_report(job_id)
+            expected_target = self._resolve_bound_report_path(job, store=store)
             if (
                 isinstance(bound, VerifiedReport)
-                and str(bound[1]) == report.get("path")
+                and (
+                    str(bound[1]) == report.get("path")
+                    or (expected_target is not None and bound[1] == expected_target)
+                )
                 and bound.digest == report_id
             ):
                 verified = bound
             else:
                 # Failure or an attempt change: diagnose against the original
                 # binding, without attributing another attempt's file to it.
-                verified, reason = self._read_bound_report(job)
+                verified, reason = self._read_bound_report(job, store=store)
             if reason is not None:
                 report_available = False
                 report_id = None
@@ -1414,8 +1430,33 @@ class ScanJobService:
             verified_report=verified,
         )
 
+    def _resolve_bound_report_path(
+        self, job: Dict[str, Any], *, store: Optional[JobStore] = None
+    ) -> Optional[Path]:
+        report = job.get("report_json") or {}
+        path = report.get("path")
+        if not isinstance(path, str) or not path:
+            return None
+        target = Path(path)
+        if target.is_file():
+            return target
+        # After legacy layout migration or project relocation, a historical job
+        # row may still record the old absolute path under ``.zscope_jobs`` or
+        # the previous project root. Fall back only to this exact job/run dir
+        # inside the current store; digest verification still runs afterwards.
+        job_id = str(job.get("job_id") or "")
+        run_id = str(job.get("run_id") or "")
+        if job_id and run_id:
+            parts = target.parts
+            if len(parts) >= 3 and parts[-3] == job_id and parts[-2] == run_id:
+                active_store = store or self._locate_store()
+                relocated = active_store.db_path.parent / job_id / run_id / parts[-1]
+                if relocated.is_file():
+                    return relocated
+        return target
+
     def _read_bound_report(
-        self, job: Dict[str, Any]
+        self, job: Dict[str, Any], *, store: Optional[JobStore] = None
     ) -> Tuple[Optional[VerifiedReport], Optional[str]]:
         """Re-verify and decode the bound snapshot.
 
@@ -1424,12 +1465,9 @@ class ScanJobService:
         """
 
         report = job.get("report_json") or {}
-        path = report.get("path")
         expected = report.get("report_id")
-        if not isinstance(path, str) or not path:
-            return None, "report_artifact_missing"
-        target = Path(path)
-        if not target.is_file():
+        target = self._resolve_bound_report_path(job, store=store)
+        if target is None or not target.is_file():
             return None, "report_artifact_missing"
         try:
             parsed, digest = self.snapshot_reader.read_with_digest(target, expected)
@@ -1457,5 +1495,5 @@ class ScanJobService:
         store = self._locate_store()
         store.initialize()
         job = self._load_job_or_404(store, job_id)
-        verified, _ = self._read_bound_report(job)
+        verified, _ = self._read_bound_report(job, store=store)
         return verified

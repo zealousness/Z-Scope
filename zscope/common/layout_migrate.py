@@ -8,12 +8,15 @@ logged for manual inspection.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .layout import (
     DEFAULT_SEMANTICS_DIR_REL,
@@ -39,6 +42,161 @@ from .layout import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _sqlite_row_count(db_path: Path, tables: Sequence[str]) -> Optional[int]:
+    if not db_path.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            existing = {
+                str(row[0])
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            total = 0
+            for table in tables:
+                if table in existing:
+                    row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                    total += int(row[0]) if row else 0
+            return total
+    except sqlite3.Error:
+        return None
+
+
+def _checkpoint_sqlite(db_path: Path) -> None:
+    if not db_path.is_file():
+        return
+    try:
+        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+
+
+def _remove_sqlite_bundle(db_path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        Path(str(db_path) + suffix).unlink(missing_ok=True)
+
+
+def _prepare_db_dir_migration(
+    source: Path, destination: Path, db_name: str, tables: Sequence[str]
+) -> bool:
+    """Resolve empty-DB shadowing before merging a SQLite-backed directory.
+
+    Returns False when both source and destination hold real rows so callers
+    keep the source directory and its sibling artifacts intact instead of
+    splitting them across two databases.
+    """
+    src_db = source / db_name
+    dst_db = destination / db_name
+    if not src_db.is_file() or not dst_db.is_file():
+        if src_db.is_file():
+            _checkpoint_sqlite(src_db)
+        return True
+    src_rows = _sqlite_row_count(src_db, tables)
+    dst_rows = _sqlite_row_count(dst_db, tables)
+    if dst_rows == 0 and (src_rows is None or src_rows > 0):
+        _checkpoint_sqlite(src_db)
+        _remove_sqlite_bundle(dst_db)
+        return True
+    if src_rows == 0:
+        return True
+    logger.warning(
+        "Skipping migration of %s because both source (%s rows) and destination (%s rows) %s contain data.",
+        source,
+        src_rows,
+        dst_rows,
+        db_name,
+    )
+    return False
+
+
+def _replace_prefix_in_json(raw: Any, old_prefix: str, new_prefix: str) -> Any:
+    if isinstance(raw, str):
+        if raw.startswith(old_prefix):
+            return new_prefix + raw[len(old_prefix) :]
+        return raw
+    if isinstance(raw, list):
+        return [_replace_prefix_in_json(item, old_prefix, new_prefix) for item in raw]
+    if isinstance(raw, dict):
+        return {k: _replace_prefix_in_json(v, old_prefix, new_prefix) for k, v in raw.items()}
+    return raw
+
+
+def _rewrite_jobs_db_paths(root: Path) -> None:
+    """Rewrite legacy ``<root>/.zscope_jobs/`` paths persisted inside ``jobs.db``."""
+    db_path = jobs_dir(root) / "jobs.db"
+    if not db_path.is_file():
+        return
+    old_prefix = str((root / ".zscope_jobs").resolve()).rstrip("/") + "/"
+    new_prefix = str(jobs_dir(root).resolve()).rstrip("/") + "/"
+    if old_prefix == new_prefix:
+        return
+    try:
+        with closing(sqlite3.connect(str(db_path), timeout=5.0)) as conn:
+            tables = {
+                str(row[0])
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            changed = False
+            conn.execute("BEGIN")
+            if "jobs" in tables:
+                rows = conn.execute(
+                    "SELECT job_id, run_dir, report_json, artifacts_json FROM jobs"
+                ).fetchall()
+                for job_id, run_dir, report_raw, artifacts_raw in rows:
+                    new_run_dir = (
+                        new_prefix + run_dir[len(old_prefix) :]
+                        if isinstance(run_dir, str) and run_dir.startswith(old_prefix)
+                        else run_dir
+                    )
+                    new_report_raw = report_raw
+                    if isinstance(report_raw, str) and old_prefix in report_raw:
+                        try:
+                            parsed = json.loads(report_raw)
+                            rewritten = _replace_prefix_in_json(parsed, old_prefix, new_prefix)
+                            new_report_raw = json.dumps(rewritten, sort_keys=True)
+                        except ValueError:
+                            pass
+                    new_artifacts_raw = artifacts_raw
+                    if isinstance(artifacts_raw, str) and old_prefix in artifacts_raw:
+                        try:
+                            parsed = json.loads(artifacts_raw)
+                            rewritten = _replace_prefix_in_json(parsed, old_prefix, new_prefix)
+                            new_artifacts_raw = json.dumps(rewritten, sort_keys=True)
+                        except ValueError:
+                            pass
+                    if (
+                        new_run_dir != run_dir
+                        or new_report_raw != report_raw
+                        or new_artifacts_raw != artifacts_raw
+                    ):
+                        conn.execute(
+                            "UPDATE jobs SET run_dir = ?, report_json = ?, artifacts_json = ? "
+                            "WHERE job_id = ?",
+                            (new_run_dir, new_report_raw, new_artifacts_raw, job_id),
+                        )
+                        changed = True
+            if "attempts" in tables:
+                cur = conn.execute(
+                    "UPDATE attempts SET report_path = ? || substr(report_path, ?) "
+                    "WHERE report_path LIKE ? || '%'",
+                    (new_prefix, len(old_prefix) + 1, old_prefix),
+                )
+                changed = changed or bool(cur.rowcount)
+            if "bound_event_receipts" in tables:
+                cur = conn.execute(
+                    "UPDATE bound_event_receipts SET run_dir = ? || substr(run_dir, ?) "
+                    "WHERE run_dir LIKE ? || '%'",
+                    (new_prefix, len(old_prefix) + 1, old_prefix),
+                )
+                changed = changed or bool(cur.rowcount)
+            if changed:
+                conn.commit()
+            else:
+                conn.rollback()
+    except sqlite3.Error as exc:
+        logger.debug("Skipping jobs.db path rewrite under %s: %s", root, exc)
 
 
 def _move_or_merge(source: Path, destination: Path, moved: List[str]) -> None:
@@ -201,7 +359,12 @@ def migrate_legacy_layout(
         ensure_project_state_dir(root)
         # 1. Semantics MUST move before snapshots so it lands in .zscope/semantics/.
         _move_or_merge(root / ".zscope_snapshots" / "semantics", semantics_dir(root), moved)
-        # 2. Core directories.
+        # 2. Core directories (resolve SQLite empty-DB shadowing before moving).
+        db_backed = {
+            ".zscope_snapshots": ("snapshots.db", ("snapshots", "validation_cache", "user_config")),
+            ".zscope_jobs": ("jobs.db", ("jobs", "attempts", "events", "requests")),
+            ".zscope_knowledge": ("code_knowledge.db", ("translation_units", "functions", "compilation_instances")),
+        }
         mappings: List[Tuple[Path, Path]] = [
             (root / ".zscope_snapshots", snapshots_dir(root)),
             (root / ".zscope_knowledge", knowledge_dir(root)),
@@ -215,7 +378,13 @@ def migrate_legacy_layout(
             (root / ".zscope_joern", joern_cache_dir(root)),
         ]
         for source, destination in mappings:
+            db_spec = db_backed.get(source.name)
+            if db_spec is not None and not _prepare_db_dir_migration(
+                source, destination, db_spec[0], db_spec[1]
+            ):
+                continue
             _move_or_merge(source, destination, moved)
+        _rewrite_jobs_db_paths(root)
         # 3. Dynamic .zscope_svf<group_suffix> directories.
         for child in sorted(root.glob(".zscope_svf*")):
             if not child.is_dir() or child.is_symlink():

@@ -607,7 +607,13 @@ class WorkQueue:
 
     # -- public API -----------------------------------------------------------
 
-    def enqueue(self, items: Sequence[Dict[str, Any]], *, batch_no: int) -> Dict[str, Any]:
+    def enqueue(
+        self,
+        items: Sequence[Dict[str, Any]],
+        *,
+        batch_no: int,
+        max_items: Optional[int] = _MAX_ENQUEUE_ITEMS,
+    ) -> Dict[str, Any]:
         """Add work items to exactly the next batch.
 
         ``batch_no`` must equal ``frontier_batch + 1`` where the frontier is
@@ -621,10 +627,10 @@ class WorkQueue:
             raise JobError("invalid_request", "items must be a list of work items", status_code=400)
         if not items:
             raise JobError("invalid_request", "items must not be empty", status_code=400)
-        if len(items) > _MAX_ENQUEUE_ITEMS:
+        if max_items is not None and len(items) > max_items:
             raise JobError(
                 "invalid_request",
-                f"at most {_MAX_ENQUEUE_ITEMS} items per enqueue",
+                f"at most {max_items} items per enqueue",
                 status_code=400,
             )
         parsed = [_parse_item(raw) for raw in items]
