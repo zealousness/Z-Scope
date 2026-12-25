@@ -100,13 +100,14 @@ def test_failure_requires_all_premises_and_withdrawal_reopens_gap(
     assert withdraw in issue["missing_fact_kinds"]
 
 
-def test_rules_stay_default_disabled_and_disabled_takes_precedence(handle_project):
+def test_rules_are_default_enabled_and_disabled_takes_precedence(handle_project):
     from zscope.rules.catalog import EffectiveRuleSet, RuleCatalog
 
     index, source = handle_project
     project = index, source, registered(handle_project)
     for enabled, disabled, expected in [
-        ([], [], False),
+        ([], [], True),
+        ([], [RULE], False),
         ([RULE], [], True),
         ([RULE], [RULE], False),
     ]:

@@ -263,3 +263,45 @@ def test_compiled_resources_publication_cache_and_optional_details(project):
     source.write_text(source.read_text().replace("p->live", "p->duplicate_returns"))
     assert not project.status()["ready"]
     assert project.get("/api/semantics/entries", "state=resources")[0] != 200
+
+
+def test_split_for_review_prunes_auto_adopted_partner_ids_from_manual_pairs():
+    from zscope.orchestration.primitive_resources import split_for_review
+
+    auto_key = ("b1", "c:@F@helper_free")
+    manual_row = {
+        "id": "project:function:exec_op:aaaa",
+        "primitive": False,
+        "selector": {"kind": "function", "name": "exec_op"},
+        "variants": [{"build_context_id": "b1", "usr": "c:@F@exec_op"}],
+        "evidence_digest": "d-new",
+        "pairs": [
+            "builtin:pthread_mutex_unlock",
+            "project:function:exec_op:aaaa",
+            "project:function:helper_free:bbbb",
+            "project:function:prior_confirmed:cccc",
+        ],
+    }
+    auto_row = {
+        "id": "project:function:helper_free:bbbb",
+        "primitive": False,
+        "selector": {"kind": "function", "name": "helper_free"},
+        "variants": [{"build_context_id": "b1", "usr": "c:@F@helper_free"}],
+        "evidence_digest": "d-auto",
+        "pairs": [],
+    }
+    previous = [
+        {"id": "project:function:exec_op:aaaa", "status": "confirmed", "evidence_digest": "d-old"},
+        {"id": "project:function:prior_confirmed:cccc", "status": "confirmed", "evidence_digest": "d-c"},
+    ]
+    manual, optional, conflicts = split_for_review(
+        [manual_row, auto_row], previous, {auto_key}, []
+    )
+    assert [r["id"] for r in manual] == ["project:function:exec_op:aaaa"]
+    assert optional == []
+    assert len(conflicts) == 1
+    assert manual[0]["pairs"] == [
+        "builtin:pthread_mutex_unlock",
+        "project:function:exec_op:aaaa",
+        "project:function:prior_confirmed:cccc",
+    ]

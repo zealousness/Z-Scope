@@ -330,3 +330,57 @@ def test_cli_export_and_listing_match_materialized_api_without_loading_tables(
             store.write_export(output)
         assert output.read_bytes() == original
         assert not list(tmp_path.glob(".report-*.tmp"))
+
+
+def test_validation_batch_uses_indexed_record_keys_and_backfills_raw_sql_rows(tmp_path, monkeypatch):
+    store = ReviewMemoryStore(tmp_path)
+    for idx in range(50):
+        store.save_record(
+            {
+                "schema_version": "zscope.review-record.v1",
+                "review_id": f"r_{idx}",
+                "project_id": "p",
+                "finding": {"id": f"f_{idx}", "dedup_key": f"dk_{idx}", "build_context_id": "B1"},
+                "user_rebuttal": "Note",
+                "status": "pending_extraction",
+                "created_at": "2026-12-01T00:00:00Z",
+            }
+        )
+    # Simulate a legacy/raw-SQL row inserted without touching review_record_keys.
+    legacy = {
+        "schema_version": "zscope.review-record.v1",
+        "review_id": "r_legacy",
+        "project_id": "p",
+        "finding": {"id": "f_legacy", "dedup_key": "dk_legacy", "build_context_id": "B1"},
+        "user_rebuttal": "Legacy note",
+        "status": "pending_extraction",
+        "created_at": "2026-12-01T00:00:00Z",
+    }
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            "INSERT INTO review_records VALUES (?, ?, ?, ?, ?)",
+            ("r_legacy", "p", "pending_extraction", json.dumps(legacy), legacy["created_at"]),
+        )
+
+    decoded = []
+    real_loads = json.loads
+
+    def track_loads(raw, *args, **kwargs):
+        decoded.append(raw)
+        return real_loads(raw, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", track_loads)
+    # First lookup backfills ONLY the 1 unindexed legacy row and does not decode the 50 indexed rows.
+    first = store.supersede_for_finding({"id": "f_missing", "dedup_key": "dk_missing", "build_context_id": "B1"})
+    assert first == {"review_ids": [], "pattern_ids": []}
+    assert len(decoded) == 1
+
+    # Second lookup for a non-matching finding decodes 0 record_json rows.
+    decoded.clear()
+    second = store.supersede_for_finding({"id": "f_missing", "dedup_key": "dk_missing", "build_context_id": "B1"})
+    assert second == {"review_ids": [], "pattern_ids": []}
+    assert len(decoded) == 0
+
+    # Backfilled legacy row is now matched via the SQLite key index.
+    matched = store.supersede_for_finding({"id": "f_legacy", "dedup_key": "dk_legacy", "build_context_id": "B1"})
+    assert matched["review_ids"] == ["r_legacy"]

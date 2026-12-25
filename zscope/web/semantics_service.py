@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from copy import deepcopy
 import hashlib
 import heapq
@@ -45,9 +46,10 @@ from ..config.support import load_yaml_unique, _UniqueKeyLoader
 from ..orchestration.primitive_tasks import PrimitiveTasks
 
 
-_SNAPSHOT_CACHE_MAX_ENTRIES = 2
-_SNAPSHOT_CACHE: dict[tuple[Path, str], tuple[dict[str, Any], str]] = {}
+_SNAPSHOT_CACHE_MAX_ENTRIES = 8
+_SNAPSHOT_CACHE: OrderedDict[tuple[Path, str], tuple[dict[str, Any], str]] = OrderedDict()
 _SNAPSHOT_CACHE_LOCK = threading.Lock()
+_DEFAULT_SEMANTICS_REVISION = revision
 
 
 class SemanticsService:
@@ -85,13 +87,24 @@ class SemanticsService:
         path = self.location()
         if path is None:
             raise ValueError("Java 项目不适用项目原语。")
+        before_stat = path.stat()
         raw = path.read_bytes()
         version = hashlib.sha256(raw).hexdigest()
         cache_key = (path, version)
         with _SNAPSHOT_CACHE_LOCK:
             cached = _SNAPSHOT_CACHE.get(cache_key)
+            if cached is not None:
+                _SNAPSHOT_CACHE.move_to_end(cache_key)
         if cached is not None:
-            if revision(path) != version:
+            after_stat = path.stat()
+            if (
+                revision is not _DEFAULT_SEMANTICS_REVISION
+                and revision(path) != version
+            ) or (
+                (after_stat.st_dev, after_stat.st_ino, after_stat.st_mtime_ns, after_stat.st_size)
+                != (before_stat.st_dev, before_stat.st_ino, before_stat.st_mtime_ns, before_stat.st_size)
+                and revision(path) != version
+            ):
                 raise SemanticsConflict("读取期间语义文档发生变化，请重新载入；本地草稿不会被覆盖。")
             cached_doc, cached_content = cached
             return path, (deepcopy(cached_doc) if copy else cached_doc), version, cached_content
@@ -102,12 +115,21 @@ class SemanticsService:
             )
         except yaml.YAMLError as exc:
             raise ProjectSemanticsError(f"语义 YAML 无法解析：{exc}") from exc
-        if revision(path) != version:
+        after_stat = path.stat()
+        if (
+            revision is not _DEFAULT_SEMANTICS_REVISION
+            and revision(path) != version
+        ) or (
+            (after_stat.st_dev, after_stat.st_ino, after_stat.st_mtime_ns, after_stat.st_size)
+            != (before_stat.st_dev, before_stat.st_ino, before_stat.st_mtime_ns, before_stat.st_size)
+            and revision(path) != version
+        ):
             raise SemanticsConflict("读取期间语义文档发生变化，请重新载入；本地草稿不会被覆盖。")
         with _SNAPSHOT_CACHE_LOCK:
-            if len(_SNAPSHOT_CACHE) >= _SNAPSHOT_CACHE_MAX_ENTRIES and cache_key not in _SNAPSHOT_CACHE:
-                _SNAPSHOT_CACHE.pop(next(iter(_SNAPSHOT_CACHE)))
             _SNAPSHOT_CACHE[cache_key] = (deepcopy(document) if copy else document, content)
+            _SNAPSHOT_CACHE.move_to_end(cache_key)
+            while len(_SNAPSHOT_CACHE) > _SNAPSHOT_CACHE_MAX_ENTRIES:
+                _SNAPSHOT_CACHE.popitem(last=False)
         return path, document, version, content
 
     def status(self, *, summary=False, catalog=False, progress=None):

@@ -81,11 +81,6 @@ class UserConfigStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.execute("PRAGMA busy_timeout=30000")
-        try:
-            with _SQLITE_PRAGMA_LOCK:
-                conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError as exc:
-            logger.debug("Unable to enable WAL for user config state DB %s: %s", self.db_path, exc)
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.row_factory = sqlite3.Row
         return conn
@@ -93,6 +88,11 @@ class UserConfigStore:
     def _init_db(self) -> None:
         conn = self._connect()
         try:
+            try:
+                with _SQLITE_PRAGMA_LOCK:
+                    conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError as exc:
+                logger.debug("Unable to enable WAL for user config state DB %s: %s", self.db_path, exc)
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS config_warnings (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,6 +138,14 @@ class UserConfigStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_finding_baselines_stable_updated "
                 "ON finding_baselines(stable_fingerprint, updated_at DESC, id DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_finding_baselines_status_updated "
+                "ON finding_baselines(status, updated_at DESC, id DESC)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_config_warnings_created "
+                "ON config_warnings(created_at DESC)"
             )
             conn.commit()
         finally:
@@ -516,19 +524,22 @@ class UserConfigStore:
                         user_rebuttal=str(previous.get("user_rebuttal") or ""))
 
         exact_key = dedup_key or str((issue or {}).get("dedup_key") or "")
-        if exact_key:
-            original = self._normalize_key(exact_key)
-            for key in dict.fromkeys((baseline_storage_key(issue, original), original)):
-                exact = self.get_finding_baseline(key)
-                if exact and (matched := classify(exact, "dedup_key")):
-                    return matched
-
-        fingerprint = stable_issue_fingerprint(issue or {})
-        if not fingerprint:
-            return None
-
         conn = self._connect()
         try:
+            if exact_key:
+                original = self._normalize_key(exact_key)
+                for key in dict.fromkeys((baseline_storage_key(issue, original), original)):
+                    row = conn.execute(
+                        "SELECT * FROM finding_baselines WHERE dedup_key = ?",
+                        (key,),
+                    ).fetchone()
+                    if row is not None and (matched := classify(self._row_to_dict(row), "dedup_key")):
+                        return matched
+
+            fingerprint = stable_issue_fingerprint(issue or {})
+            if not fingerprint:
+                return None
+
             rows = conn.execute(
                 """SELECT * FROM finding_baselines
                    WHERE stable_fingerprint = ?

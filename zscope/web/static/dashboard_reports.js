@@ -4,11 +4,14 @@ window.ZScopeDashboardReports = {
   reportMarkdown: '', reviewPreview: false, importingReviews: false, exportingReport: false,
   offlineExportId: '', offlineDownload: '', offlineExportError: '', offlineImportId: '', importProgress: '',
   businessReview: null, businessDrafts: {}, savingBusinessReview: false, releaseDetails: null,
-  async loadMarkdownReport(finding) {
+  async loadMarkdownReport(finding, options = {}) {
     const request = ++this.reportRequest;
-    this.releaseDetails?.(); this.releaseDetails = null;
-    if (this.businessReview && !this.businessAnswersChanged()) delete this.businessDrafts[this.businessReview.draft_key];
-    this.reportLoading = true; this.reportError = ''; this.reportToc = []; this.reportMarkdown = ''; this.reviewPreview = false; this.businessReview = null;
+    const quiet = Boolean(options?.quiet);
+    if (!quiet) {
+      this.releaseDetails?.(); this.releaseDetails = null;
+      if (this.businessReview && !this.businessAnswersChanged()) delete this.businessDrafts[this.businessReview.draft_key];
+      this.reportLoading = true; this.reportError = ''; this.reportToc = []; this.reportMarkdown = ''; this.reviewPreview = false; this.businessReview = null;
+    }
     try {
       if (!finding?.issue_id) throw new Error('报告身份缺失，请刷新页面后重试');
       const query = new URLSearchParams({
@@ -27,6 +30,7 @@ window.ZScopeDashboardReports = {
       }
       if (data.details) {
         if (data.issue_id !== finding.issue_id) throw new Error('问题已变化，请刷新列表后查看。');
+        if (quiet) { this.releaseDetails?.(); this.releaseDetails = null; }
         // Retain detail fields only for the selection. Restore the queue's
         // compact values on navigation without touching any editable fields.
         const previous = [];
@@ -46,6 +50,7 @@ window.ZScopeDashboardReports = {
           this.activeCodeSnippet = this.defaultCodeSnippet(finding);
         }
       }
+      this.reportError = '';
       this.reportMarkdown = data.markdown;
       if (data.business_review?.questions?.length) {
         const review = data.business_review;
@@ -60,11 +65,14 @@ window.ZScopeDashboardReports = {
           this.businessDrafts[key] = review;
           this.businessReview = review;
         }
+      } else if (quiet && this.businessReview && !this.businessAnswersChanged()) {
+        delete this.businessDrafts[this.businessReview.draft_key];
+        this.businessReview = null;
       }
       // Full text is authoritative. Keep an existing local review draft across issue switches.
       if (!finding._validation_dirty && data.review?.validation_status) {
         finding.validation_status = data.review.validation_status;
-        if (finding.validation_status === 'rejected' && !this.findingReviewReadOnly?.()) {
+        if ((!quiet || !this.rebuttalQuality) && finding.validation_status === 'rejected' && !this.findingReviewReadOnly?.()) {
           this.$nextTick(() => this.checkRebuttal?.(finding));
         }
         finding.user_rebuttal = data.review.user_rebuttal;
@@ -73,9 +81,9 @@ window.ZScopeDashboardReports = {
       await this.$nextTick();
       if (request !== this.reportRequest || !this.$refs.markdownReport) return;
       this.reportToc = ZScopeReport.mount(this.$refs.markdownReport, data.markdown).toc;
-      this.$refs.reportScroll.scrollTop = 0;
+      if (!quiet) this.$refs.reportScroll.scrollTop = 0;
     } catch (error) { if (request === this.reportRequest) this.reportError = error.message; }
-    finally { if (request === this.reportRequest) this.reportLoading = false; }
+    finally { if (!quiet && request === this.reportRequest) this.reportLoading = false; }
   },
   businessAnswersChanged(review = this.businessReview) {
     return !!review?.questions?.some(q => q.answer !== q.original_answer || q.source_note !== q.original_source_note);

@@ -48,6 +48,72 @@ class NativeMemoryFacts:
             work.extend(e["to"] for e in self.edges.get(block, ()) if (block, e["to"]) != skip)
         return False
 
+    @staticmethod
+    def _comparison_controls_edge(cmp: dict, edge: dict) -> bool:
+        """Return True when ``cmp`` determines the boolean outcome of ``edge``.
+
+        Handles both standalone branch predicates (``if (a < b)``) and the
+        rightmost comparison of a short-circuit ``&&`` / ``||`` chain
+        (``if (len < 0 || len > cap)`` or ``if (len >= 0 && len <= cap)``),
+        where Clang's CFG ensures ``cmp["block"]`` is only reached when all
+        preceding short-circuit operands did not short-circuit.
+        """
+        cond = edge.get("condition", "").strip()
+        if not cond or any(op in cond for op in ("?", "!(", ",")):
+            return False
+        cond_loc = edge.get("condition_location")
+        cond_end = edge.get("condition_end")
+        if cond_loc and cond_end:
+            if cond_loc == cmp["location"] and cond_end == cmp.get("end"):
+                return not any(op in cond for op in ("&&", "||"))
+            if (
+                cond_end == cmp.get("end")
+                and isinstance(cond_loc.get("offset"), int)
+                and isinstance(cmp["location"].get("offset"), int)
+                and cond_loc["offset"] < cmp["location"]["offset"]
+                and ("&&" in cond or "||" in cond)
+            ):
+                stripped = cond
+                while stripped.startswith("(") and stripped.endswith(")"):
+                    depth = 0
+                    wraps = True
+                    for idx, ch in enumerate(stripped):
+                        if ch == "(":
+                            depth += 1
+                        elif ch == ")":
+                            depth -= 1
+                            if depth == 0 and idx != len(stripped) - 1:
+                                wraps = False
+                                break
+                    if not wraps:
+                        break
+                    stripped = stripped[1:-1].strip()
+                depth = 0
+                split_pos = -1
+                i = 0
+                while i < len(stripped) - 1:
+                    ch = stripped[i]
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth = max(0, depth - 1)
+                    elif depth == 0 and stripped[i : i + 2] in {"&&", "||"}:
+                        split_pos = i
+                        i += 2
+                        continue
+                    i += 1
+                if split_pos >= 0:
+                    rhs_text = stripped[split_pos + 2 :].strip()
+                    if (
+                        rhs_text
+                        and not rhs_text.startswith("!")
+                        and cmp["op"] in rhs_text
+                        and not any(op in rhs_text for op in ("&&", "||", "?", ","))
+                    ):
+                        return True
+            return False
+        return not any(op in cond for op in ("&&", "||"))
+
     def _guarded(self, site: dict, lhs: dict, rhs: dict | int, valid: set[str],
                  *, comparison: dict | None = None) -> bool:
         uid = lhs.get("usr")
@@ -76,12 +142,7 @@ class NativeMemoryFacts:
             for edge in edges:
                 if edge["branch"] not in {"true", "false"} or len(edges) != 2:
                     continue
-                # A nested expression in a larger branch test is not its controlling predicate.
-                cond = edge.get("condition", "").strip()
-                if edge.get("condition_location") and (
-                    edge["condition_location"] != cmp["location"]
-                    or edge.get("condition_end") != cmp.get("end")
-                ):
+                if not self._comparison_controls_edge(cmp, edge):
                     continue
                 inputs = {uid, rhs.get("usr") if isinstance(rhs, dict) else None} - {None}
                 if any(
@@ -91,8 +152,6 @@ class NativeMemoryFacts:
                     < site["location"]["offset"]
                     for s in self.memory["assignments"]
                 ):
-                    continue
-                if not cond or any(op in cond for op in ("&&", "||", "?", "!(", ",")):
                     continue
                 op = relation if edge["branch"] == "true" else inverse[relation]
                 implies = op in valid
@@ -144,9 +203,7 @@ class NativeMemoryFacts:
                     rows.append({"upper_bound": int(bound), "comparison_site": cmp["location"]})
         return rows
 
-    def _size_sink(self, context: dict) -> bool:
-        if context.get("kind") == "array_index":
-            return True
+    def _allocation_or_copy_size_sink(self, context: dict) -> bool:
         if context.get("kind") != "call_argument" or context.get("callee_usr") not in self.system:
             return False
         slots = {
@@ -166,9 +223,15 @@ class NativeMemoryFacts:
             for c in self.memory["calls"]
         )
 
-    def _feeds_size(self, row: dict) -> bool:
+    def _size_sink(self, context: dict) -> bool:
+        if context.get("kind") == "array_index":
+            return True
+        return self._allocation_or_copy_size_sink(context)
+
+    def _feeds_size(self, row: dict, *, include_array_index: bool = True) -> bool:
         ctx = row["context"]
-        if self._size_sink(ctx):
+        sink_fn = self._size_sink if include_array_index else self._allocation_or_copy_size_sink
+        if sink_fn(ctx):
             return True
         uid = ctx.get("target_usr")
         if not uid or ctx.get("kind") != "assignment":
@@ -184,13 +247,111 @@ class NativeMemoryFacts:
                 continue
             if any(
                 a.get("usr") == uid
-                and self._size_sink(
+                and self._allocation_or_copy_size_sink(
                     {"kind": "call_argument", "index": i, "callee_usr": call["callee_usr"]}
                 )
                 for i, a in enumerate(call["arguments"])
             ):
                 return True
         return False
+
+    def _is_safe_fixed_table_index_narrowing(self, cast: dict) -> bool:
+        """True when an unsigned narrowing cast indexes a fixed table >= type domain (e.g., uint8_t -> T[256])."""
+        ctx = cast.get("context") or {}
+        if ctx.get("kind") != "array_index":
+            return False
+        after = cast.get("to") or {}
+        if not after.get("is_unsigned") or not after.get("bits") or after["bits"] > 16:
+            return False
+        domain = 1 << int(after["bits"])
+        cast_offset = (cast.get("location") or {}).get("offset")
+        if cast_offset is None:
+            return False
+        arrays = self.memory.get("array_decls") or {}
+        for deref in self.memory.get("derefs") or ():
+            if deref.get("kind") != "subscript" or deref.get("block") != cast.get("block"):
+                continue
+            d_start = (deref.get("location") or {}).get("offset")
+            d_end = (deref.get("end") or {}).get("offset")
+            if d_start is None or d_end is None or not (d_start <= cast_offset <= d_end):
+                continue
+            base_usr = (deref.get("base") or {}).get("usr")
+            arr = arrays.get(base_usr) if base_usr else None
+            if arr and int(arr.get("count") or 0) >= domain:
+                return True
+        return False
+
+    def _is_safe_min_clamp_narrowing(self, cast: dict, minimum: int, limit: int) -> bool:
+        """True when a narrowing cast comes from a min-clamp (e.g., ``FFMIN(wide, narrow)``)
+        whose clamping branch already fits within the destination type's upper bound."""
+        before = cast.get("from") or {}
+        if before.get("kind") != "ConditionalOperator":
+            return False
+        macro = str(before.get("macro_name") or "")
+        if macro not in {"FFMIN", "MIN", "min"}:
+            return False
+        loc = cast.get("location") or {}
+        line, offset = loc.get("line"), loc.get("offset")
+        if line is None or offset is None:
+            return False
+
+        def _operand_fits_upper(operand: dict) -> bool:
+            const = operand.get("constant")
+            if const is not None:
+                try:
+                    cval = int(str(const))
+                    return minimum <= cval <= limit
+                except (TypeError, ValueError):
+                    return False
+            orig = operand.get("operand_type") or operand
+            bits = int(orig.get("bits") or 0)
+            if bits <= 0 or bits >= 64:
+                return False
+            is_u = bool(orig.get("is_unsigned"))
+            op_max = (1 << (bits - (0 if is_u else 1))) - 1
+            return op_max <= limit
+
+        for cmp in self.memory.get("comparisons") or ():
+            cloc = cmp.get("location") or {}
+            if cloc.get("line") != line or cloc.get("offset") != offset:
+                continue
+            if cmp.get("op") not in {">", "<", ">=", "<="}:
+                continue
+            if _operand_fits_upper(cmp.get("left") or {}) or _operand_fits_upper(
+                cmp.get("right") or {}
+            ):
+                return True
+        return False
+
+    def _unsigned_widened_operand_max(self, op: dict) -> int | None:
+        """If ``op['left']`` was widened from a narrower unsigned scalar, return its max value."""
+        left = op.get("left") or {}
+        uid = left.get("usr")
+        res_bits = int((op.get("result") or {}).get("bits") or 0)
+        if not uid or res_bits <= 0:
+            return None
+        orig = left.get("operand_type") or left
+        orig_bits = int(orig.get("bits") or 0)
+        if orig.get("is_unsigned") and 0 < orig_bits < res_bits:
+            return (1 << orig_bits) - 1
+        op_start = (op.get("location") or {}).get("offset")
+        op_end = (op.get("end") or {}).get("offset")
+        if op_start is None or op_end is None:
+            return None
+        for cast in self.memory.get("casts") or ():
+            if cast.get("block") != op.get("block"):
+                continue
+            c_off = (cast.get("location") or {}).get("offset")
+            if c_off is None or not (op_start <= c_off <= op_end):
+                continue
+            c_from = cast.get("from") or {}
+            if (
+                c_from.get("usr") == uid
+                and c_from.get("is_unsigned")
+                and 0 < int(c_from.get("bits") or 0) < res_bits
+            ):
+                return (1 << int(c_from["bits"])) - 1
+        return None
 
     def integer_sinks(self) -> Iterator[tuple[str, dict]]:
         for op in self.memory["arith_ops"]:
@@ -206,7 +367,7 @@ class NativeMemoryFacts:
                 yield "underflow", op
             if (
                 op["op"] in {"+", "*"}
-                and self._feeds_size(op)
+                and self._feeds_size(op, include_array_index=False)
                 and op["left"].get("usr")
                 and op["result"].get("bits")
                 and op["result"].get("is_unsigned")
@@ -215,8 +376,13 @@ class NativeMemoryFacts:
                 if value is not None and int(value) > (1 if op["op"] == "*" else 0):
                     max_value = (1 << op["result"]["bits"]) - 1
                     bound = max_value // int(value) if op["op"] == "*" else max_value - int(value)
+                    widened_max = self._unsigned_widened_operand_max(op)
+                    if widened_max is not None and widened_max <= bound:
+                        continue
                     if not self._guarded(op, op["left"], bound, {"<=", "<", "=="}):
                         yield "overflow", op
+        narrow_groups: dict[tuple, list[dict]] = defaultdict(list)
+        narrow_order: list[tuple] = []
         for cast in self.memory["casts"]:
             before, after = cast["from"], cast["to"]
             if not self._feeds_size(cast):
@@ -239,7 +405,39 @@ class NativeMemoryFacts:
                 before["is_unsigned"] or self._guarded(cast, before, minimum, {">=", ">", "=="})
             ):
                 continue
-            yield "narrow", cast
+            if self._is_safe_fixed_table_index_narrowing(cast):
+                continue
+            if self._is_safe_min_clamp_narrowing(cast, minimum, limit):
+                continue
+            ctx = cast.get("context") or {}
+            if ctx.get("kind") == "array_index":
+                gkey = (
+                    "array_index",
+                    before.get("usr") or before.get("type") or "",
+                    after.get("bits"),
+                    bool(after.get("is_unsigned")),
+                )
+                if gkey not in narrow_groups:
+                    narrow_order.append(gkey)
+                narrow_groups[gkey].append(cast)
+            else:
+                yield "narrow", cast
+        for gkey in narrow_order:
+            items = sorted(
+                narrow_groups[gkey],
+                key=lambda c: (c["location"]["line"], c["location"]["offset"]),
+            )
+            first = dict(items[0])
+            extra = sorted(
+                {
+                    c["location"]["line"]
+                    for c in items[1:]
+                    if c["location"]["line"] != first["location"]["line"]
+                }
+            )
+            if extra:
+                first["additional_narrowing_lines"] = extra
+            yield "narrow", first
 
     def copy_length_risk(self, call: dict, slot: int, capacity: int | None) -> bool:
         if len(call["arguments"]) <= slot or not self.reachable(
@@ -497,21 +695,38 @@ class NativeMemoryFacts:
     def uninitialized_reads(self, registry: Any) -> Iterator[tuple[str, dict, dict]]:
         for uid, var in self.memory["uninit_decls"].items():
             accesses = var["accesses"]
-            for use in self.memory["derefs"]:
-                if not var["is_pointer"] or use["base"].get("usr") != uid:
-                    continue
+            if var["is_pointer"]:
                 writes = [
                     a for a in accesses if a["kind"] in {"write", "address_taken", "read_write"}
                 ]
-                if any(
-                    w["block"] == use["block"]
-                    and w["location"]["offset"] < use["location"]["offset"]
-                    for w in writes
-                ):
-                    continue
-                barriers = {w["block"] for w in writes if w["block"] != use["block"]}
-                if self.reachable(var["decl_block"], use["block"], blocked=barriers):
-                    yield "pointer", var, use
+                pointer_hits = []
+                for use in self.memory["derefs"]:
+                    if use["base"].get("usr") != uid:
+                        continue
+                    if any(
+                        w["block"] == use["block"]
+                        and w["location"]["offset"] <= use["location"]["offset"]
+                        for w in writes
+                    ):
+                        continue
+                    barriers = {w["block"] for w in writes if w["block"] != use["block"]}
+                    if self.reachable(var["decl_block"], use["block"], blocked=barriers):
+                        pointer_hits.append(use)
+                if pointer_hits:
+                    pointer_hits.sort(
+                        key=lambda u: (u["location"]["line"], u["location"]["offset"])
+                    )
+                    first = dict(pointer_hits[0])
+                    extra_lines = sorted(
+                        {
+                            h["location"]["line"]
+                            for h in pointer_hits[1:]
+                            if h["location"]["line"] != first["location"]["line"]
+                        }
+                    )
+                    if extra_lines:
+                        first["additional_deref_lines"] = extra_lines
+                    yield "pointer", var, first
             for call in self.memory["calls"]:
                 if not call["discarded_statement"]:
                     continue

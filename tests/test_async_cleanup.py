@@ -266,8 +266,14 @@ def test_cleanup_candidate_replay_and_default_rule_policy(cleanup_project):
         assess_protocol_candidate(altered, cleanup_project[0], cleanup_project[2])["state"]
         == "pending"
     )
+    from test_lifecycle_paths import RULE
+
     policy = EffectiveRuleSet.build(RuleCatalog.builtin(), language="c_cpp", backend="clang").policy
-    assert not candidates(cleanup_project, "nested_uaf", policy)
+    assert candidates(cleanup_project, "nested_uaf", policy)
+    disabled_policy = EffectiveRuleSet.build(
+        RuleCatalog.builtin(), language="c_cpp", backend="clang", disabled_ids=[RULE]
+    ).policy
+    assert not candidates(cleanup_project, "nested_uaf", disabled_policy)
 
 
 def test_testcancel_requires_current_root_contract(cleanup_project):

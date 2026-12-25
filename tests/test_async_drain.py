@@ -182,7 +182,7 @@ def test_drain_support_is_not_rule_execution():
     (root,) = default_local_pattern_semantics().contracts.find_for_call("pthread_cond_wait")
     support = consumer_support(root)["async_queue_sync"]
     assert "caller_matched_wait_predicate_recheck" in support
-    assert "explicit_experimental_rule_only" in support
+    assert "object_protocol_path_default_enabled" in support
     for name in ("pthread_cond_timedwait", "pthread_cond_clockwait"):
         (root,) = default_local_pattern_semantics().contracts.find_for_call(name)
         support = consumer_support(root)["async_queue_sync"]
@@ -255,8 +255,14 @@ def test_caller_wait_replay_current_contract_and_acceptance(drain_project, tmp_p
     answer(store, assumption, "unknown", "调用方等待路径前提撤回", revision=1)
     assert not deterministic_decision_proof(issue, outcome="confirm")
     assert not validate(drain_project, store, issue)["issues"]
+    from test_lifecycle_paths import RULE
+
     policy = EffectiveRuleSet.build(RuleCatalog.builtin(), language="c_cpp", backend="clang").policy
-    assert not candidates(drain_project, "free_before_wait", policy)
+    assert candidates(drain_project, "free_before_wait", policy)
+    disabled_policy = EffectiveRuleSet.build(
+        RuleCatalog.builtin(), language="c_cpp", backend="clang", disabled_ids=[RULE]
+    ).policy
+    assert not candidates(drain_project, "free_before_wait", disabled_policy)
     registry = default_local_pattern_semantics().contracts
     (root,) = registry.find_for_call("pthread_cond_wait")
     registry.add(

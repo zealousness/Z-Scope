@@ -374,6 +374,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     error_code TEXT,
     error_message TEXT
 );
+CREATE INDEX IF NOT EXISTS idx_jobs_created ON jobs(created_at, job_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at, job_id);
 CREATE TABLE IF NOT EXISTS attempts (
     job_id TEXT NOT NULL,
     run_id TEXT NOT NULL,
@@ -1032,19 +1034,28 @@ class JobStore:
         return _row_to_job(row) if row is not None else None
 
     def list_jobs(
-        self, *, summarize_history: bool = False, active_only: bool = False
+        self,
+        *,
+        summarize_history: bool = False,
+        active_only: bool = False,
+        status: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+        descending: bool = False,
     ) -> List[Dict[str, Any]]:
         columns = "*"
-        where = ""
-        params: tuple[str, ...] = ()
+        clauses: List[str] = []
+        params_list: List[Any] = []
         if active_only:
-            params = tuple(sorted(ACTIVE_STATUSES))
-            where = " WHERE status IN (" + ",".join("?" for _ in params) + ")"
+            active_values = sorted(ACTIVE_STATUSES)
+            clauses.append("status IN (" + ",".join("?" for _ in active_values) + ")")
+            params_list.extend(active_values)
         elif summarize_history:
             # Keep one ordered read and the complete active rows for reconciliation.
             # Historical rows need no manifests, coverage, artifacts or event data.
-            params = tuple(sorted(ACTIVE_STATUSES))
-            live = ",".join(f"?{n}" for n in range(1, len(params) + 1))
+            active_values = sorted(ACTIVE_STATUSES)
+            params_list.extend(active_values)
+            live = ",".join(f"?{n}" for n in range(1, len(active_values) + 1))
             omitted = {
                 "progress_json",
                 "coverage_json",
@@ -1060,13 +1071,53 @@ class JobStore:
                 )
                 for name in _JOB_COLUMNS
             )
+        if status is not None:
+            params_list.append(status)
+            clauses.append(f"status = ?{len(params_list)}")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "DESC" if descending else "ASC"
+        limit_clause = ""
+        if limit is not None:
+            params_list.append(int(limit))
+            limit_idx = len(params_list)
+            params_list.append(max(0, int(offset)))
+            offset_idx = len(params_list)
+            limit_clause = f" LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
+        elif offset:
+            params_list.append(max(0, int(offset)))
+            limit_clause = f" LIMIT -1 OFFSET ?{len(params_list)}"
         try:
             with self._read() as connection:
                 rows = connection.execute(
-                    f"SELECT {columns} FROM jobs{where} ORDER BY created_at ASC, job_id ASC",
-                    params,
+                    f"SELECT {columns} FROM jobs{where} ORDER BY created_at {order}, job_id {order}{limit_clause}",
+                    tuple(params_list),
                 )
                 return [_row_to_job(row) for row in rows]
+        except sqlite3.Error as exc:
+            raise JobError(
+                "store_unavailable",
+                f"cannot read job store: {exc}",
+                status_code=503,
+            ) from exc
+
+    def job_list_meta(self, *, status: Optional[str] = None) -> tuple[int, int, Optional[str]]:
+        """Return (total, filtered_total, latest_job_id) using index-only scans."""
+        try:
+            with self._read() as connection:
+                total_row = connection.execute("SELECT COUNT(*) FROM jobs").fetchone()
+                total = int(total_row[0]) if total_row is not None else 0
+                if status is None:
+                    filtered = total
+                else:
+                    filtered_row = connection.execute(
+                        "SELECT COUNT(*) FROM jobs WHERE status = ?", (status,)
+                    ).fetchone()
+                    filtered = int(filtered_row[0]) if filtered_row is not None else 0
+                latest_row = connection.execute(
+                    "SELECT job_id FROM jobs ORDER BY created_at DESC, job_id DESC LIMIT 1"
+                ).fetchone()
+                latest_job_id = str(latest_row[0]) if latest_row is not None else None
+                return total, filtered, latest_job_id
         except sqlite3.Error as exc:
             raise JobError(
                 "store_unavailable",

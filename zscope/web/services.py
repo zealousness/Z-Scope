@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import os
 import sqlite3
 import threading
@@ -38,7 +39,13 @@ from ..reporting.views import (
     report_view_summary,
 )
 from ..reporting.issue_markdown import issue_identity, same_issue_revision, scoped_issue_id
-from ..reporting.indexed_report import IndexProgress, iter_report_rows, verified_edit_copy
+from ..reporting.indexed_report import (
+    IndexProgress,
+    _IndexedDict,
+    _IndexedList,
+    iter_report_rows,
+    verified_edit_copy,
+)
 from ..reporting.shared_objects import SharedDict, SharedList
 from ..reporting.acceptance import acceptance_coverage, acceptance_for_issue, report_context_for
 from ..rules.query import query_effective_rules, validate_rule_filters
@@ -52,6 +59,7 @@ from ..review_memory.identity import (
 )
 from ..review_memory.store import ReviewMemoryStore
 
+logger = logging.getLogger(__name__)
 
 ALLOWED_VALIDATION_STATUSES = {
     "validated",
@@ -764,7 +772,7 @@ class SourceSnippetService:
             raw = location["path"]
             try:
                 if raw not in files:
-                    if len(files) >= 32:
+                    if len(files) >= 256:
                         _, oldest = files.popitem(last=False)
                         if oldest:
                             oldest[0].close()
@@ -866,10 +874,18 @@ class ReportFeedbackService:
         self._report_cache: Optional[Dict[str, Any]] = None
         self._derived_cache_key: Optional[tuple[Any, ...]] = None
         self._derived_caches: Dict[str, Any] = {}
+        self._ref_identities: Dict[str, tuple[str, str]] = {}
+        self._preserve_structure_on_save = False
+
+    def _ref_identities_cache(self) -> Dict[str, tuple[str, str]]:
+        if len(self._ref_identities) > 200_000:
+            self._ref_identities.clear()
+        return self._ref_identities
 
     @staticmethod
-    def _report_file_stamp(report_path: Path) -> tuple[Any, ...]:
-        stat = report_path.stat()
+    def _report_file_stamp_from_stat(
+        report_path: Path, stat: os.stat_result
+    ) -> tuple[Any, ...]:
         digest = ""
         # Large reports are atomically replaced. A time-dependent digest would
         # read the entire file here and invalidate the cache again a second later.
@@ -888,6 +904,10 @@ class ReportFeedbackService:
             stat.st_size,
             digest,
         )
+
+    @classmethod
+    def _report_file_stamp(cls, report_path: Path) -> tuple[Any, ...]:
+        return cls._report_file_stamp_from_stat(report_path, report_path.stat())
 
     def invalidate_report_cache(self) -> None:
         with self._report_cache_lock:
@@ -957,10 +977,51 @@ class ReportFeedbackService:
             return self._derived_caches[namespace]
 
     def save_report(self, report: Dict[str, Any]) -> None:
-        from ..reporting.json_io import write_report_atomic
+        from ..reporting.json_io import require_findings_report, write_report_atomic_indexed
 
         with self._report_cache_lock:
-            write_report_atomic(Path(self.report_filename), report)
+            report_path = Path(self.report_filename)
+            _timings, indexed_handle = write_report_atomic_indexed(report_path, report)
+            if indexed_handle is not None:
+                hot_report, written_stat = indexed_handle
+                try:
+                    require_findings_report(hot_report)
+                    new_stamp = self._report_file_stamp_from_stat(report_path, written_stat)
+                except (OSError, ValueError):
+                    self.invalidate_report_cache()
+                    return
+                preserved: Dict[str, Any] = {}
+                if (
+                    self._preserve_structure_on_save
+                    and self._report_cache_key is not None
+                    and self._derived_cache_key == self._report_cache_key
+                ):
+                    for key in ("coverage", "review_memory:counts", "review_memory:finding_index"):
+                        if key in self._derived_caches:
+                            preserved[key] = self._derived_caches[key]
+                    for key in ("review_catalog", "review_detail_catalog"):
+                        entry = self._derived_caches.get(key)
+                        if (
+                            isinstance(entry, tuple)
+                            and len(entry) == 5
+                            and hasattr(entry[2], "rebind")
+                        ):
+                            preserved[key] = (
+                                hot_report,
+                                entry[1],
+                                entry[2].rebind(hot_report),
+                                entry[3],
+                                entry[4],
+                            )
+                self._report_cache_key = new_stamp
+                self._report_cache = hot_report
+                if preserved:
+                    self._derived_cache_key = new_stamp
+                    self._derived_caches = preserved
+                else:
+                    self._derived_cache_key = None
+                    self._derived_caches.clear()
+                return
             self.invalidate_report_cache()
 
     def report_for_edit(self) -> Dict[str, Any]:
@@ -1040,7 +1101,12 @@ class ReportFeedbackService:
             # count requires a pass over the whole terminal-state collection.
             coverage = self._derived_caches.get("coverage")
             payload = self.project_report(
-                report, self.report_filename, view=view, coverage=coverage, projection=projection
+                report,
+                self.report_filename,
+                view=view,
+                coverage=coverage,
+                projection=projection,
+                ref_cache=self._ref_identities_cache(),
             )
             if report is self._report_cache:
                 self._derived_caches["coverage"] = payload["coverage"]
@@ -1100,6 +1166,7 @@ class ReportFeedbackService:
         full_report: bool = False,
         coverage: Optional[Dict[str, Any]] = None,
         projection: str = "",
+        ref_cache: Optional[Dict[str, tuple[str, str]]] = None,
     ) -> Dict[str, Any]:
         """Project an already bound report without consulting the live file."""
         from .review_reports import report_identity
@@ -1119,6 +1186,7 @@ class ReportFeedbackService:
                 projection=projection,
                 full_report=full_report,
                 suppressed=view == SUPPRESSED_REPORT_VIEW,
+                ref_cache=ref_cache,
             )
             for original in findings
         )
@@ -1143,7 +1211,9 @@ class ReportFeedbackService:
         projection: str,
         full_report: bool = False,
         suppressed: bool = False,
+        ref_cache: Optional[Dict[str, tuple[str, str]]] = None,
     ) -> Dict[str, Any]:
+        from ..orchestration.validation_store import PARTIAL_ID_PREFIX
         from .review_reports import report_issue_identity
 
         acceptance = acceptance_for_issue(original, context)
@@ -1159,11 +1229,31 @@ class ReportFeedbackService:
                 suppressed=suppressed,
             )
         )
+        ref_key = (
+            getattr(original, "_ref_key", None)
+            if isinstance(original, SharedDict) and not original._dirty
+            else None
+        )
+        if ref_key is not None and ref_cache is not None and ref_key in ref_cache:
+            raw_id, build_id = ref_cache[ref_key]
+            computed_id = (
+                f"{PARTIAL_ID_PREFIX}{raw_id}" if report.get("report_status") == "partial" else raw_id
+            )
+        else:
+            raw_id = issue_identity(original)
+            build_id = issue_build_context_id(original)
+            if ref_key is not None and ref_cache is not None:
+                ref_cache[ref_key] = (raw_id, build_id)
+            computed_id = (
+                f"{PARTIAL_ID_PREFIX}{raw_id}"
+                if report.get("report_status") == "partial"
+                else report_issue_identity(report, original)
+            )
         return dict(
             item,
-            issue_id=report_issue_identity(report, original),
+            issue_id=computed_id,
             report_id=report_id,
-            build_context_id=issue_build_context_id(original),
+            build_context_id=build_id,
             acceptance=acceptance,
         )
 
@@ -1608,63 +1698,197 @@ class ReportFeedbackService:
             for issue in updates
             if isinstance(issue, dict)
         }
+        ref_cache = self._ref_identities_cache() if strict_identity else None
 
-        def update_issue(issue: Dict[str, Any]) -> None:
+        def apply_fields(issue: Dict[str, Any], value: tuple[str, Any, Any]) -> None:
+            status, reasoning, rebuttal = value
+            issue["validation_status"] = status
+            if not strict_identity:
+                issue["validation_reasoning"] = reasoning
+            issue["user_rebuttal"] = rebuttal
+            # Display provenance only: the status now reflects a human decision.
+            issue["validation_source"] = "human"
+
+        def update_issue(issue: Any) -> None:
             if not isinstance(issue, dict):
                 return
-            key = (issue_identity(issue), issue_build_context_id(issue)) if strict_identity else issue_key(issue)
+            key = (
+                (issue_identity(issue), issue_build_context_id(issue))
+                if strict_identity
+                else issue_key(issue)
+            )
             if key in update_map:
-                status, reasoning, rebuttal = update_map[key]
-                issue["validation_status"] = status
-                if not strict_identity:
-                    issue["validation_reasoning"] = reasoning
-                issue["user_rebuttal"] = rebuttal
-                # Display provenance only: the status now reflects a human decision.
-                issue["validation_source"] = "human"
+                apply_fields(issue, update_map[key])
 
-        for issue in report.get("issues", []):
-            update_issue(issue)
-        for issues in report.get("issues_by_severity", {}).values():
-            for issue in issues:
+        def indexed_list_matches(items: _IndexedList) -> list[tuple[int, tuple[str, Any, Any]]]:
+            assert ref_cache is not None
+            matches: list[tuple[int, tuple[str, Any, Any]]] = []
+            loaded = items._loaded
+            decoder = items._decoder
+            for idx, elem in enumerate(items._body):
+                if idx in loaded:
+                    row = loaded[idx]
+                    if isinstance(row, dict):
+                        key = (issue_identity(row), issue_build_context_id(row))
+                        if key in update_map:
+                            matches.append((idx, update_map[key]))
+                    continue
+                if (
+                    isinstance(elem, list)
+                    and len(elem) == 2
+                    and elem[0] == "ref"
+                    and isinstance(elem[1], str)
+                ):
+                    uid = elem[1]
+                    entry = ref_cache.get(uid)
+                    if entry is None:
+                        decoded = decoder.decode(elem)
+                        if not isinstance(decoded, dict):
+                            continue
+                        entry = (issue_identity(decoded), issue_build_context_id(decoded))
+                        ref_cache[uid] = entry
+                    if entry in update_map:
+                        matches.append((idx, update_map[entry]))
+                    continue
+                decoded = decoder.decode(elem)
+                if isinstance(decoded, dict):
+                    key = (issue_identity(decoded), issue_build_context_id(decoded))
+                    if key in update_map:
+                        matches.append((idx, update_map[key]))
+            return matches
+
+        def update_issue_list(items: Any) -> None:
+            if not isinstance(items, list) or not items:
+                return
+            if strict_identity and isinstance(items, _IndexedList) and items._cache is None:
+                for idx, value in indexed_list_matches(items):
+                    row = items[idx]
+                    if isinstance(row, dict):
+                        apply_fields(row, value)
+                return
+            for issue in items:
                 update_issue(issue)
-        for issue in report.get("findings", []):
-            update_issue(issue)
-        for nested in [*report.get("results", {}).values(), *report.get("function_results", [])]:
-            if isinstance(nested, dict):
-                for issue in nested.get("issues", []):
-                    update_issue(issue)
+
+        def update_severity_map(buckets: Any) -> None:
+            if not isinstance(buckets, dict):
+                return
+            for key in dict.keys(buckets):
+                update_issue_list(buckets[key])
+
+        def update_nested_issues(container: Any) -> None:
+            if not container:
+                return
+            if strict_identity and isinstance(container, _IndexedList) and container._cache is None:
+                loaded = container._loaded
+                decoder = container._decoder
+                for idx, elem in enumerate(container._body):
+                    nested = loaded[idx] if idx in loaded else decoder.decode(elem)
+                    if not isinstance(nested, dict):
+                        continue
+                    raw_issues = nested.get("issues")
+                    if isinstance(raw_issues, _IndexedList) and raw_issues._cache is None:
+                        matches = indexed_list_matches(raw_issues)
+                        if not matches:
+                            continue
+                        target_nested = container[idx]
+                        target_issues = target_nested.get("issues")
+                        for issue_idx, value in matches:
+                            row = target_issues[issue_idx]
+                            if isinstance(row, dict):
+                                apply_fields(row, value)
+                    elif isinstance(raw_issues, list) and raw_issues:
+                        target_nested = container[idx]
+                        update_issue_list(target_nested.get("issues"))
+                return
+            if strict_identity and isinstance(container, _IndexedDict) and container._cache is None:
+                loaded_map = container._loaded
+                fields = container._fields
+                decoder = container._decoder
+                for k in dict.keys(container):
+                    nested = loaded_map[k] if k in loaded_map else decoder.decode(fields[k])
+                    if not isinstance(nested, dict):
+                        continue
+                    raw_issues = nested.get("issues")
+                    if isinstance(raw_issues, _IndexedList) and raw_issues._cache is None:
+                        matches = indexed_list_matches(raw_issues)
+                        if not matches:
+                            continue
+                        target_nested = container[k]
+                        target_issues = target_nested.get("issues")
+                        for issue_idx, value in matches:
+                            row = target_issues[issue_idx]
+                            if isinstance(row, dict):
+                                apply_fields(row, value)
+                    elif isinstance(raw_issues, list) and raw_issues:
+                        target_nested = container[k]
+                        update_issue_list(target_nested.get("issues"))
+                return
+            values = container.values() if isinstance(container, dict) else container
+            for nested in values:
+                if isinstance(nested, dict):
+                    update_issue_list(nested.get("issues"))
+
+        update_issue_list(report.get("issues"))
+        update_severity_map(report.get("issues_by_severity"))
+        update_issue_list(report.get("findings"))
+        update_nested_issues(report.get("results"))
+        update_nested_issues(report.get("function_results"))
         metadata = report.get("metadata")
         if isinstance(metadata, dict):
-            for issue in metadata.get("audit_observations", []):
-                update_issue(issue)
-        for issue in report.get("issues_with_needs_review", []):
-            update_issue(issue)
+            update_issue_list(metadata.get("audit_observations"))
+        update_issue_list(report.get("issues_with_needs_review"))
+        update_severity_map(report.get("issues_by_severity_with_needs_review"))
 
         report_views = report.get("report_views")
         if isinstance(report_views, dict):
-            for view in report_views.values():
-                if isinstance(view, dict):
-                    for issue in view.get("issues", []):
-                        update_issue(issue)
-                    for issues in view.get("issues_by_severity", {}).values():
-                        for issue in issues:
-                            update_issue(issue)
+            for view_name in dict.keys(report_views):
+                view = report_views[view_name]
+                if not isinstance(view, dict):
+                    continue
+                raw_view_issues = view.get("issues")
+                update_issue_list(raw_view_issues)
+                has_severity = isinstance(view.get("issues_by_severity"), dict)
+                if has_severity:
+                    update_severity_map(view.get("issues_by_severity"))
+                if not has_severity or "issue_count" not in view:
                     view_issues = [
-                        issue for issue in view.get("issues", []) if isinstance(issue, dict)
+                        issue for issue in (raw_view_issues or []) if isinstance(issue, dict)
                     ]
-                    view["issue_count"] = len(view_issues)
-                    view["issues_by_severity"] = group_by_severity(view_issues)
+                    if view.get("issue_count") != len(view_issues):
+                        view["issue_count"] = len(view_issues)
+                    if not has_severity:
+                        view["issues_by_severity"] = group_by_severity(view_issues)
 
             with_review = report_views.get(WITH_NEEDS_REVIEW_REPORT_VIEW)
             if isinstance(with_review, dict):
-                with_review_issues = [
-                    issue for issue in with_review.get("issues", []) if isinstance(issue, dict)
-                ]
-                report["issues_with_needs_review"] = with_review_issues
-                report["issues_by_severity_with_needs_review"] = group_by_severity(
-                    with_review_issues
+                has_top_list = isinstance(report.get("issues_with_needs_review"), list)
+                has_top_sev = isinstance(
+                    report.get("issues_by_severity_with_needs_review"), dict
                 )
-            report.setdefault("metadata", {})["report_view_summary"] = report_view_summary(report)
+                if not has_top_list or not has_top_sev:
+                    raw_with_review = with_review.get("issues")
+                    raw_with_review_sev = with_review.get("issues_by_severity")
+                    if not has_top_list and isinstance(raw_with_review, list):
+                        report["issues_with_needs_review"] = raw_with_review
+                        has_top_list = True
+                    if not has_top_sev and isinstance(raw_with_review_sev, dict):
+                        report["issues_by_severity_with_needs_review"] = raw_with_review_sev
+                        has_top_sev = True
+                    if not has_top_list or not has_top_sev:
+                        with_review_issues = [
+                            issue
+                            for issue in (raw_with_review or [])
+                            if isinstance(issue, dict)
+                        ]
+                        if not has_top_list:
+                            report["issues_with_needs_review"] = with_review_issues
+                        if not has_top_sev:
+                            report["issues_by_severity_with_needs_review"] = group_by_severity(
+                                with_review_issues
+                            )
+            summary = report_view_summary(report)
+            if not isinstance(metadata, dict) or metadata.get("report_view_summary") != summary:
+                report.setdefault("metadata", {})["report_view_summary"] = summary
 
     def apply_validation_to_snapshots(
         self,
@@ -1761,21 +1985,52 @@ class ReportFeedbackService:
         snapshot_dir = getattr(snapshot_store, "snapshot_dir", None)
         if not snapshot_dir:
             return result
+        if not key_updates and not dedup_updates:
+            return result
         from ..reporting.json_io import read_report, write_json_atomic
         from ..snapshots.store import SnapshotStore
 
         errors = (OSError, ValueError, RuntimeError, TypeError, AttributeError, sqlite3.Error)
+        unindexed: Dict[str, tuple[str, str]] = {}
         try:
-            versions: Dict[str, tuple[str, str]] = getattr(snapshot_store, "final_report_versions", dict)()
+            candidate_lookup = getattr(snapshot_store, "candidate_final_report_versions", None)
+            if callable(candidate_lookup):
+                matched, unindexed = candidate_lookup(updates, strict_identity=strict_identity)
+                versions: Dict[str, tuple[str, str]] = {**matched, **unindexed}
+            else:
+                versions = getattr(snapshot_store, "final_report_versions", dict)()
             # Include all captured pointers even if their files are retired concurrently.
-            standalone = {
-                path.name for path in Path(snapshot_dir).glob("*_final.json")
-                if not SnapshotStore.is_versioned_final_report(path.name)
-            }
+            standalone: set[str] = set()
+            with os.scandir(snapshot_dir) as entries:
+                for entry in entries:
+                    entry_name = entry.name
+                    if (
+                        not entry_name.startswith(".")
+                        and entry_name.endswith("_final.json")
+                        and not SnapshotStore.is_versioned_final_report(entry_name)
+                    ):
+                        standalone.add(entry_name)
         except errors:
             pending("snapshot_index", "failed")
             return result
         names = sorted(versions.keys() | standalone)
+        is_snapshot_store = isinstance(snapshot_store, SnapshotStore)
+        backfill_batch: list[tuple[str, str, list[tuple[str, str, str]]]] = []
+
+        def flush_backfill() -> None:
+            if not backfill_batch or not is_snapshot_store:
+                backfill_batch.clear()
+                return
+            try:
+                snapshot_store.record_final_report_indices(list(backfill_batch))
+            except errors:
+                logger.warning(
+                    "Opportunistic snapshot issue index backfill skipped count=%d",
+                    len(backfill_batch),
+                )
+            finally:
+                backfill_batch.clear()
+
         for index, name in enumerate(names):
             if progress:
                 progress("snapshots", index, len(names))
@@ -1783,16 +2038,29 @@ class ReportFeedbackService:
             version = versions.get(name)
             result["final_reports_scanned"] += 1
             try:
-                report = (
-                    snapshot_store.load_final_report(version[0])
-                    if version
-                    else read_report(final_path, indexed=True, validate_nodes=True)
-                )
+                if version:
+                    report = (
+                        snapshot_store.load_final_report(version[0], cache_read=False)
+                        if is_snapshot_store
+                        else snapshot_store.load_final_report(version[0])
+                    )
+                else:
+                    report = read_report(final_path, indexed=True, validate_nodes=True)
                 if not isinstance(report, dict):
                     pending(name, "failed")
                     continue
                 changed_count = apply_to_report(report)
                 if not changed_count:
+                    if version and is_snapshot_store and name in unindexed:
+                        backfill_batch.append(
+                            (
+                                version[0],
+                                name,
+                                snapshot_store._extract_final_report_issue_keys(report),
+                            )
+                        )
+                        if len(backfill_batch) >= 128:
+                            flush_backfill()
                     continue
                 if version:
                     if not snapshot_store.save_final_report(
@@ -1808,23 +2076,104 @@ class ReportFeedbackService:
                 continue
             result["final_reports_updated"] += 1
             result["issues_updated"] += changed_count
+        flush_backfill()
         return result
 
     @staticmethod
-    def _feedback_targets(report: Dict[str, Any], requested: set[str]) -> Dict[str, Dict[str, Any]]:
+    def _feedback_targets(
+        report: Dict[str, Any],
+        requested: set[str],
+        *,
+        ref_cache: Optional[Dict[str, tuple[str, str]]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        views = report.get("report_views")
+        explicit = (
+            isinstance(views, dict)
+            and isinstance(views.get(WITH_NEEDS_REVIEW_REPORT_VIEW), dict)
+            and isinstance(views.get(WITH_NEEDS_REVIEW_REPORT_VIEW, {}).get("issues"), list)
+        )
+        if explicit:
+            assert isinstance(views, dict)
+            targets: Dict[str, Dict[str, Any]] = {}
+
+            def scan_view(view_name: str, *, reject_match: bool = False) -> None:
+                section = views.get(view_name)
+                raw_rows = section.get("issues") if isinstance(section, dict) else None
+                if not isinstance(raw_rows, list):
+                    raw_rows = findings_for_view(report, view_name)
+                if not raw_rows:
+                    return
+                if isinstance(raw_rows, _IndexedList) and raw_rows._cache is None:
+                    loaded = raw_rows._loaded
+                    decoder = raw_rows._decoder
+                    for idx, elem in enumerate(raw_rows._body):
+                        row: Any = None
+                        key: str | None = None
+                        if idx in loaded:
+                            row = loaded[idx]
+                            if not isinstance(row, dict):
+                                continue
+                            key = issue_identity(row)
+                        elif (
+                            isinstance(elem, list)
+                            and len(elem) == 2
+                            and elem[0] == "ref"
+                            and isinstance(elem[1], str)
+                        ):
+                            uid = elem[1]
+                            entry = ref_cache.get(uid) if ref_cache is not None else None
+                            if entry is not None:
+                                key = entry[0]
+                            else:
+                                decoded = decoder.decode(elem)
+                                if not isinstance(decoded, dict):
+                                    continue
+                                key = issue_identity(decoded)
+                                if ref_cache is not None:
+                                    ref_cache[uid] = (key, issue_build_context_id(decoded))
+                                row = decoded
+                        else:
+                            decoded = decoder.decode(elem)
+                            if not isinstance(decoded, dict):
+                                continue
+                            key = issue_identity(decoded)
+                            row = decoded
+                        if reject_match:
+                            if key in targets:
+                                raise ValueError("问题已抑制或身份有歧义，请刷新后核对")
+                            continue
+                        if key not in requested:
+                            continue
+                        original = raw_rows[idx] if row is None else row
+                        previous = targets.setdefault(key, original)
+                        if not same_issue_revision(previous, original):
+                            raise ValueError("问题身份有歧义，请重新载入报告")
+                    return
+                for original in raw_rows:
+                    if not isinstance(original, dict):
+                        continue
+                    key = issue_identity(original)
+                    if reject_match:
+                        if key in targets:
+                            raise ValueError("问题已抑制或身份有歧义，请刷新后核对")
+                        continue
+                    if key not in requested:
+                        continue
+                    previous = targets.setdefault(key, original)
+                    if not same_issue_revision(previous, original):
+                        raise ValueError("问题身份有歧义，请重新载入报告")
+
+            scan_view(DEFAULT_REPORT_VIEW)
+            scan_view(WITH_NEEDS_REVIEW_REPORT_VIEW)
+            scan_view(SUPPRESSED_REPORT_VIEW, reject_match=True)
+            return targets
+
         default = findings_for_view(report, DEFAULT_REPORT_VIEW)
         inclusive = findings_for_view(report, WITH_NEEDS_REVIEW_REPORT_VIEW)
-        views = report.get("report_views")
-        explicit = isinstance(views, dict) and isinstance(
-            views.get(WITH_NEEDS_REVIEW_REPORT_VIEW), dict
-        )
         originals = list(default)
-        if explicit:
-            originals.extend(inclusive)
-        else:
-            observations = (report.get("metadata") or {}).get("audit_observations") or []
-            originals.extend(obs for obs in observations if isinstance(obs, dict))
-        targets: Dict[str, Dict[str, Any]] = {}
+        observations = (report.get("metadata") or {}).get("audit_observations") or []
+        originals.extend(obs for obs in observations if isinstance(obs, dict))
+        targets = {}
         for original in originals:
             key = issue_identity(original)
             if key not in requested:
@@ -1835,8 +2184,6 @@ class ReportFeedbackService:
         for folded in findings_for_view(report, SUPPRESSED_REPORT_VIEW):
             if issue_identity(folded) in targets:
                 raise ValueError("问题已抑制或身份有歧义，请刷新后核对")
-        if explicit:
-            return targets
 
         # Older reports synthesize the inclusive view on read. Its canonical dedup_key
         # may differ from the one stored in the original finding and its snapshots.
@@ -1884,7 +2231,9 @@ class ReportFeedbackService:
                         raise ValueError("缺少问题身份，请刷新报告")
                     requested.add(item["issue_id"])
                     requested.add(scoped_issue_id(item["issue_id"], issue_build_context_id(item)))
-                authoritative = self._feedback_targets(report, requested)
+                authoritative = self._feedback_targets(
+                    report, requested, ref_cache=self._ref_identities_cache()
+                )
                 resolved = []
                 seen = set()
                 for item in updates:
@@ -1943,7 +2292,11 @@ class ReportFeedbackService:
             feedback_result = self.persist_validation_feedback(updates, progress=progress)
             if progress:
                 progress("report", 0, 0)
-            self.save_report(report)
+            self._preserve_structure_on_save = True
+            try:
+                self.save_report(report)
+            finally:
+                self._preserve_structure_on_save = False
         review_items = feedback_result.get("review_memory_items", [])
         review_memory_result = {
             "recorded": bool(feedback_result.get("review_memory_records")),

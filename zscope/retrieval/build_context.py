@@ -19,6 +19,7 @@ from .indexing_identity import (
     dependencies_current,
     digest_json,
     search_directories_current,
+    strip_non_semantic_compiler_arguments,
     InputValidator,
     include_probes_current,
     validation_pass_cache,
@@ -79,6 +80,55 @@ class BuildContext:
             "source": self.source,
             **json.loads(self.manifest_json),
         }
+
+    @property
+    def semantic_context_id(self) -> str:
+        return semantic_build_context_id(self.to_dict())
+
+
+def semantic_build_context_id(context: Mapping[str, Any]) -> str:
+    """Return a content-bound semantic equivalence digest across output-only flags.
+
+    Two compilation instances share a ``semantic_context_id`` only when their
+    source, directory, compiler tool, response files, environment, complete
+    dependencies, target ABI, include probes/lookups, explicit link target, and
+    effective compiler flags (after stripping ``-o`` and depfile path flags)
+    match exactly. Macro variants such as ``-DFIPS_MODULE`` always remain
+    distinct. Missing or incomplete receipts return ``""`` and never coalesce.
+    """
+    if not isinstance(context, Mapping):
+        return ""
+    if context.get("dependencies_complete") is not True:
+        return ""
+    command = context.get("command")
+    tool = context.get("tool")
+    dependencies = context.get("dependencies")
+    if (
+        not isinstance(command, Mapping)
+        or not isinstance(tool, Mapping)
+        or not isinstance(dependencies, Mapping)
+        or not command.get("source")
+        or not isinstance(command.get("arguments"), list)
+    ):
+        return ""
+    semantic_command = {
+        **dict(command),
+        "arguments": strip_non_semantic_compiler_arguments(command["arguments"]),
+    }
+    manifest: dict[str, Any] = {
+        "schema": "zscope.semantic-build-context.v1",
+        "command": semantic_command,
+        "tool": dict(tool),
+        "dependencies": dict(dependencies),
+        "dependencies_complete": True,
+        "target": dict(context.get("target") or {}),
+        "link_target": dict(context["link_target"]) if context.get("link_target") else None,
+    }
+    if context.get("include_probes") is not None:
+        manifest["include_probes"] = dict(context["include_probes"])
+    if context.get("include_lookups") is not None:
+        manifest["include_lookups"] = dict(context["include_lookups"])
+    return digest_json(manifest)
 
 
 def conflicting_program_owners(rows: Iterable[Mapping[str, Any]]) -> set[str]:

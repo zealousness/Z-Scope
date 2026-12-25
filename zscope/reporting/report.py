@@ -168,11 +168,19 @@ class Issue:
     validator_policy_outcome: Optional[Dict[str, Any]] = None
 
     @classmethod
+    def _valid_fields(cls) -> set[str]:
+        cached = cls.__dict__.get("_cached_valid_fields")
+        if cached is None:
+            cached = {f.name for f in fields(cls)}
+            setattr(cls, "_cached_valid_fields", cached)
+        return cached
+
+    @classmethod
     def from_dict(
         cls, data: Dict[str, Any], context_function: str = "unknown", issue_index: int = 1
     ) -> "Issue":
         """Create an Issue from a dictionary, filtering out unknown fields and providing defaults."""
-        valid_fields = {f.name for f in fields(cls)}
+        valid_fields = cls._valid_fields()
 
         # Mapping for common LLM field variations
         mapping = {
@@ -356,7 +364,8 @@ class ReportGenerator:
         from .artifact_reuse import artifact_reuse_markdown
 
         review_issues = self._needs_review_issues(report)
-        md_content = f"""# Z-SCOPE 分析报告
+        parts: List[str] = [
+            f"""# Z-SCOPE 分析报告
 
 **分析时间**: {report.metadata.get('timestamp', '未记录')}
 **入口函数**: `{report.entry_function}`
@@ -364,18 +373,20 @@ class ReportGenerator:
 
 ## 缺陷摘要统计
 
-"""
-        md_content += (
-            f"**Finding Status**: `{report.finding_status}`\n"
-            f"**Completeness**: `{report.completeness}`"
-            f"{' (incomplete)' if report.completeness != 'complete' else ''}\n\n"
-        )
-        md_content += artifact_reuse_markdown(report.metadata)
+""",
+            (
+                f"**Finding Status**: `{report.finding_status}`\n"
+                f"**Completeness**: `{report.completeness}`"
+                f"{' (incomplete)' if report.completeness != 'complete' else ''}\n\n"
+            ),
+            artifact_reuse_markdown(report.metadata),
+        ]
+        append = parts.append
         if not report.issues:
             if review_issues:
-                md_content += "未发现已确认缺陷；存在待复核项。\n"
+                append("未发现已确认缺陷；存在待复核项。\n")
             else:
-                md_content += "未发现显著缺陷。\n"
+                append("未发现显著缺陷。\n")
         else:
             # Filter out rejected issues for offline report
             reportable_issues = [i for i in report.issues if i.validation_status != "rejected"]
@@ -385,39 +396,39 @@ class ReportGenerator:
             medium = sum(1 for i in reportable_issues if i.impact_level.lower() == "medium")
             low = sum(1 for i in reportable_issues if i.impact_level.lower() == "low")
 
-            md_content += f"| 严重等级 | 数量 |\n| :--- | :--- |\n"
-            md_content += f"| 🔴 Critical | {critical} |\n"
-            md_content += f"| 🟠 High | {high} |\n"
-            md_content += f"| 🟡 Medium | {medium} |\n"
-            md_content += f"| 🔵 Low | {low} |\n\n"
+            append("| 严重等级 | 数量 |\n| :--- | :--- |\n")
+            append(f"| 🔴 Critical | {critical} |\n")
+            append(f"| 🟠 High | {high} |\n")
+            append(f"| 🟡 Medium | {medium} |\n")
+            append(f"| 🔵 Low | {low} |\n\n")
 
             validated = sum(1 for i in reportable_issues if i.validation_status == "validated")
-            md_content += f"**验证状态**: {validated} 已确认\n\n"
+            append(f"**验证状态**: {validated} 已确认\n\n")
 
-            md_content += "## 缺陷列表\n\n"
+            append("## 缺陷列表\n\n")
             for issue in reportable_issues:
                 icon = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵"}.get(
                     issue.impact_level.lower(), "⚪"
                 )
 
-                md_content += f"### {icon} [{issue.id}] {issue.category}: {issue.subcategory}\n"
-                md_content += f"- **所在函数**: `{issue.function}`\n"
-                md_content += f"- **代码位置**: `{issue.location}`\n"
-                md_content += f"- **置信度**: {issue.confidence:.0%}\n"
+                append(f"### {icon} [{issue.id}] {issue.category}: {issue.subcategory}\n")
+                append(f"- **所在函数**: `{issue.function}`\n")
+                append(f"- **代码位置**: `{issue.location}`\n")
+                append(f"- **置信度**: {issue.confidence:.0%}\n")
                 if issue.final_score is not None:
-                    md_content += f"- **综合评分**: {issue.final_score:.0%}\n"
+                    append(f"- **综合评分**: {issue.final_score:.0%}\n")
                 cwe_labels = self._issue_cwe_labels(issue)
                 if cwe_labels:
-                    md_content += f"- **CWE**: {', '.join(cwe_labels)}\n"
+                    append(f"- **CWE**: {', '.join(cwe_labels)}\n")
                 if issue.finding_kind:
-                    md_content += f"- **Finding 类型**: `{issue.finding_kind}`\n"
+                    append(f"- **Finding 类型**: `{issue.finding_kind}`\n")
                 if issue.code_snippet:
-                    md_content += f"\n**相关代码**:\n```c\n{self._normalize_md_text(issue.code_snippet)}\n```\n"
-                md_content += f"\n**问题描述**:\n{self._normalize_md_text(issue.description)}\n"
+                    append(f"\n**相关代码**:\n```c\n{self._normalize_md_text(issue.code_snippet)}\n```\n")
+                append(f"\n**问题描述**:\n{self._normalize_md_text(issue.description)}\n")
                 if issue.reasoning:
-                    md_content += f"\n**分析推理**:\n{self._normalize_md_text(issue.reasoning)}\n"
-                md_content += f"\n**根本原因**:\n{self._normalize_md_text(issue.root_cause)}\n"
-                md_content += f"\n**修复建议**:\n> {self._normalize_md_text(issue.suggested_fix)}\n"
+                    append(f"\n**分析推理**:\n{self._normalize_md_text(issue.reasoning)}\n")
+                append(f"\n**根本原因**:\n{self._normalize_md_text(issue.root_cause)}\n")
+                append(f"\n**修复建议**:\n> {self._normalize_md_text(issue.suggested_fix)}\n")
 
                 if issue.validation_reasoning:
                     status_label = {
@@ -428,24 +439,24 @@ class ReportGenerator:
                         "pending": "⚪ Validator 未完成",
                         "rejected": "❌ Validator 否决",
                     }.get(issue.validation_status, "⚪ Validator 未完成")
-                    md_content += f"\n**{status_label}**:\n{self._normalize_md_text(issue.validation_reasoning)}\n"
+                    append(f"\n**{status_label}**:\n{self._normalize_md_text(issue.validation_reasoning)}\n")
 
                 if issue.llm_explanation:
-                    md_content += (
+                    append(
                         "\n**🤖 决策解释**:\n" f"{self._normalize_md_text(issue.llm_explanation)}\n"
                     )
 
                 if issue.promotion_review_reason:
-                    md_content += (
+                    append(
                         "\n**未晋级为 validated 的原因**:\n"
                         f"{self._normalize_md_text(issue.promotion_review_reason)}\n"
                     )
 
                 if issue.protocol_assessment:
-                    md_content += "\n**对象协议确认的业务范围（扫描时）**:\n"
+                    append("\n**对象协议确认的业务范围（扫描时）**:\n")
                     for assumption in issue.protocol_assessment.get("assumptions", []):
                         answer = assumption.get("answer") or {}
-                        md_content += (
+                        append(
                             "- "
                             + self._normalize_md_text(assumption.get("statement", ""))
                             + "；来源："
@@ -454,48 +465,61 @@ class ReportGenerator:
                         )
 
                 if issue.user_rebuttal:
-                    md_content += (
+                    append(
                         "\n**👤 用户反驳 / 复核说明**:\n"
                         f"{self._normalize_md_text(issue.user_rebuttal)}\n"
                     )
 
-                md_content += "\n---\n"
+                append("\n---\n")
 
         if review_issues:
-            md_content += "\n## 待复核问题\n\n"
+            append("\n## 待复核问题\n\n")
             sub_state_labels = {
                 "model_uncertain": "模型未能判定",
                 "model_rejected_unproven": "模型否决但未获确定性证明",
                 "business_conditional": "条件性风险：业务前提待核实",
                 "protocol_pending": "待补证：技术证据未闭合",
             }
+            primary_reviews = []
+            unproven_rejected_reviews = []
             for issue, raw_review in review_issues:
+                sub_state = (
+                    str(raw_review.get("needs_review_sub_state") or "")
+                    if isinstance(raw_review, dict)
+                    else ""
+                )
+                if sub_state == "model_rejected_unproven":
+                    unproven_rejected_reviews.append((issue, raw_review))
+                else:
+                    primary_reviews.append((issue, raw_review))
+
+            for issue, raw_review in primary_reviews:
                 icon = {"critical": "🔴", "high": "🟠", "medium": "🟡", "low": "🔵"}.get(
                     issue.impact_level.lower(), "⚪"
                 )
-                md_content += f"### {icon} [{issue.id}] {issue.category}: {issue.subcategory}\n"
-                md_content += f"- **所在函数**: `{issue.function}`\n"
-                md_content += f"- **代码位置**: `{issue.location}`\n"
-                md_content += f"- **置信度**: {issue.confidence:.0%}\n"
+                append(f"### {icon} [{issue.id}] {issue.category}: {issue.subcategory}\n")
+                append(f"- **所在函数**: `{issue.function}`\n")
+                append(f"- **代码位置**: `{issue.location}`\n")
+                append(f"- **置信度**: {issue.confidence:.0%}\n")
                 cwe_labels = self._issue_cwe_labels(issue)
                 if cwe_labels:
-                    md_content += f"- **CWE**: {', '.join(cwe_labels)}\n"
+                    append(f"- **CWE**: {', '.join(cwe_labels)}\n")
                 if issue.finding_kind:
-                    md_content += f"- **Finding 类型**: `{issue.finding_kind}`\n"
+                    append(f"- **Finding 类型**: `{issue.finding_kind}`\n")
                 if issue.code_snippet:
-                    md_content += f"\n**相关代码**:\n```c\n{self._normalize_md_text(issue.code_snippet)}\n```\n"
-                md_content += f"\n**问题描述**:\n{self._normalize_md_text(issue.description)}\n"
+                    append(f"\n**相关代码**:\n```c\n{self._normalize_md_text(issue.code_snippet)}\n```\n")
+                append(f"\n**问题描述**:\n{self._normalize_md_text(issue.description)}\n")
                 if issue.reasoning:
-                    md_content += f"\n**分析推理**:\n{self._normalize_md_text(issue.reasoning)}\n"
-                md_content += f"\n**根本原因**:\n{self._normalize_md_text(issue.root_cause)}\n"
-                md_content += f"\n**修复建议**:\n> {self._normalize_md_text(issue.suggested_fix)}\n"
+                    append(f"\n**分析推理**:\n{self._normalize_md_text(issue.reasoning)}\n")
+                append(f"\n**根本原因**:\n{self._normalize_md_text(issue.root_cause)}\n")
+                append(f"\n**修复建议**:\n> {self._normalize_md_text(issue.suggested_fix)}\n")
                 if issue.validation_reasoning:
-                    md_content += (
+                    append(
                         "\n**🟡 Validator 待复核**:\n"
                         f"{self._normalize_md_text(issue.validation_reasoning)}\n"
                     )
                 if issue.llm_explanation:
-                    md_content += (
+                    append(
                         "\n**🤖 决策解释**:\n" f"{self._normalize_md_text(issue.llm_explanation)}\n"
                     )
                 review_presentation = (
@@ -510,46 +534,97 @@ class ReportGenerator:
                 )
                 if sub_state:
                     label = sub_state_labels.get(sub_state, sub_state)
-                    md_content += f"\n**复核子状态**: `{sub_state}`（{label}）\n"
+                    append(f"\n**复核子状态**: `{sub_state}`（{label}）\n")
                 if issue.promotion_review_reason:
-                    md_content += (
+                    append(
                         "\n**未晋级为 validated 的原因**:\n"
                         f"{self._normalize_md_text(issue.promotion_review_reason)}\n"
                     )
                 if isinstance(review_presentation, dict):
                     for assumption in review_presentation.get("business_assumptions", []):
-                        md_content += (
+                        append(
                             "\n- **业务前提（未确认）**: "
                             + self._normalize_md_text(assumption.get("statement", ""))
                             + "\n"
                         )
                     for gap in review_presentation.get("technical_gaps", []):
-                        md_content += "- **技术缺口**: " + self._normalize_md_text(gap) + "\n"
+                        append("- **技术缺口**: " + self._normalize_md_text(gap) + "\n")
                     missing_kinds = review_presentation.get("missing_fact_kinds") or []
                     if missing_kinds:
-                        md_content += (
+                        append(
                             "- **缺失事实清单**: "
                             + ", ".join(f"`{kind}`" for kind in missing_kinds)
                             + "\n"
                         )
                     action = str(review_presentation.get("suggested_action") or "").strip()
                     if action:
-                        md_content += f"- **建议动作**: {self._normalize_md_text(action)}\n"
+                        append(f"- **建议动作**: {self._normalize_md_text(action)}\n")
                 if issue.user_rebuttal:
-                    md_content += (
+                    append(
                         "\n**👤 用户反驳 / 复核说明**:\n"
                         f"{self._normalize_md_text(issue.user_rebuttal)}\n"
                     )
-                md_content += "\n---\n"
+                append("\n---\n")
+
+            if unproven_rejected_reviews:
+                def _cell(value: Any, max_len: int = 160) -> str:
+                    text = " ".join(self._normalize_md_text(value).split()).replace("|", "\\|")
+                    if max_len > 3 and len(text) > max_len:
+                        return text[: max_len - 3].rstrip() + "..."
+                    return text
+
+                append(
+                    f"\n### 模型已否决但未获确定性证明（`model_rejected_unproven`，{len(unproven_rejected_reviews)} 条）\n\n"
+                )
+                append(
+                    "> **复核子状态**: `model_rejected_unproven`（模型否决但未获确定性证明）。"
+                    "以下候选已被 Validator 在调查中否决，但当前尚未完成确定性证明闭合；完整代码片段与证据保留在 JSON 报告中。"
+                    "补齐缺失证据并重新验证后，才能最终定论（确认或拒绝）。\n\n"
+                )
+                append("| ID | 级别 | 所在函数 | 代码位置 | 类别 | 缺失事实 | 摘要 |\n")
+                append("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
+                for issue, raw_review in unproven_rejected_reviews:
+                    review_presentation = (
+                        raw_review.get("needs_review_presentation")
+                        if isinstance(raw_review, dict)
+                        else None
+                    )
+                    missing_kinds = (
+                        review_presentation.get("missing_fact_kinds") or []
+                        if isinstance(review_presentation, dict)
+                        else []
+                    )
+                    if missing_kinds:
+                        missing_cell = "**缺失事实清单**: " + ", ".join(
+                            f"`{kind}`" for kind in missing_kinds[:4]
+                        )
+                        if len(missing_kinds) > 4:
+                            missing_cell += f" (+{len(missing_kinds) - 4})"
+                    else:
+                        missing_cell = "-"
+                    summary_raw = (
+                        issue.validation_reasoning
+                        or issue.llm_explanation
+                        or issue.description
+                        or "-"
+                    )
+                    append(
+                        f"| `{_cell(issue.id, 64)}` | {issue.impact_level.upper()} | "
+                        f"`{_cell(issue.function, 80)}` | `{_cell(issue.location, 120)}` | "
+                        f"{_cell(f'{issue.category}: {issue.subcategory}', 80)} | "
+                        f"{missing_cell} | {_cell(summary_raw, 160)} |\n"
+                    )
+                append("\n")
 
         if report.notes:
-            md_content += "\n## 分析备注\n"
+            append("\n## 分析备注\n")
             for note in report.notes:
-                md_content += f"- {note}\n"
+                append(f"- {note}\n")
 
         path = self.project_root / "report.md"
         with open(path, "w", encoding="utf-8") as f:
-            f.write(md_content)
+            for chunk in parts:
+                f.write(chunk)
         return path
 
     def _translate_verdict(self, verdict: str) -> str:

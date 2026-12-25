@@ -83,18 +83,7 @@ def complete_session_lifecycle(function: Callable[_P, _R]) -> Callable[_P, _R]:
         finally:
             _OWNED_SESSIONS.reset(marker)
             for recorder, session in owned:
-                state = recorder._state_for(session)
-                if state.ended_at is None:
-                    recorder.record_session_end(
-                        session,
-                        state.iterations or 0,
-                        state.context_tokens or 0,
-                        truncated=True,
-                        finish_reason=reason,
-                        cumulative_prompt_tokens=state.cumulative_prompt_tokens,
-                        cumulative_completion_tokens=state.cumulative_completion_tokens,
-                        terminal_tool_valid=False,
-                    )
+                recorder.close_unfinished_session(session, finish_reason=reason)
 
     return wrapped
 
@@ -236,6 +225,7 @@ class ConversationRecorder:
         self._thread_session_counts: Dict[str, int] = {}
         self._agent_session_counts: Dict[tuple[str, str], int] = {}
         self._session_states: Dict[str, _ConversationSessionState] = {}
+        self._ended_sessions: set[str] = set()
         self._manifest_path = self.run_dir / "manifest.json"
         self._index_path = self.run_dir / "index.jsonl"
         if flush_interval_seconds is None:
@@ -410,6 +400,8 @@ class ConversationRecorder:
         terminal_tool_valid: Optional[bool] = None,
     ) -> None:
         with self._locked("record_session_end", session):
+            if session.id in self._ended_sessions and session.id not in self._session_states:
+                return
             state = self._state_for(session)
             if state.ended_at is not None:
                 return
@@ -455,6 +447,38 @@ class ConversationRecorder:
             )
             self._append_index_row(state)
         self._maybe_rewrite_markdown(state, force=True)
+        with self._locked("release_session_state", session):
+            state.recent_exchanges.clear()
+            self._session_states.pop(session.id, None)
+            self._ended_sessions.add(session.id)
+
+    def close_unfinished_session(
+        self,
+        session: ConversationSession,
+        *,
+        finish_reason: str,
+    ) -> None:
+        """Close an owned session only if it has not already ended and been released."""
+        with self._locked("close_unfinished_session", session):
+            if session.id in self._ended_sessions and session.id not in self._session_states:
+                return
+            state = self._session_states.get(session.id)
+            if state is None or state.ended_at is not None:
+                return
+            iterations = state.iterations or 0
+            context_tokens = state.context_tokens or 0
+            cumulative_prompt_tokens = state.cumulative_prompt_tokens
+            cumulative_completion_tokens = state.cumulative_completion_tokens
+        self.record_session_end(
+            session,
+            iterations,
+            context_tokens,
+            truncated=True,
+            finish_reason=finish_reason,
+            cumulative_prompt_tokens=cumulative_prompt_tokens,
+            cumulative_completion_tokens=cumulative_completion_tokens,
+            terminal_tool_valid=False,
+        )
 
     # ------------------------------------------------------------------
     # Provider exchanges and attempts

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import importlib
 import os
@@ -15,9 +16,10 @@ import time
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 if TYPE_CHECKING:
-    from .indexed_report import IndexProgress
+    from .indexed_report import IndexProgress, SharedWriteMeta
 
 LARGE_REPORT_BYTES = 16 * 1024 * 1024
+INDEXED_REPORT_BYTES = 512 * 1024
 
 
 def require_findings_report(value: Any) -> dict[str, Any]:
@@ -97,7 +99,12 @@ def read_report(
     progress: IndexProgress | None = None,
 ) -> Any:
     """Read complete legacy/shared data; optionally share immutable containers."""
-    if indexed and not strict and not immutable and Path(path).stat().st_size >= LARGE_REPORT_BYTES:
+    if (
+        indexed
+        and not strict
+        and not immutable
+        and Path(path).stat().st_size >= min(LARGE_REPORT_BYTES, INDEXED_REPORT_BYTES)
+    ):
         from .indexed_report import open_indexed_report
 
         report = open_indexed_report(Path(path), progress=progress, validate_nodes=validate_nodes)
@@ -146,11 +153,26 @@ def _read_report(path: Path, *, strict: bool = False) -> Any:
 
 
 def write_report_atomic(path: Path, payload: Any, *, shared: bool = True) -> dict[str, float]:
+    timings, _ = _write_report_atomic(path, payload, shared=shared, return_indexed=False)
+    return timings
+
+
+def write_report_atomic_indexed(
+    path: Path, payload: Any, *, shared: bool = True
+) -> tuple[dict[str, float], tuple[Any, os.stat_result] | None]:
+    return _write_report_atomic(path, payload, shared=shared, return_indexed=shared)
+
+
+def _write_report_atomic(
+    path: Path, payload: Any, *, shared: bool = True, return_indexed: bool = False
+) -> tuple[dict[str, float], tuple[Any, os.stat_result] | None]:
     from ..common.scan_profile import current_profile, measure
 
     started = time.monotonic()
     with measure("report_dedup_and_persist_s"):
-        timings = write_json_atomic(path, payload, shared=shared)
+        timings, meta, written_stat = _write_json_atomic_with_meta(
+            path, payload, shared=shared, record_meta=return_indexed
+        )
     timings.setdefault("object_table_seconds", 0.0)
     timings["total_seconds"] = time.monotonic() - started
     # Timing is recorded after fsync without rewriting the report.
@@ -160,22 +182,60 @@ def write_report_atomic(path: Path, payload: Any, *, shared: bool = True) -> dic
     if profile and "phase_timings_seconds" in metadata:
         sidecar.update(profile.snapshot({"total_duration_ms": metadata.get("llm_duration_ms", 0)}))
     write_json_atomic(Path(path).with_suffix(".timings.json"), sidecar)
-    return timings
+
+    indexed_handle: tuple[Any, os.stat_result] | None = None
+    if return_indexed and meta is not None and written_stat is not None:
+        from .indexed_report import open_indexed_from_meta
+
+        stream = Path(path).open("rb")
+        transferred = False
+        try:
+            current_stat = os.fstat(stream.fileno())
+            if (
+                current_stat.st_dev == written_stat.st_dev
+                and current_stat.st_ino == written_stat.st_ino
+                and current_stat.st_size == written_stat.st_size
+            ):
+                digest = meta.digest or hashlib.file_digest(stream, "sha256").hexdigest()
+                indexed_handle = (open_indexed_from_meta(stream, meta, digest), current_stat)
+                transferred = True
+        except OSError:
+            indexed_handle = None
+        finally:
+            if not transferred:
+                stream.close()
+    return timings, indexed_handle
 
 
-def _write_shared(stream: BinaryIO, payload: Any) -> dict[str, float]:
+def _write_shared(
+    stream: BinaryIO, payload: Any, *, record_meta: bool = False
+) -> tuple[dict[str, float], SharedWriteMeta | None]:
+    from .indexed_report import SharedWriteMeta, write_patched_shared
     from .shared_objects import StreamingObjectEncoder
 
+    patched = write_patched_shared(stream, payload)
+    if patched is not None:
+        return patched
     started = time.monotonic()
-    encoder = StreamingObjectEncoder(stream)
+    encoder = StreamingObjectEncoder(stream, record_offsets=record_meta)
     encoder.write(payload)
-    return {
+    timings = {
         "serialization_seconds": encoder.serialization_seconds,
         "write_seconds": encoder.write_seconds,
         "object_table_seconds": (
             time.monotonic() - started - encoder.serialization_seconds - encoder.write_seconds
         ),
     }
+    meta: SharedWriteMeta | None = None
+    if record_meta and encoder.offsets and encoder.root_ref:
+        meta = SharedWriteMeta(
+            offsets=encoder.offsets,
+            digest="",
+            root_ref=encoder.root_ref,
+            table_start=encoder.table_start,
+            table_end=encoder.table_end,
+        )
+    return timings, meta
 
 
 def _write_plain(stream: BinaryIO, payload: Any, compact: bool) -> dict[str, float]:
@@ -212,18 +272,37 @@ def _write_plain(stream: BinaryIO, payload: Any, compact: bool) -> dict[str, flo
 def write_json_atomic(
     path: Path, payload: Any, *, shared: bool = False, compact: bool = False
 ) -> dict[str, float]:
+    timings, _, _ = _write_json_atomic_with_meta(
+        path, payload, shared=shared, compact=compact, record_meta=False
+    )
+    return timings
+
+
+def _write_json_atomic_with_meta(
+    path: Path,
+    payload: Any,
+    *,
+    shared: bool = False,
+    compact: bool = False,
+    record_meta: bool = False,
+) -> tuple[dict[str, float], SharedWriteMeta | None, os.stat_result | None]:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".report-", suffix=".tmp", dir=path.parent)
     temporary = Path(name)
+    meta: SharedWriteMeta | None = None
+    written_stat: os.stat_result | None = None
     try:
         with os.fdopen(fd, "wb") as stream:
-            timings = (
-                _write_shared(stream, payload) if shared else _write_plain(stream, payload, compact)
-            )
+            if shared:
+                timings, meta = _write_shared(stream, payload, record_meta=record_meta)
+            else:
+                timings = _write_plain(stream, payload, compact)
             started = time.monotonic()
             stream.flush()
             os.fsync(stream.fileno())
+            if record_meta:
+                written_stat = os.fstat(stream.fileno())
         temporary.replace(path)
         if os.name == "posix":
             directory_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -232,6 +311,6 @@ def write_json_atomic(
             finally:
                 os.close(directory_fd)
         timings["write_seconds"] += time.monotonic() - started
-        return timings
+        return timings, meta, written_stat
     finally:
         temporary.unlink(missing_ok=True)

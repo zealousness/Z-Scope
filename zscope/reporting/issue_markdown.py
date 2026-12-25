@@ -161,20 +161,27 @@ class _ReviewLoader(_MetadataLoader):
         return result
 
 
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
 def review_region(body: str) -> tuple[int, int] | None:
     """Recognize control comments only outside fenced code, never inside review examples."""
+    if REVIEW_START not in body and REVIEW_END not in body:
+        return None
     markers: list[tuple[str, int, int]] = []
     fence = ""
     offset = 0
     for line in body.splitlines(keepends=True):
-        stripped = line.rstrip("\n").rstrip("\r")
-        match = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", stripped)
-        if match:
-            run, rest = match.groups()
-            if not fence:
-                fence = run
-            elif run[0] == fence[0] and len(run) >= len(fence) and not rest.strip():
-                fence = ""
+        stripped = line.rstrip("\n\r")
+        first = stripped.lstrip(" ")
+        if first and first[0] in "`~" and (len(stripped) - len(first)) <= 3:
+            match = _FENCE_RE.match(stripped)
+            if match:
+                run, rest = match.groups()
+                if not fence:
+                    fence = run
+                elif run[0] == fence[0] and len(run) >= len(fence) and not rest.strip():
+                    fence = ""
         elif not fence and stripped in {REVIEW_START, REVIEW_END}:
             markers.append((stripped, offset, offset + len(line)))
         offset += len(line)

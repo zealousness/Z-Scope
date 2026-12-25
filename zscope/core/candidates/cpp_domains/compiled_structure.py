@@ -307,7 +307,14 @@ class OperationPaths:
         for edge in body.get("cfg_edges", ()):
             self.successors[edge["from"]].add(edge["to"])
 
-    def permits(self, start: dict, end: dict, barriers: list[dict]) -> bool:
+    def permits(
+        self,
+        start: dict,
+        end: dict,
+        barriers: list[dict],
+        *,
+        blocked_edges: set[tuple[int, int]] | frozenset[tuple[int, int]] | None = None,
+    ) -> bool:
         pending = [(start["block"], start["ordinal"])]
         visited = set()
         while pending:
@@ -320,7 +327,10 @@ class OperationPaths:
             if block == end["block"] and after < end["ordinal"] < limit:
                 return True
             if limit == float("inf"):
-                pending.extend((b, -1) for b in self.successors[block])
+                for nxt in self.successors[block]:
+                    if blocked_edges and (block, nxt) in blocked_edges:
+                        continue
+                    pending.append((nxt, -1))
         return False
 
 

@@ -24,13 +24,14 @@ after which the marker lapses and the issue shows its natural state again.
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Iterator, Mapping, Optional
 
 from ..common.issue_identity import (
     first_issue_value,
@@ -143,6 +144,29 @@ class IssueScope:
         )
 
 
+class _ExcludeOneSet(AbstractSet[str]):
+    """O(1) set view excluding one element without copying a large frozenset."""
+
+    __slots__ = ("_backing", "_excluded", "_has_excluded")
+
+    def __init__(self, backing: frozenset[str], excluded: str) -> None:
+        self._backing = backing
+        self._excluded = excluded
+        self._has_excluded = excluded in backing
+
+    def __contains__(self, value: object) -> bool:
+        return value != self._excluded and value in self._backing
+
+    def __iter__(self) -> Iterator[str]:
+        excluded = self._excluded
+        for item in self._backing:
+            if item != excluded:
+                yield item
+
+    def __len__(self) -> int:
+        return len(self._backing) - (1 if self._has_excluded else 0)
+
+
 @dataclass(frozen=True)
 class IssueResolution:
     """One resolved issue plus the eligible ``duplicate_of`` targets.
@@ -152,7 +176,7 @@ class IssueResolution:
     """
 
     scope: IssueScope
-    duplicate_targets: frozenset
+    duplicate_targets: AbstractSet[str]
 
 
 def _issue_object_digest(issue: Mapping[str, Any]) -> str:
@@ -222,7 +246,7 @@ def resolver_from_report(report: Mapping[str, Any], *, report_id: str) -> Resolv
             )
             with scope_lock:
                 scope = scopes.setdefault(requested_issue_id, computed)
-        targets = by_build[scope.build_context_id] - {scope.issue_id}
+        targets = _ExcludeOneSet(by_build[scope.build_context_id], scope.issue_id)
         return IssueResolution(scope=scope, duplicate_targets=targets)
 
     return resolve
@@ -369,6 +393,7 @@ class AcceptanceFeedbackStore:
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA synchronous=NORMAL")
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -404,6 +429,8 @@ class AcceptanceFeedbackStore:
                     outcome_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_acceptance_dispositions_report_issue
+                    ON acceptance_dispositions(report_id, issue_id);
                 """
             )
             conn.commit()

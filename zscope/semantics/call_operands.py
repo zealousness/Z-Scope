@@ -22,20 +22,70 @@ class CallOperand:
     trusted: bool
 
 
-def is_literal_string(expression: str) -> bool:
+_C99_PRI_FORMAT_MACRO_RE = re.compile(
+    r"^PRI[diouxX](?:8|16|32|64|PTR|MAX|LEAST(?:8|16|32|64)|FAST(?:8|16|32|64))$"
+)
+_QUOTED_STRING_LITERAL_RE = re.compile(r'^(?:u8|u|U|L)?"(?:\\.|[^"\\])*"$', re.S)
+
+
+def _is_literal_string_tokens(tokens: list[str]) -> bool:
     from .contract_compiler import unparen
 
-    tokens = unparen(code_tokens(expression))
-    tokens = [
+    tokens = unparen(tokens)
+    if not tokens:
+        return False
+    # Support simple literal ternary selection `cond ? "fmt1" : "fmt2"`.
+    depth_p = 0
+    depth_b = 0
+    q_idx = -1
+    colon_idx = -1
+    ternary_depth = 0
+    for i, tok in enumerate(tokens):
+        if tok == "(":
+            depth_p += 1
+        elif tok == ")":
+            depth_p = max(0, depth_p - 1)
+        elif tok == "[":
+            depth_b += 1
+        elif tok == "]":
+            depth_b = max(0, depth_b - 1)
+        elif depth_p == 0 and depth_b == 0:
+            if tok == "?":
+                if q_idx < 0:
+                    q_idx = i
+                ternary_depth += 1
+            elif tok == ":" and ternary_depth > 0:
+                ternary_depth -= 1
+                if ternary_depth == 0 and colon_idx < 0:
+                    colon_idx = i
+                    break
+    if q_idx > 0 and colon_idx > q_idx + 1 and colon_idx + 1 < len(tokens):
+        return _is_literal_string_tokens(tokens[q_idx + 1 : colon_idx]) and _is_literal_string_tokens(
+            tokens[colon_idx + 1 :]
+        )
+
+    filtered = [
         token
         for i, token in enumerate(tokens)
         if not (
             token in {"u8", "u", "U", "L"} and i + 1 < len(tokens) and tokens[i + 1].startswith('"')
         )
     ]
-    return bool(tokens) and all(
-        re.fullmatch(r'(?:u8|u|U|L)?"(?:\\.|[^"\\])*"', token, re.S) for token in tokens
-    )
+    if not filtered:
+        return False
+    has_string = False
+    for token in filtered:
+        if _QUOTED_STRING_LITERAL_RE.fullmatch(token):
+            has_string = True
+        elif _C99_PRI_FORMAT_MACRO_RE.fullmatch(token):
+            continue
+        else:
+            return False
+    return has_string
+
+
+def is_literal_string(expression: str) -> bool:
+    return _is_literal_string_tokens(code_tokens(expression))
 
 
 def call_operands(

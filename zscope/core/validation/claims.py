@@ -526,17 +526,34 @@ def replay_positive_claim(
 
 def _site_local_refutation(issue: Mapping, fact: Mapping) -> bool:
     """A partial investigation needs a self-contained contradiction at the reported site."""
-    contradicted = set(issue.get("obligation_positive_conditions") or ()).intersection(
-        fact.get("condition_ids") or ()
+    from .condition_tasks import UNIVERSAL_COUNTERFACTS
+    from ...tools.read_code import current_tool_build
+
+    fact_cids = set(fact.get("condition_ids") or ())
+    outcome = fact.get("condition_outcome")
+    contradicted_positive = set(issue.get("obligation_positive_conditions") or ()).intersection(
+        fact_cids
     )
-    if not contradicted or fact.get("condition_outcome") != "refuted":
+    local_counterfacts = (
+        set(issue.get("obligation_counterfact_kinds") or ()) - set(UNIVERSAL_COUNTERFACTS)
+    ).intersection(fact_cids)
+    refuted_positive = bool(contradicted_positive and outcome == "refuted")
+    supported_counterfact = bool(local_counterfacts and outcome in (None, "", "supported"))
+    if not (refuted_positive or supported_counterfact):
         return False
     binding = binding_for_issue(issue)
-    if (binding and binding.profile.mechanism_family == "protocol"
-            and contradicted.isdisjoint({"current_protocol_state", "current_state", "feasible_path"})):
-        # Source can contradict the starting state or path. Calling a transition
-        # harmless does not establish the caller's protocol or unit contract.
-        return False
+    if binding and binding.profile.mechanism_family == "protocol":
+        allowed_protocol = {
+            "current_protocol_state",
+            "current_state",
+            "feasible_path",
+            "path_unreachable",
+        }
+        matched = contradicted_positive if refuted_positive else local_counterfacts
+        if matched.isdisjoint(allowed_protocol):
+            # Source can contradict the starting state or path. Calling a transition
+            # harmless does not establish the caller's protocol or unit contract.
+            return False
     absolute, _, number = str(issue.get("location") or "").rpartition(":")
     filename = str(issue.get("file_path") or issue.get("file") or absolute).replace("\\", "/")
     path_hash = hashlib.sha256(absolute.encode()).hexdigest() if absolute else ""
@@ -560,19 +577,75 @@ def _site_local_refutation(issue: Mapping, fact: Mapping) -> bool:
         inputs = current_input_fact_records(_mapping(issue.get("validator_evidence_ref_catalog")),
                                             _mapping(issue.get("decision_fact_slice")), build)
     obligation = _mapping(issue.get("security_obligation"))
+    allowed_subjects = {
+        value
+        for value in (
+            issue.get("source_identity"),
+            issue.get("sink_identity"),
+            issue.get("resource_identity"),
+            obligation.get("source_uid"),
+            obligation.get("sink_uid"),
+            obligation.get("subject_uid"),
+        )
+        if value
+    }
     for ref in backing:
         endpoint = inputs.get(ref, {})
-        role = endpoint.get("fact_kind")
+        role = str(endpoint.get("fact_kind") or "")
         if role in ("source", "sink") and endpoint.get("subject_uid") and endpoint["subject_uid"] in (
             issue.get(role + "_identity"), obligation.get(role + "_uid"), obligation.get("subject_uid")
         ):
             continue
+        if (
+            (
+                role.startswith(("event:", "indexed_"))
+                or role in {"type_layout", "guard_dominance", "value_range"}
+            )
+            and (not endpoint.get("subject_uid") or endpoint["subject_uid"] in allowed_subjects)
+        ):
+            # Authoritative input facts from the candidate's current decision_fact_slice
+            # (e.g. indexed_type_layout, indexed_guard_dominance, event:expression) may
+            # accompany a site read without replacing at_site proof.
+            continue
         observation = _mapping(catalog.get(ref))
-        if observation.get("tool_name") != "read_code" or not observation.get("dependency_code_hash"):
+        tool_name = observation.get("tool_name")
+        if (
+            tool_name in {"search_code", "query_validation_facts"}
+            and observation.get("dependency_code_hash")
+            and (not build or current_tool_build(dict(observation), build))
+        ):
+            # Auxiliary navigation observations may accompany a site read without
+            # invalidating a local refutation, but cannot replace at_site proof.
+            continue
+        if tool_name != "read_code" or not observation.get("dependency_code_hash"):
             return False
         if (issue.get("candidate_uid") and observation.get("local_dependency_of") == issue["candidate_uid"]
                 and observation.get("read_receipt")):
             continue
+        if (
+            issue.get("candidate_uid")
+            and observation.get("same_tu_non_callable_decl_of") == issue["candidate_uid"]
+            and observation.get("same_tu_dependency") is True
+            and observation.get("read_receipt")
+            and (not build or build in (observation.get("build_context_ids") or ()))
+        ):
+            # Same-TU non-callable declarations (struct/typedef/enum/macro/static table
+            # lines outside any function body in the candidate's file) are direct local
+            # dependencies when paired with a site read.
+            continue
+        if (
+            observation.get("same_tu_dependency") is True
+            and observation.get("read_receipt")
+            and (not build or build in (observation.get("build_context_ids") or ()))
+        ):
+            # Included macro/header definitions compiled into this TU's exact build
+            # context (e.g. .inc/.h macro bodies longer than prefetch limits) are
+            # direct local site dependencies when paired with a site read.
+            loc = _mapping(observation.get("location"))
+            source = str(loc.get("file") or "").replace("\\", "/")
+            exact_file = source == filename or (path_hash and loc.get("absolute_path_hash") == path_hash)
+            if not exact_file:
+                continue
         loc = _mapping(observation.get("location"))
         source = str(loc.get("file") or "").replace("\\", "/")
         start, end = loc.get("start_line"), loc.get("end_line")
@@ -589,7 +662,14 @@ def _site_local_refutation(issue: Mapping, fact: Mapping) -> bool:
             return False
         within_function = (type(lower) is int and type(upper) is int
                            and lower <= line <= upper and lower <= start <= end <= upper)
-        if not within_function and not (start == line == end):
+        verified_site_read = (
+            bool(issue.get("candidate_uid"))
+            and observation.get("site_local_read_of") == issue.get("candidate_uid")
+            and observation.get("same_tu_dependency") is True
+            and bool(observation.get("read_receipt"))
+            and start <= line <= end
+        )
+        if not within_function and not verified_site_read and not (start == line == end):
             return False
         at_site |= start <= line <= end
     return at_site

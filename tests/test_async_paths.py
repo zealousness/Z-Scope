@@ -170,11 +170,15 @@ def test_candidate_native_replay_feedback_and_json_authority(async_project, tmp_
     assert not validate(async_project, store, issue)["issues"]
 
 
-def test_experimental_default_and_current_bindings(async_project):
+def test_default_enabled_rule_and_current_bindings(async_project):
     from zscope.rules.catalog import EffectiveRuleSet, RuleCatalog
 
     policy = EffectiveRuleSet.build(RuleCatalog.builtin(), language="c_cpp", backend="clang").policy
-    assert not candidates(async_project, "free_join", policy)
+    assert candidates(async_project, "free_join", policy)
+    disabled_policy = EffectiveRuleSet.build(
+        RuleCatalog.builtin(), language="c_cpp", backend="clang", disabled_ids=[RULE]
+    ).policy
+    assert not candidates(async_project, "free_join", disabled_policy)
     (issue,) = candidates(async_project, "free_join")
     altered = deepcopy(issue)
     altered["evidence_pack"]["object_protocol_path"]["schedule"]["worker"]["complete"] = True

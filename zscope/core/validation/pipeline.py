@@ -1022,9 +1022,17 @@ class ValidationPipeline:
         issue["rejection_source"] = "validator_without_deterministic_proof"
         issue["validator_rejection_proof_status"] = "not_reproduced"
         issue["validator_rejection_proof_failure"] = "no_current_deterministic_rejection_proof"
+        semantic_failures = list(semantic_replay.failures)
+        if semantic_failures:
+            issue["validator_semantic_rejection_failures"] = semantic_failures
         issue["promotion_review_reason"] = promotion_review_reason(issue, kind="rejected_unproven")
+        failure_note = (
+            f"（语义反驳回放未通过：{', '.join(semantic_failures[:3])}）"
+            if semantic_failures
+            else ""
+        )
         issue["validation_reasoning"] = (
-            "模型否决该候选但未给出确定性反驳证明，候选保留待人工复核。"
+            f"模型否决该候选但未给出确定性反驳证明{failure_note}，候选保留待人工复核。"
             + str(val_data.get("reasoning") or "")
         ).strip()
         preserve_issue_location(issue, val_data)

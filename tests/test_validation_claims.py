@@ -538,3 +538,146 @@ def test_corrected_category_rechecks_new_obligation_and_cwe(tmp_path):
     assert issue["obligation_origin"] == "validator_category_recheck"
     assert issue["obligation_profile_id"] == "resource_lifecycle"
     assert not issue["missing_fact_kinds"]
+
+
+def test_site_local_refutation_admits_authoritative_decision_slice_facts():
+    from zscope.core.validation.claims import replay_semantic_counter_claim
+    from zscope.core.validation.runner import ValidationRunner
+
+    def _run(*, include_site: bool, layout_subject: str = "") -> bool:
+        issue = _issue()
+        build = issue["build_context_id"]
+        issue.update(
+            validation_mode="balanced",
+            file="unit.c",
+            function="run",
+            line=8,
+            evidence_pack={
+                "ast_cfg": {
+                    "clang_tooling": {
+                        "function": "run",
+                        "range": {"start_line": 5, "end_line": 10},
+                    }
+                }
+            },
+            security_obligation={"subject_uid": "pointer"},
+            obligation_positive_conditions=["feasible_path"],
+            missing_fact_kinds=["caller_contract"],
+        )
+        layout_fact = {
+            "fact_uid": "FACT_LAYOUT",
+            "fact_kind": "indexed_type_layout",
+            "subject_uid": layout_subject,
+            "build_context_id": build,
+            "code_hash": "SNAP_CURRENT",
+            "function_uid": "run",
+            "location": {"file": "unit.c", "start_line": 2, "end_line": 2},
+        }
+        expr_fact = {
+            "fact_uid": "FACT_EXPR",
+            "fact_kind": "event:expression",
+            "subject_uid": "",
+            "build_context_id": build,
+            "code_hash": "SNAP_CURRENT",
+            "function_uid": "run",
+            "location": {"file": "unit.c", "start_line": 8, "end_line": 8},
+        }
+        issue["decision_fact_slice"]["facts"].extend([layout_fact, expr_fact])
+        issue["decision_fact_slice"]["fact_uids"].extend(["FACT_LAYOUT", "FACT_EXPR"])
+        issue["validator_evidence_ref_catalog"]["FACT_LAYOUT"] = {"kind": "decision_fact"}
+        issue["validator_evidence_ref_catalog"]["FACT_EXPR"] = {"kind": "decision_fact"}
+
+        site = {
+            "tool_name": "read_code",
+            "dependency_code_hash": "source",
+            "build_context_ids": [build],
+            "location": {"file": "unit.c", "start_line": 6, "end_line": 9},
+        }
+        catalog = {"TOOLFACT_SITE": site} if include_site else {}
+        refs = (["TOOLFACT_SITE"] if include_site else []) + ["FACT_LAYOUT", "FACT_EXPR"]
+        fact = {
+            "fact_uid": "FACT_V3_COUNTER",
+            "fact_kind": "counterexample",
+            "subject_uid": "pointer",
+            "claim_scope": "candidate_premise",
+            "condition_ids": ["feasible_path"],
+            "condition_outcome": "refuted",
+            "producer_engine": "validator_readonly_tool_session",
+            "dependency_code_hash": "digest",
+            "locations": [site["location"]],
+            "evidence_refs": refs,
+            "build_context_id": build,
+        }
+        result = {**_rejected(), "pass": "investigation_synthesis", "evidence_refs": [fact["fact_uid"]]}
+        ValidationRunner._apply_v3_investigation_facts(
+            issue,
+            result,
+            {"validator_investigation_facts": [fact], "validator_tool_fact_catalog": catalog},
+        )
+        return replay_semantic_counter_claim(issue, result).accepted
+
+    assert _run(include_site=True, layout_subject="") is True
+    assert _run(include_site=True, layout_subject="pointer") is True
+    # Input facts alone cannot replace an actual at-site read_code observation.
+    assert _run(include_site=False, layout_subject="") is False
+    # A foreign subject_uid must still be rejected.
+    assert _run(include_site=True, layout_subject="unrelated-object") is False
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("decl_and_verified_site", True),
+        ("decl_only_no_site", False),
+        ("wrong_candidate_uid", False),
+        ("missing_receipt", False),
+        ("foreign_tu", False),
+    ],
+)
+def test_site_local_refutation_same_tu_decl_and_verified_site_read(mode: str, expected: bool):
+    from zscope.core.validation.claims import _site_local_refutation
+
+    cand_uid = "CAND-1"
+    build = "build-1"
+    site_obs = {
+        "tool_name": "read_code",
+        "dependency_code_hash": "h1",
+        "build_context_ids": [build],
+        "same_tu_dependency": mode != "foreign_tu",
+        "read_receipt": "" if mode == "missing_receipt" else "rcpt-site",
+        "site_local_read_of": "OTHER-CAND" if mode == "wrong_candidate_uid" else cand_uid,
+        "location": {"file": "unit.c", "start_line": 3, "end_line": 10},
+    }
+    decl_obs = {
+        "tool_name": "read_code",
+        "dependency_code_hash": "h2",
+        "build_context_ids": [build],
+        "same_tu_dependency": mode != "foreign_tu",
+        "read_receipt": "" if mode == "missing_receipt" else "rcpt-decl",
+        "same_tu_non_callable_decl_of": "OTHER-CAND" if mode == "wrong_candidate_uid" else cand_uid,
+        "location": {"file": "unit.c", "start_line": 1, "end_line": 2},
+    }
+    issue = {
+        "candidate_uid": cand_uid,
+        "build_context_id": build,
+        "file": "unit.c",
+        "function": "run",
+        "line": 8,
+        "evidence_pack": {
+            "ast_cfg": {
+                "clang_tooling": {
+                    "function": "run",
+                    "range": {"start_line": 5, "end_line": 10},
+                }
+            }
+        },
+        "obligation_positive_conditions": ["feasible_path"],
+        "v3_tool_fact_catalog": {"SITE": site_obs, "DECL": decl_obs},
+    }
+    refs = ["DECL"] if mode == "decl_only_no_site" else ["SITE", "DECL"]
+    fact = {
+        "condition_ids": ["feasible_path"],
+        "condition_outcome": "refuted",
+        "evidence_refs": refs,
+    }
+    assert _site_local_refutation(issue, fact) is expected

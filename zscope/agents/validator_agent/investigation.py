@@ -188,9 +188,11 @@ class InvestigationSession:
         self.fact_ids: set[str] = set()
         obligation = self.evidence_slice.get("obligation")
         obligation = obligation if isinstance(obligation, dict) else {}
-        from ...rules.validation_obligations import RULE_EFFECT_CONDITIONS
+        from ...rules.validation_obligations import PROTOCOL_EFFECT_CONDITIONS, RULE_EFFECT_CONDITIONS
 
-        self.rule_conditions = RULE_EFFECT_CONDITIONS.get(str(obligation.get("rule_id") or ""), ())
+        self.rule_id = str(obligation.get("rule_id") or "")
+        self.rule_conditions = RULE_EFFECT_CONDITIONS.get(self.rule_id, ())
+        self.is_protocol_effect_rule = self.rule_id in PROTOCOL_EFFECT_CONDITIONS
         self.positive_conditions = obligation.get("positive_conditions") or ()
         self.counter_conditions = obligation.get("counterfact_kinds") or ()
         self.candidate_uid = str(
@@ -256,6 +258,14 @@ class InvestigationSession:
         self.fact_progress: set[tuple[str, ...]] = set()
         self.observed_queries: List[Dict[str, Any]] = []
         self._locally_prefetched_queries: List[Dict[str, Any]] = []
+        self._candidate_file: str = ""
+        self._candidate_line: int = 0
+        self._candidate_usr: str = ""
+        self._candidate_span: tuple[int, int] | None = None
+        self._direct_callee_spans: list[tuple[str, int, int, str]] = []
+        self._same_file_all_function_spans: list[tuple[str, int, int]] = []
+        self._same_file_other_function_spans: list[tuple[int, int]] = []
+        self._same_file_function_spans_known: bool = False
         self.query_reuse = self.query_plans.metrics()
         self.local_prefetch_queries = 0
         self._local_context_prefetched = False
@@ -338,23 +348,35 @@ class InvestigationSession:
         if self.rule_conditions:
             properties["rule_condition"] = {
                 "type": "string", "enum": list(self.rule_conditions),
-                "description": "For a positive rule witness, also quote its complete source_line.",
+                "description": (
+                    "Name the protocol condition supported or refuted, and quote its complete source_line."
+                    if self.is_protocol_effect_rule
+                    else "For a positive rule witness, also quote its complete source_line."
+                ),
             }
         if self.assumptions or self.rule_conditions:
             properties["source_line"] = {
                 "type": "string",
                 "minLength": 1,
                 "description": (
-                    "Quote a current read_code excerpt to discharge an assumption, or a complete "
+                    "Quote a complete line from a current read_code receipt for any supporting or "
+                    "refuting protocol rule_condition, or an excerpt to discharge an assumption."
+                    if self.is_protocol_effect_rule
+                    else "Quote a current read_code excerpt to discharge an assumption, or a complete "
                     "line for a positive rule witness. Optional for ordinary or refuting facts."
                 ),
             }
-        if self.conditions is not None:
+        condition_enum = (
+            list(self.conditions.rows)
+            if self.conditions is not None
+            else list(dict.fromkeys([*self.positive_conditions, *self.counter_conditions]))
+        )
+        if condition_enum:
             properties["condition_ids"] = {
                 "type": "array",
                 "minItems": 1,
-                "maxItems": len(self.conditions.rows),
-                "items": {"type": "string", "enum": list(self.conditions.rows)},
+                "maxItems": len(condition_enum),
+                "items": {"type": "string", "enum": condition_enum},
                 "description": "Conditions this current evidence supports or refutes.",
             }
             properties["condition_outcome"] = {
@@ -475,7 +497,14 @@ class InvestigationSession:
             session_directive += (
                 "For confirmation record each required rule_condition with its source_line from "
                 "a current read_code receipt and cite the resulting facts in the final tool. "
-                "Show the concrete failing path and its observable effect, or the untrusted "
+                + (
+                    "For refutation of this protocol rule, also set rule_condition, matching "
+                    "condition_ids, condition_outcome='refuted' and the exact complete source_line "
+                    "from a current read_code receipt. "
+                    if self.is_protocol_effect_rule
+                    else ""
+                )
+                + "Show the concrete failing path and its observable effect, or the untrusted "
                 "size origin and the feasible uncapped allocation path. Cite distinct complete lines for both conditions: "
                 + ", ".join(self.rule_conditions) + ".\n"
             )
@@ -689,7 +718,10 @@ class InvestigationSession:
                     "source_line matching an excerpt in the cited evidence_refs",
                 }
             fact["assumption_witness"] = {**witness, "assumption": assumption}
-        if rule_condition and (outcome != "refuted" or rule_condition in condition_ids):
+        if rule_condition and (
+            outcome != "refuted"
+            or (self.is_protocol_effect_rule and rule_condition in condition_ids)
+        ):
             witness = self._source_witness(refs, args.get("source_line", ""), exact_line=True)
             if not witness:
                 return {
@@ -873,6 +905,91 @@ class InvestigationSession:
             self.review_session.record_result(name, args, result)
         return result
 
+    @staticmethod
+    def _ranges_overlap(start_a: int, end_a: int, start_b: int, end_b: int) -> bool:
+        return start_a <= end_b and start_b <= end_a
+
+    def _tag_read_code_dependency(self, record: Dict[str, Any]) -> None:
+        """Stamp verified build-scoped dependency tags onto an admitted ``read_code`` record."""
+        if (
+            record.get("tool_name") != "read_code"
+            or not record.get("read_receipt")
+            or not self.candidate_uid
+        ):
+            return
+        loc = record.get("location")
+        if not isinstance(loc, Mapping):
+            return
+        r_file = str(loc.get("file") or "").replace("\\", "/")
+        r_start = loc.get("start_line")
+        r_end = loc.get("end_line")
+        if (
+            not r_file
+            or type(r_start) is not int
+            or type(r_end) is not int
+            or r_start <= 0
+            or r_end < r_start
+        ):
+            return
+        r_builds = set(record.get("build_context_ids") or ())
+        same_candidate_file = bool(self._candidate_file and r_file == self._candidate_file)
+        overlaps_candidate = same_candidate_file and (
+            (
+                self._candidate_span is not None
+                and self._ranges_overlap(
+                    r_start, r_end, self._candidate_span[0], self._candidate_span[1]
+                )
+            )
+            or (self._candidate_line > 0 and r_start <= self._candidate_line <= r_end)
+        )
+        same_tu = record.get("same_tu_dependency") is True
+
+        # 1. Verified direct callee or expanded macro span (any length, same-TU or linked TU).
+        if not overlaps_candidate and not record.get("local_dependency_of"):
+            for c_file, c_start, c_end, c_build in self._direct_callee_spans:
+                if r_file != c_file:
+                    continue
+                if c_build and c_build not in r_builds:
+                    continue
+                if c_start <= r_start <= r_end <= c_end:
+                    record["local_dependency_of"] = self.candidate_uid
+                    break
+                if (
+                    same_candidate_file
+                    and same_tu
+                    and self._same_file_function_spans_known
+                    and self._ranges_overlap(r_start, r_end, c_start, c_end)
+                    and not any(
+                        self._ranges_overlap(r_start, r_end, os_line, oe_line)
+                        for os_line, oe_line in self._same_file_other_function_spans
+                    )
+                ):
+                    record["local_dependency_of"] = self.candidate_uid
+                    break
+
+        if not (same_candidate_file and same_tu and self._same_file_function_spans_known):
+            return
+
+        # 2. Same-file non-callable declaration range (struct/typedef/enum/macro/static table
+        #    lines that do not overlap any function body in this TU's file).
+        if not overlaps_candidate and not any(
+            self._ranges_overlap(r_start, r_end, fs_line, fe_line)
+            for _usr, fs_line, fe_line in self._same_file_all_function_spans
+        ):
+            record["same_tu_non_callable_decl_of"] = self.candidate_uid
+
+        # 3. Same-file bounded site read covering the reported line without leaking into any
+        #    non-callee function body (handles signature/header lines and macro-generated sites).
+        if (
+            self._candidate_line > 0
+            and r_start <= self._candidate_line <= r_end
+            and not any(
+                self._ranges_overlap(r_start, r_end, os_line, oe_line)
+                for os_line, oe_line in self._same_file_other_function_spans
+            )
+        ):
+            record["site_local_read_of"] = self.candidate_uid
+
     def _admit_observation(
         self, name: str, args: Any, tool_result: Dict[str, Any], qid: str, succeeded: bool
     ) -> Dict[str, Any]:
@@ -948,6 +1065,8 @@ class InvestigationSession:
         if name == "read_code" and isinstance(source, Mapping):
             record["source_revision"] = source.get("revision")
             record["read_receipt"] = source.get("read_receipt")
+            if source.get("same_tu_dependency") is True:
+                record["same_tu_dependency"] = True
             if source.get("absolute_path_hash"):
                 record["location"]["absolute_path_hash"] = source["absolute_path_hash"]
             if isinstance(args, dict) and args.get("build_context_id") not in {
@@ -957,6 +1076,7 @@ class InvestigationSession:
                 record["build_context_ids"] = sorted(
                     set(record["build_context_ids"]) | {args["build_context_id"]}
                 )
+            self._tag_read_code_dependency(record)
         self.tool_fact_catalog[ref] = record
         if self.conditions is not None:
             record["query_id"] = qid
@@ -1327,6 +1447,14 @@ class InvestigationSession:
             return matches[0] if len(matches) == 1 else None
 
         candidate = symbol(candidate_hint, file, line) if file else None
+        self._candidate_file = str(file or "").replace("\\", "/")
+        self._candidate_line = line
+        self._candidate_usr = str(candidate.get("usr") or "") if candidate else ""
+        self._candidate_span = (
+            (candidate["start_line"], candidate["end_line"])
+            if candidate and candidate.get("file") == self._candidate_file
+            else None
+        )
 
         def definition_key(record: Dict[str, Any]) -> Any:
             return record.get("symbol_id") or (
@@ -1347,6 +1475,82 @@ class InvestigationSession:
                     if key == "callees" and direct:
                         short_defs[identity] = neighbor
             neighbors[key] = list(unique.values())
+
+        direct_targets: set[str] = set()
+        direct_callee_rows: list[Dict[str, Any]] = []
+        if scoped and candidate:
+            direct_callee_rows = [
+                row for row in scoped.get_callees(candidate["usr"])
+                if row.get("usr") and row.get("call_type") == "direct"
+                and row.get("build_context_id") == self.build_context_id
+                and row.get("usr") != self._candidate_usr
+            ]
+            direct_targets = {row["usr"] for row in direct_callee_rows}
+
+        seen_direct_spans: set[tuple[str, int, int, str]] = set()
+        resolved_callee_usrs: set[str] = set()
+
+        def register_direct_span(item: Dict[str, Any]) -> None:
+            item_usr = str(item.get("usr") or "")
+            if self._candidate_usr and item_usr and item_usr == self._candidate_usr:
+                return
+            span_key = (
+                str(item.get("file") or "").replace("\\", "/"),
+                int(item.get("start_line") or 0),
+                int(item.get("end_line") or 0),
+                str(item.get("build_context_id") or ""),
+            )
+            if span_key[0] and 0 < span_key[1] <= span_key[2] and span_key not in seen_direct_spans:
+                seen_direct_spans.add(span_key)
+                self._direct_callee_spans.append(span_key)
+                if item_usr:
+                    resolved_callee_usrs.add(item_usr)
+
+        if scoped and candidate:
+            for item in short_defs.values():
+                if item.get("kind") != "macro" and item.get("usr") in direct_targets:
+                    register_direct_span(item)
+            for row in direct_callee_rows:
+                if len(seen_direct_spans) >= 32:
+                    break
+                callee_usr = str(row.get("usr") or "")
+                if not callee_usr or callee_usr in resolved_callee_usrs:
+                    continue
+                resolved = scoped.prefetch_function_span(
+                    str(row.get("name") or ""),
+                    access,
+                    usr=callee_usr,
+                    file_hint=access.relative_source(row.get("filename")) if row.get("filename") else "",
+                    linked_neighbor=True,
+                    links_loader=load_links,
+                )
+                if resolved is not None:
+                    register_direct_span(resolved)
+
+        if scoped and self._candidate_file:
+            file_spans = scoped.file_function_spans(self._candidate_file, access)
+            if file_spans is not None:
+                self._same_file_function_spans_known = True
+                self._same_file_all_function_spans = list(file_spans)
+                other_spans: list[tuple[int, int]] = []
+                for fn_usr, fn_start, fn_end in file_spans:
+                    if self._candidate_usr and fn_usr == self._candidate_usr:
+                        continue
+                    if self._candidate_span and (fn_start, fn_end) == self._candidate_span:
+                        continue
+                    if fn_usr and fn_usr in direct_targets:
+                        continue
+                    if (
+                        self._candidate_span is None
+                        and self._candidate_line > 0
+                        and fn_start <= self._candidate_line <= fn_end
+                    ):
+                        continue
+                    other_spans.append((fn_start, fn_end))
+                self._same_file_other_function_spans = other_spans
+
+        for existing_record in self.tool_fact_catalog.values():
+            self._tag_read_code_dependency(existing_record)
 
         replayed_reads: list[Dict[str, Any]] = [
             entry["current_result"] for entry in replayed if entry["tool"] == "read_code"
@@ -1426,10 +1630,15 @@ class InvestigationSession:
                         "candidate_uid": self.candidate_uid, "file": candidate["file"],
                         "start_line": start, "end_line": end,
                     }
-                short_defs.update(
-                    (definition_key(macro), macro)
-                    for macro in self._prefetch_macros(read_tool, access, records, candidate, candidate_code)
+                prefetched_macros = self._prefetch_macros(
+                    read_tool, access, records, candidate, candidate_code
                 )
+                short_defs.update((definition_key(macro), macro) for macro in prefetched_macros)
+                if scoped:
+                    for macro in prefetched_macros:
+                        register_direct_span(macro)
+                    for existing_record in self.tool_fact_catalog.values():
+                        self._tag_read_code_dependency(existing_record)
                 if not self.build_context_id or record.get("read_receipt"):
                     projected = self._prefetch_evidence_slice(code, source, candidate_ref, access)
         elif file and line:
@@ -1455,13 +1664,6 @@ class InvestigationSession:
                 rank = 1 if record["macro"]["form"] == "function_like" else 2
             return rank, record["file"], record["start_line"], record.get("symbol_id") or record["name"]
 
-        direct_targets = set()
-        if scoped and candidate and any(item["kind"] != "macro" for item in short_defs.values()):
-            direct_targets = {
-                row["usr"] for row in scoped.get_callees(candidate["usr"])
-                if row.get("usr") and row.get("call_type") == "direct"
-                and row.get("build_context_id") == self.build_context_id
-            }
         for record in sorted(short_defs.values(), key=read_order):
             start, end = record["start_line"], record["end_line"]
             size = end - start + 1
@@ -1755,6 +1957,91 @@ class InvestigationSession:
                         + ". Cite a recorded FACT_V3 or record each supported kind from current "
                         "reads. If evidence is unavailable, finish uncertain.",
                     }
+            if (parsed.verdict == "rejected" and self.pass_kind == "investigation_synthesis"
+                    and self.input_data.get("autonomous_validation") is True):
+                from ...core.validation.condition_tasks import UNIVERSAL_COUNTERFACTS
+
+                cited = set(refs)
+                all_facts = [*self.investigation_facts, *(f for f, _ in confirmed + inline)]
+                counters = [
+                    fact
+                    for fact in all_facts
+                    if fact["fact_uid"] in cited
+                    and fact.get("fact_kind") == "counterexample"
+                    and (not self.subject_uid or fact.get("subject_uid") == self.subject_uid)
+                ]
+                if self.subject_uid and not counters:
+                    return {
+                        "valid": False,
+                        "error": (
+                            "Rejected requires a cited counterexample fact recorded from current "
+                            f"reads (fact_kind='counterexample', subject_uid='{self.subject_uid}', "
+                            "claim_scope='candidate_premise'). Include it in recorded_facts or "
+                            f"call {self.fact_tool_name}; if evidence is unavailable, finish uncertain."
+                        ),
+                    }
+                if self.is_protocol_effect_rule:
+                    has_protocol_witness = any(
+                        fact.get("condition_outcome") == "refuted"
+                        and isinstance(fact.get("rule_witness"), dict)
+                        and fact["rule_witness"].get("condition") in self.rule_conditions
+                        and fact["rule_witness"].get("condition") in (fact.get("condition_ids") or ())
+                        for fact in counters
+                    )
+                    if not has_protocol_witness:
+                        return {
+                            "valid": False,
+                            "error": (
+                                "Rejected protocol candidate requires a cited counterexample with "
+                                "condition_outcome='refuted', matching condition_ids and "
+                                "rule_condition in [" + ", ".join(self.rule_conditions)
+                                + "], and the exact complete source_line from a current read_code "
+                                "receipt. Otherwise finish uncertain."
+                            ),
+                        }
+                elif self.required_fact_kinds:
+                    resolved = {
+                        kind
+                        for fact in all_facts
+                        if fact["fact_uid"] in cited
+                        for kind in fact["satisfies_fact_kinds"]
+                    }
+                    remaining = sorted(self.required_fact_kinds - resolved)
+                    if remaining:
+                        local_counterfacts = set(self.counter_conditions) - set(UNIVERSAL_COUNTERFACTS)
+                        indexed_local = {
+                            uid
+                            for uid, row in self.input_fact_records.items()
+                            if row.get("fact_kind") == "indexed_local_premise"
+                        }
+                        has_local_premise = any(
+                            fact.get("claim_scope") == "candidate_premise"
+                            and (
+                                (
+                                    set(self.positive_conditions).intersection(fact.get("condition_ids") or ())
+                                    and fact.get("condition_outcome") == "refuted"
+                                )
+                                or (
+                                    local_counterfacts.intersection(fact.get("condition_ids") or ())
+                                    and fact.get("condition_outcome", "supported") != "refuted"
+                                )
+                                or bool(indexed_local.intersection(fact.get("evidence_refs") or ()))
+                            )
+                            for fact in counters
+                        )
+                        if (self.positive_conditions or local_counterfacts) and not has_local_premise:
+                            return {
+                                "valid": False,
+                                "missing_fact_kinds": remaining,
+                                "error": (
+                                    "Rejected with open fact kinds (" + ", ".join(remaining)
+                                    + ") needs either cited facts for them or a candidate_premise "
+                                    "counterexample that names a refuted positive condition ("
+                                    + ", ".join(self.positive_conditions)
+                                    + ", condition_outcome='refuted') or a supported local "
+                                    "counterfact citing the site read_code ref. Otherwise finish uncertain."
+                                ),
+                            }
             for fact, args in confirmed:
                 self._register_fact(fact, args)
                 if self.conditions is not None:

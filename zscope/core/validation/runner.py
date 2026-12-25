@@ -573,6 +573,10 @@ class ValidationRunner:
         self.reproduction_service = reproduction_service
         self._review_checker_instance: Any = None
         self._review_init_lock = Lock()
+        self._review_memory_stores: Dict[tuple[str, str], Any] = {}
+        self._review_memory_advisory_cache: Dict[
+            tuple[str, str, Any, Any], tuple[List[Dict[str, Any]], Dict[str, set[str]]]
+        ] = {}
         # The exact build instance this runner validates for: an explicit
         # scope, or the ScopedCodeIndex facade's pinned instance.  None means
         # the runner is not instance-scoped and binds an empty scope so it
@@ -618,6 +622,12 @@ class ValidationRunner:
             if callable(clear_index):
                 clear_index()
         self._review_checker_instance = None
+        stores = getattr(self, "_review_memory_stores", None)
+        if isinstance(stores, dict):
+            stores.clear()
+        advisory_cache = getattr(self, "_review_memory_advisory_cache", None)
+        if isinstance(advisory_cache, dict):
+            advisory_cache.clear()
         # Break Analyzer <-> ValidationRunner callback reference cycles so
         # short-lived scoped helpers reclaim immediately without waiting for Gen-2 GC.
         self.get_tools = cast(Any, None)
@@ -3197,16 +3207,66 @@ class ValidationRunner:
         mode = str(getattr(scan, "preset", "") or getattr(scan, "depth", "") or "").strip().lower()
         return mode == "fast"
 
+    def _review_memory_store(self, project: Any, settings: Any) -> Any:
+        from ...review_memory.store import ReviewMemoryStore
+
+        key = (str(project.project_root), str(settings.state_dir))
+        with self._review_init_lock:
+            stores = getattr(self, "_review_memory_stores", None)
+            if stores is None:
+                stores = {}
+                self._review_memory_stores = stores
+            store = stores.get(key)
+            if store is None:
+                store = ReviewMemoryStore(project.project_root, settings.state_dir)
+                stores[key] = store
+            return store
+
+    def _review_memory_advisory_patterns(
+        self, project: Any, settings: Any, project_key: str
+    ) -> tuple[Any, List[Dict[str, Any]], Dict[str, set[str]]]:
+        from ...review_memory.matcher import pattern_tokens
+
+        store = self._review_memory_store(project, settings)
+        active = store.active_pointer()
+        cache_key = (
+            str(project.project_root),
+            project_key,
+            active.get("revision"),
+            active.get("digest"),
+        )
+        with self._review_init_lock:
+            cache = getattr(self, "_review_memory_advisory_cache", None)
+            if cache is None:
+                cache = {}
+                self._review_memory_advisory_cache = cache
+            cached = cache.get(cache_key)
+            if cached is not None:
+                return store, cached[0], cached[1]
+        patterns = store.list_proposals(project_id=project_key, status="advisory")
+        token_map = {
+            str(pattern["pattern_id"]): pattern_tokens(pattern)
+            for pattern in patterns
+            if pattern.get("pattern_id")
+        }
+        with self._review_init_lock:
+            cache = getattr(self, "_review_memory_advisory_cache", None)
+            if cache is None:
+                cache = {}
+                self._review_memory_advisory_cache = cache
+            if len(cache) >= 8:
+                cache.clear()
+            cache[cache_key] = (patterns, token_map)
+        return store, patterns, token_map
+
     def _review_memory_cache_identity(self) -> Optional[Dict[str, Any]]:
         project = getattr(self.config, "project", None)
         settings = getattr(project, "review_memory", None)
         if project is None or settings is None or getattr(settings, "mode", "off") != "active":
             return None
         try:
-            from ...review_memory.store import ReviewMemoryStore
-
             project_key = str(getattr(project, "project_id", "") or project.project_root)
-            store = ReviewMemoryStore(project.project_root, settings.state_dir)
+            store = self._review_memory_store(project, settings)
             active = store.active_pointer()
             return {
                 "schema_version": "zscope.validator-review-memory.v1",
@@ -5673,16 +5733,21 @@ class ValidationRunner:
         hints: List[Dict[str, Any]] = []
         try:
             from ...review_memory.matcher import match_patterns
-            from ...review_memory.store import ReviewMemoryStore
 
             if active and project is not None and settings is not None:
                 project_key = str(getattr(project, "project_id", "") or project.project_root)
-                store = ReviewMemoryStore(project.project_root, settings.state_dir)
-                hints = match_patterns(
-                    issue, store.list_proposals(project_id=project_key, status="advisory"),
-                    project_id=project_key, recall_scores=store.recall_scores(issue, project_key),
-                    limit=max(0, int(getattr(settings, "max_patterns_per_finding", 3))),
+                store, advisory_patterns, pattern_token_map = self._review_memory_advisory_patterns(
+                    project, settings, project_key
                 )
+                if advisory_patterns:
+                    hints = match_patterns(
+                        issue,
+                        advisory_patterns,
+                        project_id=project_key,
+                        recall_scores=store.recall_scores(issue, project_key),
+                        limit=max(0, int(getattr(settings, "max_patterns_per_finding", 3))),
+                        pattern_tokens_map=pattern_token_map,
+                    )
                 if prior:
                     for hint in hints:
                         origins = [store.get_record(review_id) for review_id in hint["origin_review_ids"][:12]]
@@ -5720,7 +5785,7 @@ class ValidationRunner:
 
             state["review_memory_scan_id"] = stable_id("scan", {"run_id": state.get("run_id") or uuid4().hex})
         try:
-            ReviewMemoryStore(project.project_root, settings.state_dir).save_match({
+            self._review_memory_store(project, settings).save_match({
                 "schema_version": "zscope.review-pattern-match.v1", "pattern_id": pattern_id,
                 "scan_id": state["review_memory_scan_id"], "project_id": project_id(project),
                 "issue_identity": identity, "injected": True, "validator_status": "rejected",

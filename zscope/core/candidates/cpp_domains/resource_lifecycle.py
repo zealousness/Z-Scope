@@ -25,7 +25,11 @@ from .models import (
 
 from .models import DetectorStage
 from .source_events import (
-    _if_condition_and_tail, has_terminating_guard, null_condition_value, ordered_lines,
+    _if_condition_and_tail,
+    enclosing_if_branch_header,
+    has_terminating_guard,
+    null_condition_value,
+    ordered_lines,
 )
 
 # FILE*-style stdlib openers must not enter the int-fd leak state machine;
@@ -218,30 +222,264 @@ class RegexResourceLifecycleRules:
                 positive=[f"line {line.number}: direct realloc assignment `{line.text.strip()}`"],
             )
 
+    @staticmethod
+    def _member_owner_prefixes(var: str) -> List[Tuple[str, str]]:
+        """Return ``(owner_expr, access_op)`` pairs for a member lvalue like ``a->b.c``."""
+        cleaned = re.sub(r"\s+", "", var)
+        prefixes: List[Tuple[str, str]] = []
+        deref = re.match(r"^\(\*([A-Za-z_]\w*)\)(->|\.)", cleaned)
+        if deref:
+            prefixes.append((deref.group(1), "->"))
+            return prefixes
+        parts = re.split(r"(->|\.)", cleaned)
+        if len(parts) < 3:
+            return prefixes
+        owner = parts[0]
+        if not re.fullmatch(r"[A-Za-z_]\w*", owner):
+            return prefixes
+        idx = 1
+        while idx + 1 < len(parts):
+            op = parts[idx]
+            prefixes.append((owner, op))
+            owner = f"{owner}{op}{parts[idx + 1]}"
+            idx += 2
+        return prefixes
+
+    @staticmethod
+    def _pointer_parameter_names(lines: Sequence[CodeLine], body: Dict[str, Any]) -> Set[str]:
+        """Collect pointer/array parameter names from compiled facts and the source header."""
+        params: Set[str] = set()
+        for param in body.get("parameters", ()):
+            if not isinstance(param, dict):
+                continue
+            name = str(param.get("name") or "")
+            if name and param.get("writable_pointee") is True:
+                params.add(name)
+        header_parts: List[str] = []
+        for item in lines[:12]:
+            text = item.text
+            if "{" in text:
+                header_parts.append(text.split("{", 1)[0])
+                break
+            header_parts.append(text)
+        header = " ".join(header_parts)
+        open_idx = header.find("(")
+        close_idx = header.rfind(")")
+        if open_idx != -1 and close_idx > open_idx:
+            param_text = header[open_idx + 1 : close_idx]
+            chunks: List[str] = []
+            depth = 0
+            start = 0
+            for pos, ch in enumerate(param_text):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth = max(0, depth - 1)
+                elif ch == "," and depth == 0:
+                    chunks.append(param_text[start:pos])
+                    start = pos + 1
+            chunks.append(param_text[start:])
+            for chunk in chunks:
+                decl = chunk.strip()
+                if not decl or decl == "void" or decl == "...":
+                    continue
+                # Skip function-pointer parameters like ``void (*cb)(void *)``
+                if re.search(r"\(\s*\*\s*[A-Za-z_]\w*\s*\)\s*\(", decl):
+                    continue
+                ptr_match = re.search(
+                    r"\*\s*(?:(?:const|volatile|restrict|\*)\s*)*\b(?P<name>[A-Za-z_]\w*)\s*$",
+                    decl,
+                )
+                if ptr_match:
+                    params.add(ptr_match.group("name"))
+                    continue
+                arr_match = re.search(r"\b(?P<name>[A-Za-z_]\w*)\s*\[[^\]]*\]\s*$", decl)
+                if arr_match:
+                    params.add(arr_match.group("name"))
+        return params
+
+    @staticmethod
+    def _is_pure_null_failure_condition(cond: str, var: str) -> bool:
+        """True only when ``cond`` guarantees ``var`` is NULL (never ``||`` fallback)."""
+        norm_cond = re.sub(r"\s+", " ", cond).strip()
+        while norm_cond.startswith("(") and norm_cond.endswith(")"):
+            inner = norm_cond[1:-1].strip()
+            depth = 0
+            balanced = True
+            for ch in inner:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth < 0:
+                        balanced = False
+                        break
+            if not balanced or depth != 0:
+                break
+            norm_cond = inner
+        if "||" in norm_cond:
+            return False
+        var_pat = re.sub(r"\\s\*", r"\\s*", re.escape(re.sub(r"\s+", "", var)))
+        var_pat = var_pat.replace(r"\->", r"\s*->\s*").replace(r"\.", r"\s*\.\s*")
+        clauses = [c.strip().strip("()") for c in norm_cond.split("&&")]
+        null_re = re.compile(
+            rf"^(?:!\s*{var_pat}|{var_pat}\s*==\s*(?:NULL|nullptr|0)|(?:NULL|nullptr|0)\s*==\s*{var_pat})$"
+        )
+        return any(null_re.fullmatch(clause.strip()) for clause in clauses)
+
+    @classmethod
+    def _line_in_null_failure_guard(
+        cls,
+        lines: Sequence[CodeLine],
+        alloc_line: CodeLine,
+        target_line: CodeLine,
+        var: str,
+    ) -> bool:
+        """True if ``target_line`` only executes when allocation ``var`` is NULL."""
+        if target_line.index <= alloc_line.index:
+            return False
+        same_parsed = _if_condition_and_tail(target_line.text)
+        if same_parsed is not None:
+            same_cond, same_tail = same_parsed
+            if same_cond and same_tail and cls._is_pure_null_failure_condition(same_cond, var):
+                return True
+        active_guards: List[Tuple[int, bool]] = []
+        depth = 0
+        pending_null_if = False
+        pending_single_line = False
+        for item in lines[alloc_line.index + 1 : target_line.index + 1]:
+            text = item.text.strip()
+            if item.index == target_line.index:
+                if pending_single_line:
+                    return True
+                return any(is_null for _, is_null in active_guards)
+            if pending_single_line:
+                pending_single_line = False
+            if re.match(r"^(?:\}\s*)?else\b", text):
+                pending_null_if = False
+            parsed = _if_condition_and_tail(text)
+            if parsed is not None:
+                cond, tail = parsed
+                is_null = cls._is_pure_null_failure_condition(cond, var)
+                if "{" in tail:
+                    active_guards.append((depth, is_null))
+                    pending_null_if = False
+                elif not tail:
+                    pending_null_if = is_null
+                    pending_single_line = is_null
+                else:
+                    pending_null_if = False
+            elif pending_null_if and text.startswith("{"):
+                active_guards.append((depth, True))
+                pending_null_if = False
+            else:
+                pending_null_if = False
+            depth += text.count("{") - text.count("}")
+            active_guards = [(d, flag) for d, flag in active_guards if depth > d]
+        return False
+
     def _rule_same_function_resource_leak(self, lines: List[CodeLine], emit) -> None:
         allocations: Dict[str, CodeLine] = {}
         acquisition_apis: Dict[str, str] = {}
         identities: dict[str, str] = {}
         domains: dict[str, tuple[str, str]] = {}
+        alloc_depths: Dict[str, Tuple[int, int]] = {}
         flow = ObjectFlow()
         released: set[str] = set()
         uncertain_release: set[str] = set()
         escaped: set[str] = set()
+        overwritten_leaks: List[Tuple[str, CodeLine]] = []
+        released_owner_lines: Dict[str, List[CodeLine]] = {}
+        owner_escape_lines: Dict[str, List[CodeLine]] = {}
+        stored_into: List[Tuple[str, str, str, CodeLine]] = []
         body = structure_body(self.program_facts)
+        pointer_params = self._pointer_parameter_names(lines, body)
+        brace_depth = 0
+        branch_epoch = 0
+
+        def _record_owner_escape(target: str, escape_line: CodeLine) -> None:
+            norm = re.sub(r"\s+", "", target)
+            if not norm:
+                return
+            owner_escape_lines.setdefault(norm, []).append(escape_line)
+            resolved = flow.resolve(norm)
+            if resolved and resolved != norm:
+                owner_escape_lines.setdefault(resolved, []).append(escape_line)
+
+        def _record_owner_release(target: str, rel_line: CodeLine) -> None:
+            norm = re.sub(r"\s+", "", target)
+            if not norm:
+                return
+            released_owner_lines.setdefault(norm, []).append(rel_line)
+            resolved = flow.resolve(norm)
+            if resolved and resolved != norm:
+                released_owner_lines.setdefault(resolved, []).append(rel_line)
+
         for line in lines:
+            stripped = line.text.strip()
+            if re.match(r"^(?:\}\s*)?else\b|^case\b|^default\s*:", stripped):
+                branch_epoch += 1
             flow.observe(line.text)
             for api, obj in self._bound_api_calls(
                 line.text, {"allocator", "calloc", "reallocator"}
             ):
                 if persistent_call_assignment(body, line.number, obj, api):
                     continue
+                if (
+                    obj in allocations
+                    and obj not in released
+                    and obj not in escaped
+                    and alloc_depths.get(obj) == (brace_depth, branch_epoch)
+                ):
+                    overwritten_leaks.append((obj, allocations[obj]))
                 allocations[obj] = line
                 acquisition_apis[obj] = api
                 identities[obj] = flow.resolve(obj)
                 domain, family = self.semantics.contracts.acquisition_domain(api, line.text)
                 domains[obj] = (flow.resolve(domain) if domain else "", family)
+                alloc_depths[obj] = (brace_depth, branch_epoch)
                 released.discard(obj)
                 escaped.discard(obj)
+            for api, obj in self._bound_api_calls(line.text, {"deallocator"}):
+                _record_owner_release(obj, line)
+            for free_match in re.finditer(
+                r"\b(?:free|kfree|SAFE_FREE)\s*\(\s*(?P<arg>[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*\)",
+                line.text,
+            ):
+                _record_owner_release(free_match.group("arg"), line)
+            ret_match = re.search(
+                r"\breturn\s+(?:\([^)]*\)\s*)?&?\s*(?P<ret>[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*;",
+                line.text,
+            )
+            if ret_match:
+                ret_target = re.sub(r"\s+", "", ret_match.group("ret"))
+                _record_owner_escape(ret_target, line)
+            out_match = re.search(
+                r"(?:\*\s*(?P<out1>[A-Za-z_]\w*)|\b(?P<out2>[A-Za-z_]\w*)\s*\[[^\]]+\])\s*=\s*"
+                r"(?:\([^)]*\)\s*)?&?\s*(?P<val>[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*;",
+                line.text,
+            )
+            if out_match:
+                out_name = out_match.group("out1") or out_match.group("out2") or ""
+                if out_name in pointer_params or out_name.startswith("g_"):
+                    _record_owner_escape(out_match.group("val"), line)
+            global_match = re.search(
+                r"\b(?P<g>g_[A-Za-z_0-9]+)\s*=\s*"
+                r"(?:\([^)]*\)\s*)?&?\s*(?P<val>[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*;",
+                line.text,
+            )
+            if global_match:
+                _record_owner_escape(global_match.group("val"), line)
+            field_store = re.search(
+                r"\b(?P<holder>[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*(?P<op>->|\.)\s*[A-Za-z_]\w*\s*=\s*"
+                r"(?:\([^)]*\)\s*)?&?\s*(?P<val>[A-Za-z_]\w*(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)*)\s*;",
+                line.text,
+            )
+            if field_store:
+                holder_norm = re.sub(r"\s+", "", field_store.group("holder"))
+                val_norm = re.sub(r"\s+", "", field_store.group("val"))
+                if holder_norm != val_norm:
+                    stored_into.append((holder_norm, field_store.group("op"), val_norm, line))
             for var in list(allocations):
                 for api, obj in self._bound_api_calls(line.text, {"deallocator"}):
                     if flow.resolve(obj) != identities[
@@ -261,21 +499,116 @@ class RegexResourceLifecycleRules:
                         released.add(var)
                     elif status == "unknown":
                         uncertain_release.add(var)
-                if re.search(rf"\breturn\s+{re.escape(var)}\s*;", line.text):
-                    escaped.add(var)
+                if ret_match:
+                    ret_norm = re.sub(r"\s+", "", ret_match.group("ret"))
+                    if ret_norm == var or flow.resolve(ret_norm) == identities[var]:
+                        escaped.add(var)
+                if out_match:
+                    out_name = out_match.group("out1") or out_match.group("out2") or ""
+                    val_norm = re.sub(r"\s+", "", out_match.group("val"))
+                    if (out_name in pointer_params or out_name.startswith("g_")) and (
+                        val_norm == var or flow.resolve(val_norm) == identities[var]
+                    ):
+                        escaped.add(var)
+                if global_match:
+                    val_norm = re.sub(r"\s+", "", global_match.group("val"))
+                    if val_norm == var or flow.resolve(val_norm) == identities[var]:
+                        escaped.add(var)
                 if re.search(
                     rf"\b[A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*\s*=\s*{re.escape(var)}\b", line.text
                 ):
                     escaped.add(var)
+            brace_depth += line.text.count("{") - line.text.count("}")
+            if "{" in line.text or "}" in line.text:
+                branch_epoch += 1
         if not allocations:
             return
+        # Propagate escapes through container/holder field stores only when the
+        # holder itself is caller-owned (pointer param), persistent (g_*), or escapes.
+        changed = True
+        while changed:
+            changed = False
+            for holder_norm, op, val_norm, store_line in stored_into:
+                holder_root = re.split(r"->|\.", holder_norm, maxsplit=1)[0]
+                holder_escapes_at: Optional[CodeLine] = None
+                if (op == "->" and holder_root in pointer_params) or holder_root.startswith("g_"):
+                    holder_escapes_at = store_line
+                else:
+                    for candidate_holder in (holder_norm, holder_root):
+                        esc = [
+                            el
+                            for el in owner_escape_lines.get(candidate_holder, ())
+                            if el.index >= store_line.index
+                        ]
+                        if esc:
+                            holder_escapes_at = min(esc, key=lambda item: item.index)
+                            break
+                if holder_escapes_at is not None:
+                    existing = owner_escape_lines.setdefault(val_norm, [])
+                    if holder_escapes_at not in existing:
+                        existing.append(holder_escapes_at)
+                        changed = True
         return_lines = [line for line in lines if re.search(r"\breturn\b", line.text)]
         sink_line = return_lines[-1] if return_lines else lines[-1]
-        leaked: List[Tuple[str, CodeLine]] = []
+
+        def _member_transfers_via_owner(var: str, alloc_line: CodeLine) -> bool:
+            prefixes = self._member_owner_prefixes(var)
+            if not prefixes:
+                return False
+            for owner, op in prefixes:
+                owner_keys = {owner, flow.resolve(owner)}
+                # Guard 1: if the owner itself is locally freed after allocation
+                # outside a NULL-failure guard for `var`, ownership did not transfer.
+                owner_frees = [
+                    fl
+                    for key in owner_keys
+                    for fl in released_owner_lines.get(key, ())
+                    if fl.index > alloc_line.index
+                ]
+                if any(
+                    not self._line_in_null_failure_guard(lines, alloc_line, fl, var)
+                    for fl in owner_frees
+                ):
+                    continue
+                if op == "->" and owner in pointer_params:
+                    return True
+                esc_candidates = [
+                    el
+                    for key in owner_keys
+                    for el in owner_escape_lines.get(key, ())
+                    if el.index >= alloc_line.index
+                ]
+                if not esc_candidates:
+                    continue
+                esc_line = min(esc_candidates, key=lambda item: item.index)
+                esc_indices = {el.index for el in esc_candidates}
+                # Guard 2: any early return strictly between allocation and owner escape
+                # (other than a NULL-failure guard on `var` or an escape of `owner`)
+                # leaks `var` on that exit path.
+                early_leak = False
+                for ret_line in return_lines:
+                    if not (alloc_line.index < ret_line.index < esc_line.index):
+                        continue
+                    if ret_line.index in esc_indices:
+                        continue
+                    if self._line_in_null_failure_guard(lines, alloc_line, ret_line, var):
+                        continue
+                    early_leak = True
+                    break
+                if not early_leak:
+                    return True
+            return False
+
+        leaked: List[Tuple[str, CodeLine]] = list(overwritten_leaks)
+        seen_leaked = {(var, ln.number) for var, ln in leaked}
         for var, alloc_line in allocations.items():
             if var in released or var in escaped:
                 continue
-            leaked.append((var, alloc_line))
+            if _member_transfers_via_owner(var, alloc_line):
+                continue
+            if (var, alloc_line.number) not in seen_leaked:
+                leaked.append((var, alloc_line))
+                seen_leaked.add((var, alloc_line.number))
         if not leaked:
             return
         _, first_line = leaked[0]
@@ -583,36 +916,60 @@ class GraphResourceLifecycleRules:
                     )
                 )
 
-        detached = re.search(
-            r"(?P<owner>[A-Za-z_]\w*)->(?P<link>[A-Za-z_]\w*)\s*=\s*(?P<node>[A-Za-z_]\w*)->(?P=link)\s*;",
-            text,
+        intrusive_link_re = re.compile(
+            r"^(?:next|prev|head|tail|link|list|flink|blink|sibling|child|parent|"
+            r"tqe_next|le_next|sle_next|stqe_next|cqe_next|"
+            r"(?:[a-z0-9]+_)?(?:next|prev|link))$",
+            re.IGNORECASE,
         )
-        if (
-            detached
-            and not self._free_re.search(text)
-            and re.search(
-                rf"\b{re.escape(detached['node'])}->[A-Za-z_]\w*\s*=\s*(?:NULL|nullptr|0)\s*;", text
-            )
-        ):
-            line = self._first_line_containing(view, detached[0]) or view.lines[0]
-            issues.append(
-                self._issue(
-                    defect_class="memory_leak",
-                    rule="container_unlink_without_release",
-                    view=view,
-                    line=line,
-                    description="容器的 detach/unlink 操作移除了所有权可达性，却未释放被分离的对象。",
-                    root_cause="对象已与其持有容器解除链接，但其分配及嵌套资源仍保持存活。",
-                    suggested_fix="在解除链接后释放被分离对象及其嵌套资源，或显式转移所有权。",
-                    source=line.text.strip(),
-                    sink="container unlink/detach",
-                    confidence=0.82,
-                    impact_level="high",
-                    positive=[
-                        f"line {line.number}: a link bypasses the detached node and its linkage is cleared without release"
-                    ],
+        if not self._free_re.search(text):
+            for idx, line in enumerate(view.lines):
+                detached = re.search(
+                    r"(?P<owner>[A-Za-z_]\w*)->(?P<link>[A-Za-z_]\w*)\s*=\s*"
+                    r"(?P<node>[A-Za-z_]\w*)->(?P=link)\s*;",
+                    line.text,
                 )
-            )
+                if not detached:
+                    continue
+                owner_name = detached.group("owner")
+                link_name = detached.group("link")
+                node_name = detached.group("node")
+                if owner_name == node_name or not intrusive_link_re.match(link_name):
+                    continue
+                if self._link_field_is_non_pointer_in_program_facts(link_name):
+                    continue
+                tail = "\n".join(item.text for item in view.lines[idx + 1 :])
+                if not re.search(
+                    rf"\b{re.escape(node_name)}->(?:{re.escape(link_name)}|next|prev)\s*=\s*"
+                    rf"(?:NULL|nullptr|0)\s*;",
+                    tail,
+                ):
+                    continue
+                if re.search(
+                    rf"\breturn\s+{re.escape(node_name)}\s*;|"
+                    rf"\b[A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*\s*=\s*{re.escape(node_name)}\s*;",
+                    tail,
+                ):
+                    continue
+                issues.append(
+                    self._issue(
+                        defect_class="memory_leak",
+                        rule="container_unlink_without_release",
+                        view=view,
+                        line=line,
+                        description="容器的 detach/unlink 操作移除了所有权可达性，却未释放被分离的对象。",
+                        root_cause="对象已与其持有容器解除链接，但其分配及嵌套资源仍保持存活。",
+                        suggested_fix="在解除链接后释放被分离对象及其嵌套资源，或显式转移所有权。",
+                        source=line.text.strip(),
+                        sink="container unlink/detach",
+                        confidence=0.82,
+                        impact_level="high",
+                        positive=[
+                            f"line {line.number}: a link bypasses the detached node and its linkage is cleared without release"
+                        ],
+                    )
+                )
+                break
 
         free_line = self._first_line_matching(view, self._free_re)
         if (
@@ -674,6 +1031,29 @@ class GraphResourceLifecycleRules:
                     ],
                 )
             )
+
+    def _link_field_is_non_pointer_in_program_facts(self, field_name: str) -> bool:
+        """Return True when complete compiled layouts prove ``field_name`` is not a pointer field."""
+        facts = getattr(self, "_current_program_facts", None)
+        if not isinstance(facts, dict):
+            return False
+        bodies = facts.get("functions") or []
+        if len(bodies) != 1:
+            return False
+        memory = bodies[0].get("memory_bounds") or {}
+        layouts = memory.get("layouts") or {}
+        if not isinstance(layouts, dict) or not layouts:
+            return False
+        matched = [
+            field
+            for record in layouts.values()
+            if isinstance(record, dict) and record.get("is_complete")
+            for field in (record.get("fields") or ())
+            if isinstance(field, dict) and field.get("name") == field_name
+        ]
+        if not matched:
+            return False
+        return not any(field.get("kind") == "pointer" for field in matched)
 
     def _global_contract_release_observed(self, view, text, contract) -> bool:
         """A cleanup name alone cannot discharge a global resource obligation."""
@@ -2656,6 +3036,24 @@ class ClangResourceLifecycleRules:
         api: str,
         arg: str,
     ) -> None:
+        # Never pair a single AST release site with itself (e.g. a ternary/macro
+        # CallExpr mirrored across blocks in legacy facts).
+        if (
+            previous_line.spelling_key
+            and previous_line.spelling_key == line.spelling_key
+        ) or (
+            not previous_line.spelling_key
+            and not line.spelling_key
+            and not previous_line.ordered
+            and not line.ordered
+            and previous_line.offset_basis == "file_utf8"
+            and line.offset_basis == "file_utf8"
+            and previous_line.number == line.number
+            and previous_line.column == line.column
+            and previous_line.offset == line.offset
+            and previous_line.text == line.text
+        ):
+            return
         self._emit(
             issues,
             func_name,
@@ -3962,8 +4360,13 @@ class ClangResourceLifecycleRules:
         return None
 
     def _match_null_reset(self, text: str) -> str:
-        match = re.search(r"\b(?P<var>[A-Za-z_]\w*)\s*=\s*(?:NULL|nullptr|0)\s*;", text)
-        return match.group("var") if match else ""
+        match = re.search(
+            r"(?:^|[;{\s])\(*\s*(?P<var>[A-Za-z_]\w*(?:(?:\s*(?:->|\.)\s*[A-Za-z_]\w*)|(?:\s*\[[^\]]+\]))*)"
+            r"\s*\)*\s*=\s*\(*\s*(?:\(\s*(?:(?:const|volatile)\s+)?[A-Za-z_]\w*(?:\s+\w+)*\s*\*+\s*\)\s*)*"
+            r"(?:NULL|nullptr|0[uUlL]*|VOS_NULL_PTR|NULL_PTR)\s*\)*\s*;",
+            text,
+        )
+        return re.sub(r"\s+", "", match.group("var")) if match else ""
 
     def _uses_freed_var(self, text: str, var: str, *, release_api_names: Set[str]) -> bool:
         if self._is_call_to(text, release_api_names):
@@ -4013,9 +4416,9 @@ class ClangResourceLifecycleRules:
 
     def _return_excludes_resource(self, text: str, var: str) -> bool:
         escaped = re.escape(var)
-        if re.search(rf"\breturn\s+{escaped}\s*;", text):
+        if re.search(rf"\breturn\s+\*?\s*{escaped}\s*;", text):
             return True
-        if re.search(rf"\bif\s*\(\s*!\s*{escaped}\s*\)\s*return\b", text):
+        if re.search(rf"\bif\s*\(\s*!\s*\*?\s*{escaped}\s*\)\s*return\b", text):
             return True
         return False
 
@@ -4025,17 +4428,29 @@ class ClangResourceLifecycleRules:
         line: ClangCfgLine,
         state: ResourceState,
     ) -> bool:
-        branch = self._enclosing_branch_start(lines, line)
-        if branch is None or branch.index <= state.line.index:
+        branch, header_text, is_else = enclosing_if_branch_header(lines, line.index)
+        if branch is None:
+            branch = self._enclosing_branch_start(lines, line)
+            header_text = branch.text if branch is not None else ""
+            is_else = False
+        if branch is None or branch.index < state.line.index:
             return False
-        parsed = _if_condition_and_tail(branch.text)
+        parsed = _if_condition_and_tail(header_text or branch.text)
         if parsed is None:
             return False
         condition, tail = parsed
-        is_failure_guard = (
-            null_condition_value(condition, state.var, non_null=True) == "does_not_apply"
+        non_null_eval = null_condition_value(
+            condition, state.var, assigned_call=state.api, non_null=True
         )
-        if not is_failure_guard:
+        if non_null_eval == "unknown":
+            # Dereferenced output parameter form: `*freeptr = CRYPTO_malloc(...); if (*freeptr == NULL) return NULL;`
+            non_null_eval = null_condition_value(
+                condition, f"*{state.var}", assigned_call=state.api, non_null=True
+            )
+        is_failure_guard = (
+            non_null_eval == "applies" if is_else else non_null_eval == "does_not_apply"
+        )
+        if not is_failure_guard and not is_else:
             escaped = re.escape(state.var)
             for contract in self.semantics.contracts.find(state.api, "io_acquire"):
                 validity = (
@@ -4064,10 +4479,9 @@ class ClangResourceLifecycleRules:
                         break
         if not is_failure_guard:
             return False
-        returned = r"return(?:\s+(?:NULL|nullptr|0|-1))?\s*;"
         if branch.index == line.index:
-            return re.fullmatch(rf"\{{?\s*{returned}\s*\}}?", tail) is not None
-        return tail in {"", "{"} and re.fullmatch(rf"{returned}\s*\}}?", line.text) is not None
+            return bool(re.search(r"\breturn\b", tail))
+        return bool(self._is_return(line.text))
 
     def _resource_released_in_terminal_branch_before_return(
         self,
@@ -4079,7 +4493,15 @@ class ClangResourceLifecycleRules:
         if not self._is_terminal_conditional_branch_line(lines, line):
             return False
         branch_start = self._enclosing_branch_start(lines, line)
-        start_idx = branch_start.index if branch_start is not None else line.index
+        if branch_start is not None:
+            start_idx = branch_start.index
+        elif line.conditional_macro_branch:
+            start_idx = next(
+                (item.index for item in lines if item.block_id == line.block_id),
+                line.index,
+            )
+        else:
+            start_idx = line.index
         for item in lines[start_idx : line.index + 1]:
             if item.block_id != line.block_id:
                 continue
@@ -4140,10 +4562,17 @@ class ClangResourceLifecycleRules:
             return True
         if not self._is_return(line.text):
             return False
-        branch_start = self._enclosing_branch_start(lines, line)
-        return bool(
-            branch_start and self._is_status_failure_condition(branch_start.text, status_var)
-        )
+        branch_start, header_text, is_else = enclosing_if_branch_header(lines, line.index)
+        if branch_start is None:
+            branch_start = self._enclosing_branch_start(lines, line)
+            header_text = branch_start.text if branch_start is not None else ""
+            is_else = False
+        if not branch_start:
+            return False
+        text = header_text or branch_start.text
+        if is_else:
+            return self._is_status_success_guard(text, status_var)
+        return self._is_status_failure_condition(text, status_var)
 
     def _is_status_guard_line(self, text: str, status_var: str) -> bool:
         return self._is_status_failure_condition(text, status_var) or self._is_status_success_guard(
@@ -4154,9 +4583,13 @@ class ClangResourceLifecycleRules:
         if not status_var:
             return False
         escaped = re.escape(status_var)
+        ok_const = r"(?:0|VOS_OK|OK|EOK|RET_OK|ERR_OK|STATUS_OK|SUCCESS|S_OK|OS_OK|ERROR_SUCCESS|[A-Z][A-Z0-9_]*_(?:OK|SUCCESS))"
+        err_const = r"(?:VOS_ERR|ERR|ERROR|FAIL|FAILED|FAILURE|RET_ERR|[A-Z][A-Z0-9_]*_(?:ERR|ERROR|FAIL|FAILED|FAILURE))"
         patterns = [
-            rf"\bif\s*\(\s*{escaped}\s*!=\s*0\s*\)",
-            rf"\bif\s*\(\s*0\s*!=\s*{escaped}\s*\)",
+            rf"\bif\s*\(\s*{escaped}\s*!=\s*{ok_const}\b",
+            rf"\bif\s*\(\s*{ok_const}\s*!=\s*{escaped}\b",
+            rf"\bif\s*\(\s*{escaped}\s*==\s*{err_const}\b",
+            rf"\bif\s*\(\s*{err_const}\s*==\s*{escaped}\b",
             rf"\bif\s*\(\s*{escaped}\s*<\s*0\s*\)",
             rf"\bif\s*\(\s*{escaped}\s*\)",
             self._literal_api_pattern(rf"\bif\s*\(\s*(?:FAILED|IS_ERR)\s*\(\s*{escaped}\s*\)\s*\)"),
@@ -4167,12 +4600,11 @@ class ClangResourceLifecycleRules:
         if not status_var:
             return False
         escaped = re.escape(status_var)
+        ok_const = r"(?:0|VOS_OK|OK|EOK|RET_OK|ERR_OK|STATUS_OK|SUCCESS|S_OK|OS_OK|ERROR_SUCCESS|[A-Z][A-Z0-9_]*_(?:OK|SUCCESS))"
         patterns = [
-            rf"\bif\s*\(\s*{escaped}\s*==\s*0\s*\)",
-            rf"\bif\s*\(\s*0\s*==\s*{escaped}\s*\)",
+            rf"\bif\s*\(\s*{escaped}\s*==\s*{ok_const}\b",
+            rf"\bif\s*\(\s*{ok_const}\s*==\s*{escaped}\b",
             rf"\bif\s*\(\s*{escaped}\s*>=\s*0\s*\)",
-            rf"\bif\s*\(\s*SUCCESS\s*==\s*{escaped}\s*\)",
-            rf"\bif\s*\(\s*{escaped}\s*==\s*SUCCESS\s*\)",
             self._literal_api_pattern(rf"\bif\s*\(\s*(?:SUCCEEDED|OK)\s*\(\s*{escaped}\s*\)\s*\)"),
         ]
         return any(re.search(pattern, text) for pattern in patterns)

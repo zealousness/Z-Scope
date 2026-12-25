@@ -616,14 +616,22 @@ def _yaml_round_trip_dump(path: Path, document: Mapping[str, Any]) -> None:
             "comment-preserving YAML support is unavailable; reinstall Z-SCOPE dependencies"
         ) from exc
     c_dumper = getattr(yaml, "CSafeDumper", None)
-    if c_dumper is not None and path.exists():
-        try:
-            raw_size = path.stat().st_size
-        except OSError:
-            raw_size = 0
-        if raw_size >= _LARGE_YAML_FAST_DUMP_MIN_BYTES:
-            existing_text = path.read_text(encoding="utf-8")
-            header, comment_free = _leading_header_if_comment_free_body(existing_text)
+    if c_dumper is not None:
+        raw_size = 0
+        if path.exists():
+            try:
+                raw_size = path.stat().st_size
+            except OSError:
+                raw_size = 0
+        outgoing_large = (
+            len(document.get("interfaces") or ()) + len(document.get("macros") or ()) >= 256
+        )
+        if raw_size >= _LARGE_YAML_FAST_DUMP_MIN_BYTES or outgoing_large:
+            header = ""
+            comment_free = True
+            if path.exists():
+                existing_text = path.read_text(encoding="utf-8")
+                header, comment_free = _leading_header_if_comment_free_body(existing_text)
             if comment_free:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 descriptor, temporary_name = tempfile.mkstemp(
@@ -804,6 +812,7 @@ def interface_source_digest(row: Mapping[str, Any], path: Path) -> str:
 
 
 def stamp_reviewed_sources(document: dict[str, Any], root: Path) -> None:
+    hash_cache: dict[Path, str | None] = {}
     for row in document.get("interfaces", []):
         if row.get("basis") == "external_model":
             continue
@@ -811,15 +820,24 @@ def stamp_reviewed_sources(document: dict[str, Any], root: Path) -> None:
             path = root / (variant.get("file") or row.get("selector", {}).get("file") or "")
             if variant.get("definition_span"):
                 continue
-            if path.is_file() and variant.get("source_sha256") == file_sha256(path):
+            if path not in hash_cache:
+                hash_cache[path] = file_sha256(path) if path.is_file() else None
+            actual_hash = hash_cache[path]
+            if actual_hash is not None and variant.get("source_sha256") == actual_hash:
                 digest = interface_source_digest(row, path)
                 if digest:
                     variant["interface_source_sha256"] = digest
 
 
-def _source_mismatch(row: Mapping[str, Any], project_root: Path) -> bool:
+def _source_mismatch(
+    row: Mapping[str, Any],
+    project_root: Path,
+    *,
+    hash_cache: dict[Path, str] | None = None,
+) -> bool:
     if row.get("basis") == "external_model":
         return False
+    local_hashes = hash_cache if hash_cache is not None else {}
     for variant in row.get("variants", []) or []:
         if not isinstance(variant, Mapping):
             continue
@@ -831,7 +849,11 @@ def _source_mismatch(row: Mapping[str, Any], project_root: Path) -> bool:
         if not path.is_absolute():
             path = project_root / path
         try:
-            if file_sha256(path) == expected:
+            actual = local_hashes.get(path)
+            if actual is None:
+                actual = file_sha256(path)
+                local_hashes[path] = actual
+            if actual == expected:
                 continue
             if isinstance(variant.get("definition_span"), Mapping) and variant.get("interface_source_sha256"):
                 if not _reviewed_span_present(path, variant):
@@ -1700,6 +1722,36 @@ def enrich_derived_interface_pairs(
     return rows
 
 
+def _prepared_variant_index(
+    data: Mapping[str, Any],
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, list[dict[str, Any]]]], list[dict[str, Any]]]:
+    cached = data.get("_compiled_variant_index") if isinstance(data, dict) else None
+    if isinstance(cached, tuple) and len(cached) == 3:
+        return cached
+    interfaces = data["interfaces"]
+    identifiers: dict[str, dict[str, Any]] = {}
+    variants_by_id_build: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    external_confirmed: list[dict[str, Any]] = []
+    for row in interfaces:
+        row_id = str(row["id"])
+        identifiers[row_id] = row
+        if row.get("status") != "confirmed":
+            continue
+        per_build: dict[str, list[dict[str, Any]]] = {}
+        for variant in row.get("variants", []) or []:
+            if not isinstance(variant, Mapping):
+                continue
+            variant_build = str(variant.get("build_context_id") or "")
+            per_build.setdefault(variant_build, []).append(dict(variant))
+        variants_by_id_build[row_id] = per_build
+        if row.get("basis") == "external_model":
+            external_confirmed.append(row)
+    result = (identifiers, variants_by_id_build, external_confirmed)
+    if isinstance(data, dict):
+        data["_compiled_variant_index"] = result
+    return result
+
+
 def compiled_project_contracts(
     document: Mapping[str, Any],
     *,
@@ -1713,12 +1765,25 @@ def compiled_project_contracts(
     else:
         data = validate_project_semantics(runtime_semantics(dict(document)))
         data["interfaces"] = enrich_derived_interface_pairs(data["interfaces"])
-    identifiers = {str(row["id"]): row for row in data["interfaces"]}
+    identifiers, variants_by_id_build, _external_confirmed = _prepared_variant_index(data)
+
+    def _row_variants(target_row: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+        per_build = variants_by_id_build.get(str(target_row["id"]))
+        if per_build is None:
+            return _selected_variants(target_row, build_context_id)
+        if not build_context_id:
+            return []
+        matched = per_build.get(build_context_id)
+        unscoped = per_build.get("")
+        if matched and unscoped:
+            return [*matched, *unscoped]
+        return list(matched or unscoped or ())
+
     result: list[dict[str, Any]] = []
     for row in data["interfaces"]:
         if row["status"] != "confirmed":
             continue
-        variants = _selected_variants(row, build_context_id)
+        variants = _row_variants(row)
         if not variants and row["basis"] == "external_model":
             selector = row["selector"]
             variants = [selector]
@@ -1732,7 +1797,7 @@ def compiled_project_contracts(
                     pair_row = identifiers[pair_id]
                     if pair_row.get("status") != "confirmed":
                         continue
-                    pair_variants = _selected_variants(pair_row, build_context_id)
+                    pair_variants = _row_variants(pair_row)
                     if not pair_variants and pair_row.get("basis") == "external_model":
                         pair_selector = pair_row["selector"]
                     elif pair_variants:
@@ -1763,7 +1828,7 @@ def compiled_project_contracts(
                         parent = identifiers[reference]
                         if parent.get("status") != "confirmed":
                             continue
-                        parent_variants = _selected_variants(parent, build_context_id)
+                        parent_variants = _row_variants(parent)
                         if parent_variants:
                             parent_selector = {
                                 **dict(parent["selector"]),
@@ -1979,6 +2044,18 @@ class ProjectSemanticsStore:
         merge_rows("interfaces", interfaces)
         merge_rows("dispatchers", dispatchers)
         merge_rows("function_pointer_bindings", pointer_bindings)
+        # Retiring untouched pending drafts or splitting automatic interfaces out
+        # of the YAML queue can leave stale partner IDs in remaining rows' pairs.
+        live_interface_ids = {str(row.get("id") or "") for row in current["interfaces"]}
+        for row in current["interfaces"]:
+            pairs = row.get("pairs")
+            if not pairs:
+                continue
+            cleaned_pairs = [
+                p for p in pairs if str(p).startswith("builtin:") or str(p) in live_interface_ids
+            ]
+            if len(cleaned_pairs) != len(pairs):
+                row["pairs"] = cleaned_pairs
         current["discovery_receipt"] = deepcopy(dict(receipt))
         if receipt.get("review_policy") == REVIEW_POLICY:
             current["discovery_receipt"]["discovery_decisions_digest"] = decisions_digest(current)

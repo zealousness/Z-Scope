@@ -98,6 +98,528 @@ STAGES = (
 )
 
 
+def _local_array_capacity_in_program_facts(
+    program_facts: Optional[Dict[str, Any]],
+    array_name: str,
+    array_size_token: str,
+) -> Optional[int]:
+    """Return compiled element count for a local array (or literal decimal size)."""
+    if isinstance(program_facts, dict):
+        bodies = program_facts.get("functions") or []
+        if len(bodies) == 1 and isinstance(bodies[0], dict):
+            arrays = (bodies[0].get("memory_bounds") or {}).get("array_decls") or {}
+            counts = [
+                int(info["count"])
+                for info in arrays.values()
+                if isinstance(info, dict)
+                and info.get("name") == array_name
+                and info.get("count") is not None
+            ]
+            if counts:
+                return min(counts)
+    if array_size_token.isdigit():
+        return int(array_size_token)
+    return None
+
+
+def _extract_if_condition_and_tail(
+    lines: Sequence[Any], if_idx: int
+) -> Tuple[str, str, int]:
+    """Extract balanced ``if (...)`` condition text, trailing text after ``)``, and closing line index."""
+    first_text = str(lines[if_idx].text)
+    if_match = re.search(r"\bif\s*\(", first_text)
+    if not if_match:
+        return "", "", if_idx
+    start_pos = if_match.end() - 1
+    depth = 0
+    cond_chars: List[str] = []
+    max_idx = min(len(lines) - 1, if_idx + 4)
+    for cur_idx in range(if_idx, max_idx + 1):
+        txt = str(lines[cur_idx].text)
+        pos = start_pos if cur_idx == if_idx else 0
+        for i in range(pos, len(txt)):
+            ch = txt[i]
+            if ch == "(":
+                if depth > 0:
+                    cond_chars.append(ch)
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return "".join(cond_chars), txt[i + 1 :], cur_idx
+                cond_chars.append(ch)
+            else:
+                if depth > 0:
+                    cond_chars.append(ch)
+        if depth > 0:
+            cond_chars.append(" ")
+    return "", "", if_idx
+
+
+def _var_mutated_between(
+    lines: Sequence[Any],
+    after_line_num: int,
+    before_line_num: int,
+    var_expr: str,
+) -> bool:
+    """Return True if ``var_expr`` is reassigned or mutated strictly between the two line numbers."""
+    escaped = re.escape(var_expr)
+    assign_re = re.compile(
+        rf"(?<![A-Za-z0-9_.\->]){escaped}\s*(?:(?:[+\-*/%&|^]|<<|>>)?=(?!=)|\+\+|--)"
+        rf"|(?:(?:\+\+|--)\s*{escaped}\b)"
+        rf"|(?:&\s*{escaped}(?![A-Za-z0-9_.\->\[]))"
+    )
+    for item in lines:
+        num = int(item.number)
+        if num <= after_line_num:
+            continue
+        if num >= before_line_num:
+            break
+        if assign_re.search(str(item.text)):
+            return True
+    return False
+
+
+def _if_guard_early_exits(lines: Sequence[Any], if_idx: int, loop_idx: int) -> bool:
+    """Return True when the ``if (...)`` at ``if_idx`` unconditionally exits on its true branch."""
+    _, tail, close_idx = _extract_if_condition_and_tail(lines, if_idx)
+    if close_idx >= loop_idx:
+        return False
+    exit_re = re.compile(r"\b(?:return|goto|break|continue)\b")
+    stripped = tail.strip()
+    if stripped.startswith("{") or (
+        not stripped
+        and close_idx + 1 < loop_idx
+        and str(lines[close_idx + 1].text).strip().startswith("{")
+    ):
+        depth = 0
+        started = False
+        max_scan = min(loop_idx, close_idx + 8)
+        for cur in range(close_idx, max_scan):
+            seg = tail if cur == close_idx else str(lines[cur].text)
+            for ch in seg:
+                if ch == "{":
+                    depth += 1
+                    started = True
+                elif ch == "}":
+                    depth -= 1
+            if started:
+                if cur > close_idx and re.search(r"\bif\s*\(", seg):
+                    return False
+                if exit_re.search(seg):
+                    return True
+                if depth <= 0:
+                    return False
+        return False
+    if exit_re.search(stripped):
+        return True
+    if not stripped and close_idx + 1 < loop_idx:
+        next_txt = str(lines[close_idx + 1].text).strip()
+        if not re.search(r"\bif\s*\(", next_txt) and exit_re.search(next_txt):
+            return True
+    return False
+
+
+def _if_guard_encloses_loop(lines: Sequence[Any], if_idx: int, loop_idx: int) -> bool:
+    """Return True when the ``if (...)`` true branch at ``if_idx`` encloses ``lines[loop_idx]``."""
+    _, tail, close_idx = _extract_if_condition_and_tail(lines, if_idx)
+    if close_idx >= loop_idx:
+        return False
+    stripped = tail.strip()
+    if stripped.startswith("{") or (
+        not stripped
+        and close_idx + 1 < loop_idx
+        and str(lines[close_idx + 1].text).strip().startswith("{")
+    ):
+        depth = 0
+        started = False
+        for cur in range(close_idx, loop_idx):
+            seg = tail if cur == close_idx else str(lines[cur].text)
+            for ch in seg:
+                if ch == "{":
+                    depth += 1
+                    started = True
+                elif ch == "}":
+                    depth -= 1
+                    if started and depth <= 0:
+                        return False
+        return started and depth > 0
+    if not stripped:
+        for cur in range(close_idx + 1, loop_idx):
+            txt = str(lines[cur].text).strip()
+            if txt and not txt.startswith(("//", "/*")):
+                return False
+        return True
+    return False
+
+
+def _local_expr_max_bound(rhs: str) -> Optional[int]:
+    """Return a provable non-negative integer upper bound for a simple C RHS expression, or None."""
+    cleaned = rhs.strip().rstrip(";").strip()
+    while cleaned.startswith("(") and cleaned.endswith(")"):
+        depth = 0
+        wraps = True
+        for i, ch in enumerate(cleaned):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0 and i < len(cleaned) - 1:
+                    wraps = False
+                    break
+        if wraps:
+            cleaned = cleaned[1:-1].strip()
+        else:
+            break
+    if not cleaned:
+        return None
+    if re.fullmatch(r"(?:0x[0-9a-fA-F]+|\d+)[uUlL]*", cleaned):
+        return int(re.sub(r"[uUlL]+$", "", cleaned), 0)
+    tern = re.search(
+        r"\?\s*(?P<c1>0x[0-9a-fA-F]+|\d+)[uUlL]*\s*:\s*(?P<c2>0x[0-9a-fA-F]+|\d+)[uUlL]*\s*$",
+        cleaned,
+    )
+    if tern and "?" in cleaned:
+        return max(int(tern.group("c1"), 0), int(tern.group("c2"), 0))
+    bool_sum = re.fullmatch(
+        r"(?P<c>\d+)\s*\+\s*\((?P<cond>[^()]+)\)"
+        r"|\((?P<cond2>[^()]+)\)\s*\+\s*(?P<c2>\d+)"
+        r"|\((?P<cond3>[^()]+)\)"
+        r"|(?P<c4>\d+)\s*\+\s*!!\s*[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*",
+        cleaned,
+    )
+    if bool_sum:
+        if bool_sum.group("c4") is not None:
+            return int(bool_sum.group("c4")) + 1
+        cond_part = bool_sum.group("cond") or bool_sum.group("cond2") or bool_sum.group("cond3") or ""
+        if re.search(r"&&|\|\||==|!=|<=|>=|<|>", cond_part):
+            base = int(bool_sum.group("c") or bool_sum.group("c2") or "0")
+            return base + 1
+    min_clamp = re.fullmatch(
+        r"(?:FFMIN|MIN|min)\s*\(\s*(?:(?P<c1>\d+)[uUlL]*\s*,[^,()]+|[^,()]+,\s*(?P<c2>\d+)[uUlL]*)\s*\)",
+        cleaned,
+    )
+    if min_clamp:
+        return int(min_clamp.group("c1") or min_clamp.group("c2"))
+    clip_clamp = re.fullmatch(
+        r"av_clip\s*\([^,]+,\s*-?\d+\s*,\s*(?P<hi>\d+)[uUlL]*\s*\)",
+        cleaned,
+    )
+    if clip_clamp:
+        return int(clip_clamp.group("hi"))
+    clip_u2 = re.fullmatch(r"av_clip_uintp2\s*\([^,]+,\s*(?P<p>\d+)\s*\)", cleaned)
+    if clip_u2:
+        bits = int(clip_u2.group("p"))
+        if 0 <= bits <= 16:
+            return (1 << bits) - 1
+    gb = re.fullmatch(
+        r"(?:get_bits(?:z|l|le)?|show_bits)\s*\([^,]+,\s*(?P<k>\d+)\s*\)"
+        r"(?:\s*\+\s*(?P<add>\d+))?",
+        cleaned,
+    )
+    if gb:
+        k = int(gb.group("k"))
+        if 1 <= k <= 16:
+            return ((1 << k) - 1) + int(gb.group("add") or 0)
+    gb1 = re.fullmatch(
+        r"(?:get_bits1|show_bits1)\s*\([^)]+\)(?:\s*\+\s*(?P<add>\d+))?",
+        cleaned,
+    )
+    if gb1:
+        return 1 + int(gb1.group("add") or 0)
+    mask = re.fullmatch(
+        r"(?:\([^)]+\)|[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*)\s*&\s*"
+        r"(?P<m>0x[0-9a-fA-F]+|\d+)[uUlL]*(?:\s*\+\s*(?P<add>\d+))?",
+        cleaned,
+    )
+    if mask:
+        return int(mask.group("m"), 0) + int(mask.group("add") or 0)
+    return None
+
+
+def _var_upper_bounded_for_capacity(
+    prefix_lines: Sequence[Any],
+    loop_idx: int,
+    var_expr: str,
+    arr_cap: Optional[int],
+    program_facts: Optional[Dict[str, Any]],
+    *,
+    size_names: Sequence[str] = (),
+    array_name: str = "",
+) -> bool:
+    """Return True when ``var_expr`` is provably <= ``arr_cap`` (or array size macro) at ``loop_idx``."""
+    if not prefix_lines or loop_idx < 0 or loop_idx >= len(prefix_lines) or not var_expr:
+        return False
+    loop_line = prefix_lines[loop_idx]
+    loop_num = int(loop_line.number)
+    is_plain_ident = bool(re.fullmatch(r"[A-Za-z_]\w*", var_expr))
+    var_escaped = re.escape(var_expr)
+
+    compiled_memory: Dict[str, Any] = {}
+    if isinstance(program_facts, dict) and program_facts.get("complete"):
+        bodies = program_facts.get("functions") or []
+        if len(bodies) == 1 and isinstance(bodies[0], dict) and bodies[0].get("complete"):
+            compiled_memory = bodies[0].get("memory_bounds") or {}
+
+    # 1. Loop-line compile-time constant bound from Clang comparisons.
+    if arr_cap is not None and compiled_memory:
+        for cmp in compiled_memory.get("comparisons") or ():
+            if (cmp.get("location") or {}).get("line") != loop_num:
+                continue
+            op = cmp.get("op")
+            for side_bound, strict in (
+                ((cmp.get("right") or {}, op == "<") if op in {"<", "<="} else (None, False)),
+                ((cmp.get("left") or {}, op == ">") if op in {">", ">="} else (None, False)),
+            ):
+                if not isinstance(side_bound, dict):
+                    continue
+                raw_c = side_bound.get("constant")
+                if raw_c is None:
+                    continue
+                try:
+                    cval = int(str(raw_c))
+                except (TypeError, ValueError):
+                    continue
+                max_idx = cval - 1 if strict else cval
+                if max_idx < arr_cap:
+                    return True
+
+    size_parts: List[str] = []
+    if array_name:
+        arr_esc = re.escape(array_name)
+        size_parts.append(
+            rf"(?:ARRAY_SIZE|FF_ARRAY_ELEMS|OSSL_NELEM|NELEM)\s*\(\s*{arr_esc}\s*\)"
+        )
+        size_parts.append(rf"sizeof\s*\(\s*{arr_esc}\s*\)(?:\s*/\s*sizeof\s*\([^)]*\))?")
+    else:
+        size_parts.append(r"(?:ARRAY_SIZE|FF_ARRAY_ELEMS|OSSL_NELEM|NELEM|sizeof)\b")
+    for sn in size_names:
+        if sn:
+            size_parts.append(rf"\b{re.escape(sn)}\b")
+    size_pat = "(?:" + "|".join(size_parts) + ")"
+
+    # 2. Loop-line symbolic bound or clamp.
+    if re.search(
+        rf"<\s*(?:{size_pat}|(?:FFMIN|MIN|min)\s*\([^;]*{size_pat})",
+        str(loop_line.text),
+    ):
+        return True
+
+    line_to_idx = {int(item.number): i for i, item in enumerate(prefix_lines)}
+
+    # 3. Symbolic guards & clamps across the full function prefix before the loop.
+    clamp_re = re.compile(
+        rf"(?<![A-Za-z0-9_.\->]){var_escaped}\s*=\s*(?:FFMIN|MIN|min|av_clip)\s*\([^;]*{size_pat}"
+    )
+    sym_exit_cmp_re = re.compile(
+        rf"(?<![A-Za-z0-9_.\->]){var_escaped}\s*(?:>|>=|!=)\s*{size_pat}"
+    )
+    sym_enclose_cmp_re = re.compile(
+        rf"(?<![A-Za-z0-9_.\->]){var_escaped}\s*(?:<=|<|==)\s*{size_pat}"
+    )
+    for idx in range(loop_idx):
+        txt = str(prefix_lines[idx].text)
+        item_num = int(prefix_lines[idx].number)
+        if clamp_re.search(txt) and not _var_mutated_between(
+            prefix_lines, item_num, loop_num, var_expr
+        ):
+            return True
+        if re.search(r"\bif\s*\(", txt):
+            cond, _, close_idx = _extract_if_condition_and_tail(prefix_lines, idx)
+            if not cond or close_idx >= loop_idx:
+                continue
+            close_num = int(prefix_lines[close_idx].number)
+            if _var_mutated_between(prefix_lines, close_num, loop_num, var_expr):
+                continue
+            if (
+                "&&" not in cond
+                and sym_exit_cmp_re.search(cond)
+                and _if_guard_early_exits(prefix_lines, idx, loop_idx)
+            ):
+                return True
+            if (
+                "||" not in cond
+                and sym_enclose_cmp_re.search(cond)
+                and _if_guard_encloses_loop(prefix_lines, idx, loop_idx)
+            ):
+                return True
+
+    if arr_cap is None:
+        return False
+
+    # 4. Compiled Clang comparison guards against constants <= arr_cap (handles macros like MAX_STREAMS).
+    flip_op = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
+    tail_name = var_expr.split("->")[-1].split(".")[-1]
+    if compiled_memory:
+        for cmp in compiled_memory.get("comparisons") or ():
+            cmp_line = int((cmp.get("location") or {}).get("line") or 0)
+            if cmp_line <= 0 or cmp_line >= loop_num:
+                continue
+            op = str(cmp.get("op") or "")
+            l_side, r_side = cmp.get("left") or {}, cmp.get("right") or {}
+            for var_s, const_s, cop in (
+                (l_side, r_side, op),
+                (r_side, l_side, flip_op.get(op, "")),
+            ):
+                if not cop or const_s.get("constant") is None:
+                    continue
+                vname = str(var_s.get("name") or "")
+                vkind = str(var_s.get("kind") or "")
+                cmp_idx = line_to_idx.get(cmp_line)
+                if cmp_idx is None:
+                    continue
+                if is_plain_ident:
+                    if vkind != "DeclRefExpr" or vname != var_expr:
+                        continue
+                else:
+                    if vname != tail_name or var_expr not in str(prefix_lines[cmp_idx].text):
+                        continue
+                try:
+                    cval = int(str(const_s["constant"]))
+                except (TypeError, ValueError):
+                    continue
+                if_idx = next(
+                    (
+                        j
+                        for j in range(cmp_idx, max(-1, cmp_idx - 3), -1)
+                        if re.search(r"\bif\s*\(", str(prefix_lines[j].text))
+                    ),
+                    None,
+                )
+                if if_idx is None:
+                    continue
+                cond, _, close_idx = _extract_if_condition_and_tail(prefix_lines, if_idx)
+                if not cond or close_idx >= loop_idx:
+                    continue
+                close_num = int(prefix_lines[close_idx].number)
+                if _var_mutated_between(prefix_lines, close_num, loop_num, var_expr):
+                    continue
+                if (
+                    ((cop in {">", "!="} and cval <= arr_cap) or (cop == ">=" and cval <= arr_cap + 1))
+                    and "&&" not in cond
+                    and _if_guard_early_exits(prefix_lines, if_idx, loop_idx)
+                ):
+                    return True
+                if (
+                    ((cop in {"<=", "=="} and cval <= arr_cap) or (cop == "<" and cval <= arr_cap + 1))
+                    and "||" not in cond
+                    and _if_guard_encloses_loop(prefix_lines, if_idx, loop_idx)
+                ):
+                    return True
+
+    # 5. Source-level numeric literal `if` guards (covers tests without Clang comparisons).
+    num_exit_re = re.compile(
+        rf"(?<![A-Za-z0-9_.\->]){var_escaped}\s*(?P<op>>|>=|!=)\s*(?P<val>0x[0-9a-fA-F]+|\d+)\b"
+    )
+    num_enclose_re = re.compile(
+        rf"(?<![A-Za-z0-9_.\->]){var_escaped}\s*(?P<op><=|<|==)\s*(?P<val>0x[0-9a-fA-F]+|\d+)\b"
+    )
+    for idx in range(loop_idx):
+        if not re.search(r"\bif\s*\(", str(prefix_lines[idx].text)):
+            continue
+        cond, _, close_idx = _extract_if_condition_and_tail(prefix_lines, idx)
+        if not cond or close_idx >= loop_idx:
+            continue
+        close_num = int(prefix_lines[close_idx].number)
+        if _var_mutated_between(prefix_lines, close_num, loop_num, var_expr):
+            continue
+        if "&&" not in cond:
+            for m in num_exit_re.finditer(cond):
+                cval = int(m.group("val"), 0)
+                cop = m.group("op")
+                if (
+                    (cop in {">", "!="} and cval <= arr_cap)
+                    or (cop == ">=" and cval <= arr_cap + 1)
+                ) and _if_guard_early_exits(prefix_lines, idx, loop_idx):
+                    return True
+        if "||" not in cond:
+            for m in num_enclose_re.finditer(cond):
+                cval = int(m.group("val"), 0)
+                cop = m.group("op")
+                if (
+                    (cop in {"<=", "=="} and cval <= arr_cap)
+                    or (cop == "<" and cval <= arr_cap + 1)
+                ) and _if_guard_encloses_loop(prefix_lines, idx, loop_idx):
+                    return True
+
+    # 6. Locally provably bounded plain-identifier definitions.
+    if not is_plain_ident:
+        return False
+
+    # 6a. Outer constant-bounded `for` loop variable (`for (i = 0; i < 8; i++) for (j = 0; j < i; j++)`).
+    outer_for_re = re.compile(
+        rf"\bfor\s*\([^;]*\b{var_escaped}\s*=\s*[^;]*;\s*\b{var_escaped}\s*(?P<op><|<=)\s*(?P<bound>[A-Za-z_]\w*|\d+)"
+    )
+    for idx in range(loop_idx - 1, -1, -1):
+        txt = str(prefix_lines[idx].text)
+        om = outer_for_re.search(txt)
+        if not om:
+            continue
+        outer_num = int(prefix_lines[idx].number)
+        bound = om.group("bound")
+        if bound in size_names:
+            return True
+        if bound.isdigit() and int(bound) <= arr_cap:
+            return True
+        if compiled_memory:
+            for cmp in compiled_memory.get("comparisons") or ():
+                if (cmp.get("location") or {}).get("line") != outer_num:
+                    continue
+                for side in (cmp.get("left") or {}, cmp.get("right") or {}):
+                    if side.get("constant") is not None:
+                        try:
+                            if int(str(side["constant"])) <= arr_cap:
+                                return True
+                        except (TypeError, ValueError):
+                            pass
+
+    # 6b. Narrow unsigned type (`uint8_t`, max 255 <= arr_cap) or constant literal in Clang assignments.
+    if compiled_memory:
+        var_assigns = [
+            a
+            for a in (compiled_memory.get("assignments") or ())
+            if (a.get("left") or {}).get("name") == var_expr
+            and 0 < int((a.get("location") or {}).get("line") or 0) < loop_num
+        ]
+        if var_assigns:
+            last_a = var_assigns[-1]
+            left_info = last_a.get("left") or {}
+            bits = int(left_info.get("bits") or 0)
+            if left_info.get("is_unsigned") and 0 < bits <= 8 and ((1 << bits) - 1) <= arr_cap:
+                return True
+            last_line = int((last_a.get("location") or {}).get("line") or 0)
+            val_const = (last_a.get("value") or {}).get("constant")
+            if (
+                val_const is not None
+                and not _var_mutated_between(prefix_lines, last_line, loop_num, var_expr)
+            ):
+                try:
+                    if 0 <= int(str(val_const)) <= arr_cap:
+                        return True
+                except (TypeError, ValueError):
+                    pass
+
+    # 6c. Last local assignment RHS (`var = expr;`) before the loop (not mutated afterwards).
+    assign_rhs_re = re.compile(
+        rf"(?<![A-Za-z0-9_.\->]){var_escaped}\s*=(?!=)\s*(?P<rhs>[^;]+);"
+    )
+    for idx in range(loop_idx - 1, -1, -1):
+        txt = str(prefix_lines[idx].text)
+        if re.search(r"\b(?:if|for|while)\s*\(", txt):
+            continue
+        am = assign_rhs_re.search(txt)
+        if not am:
+            continue
+        assign_num = int(prefix_lines[idx].number)
+        if _var_mutated_between(prefix_lines, assign_num, loop_num, var_expr):
+            break
+        bound_val = _local_expr_max_bound(am.group("rhs"))
+        if bound_val is not None and bound_val <= arr_cap:
+            return True
+        break
+    return False
+
+
 class RegexMemoryBoundsIntegerRules:
     def _rule_allocation_size_overflow(self, lines: List[CodeLine], emit) -> None:
         params = self._function_params(lines)
@@ -457,43 +979,36 @@ class RegexMemoryBoundsIntegerRules:
             )
         ):
             return ""
+        if re.search(
+            r"(?:^|_)(?:init|create|open|get|read|write|query|find|lookup|parse|decode|"
+            r"call_callback|invoke|exec|run)(?:$|_)",
+            lower,
+        ) and not re.search(
+            r"(?:register|retain|subscribe|enqueue|defer|async|schedule|submit|spawn)",
+            lower,
+        ):
+            return ""
         retaining_terms = (
             "register",
             "retain",
-            "store",
-            "save",
-            "cache",
-            "remember",
             "subscribe",
             "enqueue",
-            "queue",
             "defer",
             "async",
-            "thread",
             "schedule",
             "submit",
-            "callback",
-            "cb",
-            "context",
-            "ctx",
-        )
-        synchronous_out_param_terms = (
-            "create",
-            "open",
-            "init",
-            "get",
-            "read",
-            "write",
-            "query",
-            "find",
-            "lookup",
-            "parse",
-            "decode",
+            "remember",
+            "spawn",
+            "cache_put",
+            "cache_add",
+            "cache_insert",
+            "set_callback",
+            "set_cb",
+            "add_callback",
+            "post_task",
         )
         if any(term in lower for term in retaining_terms):
             return name
-        if any(term in lower for term in synchronous_out_param_terms):
-            return ""
         return ""
 
     @staticmethod
@@ -614,6 +1129,7 @@ class RegexMemoryBoundsIntegerRules:
             if (
                 vla
                 and not self._is_compile_time_stack_extent(vla.group("expr"))
+                and not self._is_clang_constant_array_decl(vla.group("var"), line.number)
                 and re.search(r"[+*]|[A-Za-z_]\w*", vla.group("expr"))
             ):
                 emit(
@@ -814,11 +1330,24 @@ class RegexMemoryBoundsIntegerRules:
 
     @staticmethod
     def _is_compile_time_stack_extent(expr: str) -> bool:
-        text = str(expr or "").strip()
-        if re.fullmatch(r"sizeof\s*\([^()]+\)", text):
-            return True
-        constant = r"(?:[A-Za-z_]\w*::)*(?:[A-Z_][A-Z0-9_]*|k[A-Z][A-Za-z0-9_]*)"
-        return bool(re.fullmatch(rf"{constant}(?:\s*[-+*/]\s*\d+)?", text))
+        return ClangMemoryBoundsIntegerRules._is_compile_time_size_expr(expr)
+
+    def _is_clang_constant_array_decl(self, array_name: str, line_number: int) -> bool:
+        facts = getattr(self, "program_facts", None)
+        if not isinstance(facts, dict):
+            return False
+        bodies = facts.get("functions") or []
+        if len(bodies) != 1:
+            return False
+        arrays = (bodies[0].get("memory_bounds") or {}).get("array_decls") or {}
+        for row in arrays.values():
+            if (
+                isinstance(row, dict)
+                and row.get("name") == array_name
+                and (row.get("location") or {}).get("line") == line_number
+            ):
+                return True
+        return False
 
     def _guard_evidence(
         self, lines: List[CodeLine], idx: int, operands: Iterable[str]
@@ -1152,16 +1681,30 @@ class GraphMemoryBoundsIntegerRules:
         view: FunctionView,
         issues: List[Dict[str, Any]],
     ) -> None:
+        param_names = set(
+            view.parameter_names
+            if view.parameter_names is not None
+            else self._signature_param_names(view.signature)
+        )
+        # Skip function signature lines (up to the opening `{` of the body) so array-decayed
+        # parameters like `uint32_t udata[FLAC_MAX_BLOCKSIZE]` are never misread as local arrays.
+        body_start_idx = 0
+        for line_idx, line in enumerate(view.lines):
+            if "{" in line.text:
+                body_start_idx = line_idx
+                break
+
         local_arrays: Dict[str, Tuple[str, GraphLine]] = {}
-        for line in view.lines:
+        for line in view.lines[body_start_idx:]:
             match = re.search(
                 r"\b(?:[A-Za-z_]\w*\s+)+(?P<name>[A-Za-z_]\w*)\s*"
                 r"\[\s*(?P<limit>[A-Z][A-Z0-9_]*(?:LIMIT|MAX|SIZE|COUNT|NUM)[A-Z0-9_]*)\s*\]",
                 line.text,
             )
-            if match:
+            if match and match.group("name") not in param_names:
                 local_arrays[match.group("name")] = (match.group("limit"), line)
 
+        program_facts = getattr(self, "_current_program_facts", None)
         for idx, line in enumerate(view.lines):
             loop = re.search(
                 r"\bfor\s*\([^;]*\b(?P<idx>[A-Za-z_]\w*)\s*=\s*[^;]*;\s*"
@@ -1205,10 +1748,28 @@ class GraphMemoryBoundsIntegerRules:
                     )
                 )
                 array_limit, array_line = local_arrays[array_name]
-                guard_text = "\n".join(item.text for item in view.lines[max(0, idx - 8) : idx + 1])
-                if re.search(
-                    rf"\b{re.escape(limit_name)}\s*<=\s*(?:{re.escape(array_limit)}|ARRAY_SIZE\b|sizeof)",
-                    guard_text,
+                if (
+                    limit_name == array_limit
+                    or limit_name.isdigit()
+                    or (
+                        re.fullmatch(r"[A-Z][A-Z0-9_]+", limit_name)
+                        and limit_name not in param_names
+                    )
+                ):
+                    continue
+                local_cap = _local_array_capacity_in_program_facts(
+                    program_facts if isinstance(program_facts, dict) else None,
+                    array_name,
+                    array_limit,
+                )
+                if _var_upper_bounded_for_capacity(
+                    view.lines[: idx + 1],
+                    idx,
+                    limit_name,
+                    local_cap,
+                    program_facts if isinstance(program_facts, dict) else None,
+                    size_names=(array_limit,),
+                    array_name=array_name,
                 ):
                     continue
                 issues.append(
@@ -1232,9 +1793,44 @@ class GraphMemoryBoundsIntegerRules:
                     )
                 )
                 return
-            guard_text = "\n".join(item.text for item in view.lines[max(0, idx - 5) : idx + 1])
-            if re.search(
-                rf"\b{re.escape(limit_name)}\s*<=\s*(?:ARRAY_SIZE\b|sizeof)", guard_text
+            # Compile-time ALL_CAPS macro/enum limits (e.g., QUIC_PN_SPACE_NUM)
+            # are not caller-controlled bounds unless explicitly a parameter name.
+            if (
+                limit_name.isdigit()
+                or (
+                    re.fullmatch(r"[A-Z][A-Z0-9_]+", limit_name)
+                    and limit_name not in param_names
+                )
+            ):
+                continue
+            member_match = re.search(
+                rf"(?P<base>[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*)"
+                rf"(?:->|\.)\s*(?P<member>[A-Za-z_]\w*)\s*\[\s*{re.escape(idx_name)}\s*\]",
+                access_line.text,
+            )
+            member_name = member_match.group("member") if member_match else ""
+            base_expr = member_match.group("base") if member_match else ""
+            if member_name and self._member_is_non_fixed_array_in_program_facts(member_name):
+                continue
+            member_cap = (
+                self._member_fixed_array_capacity_in_program_facts(member_name)
+                if member_name
+                else None
+            )
+            if _var_upper_bounded_for_capacity(
+                view.lines[: idx + 1],
+                idx,
+                limit_name,
+                member_cap,
+                program_facts if isinstance(program_facts, dict) else None,
+            ):
+                continue
+            if (
+                limit_name not in param_names
+                and base_expr
+                and self._limit_is_unmodified_same_owner_field(
+                    view.lines[: idx + 1], idx, limit_name, base_expr
+                )
             ):
                 continue
             issues.append(
@@ -1258,6 +1854,103 @@ class GraphMemoryBoundsIntegerRules:
                 )
             )
             return
+
+    def _member_fixed_array_capacity_in_program_facts(self, member_name: str) -> Optional[int]:
+        """Return compiled element count for fixed-array struct member ``member_name``."""
+        facts = getattr(self, "_current_program_facts", None)
+        if not isinstance(facts, dict):
+            return None
+        bodies = facts.get("functions") or []
+        if len(bodies) != 1 or not isinstance(bodies[0], dict):
+            return None
+        memory = bodies[0].get("memory_bounds") or {}
+        layouts = memory.get("layouts") or {}
+        arrays = memory.get("array_decls") or {}
+        if not isinstance(layouts, dict) or not layouts:
+            return None
+        counts = [
+            int(arrays[field["usr"]]["count"])
+            for record in layouts.values()
+            if isinstance(record, dict) and record.get("is_complete")
+            for field in (record.get("fields") or ())
+            if isinstance(field, dict)
+            and field.get("name") == member_name
+            and field.get("kind") == "fixed_array"
+            and field.get("usr") in arrays
+            and arrays[field["usr"]].get("count") is not None
+        ]
+        return min(counts) if counts else None
+
+    @staticmethod
+    def _limit_is_unmodified_same_owner_field(
+        prefix_lines: Sequence[Any],
+        loop_idx: int,
+        limit_name: str,
+        base_expr: str,
+    ) -> bool:
+        """Return True if ``limit_name`` merely caches an unmodified count field from ``base_expr``'s owner."""
+        base_root = base_expr.split("->", 1)[0].split(".", 1)[0]
+        if not base_root:
+            return False
+        lim_esc = re.escape(limit_name)
+        root_esc = re.escape(base_root)
+        cache_re = re.compile(
+            rf"(?<![A-Za-z0-9_.\->]){lim_esc}\s*=(?!=)\s*"
+            rf"(?:\([^)]*\)\s*)*(?P<field>{root_esc}(?:(?:->|\.)[A-Za-z_]\w*)+)\s*;"
+        )
+        loop_num = int(prefix_lines[loop_idx].number)
+        for idx in range(loop_idx - 1, -1, -1):
+            txt = str(prefix_lines[idx].text)
+            if re.search(r"\b(?:if|for|while)\s*\(", txt):
+                continue
+            m = cache_re.search(txt)
+            if not m:
+                continue
+            field_expr = m.group("field")
+            assign_num = int(prefix_lines[idx].number)
+            if _var_mutated_between(prefix_lines, assign_num, loop_num, limit_name):
+                return False
+            if _var_mutated_between(prefix_lines, -1, loop_num, field_expr):
+                return False
+            return True
+        return False
+
+    def _member_is_non_fixed_array_in_program_facts(self, member_name: str) -> bool:
+        """Return True when compiled layouts prove ``member_name`` is a pointer or FAM, not a fixed array."""
+        facts = getattr(self, "_current_program_facts", None)
+        if not isinstance(facts, dict):
+            return False
+        bodies = facts.get("functions") or []
+        if len(bodies) != 1:
+            return False
+        memory = bodies[0].get("memory_bounds") or {}
+        layouts = memory.get("layouts") or {}
+        if not isinstance(layouts, dict) or not layouts:
+            return False
+        matched_fields = [
+            field
+            for record in layouts.values()
+            if isinstance(record, dict) and record.get("is_complete")
+            for field in (record.get("fields") or ())
+            if isinstance(field, dict) and field.get("name") == member_name
+        ]
+        if not matched_fields:
+            return False
+        fixed_fields = [f for f in matched_fields if f.get("kind") == "fixed_array"]
+        if not fixed_fields:
+            # All known struct fields with this name are pointers or non-arrays
+            # (e.g., BIGNUM::d heap buffer), not fixed-size member arrays.
+            return True
+        arrays = memory.get("array_decls") or {}
+        counts = [
+            int(arrays[f["usr"]]["count"])
+            for f in fixed_fields
+            if f.get("usr") in arrays and arrays[f["usr"]].get("count") is not None
+        ]
+        # C99 / pre-C99 struct-hack flexible array members declare count == 0 or 1.
+        if counts and all(count <= 1 for count in counts):
+            return True
+        return False
 
     def _emit_cached_group_iteration_candidate(
         self,
@@ -1405,12 +2098,20 @@ class ClangMemoryBoundsIntegerRules:
             )
         return model
 
-    def _run_native_memory_sinks(self, issues, func_name, file_path, lines, allowed_skills):
+    def _complete_native_memory_body(self) -> Optional[dict]:
         bodies = self.program_facts.get("functions") or []
         if len(bodies) != 1 or not self.program_facts.get("complete"):
-            return
+            return None
         body = bodies[0]
+        if not isinstance(body, dict):
+            return None
         if (body.get("memory_bounds") or {}).get("schema") != "zscope.memory-bounds-facts.v1":
+            return None
+        return body
+
+    def _run_native_memory_sinks(self, issues, func_name, file_path, lines, allowed_skills):
+        body = self._complete_native_memory_body()
+        if body is None:
             return
         model = self._native_lifetime_model(body)
         for previous, site in model.persistent_overwrites():
@@ -1642,7 +2343,7 @@ class ClangMemoryBoundsIntegerRules:
                     source=site["from"]["usr"],
                 )
             else:
-                self._emit_native_memory_site(
+                issue = self._emit_native_memory_site(
                     issues,
                     func_name,
                     file_path,
@@ -1654,6 +2355,13 @@ class ClangMemoryBoundsIntegerRules:
                     message="整数缩窄后用作下标或内存长度。",
                     source=site["from"]["type"],
                 )
+                extra_narrow = site.get("additional_narrowing_lines") or []
+                if issue and extra_narrow:
+                    issue["evidence_pack"]["additional_narrowing_lines"] = list(extra_narrow)
+                    issue.setdefault("positive_evidence", []).append(
+                        "additional identical narrowing index sites at lines: "
+                        + ", ".join(str(ln) for ln in extra_narrow[:8])
+                    )
         for kind, var, site in model.uninitialized_reads(self.semantics.contracts):
             if kind == "wait" and self._semantic_call_allowed("waitpid", "standard_operation"):
                 self._emit_native_memory_site(
@@ -1691,7 +2399,7 @@ class ClangMemoryBoundsIntegerRules:
                         "offset": site["location"]["offset"],
                     }
             if kind == "pointer":
-                self._emit_native_memory_site(
+                issue = self._emit_native_memory_site(
                     issues,
                     func_name,
                     file_path,
@@ -1703,6 +2411,13 @@ class ClangMemoryBoundsIntegerRules:
                     message="指针声明到解引用之间存在没有赋值的 CFG 路径。",
                     source=var["name"],
                 )
+                extra_lines = site.get("additional_deref_lines") or []
+                if issue and extra_lines:
+                    issue["evidence_pack"]["additional_deref_lines"] = list(extra_lines)
+                    issue.setdefault("positive_evidence", []).append(
+                        f"additional dereferences of `{var['name']}` at lines: "
+                        + ", ".join(str(ln) for ln in extra_lines[:8])
+                    )
 
     def _emit_native_memory_site(
         self,
@@ -1769,6 +2484,37 @@ class ClangMemoryBoundsIntegerRules:
         if issue:
             pack = issue["evidence_pack"]
             pack["native_memory_candidate"] = True
+            ctx = row.get("context") if isinstance(row, dict) else None
+            if isinstance(ctx, dict) and ctx.get("kind") == "call_argument":
+                call_loc = ctx.get("location") if isinstance(ctx.get("location"), dict) else None
+                if call_loc is None or call_loc.get("offset") is None:
+                    body = self._complete_native_memory_body()
+                    row_off = loc.get("offset")
+                    if body is not None and row_off is not None:
+                        best_span: Optional[int] = None
+                        for call in (body.get("memory_bounds") or {}).get("calls") or ():
+                            if not isinstance(call, dict):
+                                continue
+                            if call.get("callee_usr") != ctx.get("callee_usr"):
+                                continue
+                            c_start = (call.get("location") or {}).get("offset")
+                            c_end = (call.get("end") or {}).get("offset")
+                            if (
+                                c_start is not None
+                                and c_end is not None
+                                and c_start <= row_off <= c_end
+                            ):
+                                span = int(c_end) - int(c_start)
+                                if best_span is None or span < best_span:
+                                    best_span = span
+                                    call_loc = call.get("location")
+                if isinstance(call_loc, dict) and call_loc.get("offset") is not None:
+                    pack["native_call_site"] = {
+                        "line": int(call_loc.get("line") or 0),
+                        "offset": int(call_loc["offset"]),
+                        "callee_usr": str(ctx.get("callee_usr") or ""),
+                        "index": ctx.get("index"),
+                    }
             if lifetime_subject:
                 issue["resource_identity"] = subject
                 # Distinct releases can occupy the same source line. The two native
@@ -2024,6 +2770,15 @@ class ClangMemoryBoundsIntegerRules:
                 return cls._expr_guards_null_at_offset(stripped, new_off, var)
             return False
 
+        # Top-level comma (argument list or comma expression) has lowest
+        # precedence in C, so split `,` BEFORE ternary / `||` / `&&`.
+        comma_spans = cls._split_top_level_operator(expr, ",")
+        if len(comma_spans) > 1:
+            for start, end in comma_spans:
+                if start <= offset < end:
+                    return cls._expr_guards_null_at_offset(expr[start:end], offset - start, var)
+            return False
+
         # Top-level ternary `cond ? true_expr : false_expr`.
         ternary = cls._find_top_level_ternary(expr)
         if ternary is not None:
@@ -2049,7 +2804,12 @@ class ClangMemoryBoundsIntegerRules:
             for idx, (start, end) in enumerate(or_spans):
                 if start <= offset < end:
                     if any(
-                        null_condition_value(expr[prev_s:prev_e], var) == "applies"
+                        null_condition_value(
+                            expr[prev_s:prev_e],
+                            var,
+                            assigned_call="strchr" if "strchr" in expr[prev_s:prev_e] else "",
+                        )
+                        == "applies"
                         for prev_s, prev_e in or_spans[:idx]
                     ):
                         return True
@@ -2061,18 +2821,15 @@ class ClangMemoryBoundsIntegerRules:
             for idx, (start, end) in enumerate(and_spans):
                 if start <= offset < end:
                     if any(
-                        null_condition_value(expr[prev_s:prev_e], var) == "does_not_apply"
+                        null_condition_value(
+                            expr[prev_s:prev_e],
+                            var,
+                            assigned_call="strchr" if "strchr" in expr[prev_s:prev_e] else "",
+                        )
+                        == "does_not_apply"
                         for prev_s, prev_e in and_spans[:idx]
                     ):
                         return True
-                    return cls._expr_guards_null_at_offset(expr[start:end], offset - start, var)
-            return False
-
-        # Top-level comma (argument list or comma expression): narrow to segment containing `offset`.
-        comma_spans = cls._split_top_level_operator(expr, ",")
-        if len(comma_spans) > 1:
-            for start, end in comma_spans:
-                if start <= offset < end:
                     return cls._expr_guards_null_at_offset(expr[start:end], offset - start, var)
             return False
 
@@ -2294,6 +3051,29 @@ class ClangMemoryBoundsIntegerRules:
         between = lines[assign_line.index + 1 : line.index]
         if any(self._has_unguarded_strchr_use(item.text, var) for item in between):
             return
+        # Handle multi-line `if ((q = strchr(...)) != NULL && ... && q[1])` conditions.
+        if re.match(r"^\s*(?:&&|\|\|)", line.text) or (
+            line.text.count(")") > line.text.count("(")
+        ):
+            stmt_start = assign_line.index
+            for back in range(line.index - 1, max(-1, assign_line.index - 2), -1):
+                if re.search(r"\b(?:if|while)\s*\(", lines[back].text):
+                    stmt_start = back
+                    break
+            joined_prefix = " ".join(
+                lines[k].text.strip() for k in range(stmt_start, line.index)
+            )
+            joined = (joined_prefix + " " + line.text.strip()).strip()
+            use_re = re.compile(rf"\b{re.escape(var)}\s*(?:-|\[|->|\.)")
+            prefix_offset = len(joined_prefix) + (1 if joined_prefix else 0)
+            line_matches = [
+                m for m in use_re.finditer(joined) if m.start() >= prefix_offset
+            ]
+            if line_matches and all(
+                self._expr_guards_null_at_offset(joined, m.start(), var)
+                for m in line_matches
+            ):
+                return
         if self._strchr_enclosed_by_positive_guard(lines, assign_line, line, var):
             return
         if self._strchr_has_terminating_guard(lines, assign_line, line, var):
@@ -2835,8 +3615,19 @@ class ClangMemoryBoundsIntegerRules:
         if not match:
             return
         size = match.group("size").strip()
+        array_name = match.group("array")
         if self._is_compile_time_size_expr(size):
             return
+        body = self._complete_native_memory_body()
+        if body is not None:
+            arrays = (body.get("memory_bounds") or {}).get("array_decls") or {}
+            if any(
+                isinstance(row, dict)
+                and row.get("name") == array_name
+                and (row.get("location") or {}).get("line") == line.number
+                for row in arrays.values()
+            ):
+                return
         guard_window = "\n".join(item.text for item in lines[max(0, line.index - 8) : line.index])
         if re.search(rf"\b{re.escape(size)}\b\s*(?:<|<=)\s*\d+", guard_window):
             return
@@ -3232,7 +4023,7 @@ class ClangMemoryBoundsIntegerRules:
     ) -> None:
         write = re.search(
             r"\b(?P<array>[A-Za-z_]\w*)\s*\[\s*(?P<index>[A-Za-z_]\w*)\s*\]"
-            r"\s*(?:\.|->)?\s*[A-Za-z_0-9]*\s*=",
+            r"\s*(?:\.|->)?\s*[A-Za-z_0-9]*\s*=(?!=)",
             line.text,
         )
         if not write:
@@ -3245,9 +4036,40 @@ class ClangMemoryBoundsIntegerRules:
         loop_line, count_expr = self._find_count_loop_for_index(lines, line, index_var)
         if loop_line is None:
             return
-        if self._count_is_obviously_bounded(lines, line, array, array_size, count_expr):
+        if self._count_is_obviously_bounded(
+            lines, line, array, array_size, count_expr, loop_line=loop_line
+        ):
             return
-        self._emit(
+        source_key = f"{array} declaration at line {decl_line.number}; loop at line {loop_line.number}"
+        loop_key = [loop_line.number, count_expr]
+        arr_cap = _local_array_capacity_in_program_facts(
+            self.program_facts if isinstance(getattr(self, "program_facts", None), dict) else None,
+            array,
+            array_size,
+        )
+        for existing in issues:
+            if existing.get("rule") != "clang_cfg_unbounded_count_indexes_fixed_array":
+                continue
+            pack = existing.setdefault("evidence_pack", {})
+            if existing.get("source") == source_key or pack.get("count_loop_key") == loop_key:
+                extra = pack.setdefault("additional_write_lines", [])
+                if line.number not in extra:
+                    extra.append(line.number)
+                sibling = f"{array}[{array_size}]@{line.number}"
+                siblings = pack.setdefault("additional_arrays", [])
+                if existing.get("source") != source_key and sibling not in siblings:
+                    siblings.append(sibling)
+                    existing_cap = pack.get("array_capacity")
+                    if arr_cap is not None and (existing_cap is None or arr_cap < existing_cap):
+                        pack["array_capacity"] = arr_cap
+                        existing["line"] = line.number
+                        existing["description"] = (
+                            f"循环计数 `{count_expr}` 用于索引固定数组 `{array}[{array_size}]`，但缺少可见的数组大小防护。"
+                        )
+                        existing["source"] = source_key
+                        existing["sink"] = line.text
+                return
+        emitted = self._emit(
             issues,
             func_name,
             file_path,
@@ -3259,7 +4081,7 @@ class ClangMemoryBoundsIntegerRules:
             description=f"循环计数 `{count_expr}` 用于索引固定数组 `{array}[{array_size}]`，但缺少可见的数组大小防护。",
             root_cause="由外部派生的计数可能驱动写入越过本地固定大小的缓冲区。",
             suggested_fix=f"在循环之前依据 `ARRAY_SIZE({array})` 校验 `{count_expr}`，或钳制循环上界。",
-            source=f"{array} declaration at line {decl_line.number}; loop at line {loop_line.number}",
+            source=source_key,
             sink=line.text,
             confidence=0.82,
             impact_level="high",
@@ -3281,6 +4103,10 @@ class ClangMemoryBoundsIntegerRules:
                 [decl_line.number, loop_line.number, line.number],
             ),
         )
+        if emitted is not None:
+            emitted["evidence_pack"]["count_loop_key"] = loop_key
+            if arr_cap is not None:
+                emitted["evidence_pack"]["array_capacity"] = arr_cap
 
     def _maybe_emit_key_truncation(
         self,
@@ -3360,7 +4186,7 @@ class ClangMemoryBoundsIntegerRules:
             r"\*\s*\([^;)]*\*\s*\)\s*(?:\([^)]*\)\s*)?(?P<src>[A-Za-z_]\w*(?:->|\.)[A-Za-z_]\w*)",
             line.text,
         )
-        if direct and self._looks_wire_pointer_source(line.text):
+        if direct and self._looks_wire_pointer_source(direct.group(0)):
             source_line = line
             var = direct.group("src")
         else:
@@ -3418,6 +4244,26 @@ class ClangMemoryBoundsIntegerRules:
         if offset_data is None:
             return
         source_line, object_name, offset_expr = offset_data
+        body = self._complete_native_memory_body()
+        if body is not None:
+            memory = body.get("memory_bounds") or {}
+            # Verify from compiled Clang facts that ``var`` is actually a pointer
+            # (not a scalar read via AV_RL16(&src[...])) and ``line`` actually dereferences.
+            asgns_on_src = [
+                a
+                for a in (memory.get("assignments") or ())
+                if (a.get("location") or {}).get("line") == source_line.number
+                and (a.get("left") or {}).get("name") == var
+            ]
+            if asgns_on_src and not any((a.get("left") or {}).get("is_pointer") for a in asgns_on_src):
+                return
+            derefs_on_line = [
+                d
+                for d in (memory.get("derefs") or ())
+                if (d.get("location") or {}).get("line") == line.number
+            ]
+            if not derefs_on_line:
+                return
         guard_window = "\n".join(
             item.text for item in lines[source_line.index + 1 : line.index + 1]
         )
@@ -3426,6 +4272,16 @@ class ClangMemoryBoundsIntegerRules:
             guard_window,
         ):
             return
+        for existing in issues:
+            if (
+                existing.get("rule") == "clang_cfg_unchecked_object_offset_deref"
+                and existing.get("source") == source_line.text
+            ):
+                pack = existing.setdefault("evidence_pack", {})
+                extra = pack.setdefault("additional_deref_lines", [])
+                if line.number not in extra:
+                    extra.append(line.number)
+                return
         self._emit(
             issues,
             func_name,
@@ -3470,18 +4326,35 @@ class ClangMemoryBoundsIntegerRules:
         allowed_skills: Optional[Set[str]],
         line: ClangCfgLine,
     ) -> None:
+        # When complete compiled Clang memory_bounds facts exist for this
+        # function, NativeMemoryFacts.uninitialized_reads() is the authoritative
+        # AST/CFG detector; never run the text-regex fallback on top of it.
+        if self._complete_native_memory_body() is not None:
+            return
         var = self._first_direct_deref_var(line.text)
         if not var:
             return
         decl_line = self._find_uninitialized_pointer_decl(lines, line, var)
         if decl_line is None:
             return
+        if any(
+            existing.get("rule") == "clang_cfg_pointer_may_be_uninitialized_before_use"
+            and existing.get("source") == decl_line.text
+            for existing in issues
+        ):
+            return
+        if self._same_line_assign_precedes_deref(line.text, var):
+            return
         assigns = [
             item
             for item in lines[decl_line.index + 1 : line.index]
-            if re.search(rf"\b{re.escape(var)}\s*=", item.text)
+            if re.search(rf"\b{re.escape(var)}\s*=(?!=)", item.text)
         ]
-        if assigns and any(not self._is_conditional_statement(lines, item) for item in assigns):
+        if assigns and any(
+            not self._is_conditional_statement(lines, item)
+            or self._unconditional_condition_assignment(item.text, var)
+            for item in assigns
+        ):
             return
         if any(self._conditional_assignment_dominates_use(lines, item, line) for item in assigns):
             return
@@ -3729,6 +4602,35 @@ class ClangMemoryBoundsIntegerRules:
             )
         return gap
 
+    @staticmethod
+    def _callers_bound_allocation_extent(extent: Mapping[str, Any]) -> bool:
+        """True only when every call site of a closed caller set provably bounds the extent."""
+        callers = extent.get("caller_bound_guards") or {}
+        sites = callers.get("sites") or ()
+        if callers.get("coverage") != "complete" or not sites:
+            return False
+        origin = extent.get("size_origin") or {}
+        factor = int(origin.get("constant_factor") or 1)
+        if factor <= 0:
+            return False
+        for site in sites:
+            if not isinstance(site, Mapping):
+                return False
+            arg = site.get("argument") or {}
+            const = arg.get("constant") if isinstance(arg, Mapping) else None
+            if const is not None and str(const).isdecimal() and int(const) * factor <= 65536:
+                continue
+            guards = site.get("guards") or ()
+            if any(
+                isinstance(g, Mapping)
+                and isinstance(g.get("upper_bound"), int)
+                and 0 <= g["upper_bound"] * factor <= 4096
+                for g in guards
+            ):
+                continue
+            return False
+        return True
+
     def _maybe_emit_unbounded_heap_allocation(
         self,
         issues: List[Dict[str, Any]],
@@ -3767,6 +4669,7 @@ class ClangMemoryBoundsIntegerRules:
                 or any(
                     g["upper_bound"] <= 4096 for g in extent["size_origin"].get("local_bounds", ())
                 )
+                or self._callers_bound_allocation_extent(extent)
             ):
                 continue
             resolved_count_expr = count_expr
@@ -4125,7 +5028,8 @@ class ClangMemoryBoundsIntegerRules:
         patterns = [
             r"\b(?P<var>[A-Za-z_]\w*)\s*->",
             r"\b(?P<var>[A-Za-z_]\w*)\s*\[",
-            r"\*\s*(?P<var>[A-Za-z_]\w*)\b",
+            # Match unary pointer dereference `*var` (including `(*var)++`), never binary multiplication `a * var`.
+            r"(?:^|[\s(=,;+\-*/%&|^!~?:{\[])\*\s*(?P<var>[A-Za-z_]\w*)\b",
         ]
         for pattern in patterns:
             match = re.search(pattern, text)
@@ -4530,13 +5434,37 @@ class ClangMemoryBoundsIntegerRules:
         index_var: str,
     ) -> Tuple[Optional[ClangCfgLine], str]:
         escaped = re.escape(index_var)
-        for item in reversed(lines[max(0, line.index - 12) : line.index]):
-            match = re.search(
-                rf"\bfor\s*\([^;]*\b{escaped}\b[^;]*;\s*\b{escaped}\b\s*<\s*(?P<count>[A-Za-z_]\w*(?:->|\.)?[A-Za-z_0-9]*)",
-                item.text,
-            )
-            if match:
-                return item, match.group("count")
+        any_for_idx = re.compile(rf"\bfor\s*\([^;]*\b{escaped}\b")
+        bound_for_idx = re.compile(
+            rf"\bfor\s*\([^;]*\b{escaped}\b[^;]*;\s*\b{escaped}\b\s*<\s*"
+            rf"(?P<count>[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*)"
+        )
+        closed_depth = 0
+        seen_stmt_since_line = False
+        for item in reversed(lines[max(0, line.index - 16) : line.index]):
+            txt = item.text
+            opened_enclosing = False
+            for ch in reversed(txt):
+                if ch == "}":
+                    closed_depth += 1
+                elif ch == "{":
+                    if closed_depth > 0:
+                        closed_depth -= 1
+                    else:
+                        opened_enclosing = True
+            if opened_enclosing:
+                seen_stmt_since_line = False
+            if closed_depth == 0 and any_for_idx.search(txt):
+                if opened_enclosing or not seen_stmt_since_line:
+                    match = bound_for_idx.search(txt)
+                    if match:
+                        return item, match.group("count")
+                    # Stop at the nearest enclosing `for` controlling `index_var`
+                    # (e.g. `for (i = 0; i < 4; i++)` or `for (i = n - 2; i >= 0; i--)`)
+                    # so we never jump back to an unrelated preceding loop.
+                    return None, ""
+            if closed_depth == 0 and ";" in txt and not opened_enclosing and not any_for_idx.search(txt):
+                seen_stmt_since_line = True
         return None, ""
 
     def _find_prior_full_key_lookup(
@@ -4562,25 +5490,25 @@ class ClangMemoryBoundsIntegerRules:
         array: str,
         array_size: str,
         count_expr: str,
+        *,
+        loop_line: Optional[ClangCfgLine] = None,
     ) -> bool:
-        window = "\n".join(item.text for item in lines[max(0, line.index - 16) : line.index])
-        count = re.escape(count_expr)
-        array_escaped = re.escape(array)
-        size_escaped = re.escape(array_size)
+        if count_expr == array_size:
+            return True
         if re.fullmatch(r"\d+", count_expr) and re.fullmatch(r"\d+", array_size):
             return int(count_expr) <= int(array_size)
-        patterns = [
-            self._literal_api_pattern(
-                rf"\b{count}\b\s*(?:<|<=)\s*(?:ARRAY_SIZE\s*\(\s*{array_escaped}\s*\)|sizeof\s*\(\s*{array_escaped}\s*\)|{size_escaped})"
-            ),
-            self._literal_api_pattern(
-                rf"\bif\s*\([^)]*\b{count}\b\s*>\s*(?:ARRAY_SIZE\s*\(\s*{array_escaped}\s*\)|sizeof\s*\(\s*{array_escaped}\s*\)|{size_escaped})[^)]*\)\s*(?:return|goto|break)"
-            ),
-            self._literal_api_pattern(
-                rf"\b{count}\b\s*=\s*(?:MIN|min)\s*\(\s*\b{count}\b\s*,\s*(?:ARRAY_SIZE\s*\(\s*{array_escaped}\s*\)|{size_escaped})"
-            ),
-        ]
-        return any(re.search(pattern, window) for pattern in patterns)
+        facts = self.program_facts if isinstance(getattr(self, "program_facts", None), dict) else None
+        arr_cap = _local_array_capacity_in_program_facts(facts, array, array_size)
+        target_idx = loop_line.index if loop_line is not None else max(0, line.index - 1)
+        return _var_upper_bounded_for_capacity(
+            lines[: target_idx + 1],
+            target_idx,
+            count_expr,
+            arr_cap,
+            facts,
+            size_names=(array_size,),
+            array_name=array,
+        )
 
     @staticmethod
     def _looks_wire_pointer_source(expr: str) -> bool:
@@ -4611,6 +5539,67 @@ class ClangMemoryBoundsIntegerRules:
                 return item
         return None
 
+    @staticmethod
+    def _extract_object_offset_from_rhs(rhs: str) -> Optional[Tuple[str, str]]:
+        """Extract ``(object_name, offset_expr)`` from a genuine byte/object-offset pointer RHS.
+
+        Matches ``((unsigned char *)&local) + offset`` or ``(int *)((uint8_t *)&ctx->ass + off)``
+        while rejecting array-element addresses (``&lut3d->lut[i + j]``) and multi-argument calls
+        (``fn(&ctx->q, line + len)``).
+        """
+        text = str(rhs or "").split(";", 1)[0].strip()
+        if "&" not in text or "+" not in text:
+            return None
+        for m in re.finditer(r"&\s*(?P<object>[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*)", text):
+            prefix = text[: m.start()]
+            # Reject `&obj` passed inside a function/macro call `fn(..., &obj, ...)`.
+            depth = 0
+            in_call = False
+            for idx in range(len(prefix) - 1, -1, -1):
+                ch = prefix[idx]
+                if ch == ")":
+                    depth += 1
+                elif ch == "(":
+                    if depth == 0:
+                        before_paren = prefix[:idx].rstrip()
+                        if re.search(r"[A-Za-z_]\w*$", before_paren):
+                            in_call = True
+                            break
+                    else:
+                        depth -= 1
+            if in_call:
+                continue
+            rest = text[m.end() :]
+            # Reject array-element address `&arr[k * size + i]` (immediately followed by `[`).
+            if rest.lstrip().startswith("["):
+                continue
+            p_depth = 0
+            b_depth = 0
+            for idx, ch in enumerate(rest):
+                if ch == "[":
+                    b_depth += 1
+                elif ch == "]":
+                    b_depth = max(0, b_depth - 1)
+                elif ch == "(":
+                    p_depth += 1
+                elif ch == ")":
+                    if p_depth > 0:
+                        p_depth -= 1
+                elif ch == "," and b_depth == 0:
+                    break
+                elif ch == "+" and b_depth == 0 and p_depth == 0:
+                    if idx + 1 < len(rest) and rest[idx + 1] in {"+", "="}:
+                        continue
+                    off_match = re.match(
+                        r"\s*(?:\([^)]*\)\s*)*(?P<offset>[A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_0-9]+)*)",
+                        rest[idx + 1 :],
+                    )
+                    if off_match:
+                        obj_root = m.group("object").split("->", 1)[0].split(".", 1)[0]
+                        return obj_root, off_match.group("offset")
+                    break
+        return None
+
     def _find_object_offset_assignment(
         self,
         lines: Sequence[ClangCfgLine],
@@ -4618,15 +5607,20 @@ class ClangMemoryBoundsIntegerRules:
         var: str,
     ) -> Optional[Tuple[ClangCfgLine, str, str]]:
         escaped = re.escape(var)
+        assign_re = re.compile(rf"(?<!->)(?<!\.)\b{escaped}\s*=(?!=)(?P<rhs>.+)")
+        scalar_decl_re = re.compile(
+            rf"^\s*(?:(?:const|volatile|static|register|unsigned|signed|short|long)\s+)*"
+            rf"(?:int|uint\d+_t|int\d+_t|size_t|ssize_t|ptrdiff_t|float|double|char|bool|_Bool)\s+{escaped}\s*="
+        )
         for item in reversed(lines[max(0, line.index - 16) : line.index]):
-            if not re.search(rf"\b{escaped}\s*=", item.text):
+            if scalar_decl_re.match(item.text):
                 continue
-            match = re.search(
-                r"&\s*(?P<object>[A-Za-z_]\w*)[^;]*\+\s*(?P<offset>[A-Za-z_]\w*(?:->|\.)?[A-Za-z_0-9]*)",
-                item.text,
-            )
-            if match:
-                return item, match.group("object"), match.group("offset")
+            am = assign_re.search(item.text)
+            if not am:
+                continue
+            extracted = self._extract_object_offset_from_rhs(am.group("rhs"))
+            if extracted is not None:
+                return item, extracted[0], extracted[1]
         return None
 
     @staticmethod
@@ -4636,13 +5630,70 @@ class ClangMemoryBoundsIntegerRules:
         var: str,
     ) -> Optional[ClangCfgLine]:
         escaped = re.escape(var)
+        non_type_keywords = {
+            "if",
+            "else",
+            "for",
+            "while",
+            "do",
+            "switch",
+            "case",
+            "default",
+            "return",
+            "goto",
+            "break",
+            "continue",
+            "sizeof",
+        }
+        decl_re = re.compile(
+            rf"^\s*(?:(?:static|register|extern|const|volatile|restrict|unsigned|signed|long|short|struct|union|enum)\s+)*"
+            rf"(?P<type>[A-Za-z_]\w*)(?:\s*::\s*[A-Za-z_]\w*)*"
+            rf"(?:\s+(?:const|volatile|restrict))*"
+            rf"(?:\s*\*\s*(?:(?:const|volatile|restrict)\s+)*)+{escaped}\s*(?:,\s*[^;=]+)*;"
+        )
         for item in reversed(lines[max(0, line.index - 32) : line.index]):
-            if re.search(
-                rf"\b(?:const\s+|volatile\s+|unsigned\s+|signed\s+|struct\s+\w+\s+)*[A-Za-z_]\w*(?:\s*\*)+\s*{escaped}\s*;",
-                item.text,
-            ):
+            text = item.text.strip()
+            if "=" in text:
+                continue
+            match = decl_re.match(text)
+            if match and match.group("type") not in non_type_keywords:
                 return item
         return None
+
+    @staticmethod
+    def _same_line_assign_precedes_deref(text: str, var: str) -> bool:
+        escaped = re.escape(var)
+        deref = re.search(rf"(?:\*\s*{escaped}\b|\b{escaped}\s*(?:->|\[))", text)
+        if not deref:
+            return False
+        prefix = text[: deref.start()]
+        return bool(re.search(rf"\b{escaped}\s*=(?!=)", prefix))
+
+    @staticmethod
+    def _unconditional_condition_assignment(text: str, var: str) -> bool:
+        """True when ``var = ...`` executes unconditionally in a loop/if condition."""
+        escaped = re.escape(var)
+        cond_match = re.search(r"\b(?:if|while|for)\s*\((?P<rest>.*)", text)
+        if not cond_match:
+            return False
+        rest = cond_match.group("rest")
+        assign = re.search(rf"\b{escaped}\s*=(?!=)", rest)
+        if not assign:
+            return False
+        before = rest[: assign.start()]
+        # If the assignment sits after the condition's closing ')' (e.g.
+        # ``if (flag) cursor = src;``), it is conditional, not unconditional.
+        depth = 1
+        for ch in before:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth <= 0:
+                    return False
+        if any(op in before for op in ("&&", "||", "?")):
+            return False
+        return True
 
     @staticmethod
     def _is_conditional_statement(lines: Sequence[ClangCfgLine], line: ClangCfgLine) -> bool:
@@ -4838,10 +5889,38 @@ class ClangMemoryBoundsIntegerRules:
     @staticmethod
     def _is_compile_time_size_expr(expr: str) -> bool:
         text = str(expr or "").strip()
-        if re.fullmatch(r"\d+", text) or "sizeof" in text:
+        if not text:
+            return False
+        if re.fullmatch(r"\d+[uUlL]*", text) or "sizeof" in text:
             return True
-        constant = r"(?:[A-Za-z_]\w*::)*" r"(?:[A-Z_][A-Z0-9_]*|k[A-Z][A-Za-z0-9_]*)"
-        return bool(re.fullmatch(rf"{constant}(?:\s*[-+*/]\s*\d+)?", text))
+        # Strip compile-time size helper macros like DECIMAL_SIZE(x), ARRAY_SIZE(x), OSSL_NELEM(x).
+        normalized = re.sub(
+            r"\b(?:DECIMAL_SIZE|ARRAY_SIZE|OSSL_NELEM|NELEM|sizeof|alignof|_Alignof|offsetof)\s*\([^()]*\)",
+            "1",
+            text,
+        )
+        # Allow arithmetic combinations of integer literals, ALL_CAPS macros,
+        # C++ kConst / Scope::kConst constants, and ALL_CAPS-prefixed enums
+        # (e.g., TLSEXT_comp_cert_limit, ML_DSA_RHO_BYTES + ML_DSA_K_BYTES).
+        atom = (
+            r"(?:"
+            r"\d+[uUlL]*"
+            r"|(?:[A-Za-z_]\w*::)*(?:[A-Z]{2,}_[A-Za-z0-9_]+|[A-Z_][A-Z0-9_]*|k[A-Z][A-Za-z0-9_]*)"
+            r")"
+        )
+        token_re = re.compile(rf"\s*(?:{atom}|[-+*/%&|^<>()]+)\s*")
+        pos = 0
+        has_atom = False
+        atom_re = re.compile(atom)
+        while pos < len(normalized):
+            m = token_re.match(normalized, pos)
+            if not m or m.end() == pos:
+                return False
+            piece = m.group(0).strip()
+            if atom_re.fullmatch(piece):
+                has_atom = True
+            pos = m.end()
+        return has_atom
 
     @staticmethod
     def _signature_param_names(lines: Sequence[ClangCfgLine]) -> List[str]:

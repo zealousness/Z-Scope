@@ -499,3 +499,59 @@ def test_dashboard_reads_only_the_fields_for_the_visible_page(large_report):
     original = feedback.selected_view_payload("/api/findings?view=with_needs_review")
     assert original["report"]["metadata"]["entry_instances"]["instances"][0] == instance
     assert original["findings"][1]["wiki_excerpts"] == second["wiki_excerpts"]
+
+
+def test_save_feedback_reuses_hot_indexed_cache_without_reindexing(large_report, monkeypatch):
+    from zscope.reporting import indexed_report
+
+    path, _report, feedback = large_report
+    feedback.project_config.project_root = path.parent
+    index_spy = Mock(wraps=indexed_report._index)
+    monkeypatch.setattr(indexed_report, "_index", index_spy)
+
+    page = feedback.selected_view_payload("/api/findings?view=with_needs_review&projection=queue")
+    assert index_spy.call_count == 1
+    row = page["findings"][1]
+    reviews = ReportReviewService(feedback)
+    memory = ReviewMemoryService(feedback, None, None, None)
+
+    # First rebuttal evaluation and issue detail read must reuse the indexed report.
+    quality = memory.handle(
+        "POST",
+        ["evaluate_rebuttal"],
+        {
+            "report_id": row["report_id"],
+            "issue_id": row["issue_id"],
+            "build_context_id": row["acceptance"]["build_context_id"],
+            "rebuttal": "已在调用方释放前检查句柄非空且返回错误码，此处不可达",
+        },
+    )
+    assert "tier" in quality
+    assert index_spy.call_count == 1
+
+    # Two consecutive single-finding saves + post-save issue_report must trigger 0 re-indexes.
+    for round_no in (1, 2):
+        saved = feedback.save_validation_feedback(
+            [
+                {
+                    "issue_id": row["issue_id"],
+                    "report_id": row["report_id"],
+                    "build_context_id": row["acceptance"]["build_context_id"],
+                    "validation_status": "rejected",
+                    "user_rebuttal": f"调用方入口处已校验状态并提前返回，第 {round_no} 次复核确认误报",
+                }
+            ],
+            persist_snapshots=False,
+            save_scope="single",
+        )
+        assert saved["success"] is True
+        detail = reviews.issue_report(row["issue_id"], with_details=True)
+        assert detail["review"]["validation_status"] == "rejected"
+        assert f"第 {round_no} 次复核确认误报" in detail["review"]["user_rebuttal"]
+        assert index_spy.call_count == 1
+
+    # Strict disk read confirms persisted report content matches.
+    on_disk = json_io.read_report(path, strict=True)
+    disk_row = on_disk["report_views"]["with_needs_review"]["issues"][1]
+    assert disk_row["validation_status"] == "rejected"
+    assert "第 2 次复核确认误报" in disk_row["user_rebuttal"]

@@ -1510,41 +1510,57 @@ class WikiStore:
             )
             for table in ("pages", "document_refs", "constraints", "edges"):
                 self.connection.execute(f"DELETE FROM {table} WHERE revision_id=?", (rid,))
-            for item in pages_list:
-                self.connection.execute(
+            if pages_list:
+                self.connection.executemany(
                     "INSERT INTO pages VALUES (?, ?, ?, ?, ?, ?)",
-                    (
-                        rid,
-                        item["page_id"],
-                        item["canonical_slug"],
-                        json.dumps(item["frontmatter"], ensure_ascii=False, sort_keys=True),
-                        item["markdown"],
-                        item["content_digest"],
-                    ),
+                    [
+                        (
+                            rid,
+                            item["page_id"],
+                            item["canonical_slug"],
+                            json.dumps(item["frontmatter"], ensure_ascii=False, sort_keys=True),
+                            item["markdown"],
+                            item["content_digest"],
+                        )
+                        for item in pages_list
+                    ],
                 )
-            for item in refs.values():
-                self.connection.execute(
+            if refs:
+                self.connection.executemany(
                     "INSERT INTO document_refs VALUES (?, ?, ?, ?)",
-                    (
-                        rid,
-                        item["ref_id"],
-                        item["source_id"],
-                        json.dumps(item, ensure_ascii=False, sort_keys=True),
-                    ),
+                    [
+                        (
+                            rid,
+                            item["ref_id"],
+                            item["source_id"],
+                            json.dumps(item, ensure_ascii=False, sort_keys=True),
+                        )
+                        for item in refs.values()
+                    ],
                 )
-            for item in constraints:
-                self.connection.execute(
+            if constraints:
+                self.connection.executemany(
                     "INSERT INTO constraints VALUES (?, ?, ?)",
-                    (
-                        rid,
-                        item["constraint_id"],
-                        json.dumps(item, ensure_ascii=False, sort_keys=True),
-                    ),
+                    [
+                        (
+                            rid,
+                            item["constraint_id"],
+                            json.dumps(item, ensure_ascii=False, sort_keys=True),
+                        )
+                        for item in constraints
+                    ],
                 )
-            for item in edges_list:
-                self.connection.execute(
+            if edges_list:
+                self.connection.executemany(
                     "INSERT INTO edges VALUES (?, ?, ?)",
-                    (rid, item["edge_id"], json.dumps(item, ensure_ascii=False, sort_keys=True)),
+                    [
+                        (
+                            rid,
+                            item["edge_id"],
+                            json.dumps(item, ensure_ascii=False, sort_keys=True),
+                        )
+                        for item in edges_list
+                    ],
                 )
 
         from ..lint import lint_revision

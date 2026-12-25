@@ -5280,12 +5280,12 @@ class _JobRuntimeOutputs:
                 continue
             for name in dependencies:
                 path = Path(name)
-                if path.exists() and path not in protected:
+                if path not in protected and path not in unselected_inputs and path.exists():
                     unselected_inputs.add(path)
             database = row.get("compilation_database")
             if isinstance(database, dict) and database.get("path"):
                 path = Path(database["path"])
-                if path.exists() and path not in protected:
+                if path not in protected and path not in unselected_inputs and path.exists():
                     unselected_inputs.add(path)
         protected.update(unselected_inputs)
         self._unselected_inputs = frozenset(unselected_inputs)

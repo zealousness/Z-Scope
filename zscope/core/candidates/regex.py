@@ -538,6 +538,7 @@ class RegexCandidateGenerator(
         allowed_skills: Optional[Iterable[str]] = None,
     ) -> List[Dict[str, Any]]:
         self._function_name = str(func_name)
+        self._current_file_path = str(file_path or "")
         self.program_facts = (
             self.program_facts_provider(func_name, file_path) if self.program_facts_provider else {}
         )
@@ -906,7 +907,34 @@ class RegexCandidateGenerator(
         return re.sub(r"//.*$", "", text)
 
     def _context(self, lines: List[CodeLine], start: int, end: int) -> str:
-        return "\n".join(line.raw for line in lines[max(0, start) : min(len(lines), end)])
+        if not lines:
+            return ""
+        lo = max(0, start)
+        hi = min(len(lines), end)
+        if lo >= hi:
+            return ""
+        target_count = hi - lo
+        seen: List[tuple[int, str]] = []
+        for item in lines[lo:hi]:
+            key = (item.number, item.raw)
+            if not seen or seen[-1] != key:
+                seen.append(key)
+        left = lo - 1
+        right = hi
+        while len(seen) < target_count and (left >= 0 or right < len(lines)):
+            if left >= 0:
+                key = (lines[left].number, lines[left].raw)
+                if key != seen[0]:
+                    seen.insert(0, key)
+                left -= 1
+                if len(seen) >= target_count:
+                    break
+            if right < len(lines):
+                key = (lines[right].number, lines[right].raw)
+                if key != seen[-1]:
+                    seen.append(key)
+                right += 1
+        return "\n".join(raw for _, raw in seen)
 
     def _pointer_owner_vars(self, lines: List[CodeLine]) -> set[str]:
         owners: set[str] = set()

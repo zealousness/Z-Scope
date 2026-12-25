@@ -216,6 +216,11 @@ const ZSCOPE_UI_LABELS = {
   retry_until_available: '持续重试直到服务可用',
   supports_structured_output: '支持结构化输出',
 };
+const _zscopeFindingQueueMaps = new WeakMap();
+function _zscopeUnwrap(value) {
+  return value && typeof Alpine !== 'undefined' && typeof Alpine.raw === 'function' ? Alpine.raw(value) : value;
+}
+
 window.ZScopeNavigation = {
   uiLabel(value, custom = '自定义项') {
     const key = String(value ?? '');
@@ -306,7 +311,13 @@ window.ZScopeNavigation = {
   },
   refreshFindingQueue() {
     const facets = {};
-    this.findingQueue = this.activeTab === 'findings' && !this.routeError ? this.sortedFindings(facets) : [];
+    const queue = this.activeTab === 'findings' && !this.routeError ? this.sortedFindings(facets) : [];
+    const indexMap = new Map();
+    for (let i = 0; i < queue.length; i++) {
+      indexMap.set(_zscopeUnwrap(queue[i]), i);
+    }
+    _zscopeFindingQueueMaps.set(_zscopeUnwrap(queue), indexMap);
+    this.findingQueue = queue;
     this.findingFacets = facets;
     this.findingStart = 0;
     this.findingLimit = 50;
@@ -315,7 +326,11 @@ window.ZScopeNavigation = {
     return this.findingFacets[field]?.[value] || 0;
   },
   locateSelectedFinding() {
-    const index = this.findingQueue.indexOf(this.selectedFinding);
+    const rawQueue = _zscopeUnwrap(this.findingQueue);
+    const map = rawQueue ? _zscopeFindingQueueMaps.get(rawQueue) : null;
+    const index = map
+      ? (this.selectedFinding ? (map.get(_zscopeUnwrap(this.selectedFinding)) ?? -1) : -1)
+      : this.findingQueue.indexOf(this.selectedFinding);
     this.findingIndex = index;
     if (index >= 0 && (index < this.findingStart || index >= this.findingStart + this.findingLimit)) {
       this.findingStart = Math.floor(index / 50) * 50;
@@ -672,10 +687,11 @@ window.ZScopeNavigation = {
     const originalIngest = this.ingestFindingsPayload;
     if (originalIngest) this.ingestFindingsPayload = function(data, requestedView) {
       const previousReport = this.currentReportId;
+      const dirtyItems = this.dirtyValidationFindings?.() || [];
       const key = item => JSON.stringify([this.findingIdentity(item),item.build_context_id || item.acceptance?.build_context_id || '']);
-      const drafts = new Map((this.dirtyValidationFindings?.() || []).map(item => [key(item),item]));
+      const drafts = dirtyItems.length ? new Map(dirtyItems.map(item => [key(item),item])) : null;
       const result = originalIngest.call(this,data,requestedView);
-      if (previousReport && previousReport === data.report_id) {
+      if (drafts && drafts.size && previousReport && previousReport === data.report_id) {
         for (const item of result.findings) {
           const draft = drafts.get(key(item));
           if (!draft) continue;

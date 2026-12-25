@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import (
+    AbstractSet,
     Any,
     Callable,
     Dict,
@@ -46,8 +47,10 @@ from ..core.candidates.function_facts import (
 )
 from ..core.candidates.graph import GraphCandidateGenerator
 from ..core.candidates.regex import RegexCandidateGenerator
-from ..retrieval.indexing_identity import atomic_json
+from ..retrieval.build_context import semantic_build_context_id
+from ..retrieval.indexing_identity import atomic_json, digest_json
 from ..retrieval.instance_index import InstanceScope, wrap_scoped_code_index
+from ..semantics.compiler_fingerprint import compiler_structure
 from ..semantics.instance_semantics import ORIGIN_SYSTEM_RECEIPT
 from ..semantics.models import LocalPatternSemantics
 
@@ -58,12 +61,150 @@ _UNLINKED_LOCAL_RETURN = re.compile(r"\breturn\s+[A-Za-z_]\w*\s*;")
 _UNLINKED_NULL_FIELD_GUARD = re.compile(
     r"\bif\s*\(\s*[A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*\s*==\s*(?:NULL|nullptr|0)\s*\)"
 )
-_FAST_STATIC_CACHE_SCHEMA = "zscope.fast-static-cache.v14"
-_FAST_STATIC_CACHE_DIRECTORY = (".zscope_knowledge", "fast-static", "v14")
+_FAST_STATIC_CACHE_SCHEMA = "zscope.fast-static-cache.v15"
+_FAST_STATIC_CACHE_DIRECTORY = (".zscope_knowledge", "fast-static", "v15")
 _FAST_STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _FAST_STATIC_BUILD_CACHE_MAX_COMPRESSED_BYTES = 16 * 1024 * 1024
 _FAST_STATIC_BUILD_CACHE_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 _SAFE_BUILD_CACHE_ID = re.compile(r"^[A-Za-z0-9._-]{4,128}$")
+
+
+def _referenced_callee_identities(fact_summary: FunctionFactSummary) -> Tuple[Set[str], Set[str]]:
+    """Collect callee names and USRs actually referenced inside ``fact_summary``."""
+    names: Set[str] = set()
+    usrs: Set[str] = set()
+    facts_view = fact_summary.facts_view()
+    if not isinstance(facts_view, Mapping):
+        return names, usrs
+    for fn in facts_view.get("functions") or ():
+        if not isinstance(fn, Mapping):
+            continue
+        for ev in fn.get("events") or ():
+            if not isinstance(ev, Mapping):
+                continue
+            callee = ev.get("callee")
+            if isinstance(callee, Mapping):
+                if callee.get("name"):
+                    names.add(str(callee["name"]))
+                if callee.get("usr"):
+                    usrs.add(str(callee["usr"]))
+        mb = fn.get("memory_bounds")
+        if isinstance(mb, Mapping):
+            for call in mb.get("calls") or ():
+                if not isinstance(call, Mapping):
+                    continue
+                if call.get("callee"):
+                    names.add(str(call["callee"]))
+                if call.get("callee_usr"):
+                    usrs.add(str(call["callee_usr"]))
+    return names, usrs
+
+
+def _build_agnostic_contracts_digest(
+    contracts_registry: Any,
+    *,
+    referenced_names: Optional[AbstractSet[str]] = None,
+    referenced_usrs: Optional[AbstractSet[str]] = None,
+) -> str:
+    """Hash active semantic contracts relevant to one function, independent of TU ``build_context_id``."""
+    contracts = getattr(contracts_registry, "contracts", None)
+    if not contracts:
+        return ""
+    filter_active = referenced_names is not None or referenced_usrs is not None
+    names_set = referenced_names or ()
+    usrs_set = referenced_usrs or ()
+    rows = []
+    for c in contracts:
+        structural = c.structural() if hasattr(c, "structural") else {}
+        if isinstance(structural, dict):
+            sym = structural.get("symbol")
+            if filter_active and isinstance(sym, dict):
+                sym_name = str(sym.get("name") or "")
+                sym_usr = str(sym.get("usr") or "")
+                if sym_name not in names_set and sym_usr not in usrs_set:
+                    continue
+            if isinstance(sym, dict) and "build_context_id" in sym:
+                structural = {
+                    **structural,
+                    "symbol": {k: v for k, v in sym.items() if k != "build_context_id"},
+                }
+            rows.append(structural)
+    rows.sort(key=lambda item: json.dumps(item, sort_keys=True, ensure_ascii=False, default=str))
+    return digest_json(rows)
+
+
+def _semantic_function_fingerprint(
+    fact_summary: FunctionFactSummary,
+    build_context: Mapping[str, Any],
+    semantics_digest: str,
+    *,
+    has_cross_tu_context: bool = False,
+) -> str:
+    """Compiled semantic fingerprint for one function independent of TU ``-o`` or includer."""
+    if has_cross_tu_context:
+        return ""
+    facts_view = fact_summary.facts_view()
+    if not isinstance(facts_view, Mapping) or facts_view.get("complete") is not True:
+        return ""
+    functions = facts_view.get("functions") or []
+    if len(functions) != 1:
+        return ""
+    # Strip `incoming_calls` (includer TU callers) so identical header `static inline`
+    # functions compiled with the same macros/types/CFG share one fingerprint across TUs.
+    body_only = [
+        {k: v for k, v in fn.items() if k != "incoming_calls"}
+        if isinstance(fn, Mapping)
+        else fn
+        for fn in functions
+    ]
+    payload = {
+        "schema": "zscope.function-semantic-fingerprint.v1",
+        "file": str(fact_summary.file_path or "").replace("\\", "/"),
+        "function": str(fact_summary.function or ""),
+        "structure": compiler_structure(
+            {
+                "functions": body_only,
+                "accesses": facts_view.get("accesses") or [],
+                "events": facts_view.get("events") or [],
+                "object_scopes": facts_view.get("object_scopes") or [],
+            }
+        ),
+        "target": dict(build_context.get("target") or {})
+        if isinstance(build_context, Mapping)
+        else {},
+        "semantics_digest": str(semantics_digest or ""),
+    }
+    return digest_json(payload)
+
+
+def _is_header_function_path(impl_file: str, tu_source: str) -> bool:
+    norm_impl = str(impl_file or "").replace("\\", "/").lower()
+    if norm_impl.endswith((".h", ".hpp", ".hh", ".hxx", ".inc", ".inl")):
+        return True
+    norm_tu = str(tu_source or "").replace("\\", "/").lower()
+    return bool(norm_impl and norm_tu and norm_impl != norm_tu)
+
+
+def _attach_semantic_equivalence_metadata(
+    issues: Sequence[Dict[str, Any]],
+    *,
+    semantic_ctx_id: str,
+    fn_fingerprint: str,
+    is_header: bool,
+) -> None:
+    if not issues:
+        return
+    for issue in issues:
+        pack = issue.setdefault("evidence_pack", {})
+        if not isinstance(pack, dict):
+            continue
+        if semantic_ctx_id:
+            issue["semantic_context_id"] = semantic_ctx_id
+            pack["semantic_context_id"] = semantic_ctx_id
+        if fn_fingerprint:
+            pack["semantic_function_fingerprint"] = fn_fingerprint
+        if is_header:
+            pack["is_header_function"] = True
 
 
 def _integer_or_zero(value: Any) -> int:
@@ -1621,11 +1762,37 @@ class FastStaticBuildRunner:
                             continue
                         rule_id = rule_state.descriptor.id
                         reused[rule_id] = reused.get(rule_id, 0) + 1
+                semantic_ctx_id = semantic_build_context_id(build_context)
+                fn_fingerprint = ""
+                is_header_fn = False
+                if findings:
+                    ref_names, ref_usrs = _referenced_callee_identities(fact_summary)
+                    sem_contracts_digest = _build_agnostic_contracts_digest(
+                        semantics.contracts,
+                        referenced_names=ref_names,
+                        referenced_usrs=ref_usrs,
+                    )
+                    fn_fingerprint = _semantic_function_fingerprint(
+                        fact_summary,
+                        build_context,
+                        sem_contracts_digest,
+                        has_cross_tu_context=bool(linked_scopes or effects),
+                    )
+                    is_header_fn = _is_header_function_path(
+                        str(impl.get("file") or fact_summary.file_path or ""),
+                        str(representative_scope.source or ""),
+                    )
                 for issue in findings:
                     issue["build_context_id"] = build_context_id
                     issue["analysis_unit_id"] = unit_id
                     issue["validation_scope_identity"] = function_scope.identity
                     issue["fast_static_scan_v1"] = True
+                _attach_semantic_equivalence_metadata(
+                    findings,
+                    semantic_ctx_id=semantic_ctx_id,
+                    fn_fingerprint=fn_fingerprint,
+                    is_header=is_header_fn,
+                )
                 emit(CandidateGroup("local", findings, function))
             state["timings_seconds"][f"{build_context_id}:local"] = round(
                 runtime["local_prepare_seconds"] + (time.monotonic() - execution_started), 4
@@ -1677,14 +1844,54 @@ class FastStaticBuildRunner:
                 state["cache"]["reused_candidate_count"] += len(graph_findings)
             if not graph_delegated:
                 state["unique_graph_units"] += 1
+                semantic_ctx_id = semantic_build_context_id(build_context)
+                sem_digest = (
+                    _build_agnostic_contracts_digest(semantics.contracts)
+                    if graph_findings
+                    else ""
+                )
+                graph_fn_fps: Dict[str, Tuple[str, bool]] = {}
                 for issue in graph_findings:
                     issue["build_context_id"] = build_context_id
                     issue["analysis_unit_id"] = graph_unit_id
-                    owner_scope = runtime["scopes_by_usr"].get(issue.get("function_usr"))
+                    owner_usr = issue.get("function_usr")
+                    owner_scope = runtime["scopes_by_usr"].get(owner_usr)
                     if owner_scope is None:
                         raise ValueError("missing graph candidate owner")
                     issue["validation_scope_identity"] = owner_scope.identity
                     issue["fast_static_scan_v1"] = True
+                    fp_key = str(owner_usr or "")
+                    if fp_key not in graph_fn_fps:
+                        owner_summary = summaries_by_usr.get(fp_key)
+                        if owner_summary is not None:
+                            ref_names, ref_usrs = _referenced_callee_identities(owner_summary)
+                            owner_sem_digest = _build_agnostic_contracts_digest(
+                                semantics.contracts,
+                                referenced_names=ref_names,
+                                referenced_usrs=ref_usrs,
+                            )
+                            fp = _semantic_function_fingerprint(
+                                owner_summary, build_context, owner_sem_digest
+                            )
+                        else:
+                            fp = ""
+                        is_hdr = _is_header_function_path(
+                            str(
+                                (owner_summary.file_path if owner_summary is not None else "")
+                                or issue.get("file_path")
+                                or issue.get("file")
+                                or ""
+                            ),
+                            str(representative_scope.source or ""),
+                        )
+                        graph_fn_fps[fp_key] = (fp, is_hdr)
+                    fn_fp, is_hdr = graph_fn_fps[fp_key]
+                    _attach_semantic_equivalence_metadata(
+                        [issue],
+                        semantic_ctx_id=semantic_ctx_id,
+                        fn_fingerprint=fn_fp,
+                        is_header=is_hdr,
+                    )
                 emit(CandidateGroup("graph", graph_findings))
                 graph_rule_counter = state["rule_execution"][
                     "cache_reused_by_rule" if graph_cache_hit else "executed_by_rule"

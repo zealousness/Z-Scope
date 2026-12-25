@@ -376,7 +376,8 @@ def test_rule_policy_and_skill_routing(paths_project):
     from zscope.rules.catalog import EffectiveRuleSet, RuleCatalog
 
     for enabled, disabled, present in [
-        ([], [], False),
+        ([], [], True),
+        ([], [RULE], False),
         ([RULE], [], True),
         ([RULE], [RULE], False),
     ]:

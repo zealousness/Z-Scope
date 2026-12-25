@@ -33,7 +33,7 @@ def consumer_support(contract: ApiContract) -> dict[str, Any]:
             else "not_applicable"
         ),
         "async_callback": (
-            "single_same_tu_linux_lp64_worker_progress_at_join_unlock_or_caller_wait; explicit_experimental_rule_only; bounded_notified_wait; bounded_c_glibc_deferred_cleanup; same_file_direct_worker_helpers; one_unsignalled_wake_or_checked_realtime_monotonic_timeout; no_cancel_mode_changes; not_all_schedules"
+            "single_same_tu_linux_lp64_worker_progress_at_join_unlock_or_caller_wait; object_protocol_path_default_enabled; bounded_notified_wait; bounded_c_glibc_deferred_cleanup; same_file_direct_worker_helpers; one_unsignalled_wake_or_checked_realtime_monotonic_timeout; no_cancel_mode_changes; not_all_schedules"
             if contract.symbol.name
             in {
                 "pthread_create",
@@ -46,7 +46,7 @@ def consumer_support(contract: ApiContract) -> dict[str, Any]:
             else "not_applicable"
         ),
         "async_queue_sync": (
-            "single_same_tu_heap_context_default_mutex; bounded_unlock_caller_wait_and_join; explicit_experimental_rule_only"
+            "single_same_tu_heap_context_default_mutex; bounded_unlock_caller_wait_and_join; object_protocol_path_default_enabled"
             if contract.symbol.name
             in {
                 "pthread_mutex_init",
@@ -60,7 +60,7 @@ def consumer_support(contract: ApiContract) -> dict[str, Any]:
             }
             and contract.source == "builtin_defaults"
             else (
-                "matching_notification_and_mutex_reacquire; bounded_c_glibc_deferred_cleanup; same_file_direct_worker_helpers; worker_one_unsignalled_wake_or_checked_realtime_monotonic_timeout; direct_system_clockwait_constants_only; no_general_deadline; explicit_experimental_rule_only; "
+                "matching_notification_and_mutex_reacquire; bounded_c_glibc_deferred_cleanup; same_file_direct_worker_helpers; worker_one_unsignalled_wake_or_checked_realtime_monotonic_timeout; direct_system_clockwait_constants_only; no_general_deadline; object_protocol_path_default_enabled; "
                 + (
                     "caller_matched_wait_predicate_recheck; caller_wait_not_completion"
                     if contract.symbol.name == "pthread_cond_wait"

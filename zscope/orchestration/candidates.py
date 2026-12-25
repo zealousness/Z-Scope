@@ -290,6 +290,7 @@ class CandidateRegistrar:
         occurrences = 0
         new_groups = 0
         candidate_ids: List[str] = []
+        seen_candidate_ids: set[str] = set()
         for ordinal, issue in enumerate(issues):
             if not isinstance(issue, dict):
                 continue
@@ -466,7 +467,8 @@ class CandidateRegistrar:
                 occurrences += 1
                 if is_new:
                     new_groups += 1
-                if record.candidate_id not in candidate_ids:
+                if record.candidate_id not in seen_candidate_ids:
+                    seen_candidate_ids.add(record.candidate_id)
                     candidate_ids.append(record.candidate_id)
                 if force_unconfirmed and record.disposition:
                     raise RuntimeError(
@@ -678,6 +680,46 @@ class CandidateRecord:
         }
 
 
+@dataclass
+class _RecordDedupSets:
+    """Per-record O(1) membership sets maintained inside CandidateLedger."""
+
+    evidence_hashes: set[str] = field(default_factory=set)
+    provenance_hashes: set[str] = field(default_factory=set)
+    context_signatures: set[str] = field(default_factory=set)
+    sources: set[str] = field(default_factory=set)
+    call_paths: set[Tuple[str, ...]] = field(default_factory=set)
+    occurrence_uids: set[str] = field(default_factory=set)
+    occurrences: set[CandidateOccurrence] = field(default_factory=set)
+    indexed_entry_builds: set[Tuple[str, str]] = field(default_factory=set)
+
+
+def _extend_unique(existing: List[Any], value: List[Any], *, copy_items: bool = False) -> None:
+    """Append unseen items preserving order; O(len) when hashable, fallback otherwise."""
+    if not value:
+        return
+    if len(existing) + len(value) <= 16:
+        for item in value:
+            if item not in existing:
+                existing.append(deepcopy(item) if copy_items else item)
+        return
+    try:
+        seen = set(existing)
+    except TypeError:
+        for item in value:
+            if item not in existing:
+                existing.append(deepcopy(item) if copy_items else item)
+        return
+    for item in value:
+        try:
+            if item not in seen:
+                seen.add(item)
+                existing.append(deepcopy(item) if copy_items else item)
+        except TypeError:
+            if item not in existing:
+                existing.append(deepcopy(item) if copy_items else item)
+
+
 class CandidateLedger:
     """Central de-duplication ledger for semantic, heuristic, and VA candidates."""
 
@@ -688,7 +730,12 @@ class CandidateLedger:
         project_root: str = "",
         revision: str = "",
     ) -> None:
-        self._records: Dict[str, CandidateRecord] = {}
+        self._records_map: Dict[str, CandidateRecord] = {}
+        self._by_candidate_id: Dict[str, List[CandidateRecord]] = {}
+        self._keys_by_entry_build: Dict[Tuple[str, str], List[str]] = {}
+        self._bad_ownership_keys: set[str] = set()
+        self._record_sets: Dict[str, _RecordDedupSets] = {}
+        self._indexes_dirty: bool = False
         self._lock = threading.RLock()
         from ..reporting.immutable_evidence import ImmutableEvidencePool
 
@@ -698,6 +745,73 @@ class CandidateLedger:
         self.revision = str(revision or "")
         self._frozen = False
         self._review_appendices: List["CandidateLedger"] = []
+
+    @property
+    def _records(self) -> Dict[str, CandidateRecord]:
+        return self._records_map
+
+    @_records.setter
+    def _records(self, value: Dict[str, CandidateRecord]) -> None:
+        self._records_map = value
+        self._indexes_dirty = True
+
+    def _ensure_indexes_locked(self) -> None:
+        if not self._indexes_dirty:
+            return
+        self._by_candidate_id = {}
+        self._keys_by_entry_build = {}
+        self._bad_ownership_keys = set()
+        self._record_sets = {}
+        for key, record in self._records_map.items():
+            self._by_candidate_id.setdefault(record.candidate_id, []).append(record)
+            build = record.ticket.evidence.get("build_context_id") if isinstance(record.ticket.evidence, dict) else None
+            if not isinstance(build, str) or not build or not record.occurrences:
+                self._bad_ownership_keys.add(key)
+            else:
+                seen_eb: set[Tuple[str, str]] = set()
+                for occ in record.occurrences:
+                    eb = (occ.entry_identity, build)
+                    if eb not in seen_eb:
+                        seen_eb.add(eb)
+                        self._keys_by_entry_build.setdefault(eb, []).append(key)
+        self._indexes_dirty = False
+
+    def _dedup_sets_for_locked(self, key: str, record: CandidateRecord) -> _RecordDedupSets:
+        sets = self._record_sets.get(key)
+        if sets is None:
+            build = record.ticket.evidence.get("build_context_id") if isinstance(record.ticket.evidence, dict) else None
+            indexed = (
+                {(occ.entry_identity, build) for occ in record.occurrences}
+                if isinstance(build, str) and build and record.occurrences
+                else set()
+            )
+            sets = _RecordDedupSets(
+                evidence_hashes=set(record.evidence_hashes),
+                provenance_hashes=set(record.provenance_hashes),
+                context_signatures=set(record.context_signatures),
+                sources=set(record.sources),
+                call_paths={tuple(p) for p in record.call_paths},
+                occurrence_uids=set(record.occurrence_uids),
+                occurrences=set(record.occurrences),
+                indexed_entry_builds=indexed,
+            )
+            self._record_sets[key] = sets
+            return sets
+        if len(sets.evidence_hashes) != len(record.evidence_hashes):
+            sets.evidence_hashes = set(record.evidence_hashes)
+        if len(sets.provenance_hashes) != len(record.provenance_hashes):
+            sets.provenance_hashes = set(record.provenance_hashes)
+        if len(sets.context_signatures) != len(record.context_signatures):
+            sets.context_signatures = set(record.context_signatures)
+        if len(sets.sources) != len(record.sources):
+            sets.sources = set(record.sources)
+        if len(sets.call_paths) != len(record.call_paths):
+            sets.call_paths = {tuple(p) for p in record.call_paths}
+        if len(sets.occurrence_uids) != len(record.occurrence_uids):
+            sets.occurrence_uids = set(record.occurrence_uids)
+        if len(sets.occurrences) != len(record.occurrences):
+            sets.occurrences = set(record.occurrences)
+        return sets
 
     def pending_instance_snapshot(
         self,
@@ -718,9 +832,20 @@ class CandidateLedger:
         with self._lock:
             if self._frozen or self._review_appendices:
                 raise ValueError("pending_export_ledger_not_open")
+            self._ensure_indexes_locked()
+            if self._bad_ownership_keys:
+                raise ValueError("pending_record_ownership_unknown")
+            candidate_keys: set[str] = set()
+            for (entry_id, eb_build), keys in self._keys_by_entry_build.items():
+                owner = entry_instances.get((entry_id, eb_build))
+                if owner is None or owner.build_context_id != eb_build:
+                    raise ValueError("pending_record_entry_binding_unknown")
+                if owner.identity == instance.identity:
+                    candidate_keys.update(keys)
             selected: list[tuple[CandidateRecord, tuple["InstanceKey", ...]]] = []
             live_members: list[dict[str, Any]] = []
-            for key, record in sorted(self._records.items()):
+            for key in sorted(candidate_keys):
+                record = self._records_map[key]
                 build = record.ticket.evidence.get("build_context_id")
                 if not isinstance(build, str) or not build or not record.occurrences:
                     raise ValueError("pending_record_ownership_unknown")
@@ -1019,7 +1144,8 @@ class CandidateLedger:
                 if record.validation_cluster_uid in restored:
                     raise ValueError("pending_restore_duplicate_cluster")
                 restored[record.validation_cluster_uid] = record
-            self._records.update(restored)
+            self._records_map.update(restored)
+            self._indexes_dirty = True
             return len(restored)
 
     @staticmethod
@@ -1410,6 +1536,7 @@ class CandidateLedger:
         with self._lock:
             if self._frozen:
                 raise RuntimeError("candidate ledger is frozen")
+            self._ensure_indexes_locked()
             dedup_key = self.canonical_key(ticket)
             normalized_path = [str(item) for item in (call_path or []) if str(item)]
             evidence = ticket.evidence if isinstance(ticket.evidence, dict) else {}
@@ -1444,7 +1571,7 @@ class CandidateLedger:
                 ticket, source
             )
             validation_key = validation_cluster_uid
-            record = self._records.get(validation_key)
+            record = self._records_map.get(validation_key)
             is_new = record is None
             if record is None:
                 record = CandidateRecord(
@@ -1474,8 +1601,16 @@ class CandidateLedger:
                     status=("queued" if record_role == "validation_obligation" else "pending"),
                     disposition=(""),
                 )
-                self._records[validation_key] = record
+                self._records_map[validation_key] = record
+                self._by_candidate_id.setdefault(record.candidate_id, []).append(record)
+                rsets = _RecordDedupSets(
+                    evidence_hashes={evidence_hash} if evidence_hash else set(),
+                    provenance_hashes={provenance_hash} if provenance_hash else set(),
+                    context_signatures={context_signature} if context_signature else set(),
+                )
+                self._record_sets[validation_key] = rsets
             else:
+                rsets = self._dedup_sets_for_locked(validation_key, record)
                 record.duplicate_count += 1
                 self._merge_ticket_evidence(record.ticket, ticket)
                 if (
@@ -1489,24 +1624,32 @@ class CandidateLedger:
                     ticket.id = record.ticket.id
                     self._merge_ticket_evidence(ticket, record.ticket)
                     record.ticket = ticket
-                if evidence_hash and evidence_hash not in record.evidence_hashes:
+                if evidence_hash and evidence_hash not in rsets.evidence_hashes:
+                    rsets.evidence_hashes.add(evidence_hash)
                     record.evidence_hashes.append(evidence_hash)
-                if provenance_hash and provenance_hash not in record.provenance_hashes:
+                if provenance_hash and provenance_hash not in rsets.provenance_hashes:
+                    rsets.provenance_hashes.add(provenance_hash)
                     record.provenance_hashes.append(provenance_hash)
-                if context_signature and context_signature not in record.context_signatures:
+                if context_signature and context_signature not in rsets.context_signatures:
+                    rsets.context_signatures.add(context_signature)
                     record.context_signatures.append(context_signature)
 
-            if source and source not in record.sources:
+            if source and source not in rsets.sources:
+                rsets.sources.add(source)
                 record.sources.append(source)
 
-            if normalized_path and normalized_path not in record.call_paths:
-                record.call_paths.append(normalized_path)
+            if normalized_path:
+                path_tuple = tuple(normalized_path)
+                if path_tuple not in rsets.call_paths:
+                    rsets.call_paths.add(path_tuple)
+                    record.call_paths.append(normalized_path)
             occurrence_uid = str(evidence.get("occurrence_uid") or "") or self._occurrence_uid(
                 record.candidate_uid,
                 normalized_path,
                 entry_identity=str(evidence.get("entry_identity") or ""),
             )
-            if occurrence_uid not in record.occurrence_uids:
+            if occurrence_uid not in rsets.occurrence_uids:
+                rsets.occurrence_uids.add(occurrence_uid)
                 record.occurrence_uids.append(occurrence_uid)
             resolved_entry = str(
                 entry_identity
@@ -1519,8 +1662,30 @@ class CandidateLedger:
                 call_paths=(tuple(normalized_path),) if normalized_path else (),
                 context_signature=context_signature,
             )
-            if occurrence not in record.occurrences:
+            if occurrence not in rsets.occurrences:
+                rsets.occurrences.add(occurrence)
                 record.occurrences.append(occurrence)
+
+            rec_build = (
+                record.ticket.evidence.get("build_context_id")
+                if isinstance(record.ticket.evidence, dict)
+                else None
+            )
+            if not isinstance(rec_build, str) or not rec_build or not record.occurrences:
+                self._bad_ownership_keys.add(validation_key)
+            else:
+                if validation_key in self._bad_ownership_keys:
+                    self._bad_ownership_keys.discard(validation_key)
+                    for occ in record.occurrences:
+                        eb = (occ.entry_identity, rec_build)
+                        if eb not in rsets.indexed_entry_builds:
+                            rsets.indexed_entry_builds.add(eb)
+                            self._keys_by_entry_build.setdefault(eb, []).append(validation_key)
+                else:
+                    eb = (occurrence.entry_identity, rec_build)
+                    if eb not in rsets.indexed_entry_builds:
+                        rsets.indexed_entry_builds.add(eb)
+                        self._keys_by_entry_build.setdefault(eb, []).append(validation_key)
 
             return record, is_new
 
@@ -1544,8 +1709,9 @@ class CandidateLedger:
     def mark_planned(self, tickets: Iterable[SubAgentTicket]) -> None:
         ids = {ticket.id for ticket in tickets}
         with self._lock:
-            for record in self._records.values():
-                if record.candidate_id in ids:
+            self._ensure_indexes_locked()
+            for cid in ids:
+                for record in self._by_candidate_id.get(cid, ()):
                     record.status = "planned"
 
     def claim_pending(self, tickets: Iterable[SubAgentTicket]) -> List[SubAgentTicket]:
@@ -1554,48 +1720,52 @@ class CandidateLedger:
         requested_ids = {ticket.id for ticket in requested}
         claimed_ids: set[str] = set()
         with self._lock:
-            for record in self._records.values():
-                if record.candidate_id in requested_ids and record.status == "pending":
-                    record.status = "planned"
-                    claimed_ids.add(record.candidate_id)
+            self._ensure_indexes_locked()
+            for cid in requested_ids:
+                for record in self._by_candidate_id.get(cid, ()):
+                    if record.status == "pending":
+                        record.status = "planned"
+                        claimed_ids.add(record.candidate_id)
         return [ticket for ticket in requested if ticket.id in claimed_ids]
 
     def mark_unassigned(self, tickets: Iterable[SubAgentTicket]) -> None:
         ids = {ticket.id for ticket in tickets}
         with self._lock:
-            for record in self._records.values():
-                if record.candidate_id in ids and record.status == "pending":
-                    # Investigator ticket budgets are soft triage policy.  A
-                    # lead that was not assigned is not a failed validation
-                    # obligation and must not become a security finding.
-                    record.status = "triage_unassigned"
-                    record.disposition = ""
+            self._ensure_indexes_locked()
+            for cid in ids:
+                for record in self._by_candidate_id.get(cid, ()):
+                    if record.status == "pending":
+                        # Investigator ticket budgets are soft triage policy.  A
+                        # lead that was not assigned is not a failed validation
+                        # obligation and must not become a security finding.
+                        record.status = "triage_unassigned"
+                        record.disposition = ""
 
     def mark_reported(self, reports: Iterable[Dict[str, Any]]) -> None:
         """Record investigator completion without treating it as validation."""
         with self._lock:
+            self._ensure_indexes_locked()
             for report in reports:
                 ticket = report.get("ticket") or {}
                 candidate_id = ticket.get("id") or ticket.get("candidate_id")
                 if not candidate_id:
                     continue
-                for record in self._records.values():
-                    if record.candidate_id == candidate_id:
-                        # A deep worker is an evidence producer, not a proof
-                        # authority.  It must never turn a queued validation
-                        # obligation into a security review finding.
-                        if record.record_role == "validation_obligation":
-                            record.evidence_completion_status = "evidence_collected"
-                        else:
-                            report_status = str(report.get("status") or "analyzed").lower()
-                            record.status = (
-                                "triage_failed"
-                                if report_status in {"failed", "engine_failed"}
-                                else "investigated"
-                            )
-                            record.disposition = ""
-                        record.worker_report_id = candidate_id
-                        break
+                for record in self._by_candidate_id.get(candidate_id, ()):
+                    # A deep worker is an evidence producer, not a proof
+                    # authority.  It must never turn a queued validation
+                    # obligation into a security review finding.
+                    if record.record_role == "validation_obligation":
+                        record.evidence_completion_status = "evidence_collected"
+                    else:
+                        report_status = str(report.get("status") or "analyzed").lower()
+                        record.status = (
+                            "triage_failed"
+                            if report_status in {"failed", "engine_failed"}
+                            else "investigated"
+                        )
+                        record.disposition = ""
+                    record.worker_report_id = candidate_id
+                    break
 
     def mark_issue_terminal(
         self,
@@ -2113,15 +2283,11 @@ class CandidateLedger:
                 continue
             existing = primary_evidence.get(key)
             if isinstance(existing, list) and isinstance(value, list):
-                for item in value:
-                    if item not in existing:
-                        existing.append(item)
+                _extend_unique(existing, value, copy_items=False)
             elif isinstance(existing, dict) and isinstance(value, dict):
                 CandidateLedger._merge_evidence_mapping(existing, value)
         primary.evidence = primary_evidence
-        for value in secondary.priority_reasons:
-            if value not in primary.priority_reasons:
-                primary.priority_reasons.append(value)
+        _extend_unique(primary.priority_reasons, secondary.priority_reasons, copy_items=False)
 
     @staticmethod
     def _merge_evidence_mapping(primary: Dict[str, Any], secondary: Mapping[str, Any]) -> None:
@@ -2133,9 +2299,7 @@ class CandidateLedger:
                 continue
             existing = primary.get(key)
             if isinstance(existing, list) and isinstance(value, list):
-                for item in value:
-                    if item not in existing:
-                        existing.append(deepcopy(item))
+                _extend_unique(existing, value, copy_items=True)
             elif isinstance(existing, dict) and isinstance(value, Mapping):
                 CandidateLedger._merge_evidence_mapping(existing, value)
 

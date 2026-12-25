@@ -15,6 +15,87 @@ FUNCTION_FACT_SUMMARY_VERSION = "zscope.function-fact-summary.v1"
 _COMPILED_CODE_TOKEN_PATTERN: re.Pattern[str] | None = None
 
 
+def _macro_invocation_fragment(
+    encoded: bytes, offset: int, start_line: int
+) -> tuple[str, int]:
+    """Return only the macro invocation at ``offset`` without stealing a following function."""
+    line_start = encoded.rfind(b"\n", 0, offset) + 1
+    line_end = encoded.find(b"\n", offset)
+    if line_end < 0:
+        line_end = len(encoded)
+    # Look for a function-like macro argument list `(` on the invocation line
+    # before any statement terminator, brace, or comment.
+    open_paren = -1
+    idx = offset
+    while idx < line_end:
+        ch = encoded[idx : idx + 1]
+        nxt = encoded[idx + 1 : idx + 2]
+        if ch == b"/" and nxt in {b"/", b"*"}:
+            break
+        if ch in {b"{", b"}", b";"}:
+            break
+        if ch == b"(":
+            open_paren = idx
+            break
+        idx += 1
+    if open_paren < 0:
+        return encoded[line_start:line_end].decode("utf-8", errors="replace"), start_line
+
+    # Scan balanced parentheses across a bounded window for multi-line macro calls.
+    limit = min(len(encoded), open_paren + 4096)
+    depth = 0
+    state = "code"
+    escaped = False
+    pos = open_paren
+    close_pos = -1
+    newlines = 0
+    while pos < limit and newlines <= 24:
+        ch = encoded[pos : pos + 1]
+        nxt = encoded[pos + 1 : pos + 2]
+        if ch == b"\n":
+            newlines += 1
+        if state in {"string", "char"}:
+            if escaped:
+                escaped = False
+            elif ch == b"\\":
+                escaped = True
+            elif (state == "string" and ch == b'"') or (state == "char" and ch == b"'"):
+                state = "code"
+        elif state == "line_comment":
+            if ch == b"\n":
+                state = "code"
+        elif state == "block_comment":
+            if ch == b"*" and nxt == b"/":
+                state = "code"
+                pos += 1
+        elif ch == b"/" and nxt == b"/":
+            state = "line_comment"
+            pos += 1
+        elif ch == b"/" and nxt == b"*":
+            state = "block_comment"
+            pos += 1
+        elif ch == b'"':
+            state = "string"
+        elif ch == b"'":
+            state = "char"
+        elif ch == b"(":
+            depth += 1
+        elif ch == b")":
+            depth -= 1
+            if depth == 0:
+                close_pos = pos
+                break
+        pos += 1
+    if close_pos < 0:
+        return encoded[line_start:line_end].decode("utf-8", errors="replace"), start_line
+    closing_line_end = encoded.find(b"\n", close_pos)
+    if closing_line_end < 0:
+        closing_line_end = len(encoded)
+    snippet_bytes = encoded[line_start:closing_line_end]
+    end_line = start_line + snippet_bytes.count(b"\n")
+    return snippet_bytes.decode("utf-8", errors="replace"), end_line
+
+
 def function_source_fragment(
     body: Mapping[str, Any],
     *,
@@ -93,6 +174,11 @@ def function_source_fragment(
                         end_location["line"],
                     )
                 )
+            if first == last and begin.get("line") == end_location.get("line"):
+                snippet, macro_end_line = _macro_invocation_fragment(
+                    encoded, first, int(begin["line"])
+                )
+                return _finish((snippet, int(begin["line"]), macro_end_line))
     try:
         raw_bytes = bytes_cache.get(path) if bytes_cache is not None else None
         if path not in source_cache:

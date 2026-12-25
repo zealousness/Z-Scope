@@ -76,6 +76,8 @@ CREATE TABLE IF NOT EXISTS sections (
   char_end INTEGER
 );
 
+CREATE INDEX IF NOT EXISTS idx_sections_source_id ON sections(source_id);
+
 CREATE TABLE IF NOT EXISTS links (
   source_id TEXT NOT NULL REFERENCES documents(source_id) ON DELETE CASCADE,
   target TEXT NOT NULL,
@@ -112,12 +114,11 @@ def _norm(value: Any) -> str:
     return text
 
 
-def _contains(text: str, term: str) -> bool:
-    """Case-insensitive token/phrase match, without requiring ASCII words."""
+def _contains_norm(haystack: str, term: str) -> bool:
+    """Case-insensitive token/phrase match against an already-normalized haystack."""
 
     needle = _norm(term)
-    haystack = _norm(text)
-    if not needle or not haystack:
+    if not needle or not haystack or needle not in haystack:
         return False
     # Symbols such as ``foo_bar`` need an exact token boundary while Chinese
     # terms are most reliably found by substring.  Escape all user-provided
@@ -127,7 +128,13 @@ def _contains(text: str, term: str) -> bool:
             re.search(r"(?<![A-Za-z0-9_])" + re.escape(needle) + r"(?![A-Za-z0-9_])", haystack)
             is not None
         )
-    return needle in haystack
+    return True
+
+
+def _contains(text: str, term: str) -> bool:
+    """Case-insensitive token/phrase match, without requiring ASCII words."""
+
+    return _contains_norm(_norm(text), term)
 
 
 def _flatten_frontmatter(value: Any) -> Iterable[str]:
@@ -523,17 +530,21 @@ class SourceIndex:
         end_line,
         text,
     ) -> None:
+        heading_path = [heading[:160] for heading in headings]
+        source_name = metadata.get("original_filename", Path(path).name)
         self._knowledge[ref] = {
             "managed": bool(managed),
             "ref_id": ref,
             "relative_path": path,
-            "source_name": metadata.get("original_filename", Path(path).name),
+            "source_name": source_name,
             "doc_kind": metadata.get("doc_kind", "general"),
             "scope_paths": metadata.get("scope_paths", []),
-            "heading_path": [heading[:160] for heading in headings],
+            "heading_path": heading_path,
             "page_range": [page_start, page_end] if page_start else [],
             "line_range": [start_line, end_line],
             "text": text,
+            "_heading_cf": " ".join(heading_path + [str(source_name)]).casefold(),
+            "_body_cf": text.casefold(),
         }
 
     def pin_search_sections(self, manifest: SourceManifest, discovered: DiscoveryResult) -> None:
@@ -582,7 +593,26 @@ class SourceIndex:
         ORDER BY d.relative_path, s.start_line, s.section_id
         """
         for row in self.connection.execute(query):
-            self._memory_rows.append(dict(row))
+            entry = dict(row)
+            heading_path = tuple(_loads(entry["heading_path_json"], ()))
+            symbols = tuple(_loads(entry["symbols_json"], ()))
+            section_modules = tuple(_loads(entry.get("section_module_hints_json", "[]"), ()))
+            document_modules = tuple(_loads(entry.get("document_module_hints_json", "[]"), ()))
+            frontmatter = _loads(entry.get("frontmatter_json", "{}"), {})
+            excerpt = str(entry.get("excerpt", ""))
+            heading_text = " / ".join(heading_path)
+            entry["_parsed"] = (
+                heading_path,
+                _norm(heading_text),
+                _norm(" ".join(_flatten_frontmatter(frontmatter))),
+                _norm(" ".join(symbols)),
+                _norm(excerpt),
+                _norm(heading_text + "\n" + excerpt),
+                frozenset(_norm(item) for item in section_modules + document_modules),
+                frozenset(_loads(entry["normative_terms_json"], ())),
+                _token_count(excerpt),
+            )
+            self._memory_rows.append(entry)
         self._memory_rows_loaded = True
         self._knowledge = {}
         for row in self._memory_rows:
@@ -621,7 +651,11 @@ class SourceIndex:
     def knowledge_section(self, ref):
         item = self._knowledge.get(ref)
         return (
-            {key: deepcopy(value) for key, value in item.items() if key != "managed"}
+            {
+                key: deepcopy(value)
+                for key, value in item.items()
+                if key != "managed" and not key.startswith("_")
+            }
             if item
             else None
         )
@@ -654,8 +688,12 @@ class SourceIndex:
                 )
         hits = []
         for ref, item in self._knowledge.items():
-            heading = " ".join(item["heading_path"] + [str(item["source_name"])]).casefold()
-            body = item["text"].casefold()
+            heading = item.get("_heading_cf")
+            if heading is None:
+                heading = " ".join(item["heading_path"] + [str(item["source_name"])]).casefold()
+            body = item.get("_body_cf")
+            if body is None:
+                body = item["text"].casefold()
             reasons = []
             if any(t in heading for t in terms):
                 reasons.append("title")
@@ -696,15 +734,40 @@ class SourceIndex:
     ) -> Optional[Dict[str, Any]]:
         if obligation.project_id and str(row.get("project_id", "")) != obligation.project_id:
             return None
-        heading_path = tuple(_loads(row["heading_path_json"], ()))
-        symbols = tuple(_loads(row["symbols_json"], ()))
-        section_modules = tuple(
-            _loads(row.get("section_module_hints_json", row.get("module_hints_json", "[]")), ())
-        )
-        document_modules = tuple(_loads(row.get("document_module_hints_json", "[]"), ()))
-        frontmatter = _loads(row.get("frontmatter_json", "{}"), {})
+        parsed = row.get("_parsed")
         excerpt = str(row.get("excerpt", ""))
-        heading_text = " / ".join(heading_path)
+        if parsed is not None:
+            (
+                heading_path,
+                heading_norm,
+                frontmatter_norm,
+                symbols_norm,
+                excerpt_norm,
+                combined_norm,
+                available_modules,
+                normative,
+                excerpt_tokens,
+            ) = parsed
+        else:
+            heading_path = tuple(_loads(row["heading_path_json"], ()))
+            symbols = tuple(_loads(row["symbols_json"], ()))
+            section_modules = tuple(
+                _loads(row.get("section_module_hints_json", row.get("module_hints_json", "[]")), ())
+            )
+            document_modules = tuple(_loads(row.get("document_module_hints_json", "[]"), ()))
+            frontmatter = _loads(row.get("frontmatter_json", "{}"), {})
+            heading_text = " / ".join(heading_path)
+            heading_norm = _norm(heading_text)
+            frontmatter_norm = _norm(" ".join(_flatten_frontmatter(frontmatter)))
+            symbols_norm = _norm(" ".join(symbols))
+            excerpt_norm = _norm(excerpt)
+            combined_norm = _norm(heading_text + "\n" + excerpt)
+            available_modules = frozenset(
+                _norm(item) for item in section_modules + document_modules
+            )
+            normative = frozenset(_loads(row["normative_terms_json"], ()))
+            excerpt_tokens = _token_count(excerpt)
+
         subject_terms = tuple(
             item
             for item in (
@@ -718,12 +781,10 @@ class SourceIndex:
         reasons: List[str] = []
         score = 0.0
 
-        exact_heading = any(_contains(heading_text, term) for term in subject_terms)
-        exact_frontmatter = any(
-            _contains(" ".join(_flatten_frontmatter(frontmatter)), term) for term in subject_terms
-        )
-        exact_symbol = any(_contains(" ".join(symbols), term) for term in subject_terms)
-        exact_text_symbol = any(_contains(excerpt, term) for term in subject_terms)
+        exact_heading = any(_contains_norm(heading_norm, term) for term in subject_terms)
+        exact_frontmatter = any(_contains_norm(frontmatter_norm, term) for term in subject_terms)
+        exact_symbol = any(_contains_norm(symbols_norm, term) for term in subject_terms)
+        exact_text_symbol = any(_contains_norm(excerpt_norm, term) for term in subject_terms)
         if exact_heading or exact_frontmatter or exact_symbol or exact_text_symbol:
             reasons.append("exact_symbol")
             # Heading/frontmatter exact references are the strongest signal;
@@ -735,32 +796,38 @@ class SourceIndex:
             )
 
         module_terms = tuple(_norm(item) for item in obligation.module_ids if item)
-        available_modules = tuple(_norm(item) for item in section_modules + document_modules)
-        if module_terms and any(term in available_modules for term in module_terms):
+        module_hit = bool(module_terms and any(term in available_modules for term in module_terms))
+        if module_hit:
             reasons.append("module_scope")
             score += 65.0
 
-        if obligation.path_matches(str(row.get("relative_path", ""))):
+        path_hit = obligation.path_matches(str(row.get("relative_path", "")))
+        if path_hit:
             reasons.append("path_scope")
             score += 55.0
 
         fact_terms = tuple(
             _FACT_KIND_TERMS.get(canonical_obligation_kind(obligation.obligation_kind), ())
         )
-        normative = tuple(_loads(row["normative_terms_json"], ()))
-        fact_hit = bool(fact_terms and any(_contains(excerpt, term) for term in fact_terms))
+        fact_hit = bool(fact_terms and any(_contains_norm(excerpt_norm, term) for term in fact_terms))
         if fact_hit or (obligation.obligation_kind and obligation.obligation_kind in normative):
             reasons.append("fact_kind")
             score += 38.0
 
         # Resource/lock terms have their own schema reason.  They are still
         # deterministic lexical matches and never become proof by themselves.
-        if obligation.resource_ids and any(
-            _contains(excerpt, term) for term in obligation.resource_ids
-        ):
+        resource_hit = bool(
+            obligation.resource_ids
+            and any(_contains_norm(excerpt_norm, term) for term in obligation.resource_ids)
+        )
+        if resource_hit:
             reasons.append("resource_identity")
             score += 34.0
-        if obligation.lock_ids and any(_contains(excerpt, term) for term in obligation.lock_ids):
+        lock_hit = bool(
+            obligation.lock_ids
+            and any(_contains_norm(excerpt_norm, term) for term in obligation.lock_ids)
+        )
+        if lock_hit:
             reasons.append("lock_identity")
             score += 34.0
 
@@ -773,20 +840,15 @@ class SourceIndex:
             or exact_frontmatter
             or exact_symbol
             or exact_text_symbol
-            or module_terms
-            and any(term in available_modules for term in module_terms)
-            or obligation.path_matches(str(row.get("relative_path", "")))
-            or obligation.resource_ids
-            and any(_contains(excerpt, term) for term in obligation.resource_ids)
-            or obligation.lock_ids
-            and any(_contains(excerpt, term) for term in obligation.lock_ids)
+            or module_hit
+            or path_hit
+            or resource_hit
+            or lock_hit
         )
         if not anchor_hit:
             return None
 
-        lexical_hits = sum(
-            1 for term in query_terms if _contains(heading_text + "\n" + excerpt, term)
-        )
+        lexical_hits = sum(1 for term in query_terms if _contains_norm(combined_norm, term))
         if lexical_hits:
             reasons.append("bm25")
             score += min(24.0, lexical_hits * 4.0)
@@ -803,7 +865,7 @@ class SourceIndex:
             "match_reasons": reasons,
             "score": round(score, 6),
             "_section_id": str(row["section_id"]),
-            "_tokens": _token_count(excerpt),
+            "_tokens": excerpt_tokens,
         }
 
     def search(
@@ -829,7 +891,7 @@ class SourceIndex:
         query = self._coerce_obligation(obligation)
         ranked = []
         for row in self.section_rows():
-            hit = self._rank_row(row_with_document_alias(row), query)
+            hit = self._rank_row(row if "_parsed" in row else row_with_document_alias(row), query)
             if hit is not None:
                 ranked.append(hit)
         ranked.sort(

@@ -57,7 +57,7 @@ def _current_findings(feedback: ReportFeedbackService, view: str) -> dict[str, A
     }
 
 
-def _card(issue: dict[str, Any], root: Path) -> dict[str, Any]:
+def _card(issue: dict[str, Any], root: Path, *, root_posix: str | None = None) -> dict[str, Any]:
     loc = (
         parse_location(issue.get("location"))
         or parse_location(issue)
@@ -66,15 +66,16 @@ def _card(issue: dict[str, Any], root: Path) -> dict[str, Any]:
     )
     path = PurePosixPath(str(loc.get("path") or issue.get("file") or "").replace("\\", "/"))
     if path.is_absolute():
+        root_str = root_posix if root_posix is not None else root.as_posix()
         declared = PurePosixPath(str(issue.get("file") or "").replace("\\", "/"))
         if (
-            not path.is_relative_to(root.as_posix())
+            not path.is_relative_to(root_str)
             and declared.parts
             and not declared.is_absolute()
         ):
             path = declared
         else:
-            path = PurePosixPath(relpath(path, root.as_posix()))
+            path = PurePosixPath(relpath(path, root_str))
     summary = str(issue.get("description") or issue.get("root_cause") or "")
     return {
         "issue_id": issue["issue_id"],
@@ -116,30 +117,61 @@ def _page(projected: dict[str, Any], root: Path, args: dict[str, Any]) -> dict[s
     }
     count = 0
     cards = []
+    root_posix = root.as_posix()
+    has_prefix = bool(prefix.parts)
+    is_suppressed = projected["view"] == "suppressed"
+    page_start = (page - 1) * limit
+    page_end = page * limit
+    f_function = filters.get("function")
+    f_severity = filters.get("severity")
+    f_acceptance = filters.get("acceptance")
+    f_validation = filters.get("validation_status")
+    f_category = filters.get("category")
+    sev_counts = facets["severity"]
+    acc_counts = facets["acceptance"]
+    val_counts = facets["validation_status"]
+
     for issue in projected["findings"]:
-        card = _card(issue, root)
-        if projected["view"] == "suppressed":
-            card.update(
-                build_context_id=issue_build_context_id(issue),
-                candidate_disposition=issue.get("candidate_disposition"),
-                suppression_metadata=issue.get("suppression_metadata") or {},
-                origin_rebuttals=issue.get("origin_rebuttals") or [],
-            )
-        elif issue_build_context_id(issue):
-            card["build_context_id"] = issue_build_context_id(issue)
-        if not PurePosixPath(card["file"]).is_relative_to(prefix):
+        sev = issue.get("severity") or issue.get("impact_level")
+        if f_severity is not None and str(sev).casefold() != f_severity:
             continue
-        if any(str(card[k]).casefold() != wanted for k, wanted in filters.items()):
+        acc = issue["acceptance"]["state"]
+        if f_acceptance is not None and str(acc).casefold() != f_acceptance:
             continue
-        if keyword and not any(
-            keyword in str(v).casefold() for v in card.values() if v is not None
-        ):
+        val = issue.get("validation_status") or "pending"
+        if f_validation is not None and str(val).casefold() != f_validation:
             continue
-        if (page - 1) * limit <= count < page * limit:
-            cards.append(card)
+        if f_function is not None and str(issue.get("function")).casefold() != f_function:
+            continue
+        if f_category is not None and str(issue.get("category")).casefold() != f_category:
+            continue
+
+        in_window = page_start <= count < page_end
+        if has_prefix or keyword or in_window:
+            card = _card(issue, root, root_posix=root_posix)
+            if is_suppressed:
+                card.update(
+                    build_context_id=issue_build_context_id(issue),
+                    candidate_disposition=issue.get("candidate_disposition"),
+                    suppression_metadata=issue.get("suppression_metadata") or {},
+                    origin_rebuttals=issue.get("origin_rebuttals") or [],
+                )
+            else:
+                bcid = issue_build_context_id(issue)
+                if bcid:
+                    card["build_context_id"] = bcid
+            if has_prefix and not PurePosixPath(card["file"]).is_relative_to(prefix):
+                continue
+            if keyword and not any(
+                keyword in str(v).casefold() for v in card.values() if v is not None
+            ):
+                continue
+            if in_window:
+                cards.append(card)
         count += 1
-        for key, counts in facets.items():
-            counts[str(card[key] or "unknown")] += 1
+        sev_counts[str(sev or "unknown")] += 1
+        acc_counts[str(acc or "unknown")] += 1
+        val_counts[str(val or "unknown")] += 1
     return {
         "report_id": projected["report_id"],
         "view": projected["view"],

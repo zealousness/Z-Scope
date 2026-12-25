@@ -43,7 +43,9 @@ window.ZScopeWorkbench = {
     this.jobDestroyed = true;
     clearTimeout(this.jobTimer);
     clearTimeout(this.reportProgressTimer); this.reportProgressSeq++;
-    clearInterval(this.scheduleTimer);
+    clearTimeout(this.scheduleTimer); clearInterval(this.scheduleTimer);
+    clearTimeout(this.wikiPoll);
+    clearInterval(this.cpgPollTimer);
     this.jobRequest++; this.jobListRequest++; this.acceptanceRequest++; this.dispositionRequest++;
   },
   async trackReportRead(request) {
@@ -82,6 +84,8 @@ window.ZScopeWorkbench = {
   scheduleJobPoll() {
     clearTimeout(this.jobTimer);
     if (this.jobDestroyed) return;
+    const active = Array.isArray(this.jobs) && this.jobs.some(item => ['starting','running','stopping','queued'].includes(item.status));
+    const delay = this.jobsError ? 15000 : ((active || this.findingsPartial) ? 5000 : 20000);
     this.jobTimer = setTimeout(async () => {
       if (!document.hidden && !this.jobBusy && !this.jobsLoading && this.usesJobs(this.activeTab)) {
         await this.loadJobs({quiet: true});
@@ -105,7 +109,7 @@ window.ZScopeWorkbench = {
         }
       }
       this.scheduleJobPoll();
-    }, this.jobsError ? 15000 : 5000);
+    }, delay);
   },
   async workbenchFetch(url, options, timeoutMs = 20000) {
     const controller = new AbortController();

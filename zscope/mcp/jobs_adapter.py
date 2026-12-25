@@ -202,8 +202,16 @@ class McpJobsAdapter:
             return error
         return self._call("list")
 
-    def list_summaries(self) -> Dict[str, Any]:
+    def list_summaries(
+        self,
+        *,
+        status: Optional[str] = None,
+        limit: Optional[int] = None,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
         """Internal assistant projection, separate from the single-project tool."""
+        if limit is not None:
+            return self._call("list_page", status=status, limit=limit, offset=offset)
         return self._call("list", compact=True)
 
     def events(self, arguments: Any) -> Dict[str, Any]:

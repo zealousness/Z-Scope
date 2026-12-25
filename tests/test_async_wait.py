@@ -219,8 +219,14 @@ def test_wait_witness_uses_current_replay_and_default_policy(wait_project):
     assert (
         assess_protocol_candidate(altered, wait_project[0], wait_project[2])["state"] == "pending"
     )
+    from test_lifecycle_paths import RULE
+
     policy = EffectiveRuleSet.build(RuleCatalog.builtin(), language="c_cpp", backend="clang").policy
-    assert not candidates(wait_project, "wake_then_uaf", policy)
+    assert candidates(wait_project, "wake_then_uaf", policy)
+    disabled_policy = EffectiveRuleSet.build(
+        RuleCatalog.builtin(), language="c_cpp", backend="clang", disabled_ids=[RULE]
+    ).policy
+    assert not candidates(wait_project, "wake_then_uaf", disabled_policy)
 
 
 def test_wait_candidate_acceptance_retraction_and_json(wait_project, tmp_path):

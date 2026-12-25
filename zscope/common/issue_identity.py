@@ -433,8 +433,11 @@ def merge_duplicate_issue(
         compact_decision = {
             key: value for key, value in decision.items() if value not in (None, "", [], {})
         }
-        if compact_decision and compact_decision not in decisions:
-            decisions.append(compact_decision)
+        if compact_decision:
+            decision_cache = _dedup_record_cache(
+                merge_cache, primary, "dedup_decisions", decisions
+            )
+            _append_unique_record(decisions, compact_decision, decision_cache)
         primary["dedup_decision"] = compact_decision or primary.get("dedup_decision")
     for field in (
         "occurrence_uids",
@@ -454,7 +457,34 @@ def merge_duplicate_issue(
         if not isinstance(duplicate_values, list):
             singular = duplicate.get(field[:-1]) if field.endswith("s") else None
             duplicate_values = [singular] if singular not in (None, "") else []
+        if not duplicate_values:
+            continue
+        seen_cache: Optional[Set[Any]] = None
+        if merge_cache is not None:
+            per_primary = merge_cache.setdefault(id(primary), {})
+            cached_set = per_primary.get(f"set:{field}")
+            if isinstance(cached_set, set) and len(cached_set) == len(values):
+                seen_cache = cached_set
+            else:
+                try:
+                    seen_cache = set(values)
+                    per_primary[f"set:{field}"] = seen_cache
+                except TypeError:
+                    seen_cache = None
+        elif len(values) + len(duplicate_values) >= 16:
+            try:
+                seen_cache = set(values)
+            except TypeError:
+                seen_cache = None
         for value in duplicate_values:
+            if seen_cache is not None:
+                try:
+                    if value not in seen_cache:
+                        seen_cache.add(value)
+                        values.append(value)
+                    continue
+                except TypeError:
+                    seen_cache = None
             if value not in values:
                 values.append(value)
     if primary.get("occurrence_uids"):
@@ -2070,9 +2100,34 @@ def _source_span_identity(issue: Dict[str, Any]) -> str:
     return "|".join(normalized)
 
 
+_OVERRIDEABLE_STRUCTURED_CATEGORIES = frozenset(
+    {
+        "",
+        "race",
+        "memory_leak",
+        "busy_loop",
+        "deadlock",
+        "concurrency",
+        "resource_leak",
+        "memory_safety",
+        "resource_lifecycle",
+        "resource_management",
+    }
+)
+
+
 def canonical_category(issue: Dict[str, Any], text: str = "") -> str:
     """Prefer structured issue category over noisy flattened validation text."""
     structured = structured_issue_category(issue)
+    structured_norm = str(structured or "").replace("-", "_").lower()
+    if structured_norm:
+        if structured_norm in _CATEGORY_ALIASES:
+            return _CATEGORY_ALIASES[structured_norm]
+        if (
+            structured_norm not in _OVERRIDEABLE_STRUCTURED_CATEGORIES
+            and structured_norm not in _COMMAND_VALIDATION_ALIASES
+        ):
+            return structured
     inferred = normalize_issue_category(
         " ".join(
             str(part or "")
@@ -2121,6 +2176,11 @@ _RULE_ROOT_ALIASES = (
     ("self_referential_list_link", "self_referential_list_link"),
     ("paired_full_key_lookup_truncated_insert", "full_key_lookup_truncated_insert"),
     ("full_key_lookup_truncated_insert", "full_key_lookup_truncated_insert"),
+    ("return_while_lock_held", "return_with_lock_held"),
+    ("return_with_lock_held", "return_with_lock_held"),
+    ("unbounded_vla_or_stack_array", "unbounded_vla_or_stack_array"),
+    ("non_literal_format_string", "nonliteral_format_string"),
+    ("format_string_control", "nonliteral_format_string"),
 )
 
 
@@ -2240,17 +2300,14 @@ def _project_agnostic_root_cause_token(
     category: str,
     text: str,
 ) -> str:
-    raw_lower = text.lower()
-    lower = raw_lower.replace("_", " ").replace("-", " ")
-    compact = re.sub(r"[^a-z0-9]+", "", raw_lower)
-
     explicit_root = _structured_root_cause_token(issue)
     if explicit_root:
         return explicit_root
 
-    lock_root = _structured_lock_order_root(issue, text)
-    if lock_root and category in {"deadlock", "race", "missing_unlock", "held_lock_callback"}:
-        return lock_root
+    if category in {"deadlock", "race", "missing_unlock", "held_lock_callback"}:
+        lock_root = _structured_lock_order_root(issue, text)
+        if lock_root:
+            return lock_root
 
     if category == "type_confusion":
         type_root = _structured_type_root(issue, text)
@@ -2277,6 +2334,10 @@ def _project_agnostic_root_cause_token(
     rule_root = _detector_rule_root(issue)
     if rule_root:
         return rule_root
+
+    raw_lower = text.lower()
+    lower = raw_lower.replace("_", " ").replace("-", " ")
+    compact = re.sub(r"[^a-z0-9]+", "", raw_lower)
 
     stack_resource = _async_stack_resource(text)
     if stack_resource and category == "stack_escape":
@@ -2374,305 +2435,334 @@ def root_cause_token(issue: Dict[str, Any], category: str, text: str) -> str:
     return _project_agnostic_root_cause_token(issue, category, text)
 
 
+_STACK_TERMS = (
+    "stack escape",
+    "stack address",
+    "stack memory escape",
+    "use after return",
+    "use after scope",
+    "useafterscope",
+    "return stack",
+    "栈地址逃逸",
+    "栈内存逃逸",
+    "栈指针",
+    "cwe-562",
+)
+_PTHREAD_STACK_TERMS = ("stack", "local address", "栈", "&job", "&ctx", "&arg")
+_CATEGORY_GROUPS: Dict[str, tuple[str, ...]] = {
+    "format_string": ("format string", "格式化字符串", "cwe-134"),
+    "command_injection": (
+        "command injection",
+        "shell injection",
+        "命令注入",
+        "system(",
+        "cwe-78",
+    ),
+    "double_checked_locking": ("double checked locking", "double checked", "双重检查"),
+    "signed_unsigned": (
+        "signed unsigned",
+        "negative length",
+        "size_max",
+        "sizemax",
+        "有符号",
+        "无符号",
+        "cwe-195",
+    ),
+    "off_by_one": ("off by one", "off-by-one", "sizeof index", "差一", "cwe-193"),
+    "uninitialized_read": ("uninitialized read", "未初始化", "栈上垃圾", "cwe-457"),
+    "stack_escape": (
+        "stack escape",
+        "use after return",
+        "return stack",
+        "栈地址逃逸",
+        "栈指针",
+        "cwe-562",
+    ),
+    "stack_overflow": ("stack overflow", "vla", "栈溢出", "cwe-121"),
+    "double_free": ("double free", "free twice", "same object released twice", "cwe-415"),
+    "invalid_free": ("invalid free", "non owner", "非堆", "栈缓冲区内部", "cwe-590"),
+    "type_confusion": (
+        "type confusion",
+        "wrong type",
+        "invalid mutex",
+        "sharedresources",
+        "类型混淆",
+        "cwe-843",
+    ),
+    "use_after_free": (
+        "use after free",
+        "use-after-free",
+        "uaf",
+        "dangling",
+        "释放后使用",
+        "悬垂",
+        "cwe-416",
+    ),
+    "null_pointer_dereference": ("null pointer", "null dereference", "空指针", "cwe-476"),
+    "realloc_misuse": ("realloc misuse", "direct realloc", "realloc返回值直接", "cwe-401"),
+    "missing_unlock": ("missing unlock", "return while lock", "锁泄漏", "未释放锁", "cwe-667"),
+    "held_lock_callback": (
+        "callback while lock",
+        "held lock callback",
+        "under lock",
+        "cwe-667",
+    ),
+    "lost_wakeup": (
+        "lost wakeup",
+        "condition variable",
+        "虚假唤醒",
+        "pthread cond wait",
+        "cwe-366",
+    ),
+    "refcount_race": ("refcount race", "reference count", "ref count"),
+    "object_publication": (
+        "object publication",
+        "published before initialization",
+        "half initialized",
+    ),
+    "integer_overflow": ("integer overflow", "overflow", "wrap", "整数溢出", "回绕", "cwe-190"),
+    "bounds": (
+        "bounds",
+        "out of bounds",
+        "buffer overflow",
+        "buffer overread",
+        "越界",
+        "缓冲区",
+        "cwe-125",
+        "cwe-787",
+    ),
+    "race": (
+        "race",
+        "data race",
+        "toctou",
+        "concurrency",
+        "竞态",
+        "无锁",
+        "cwe-362",
+        "cwe-367",
+    ),
+    "deadlock": ("deadlock", "lock order", "死锁", "重入", "cwe-833"),
+    "memory_leak": (
+        "memory leak",
+        "resource leak",
+        "leak",
+        "内存泄漏",
+        "资源泄漏",
+        "未释放",
+        "cwe-401",
+        "cwe-772",
+    ),
+    "fd_leak": (
+        "fd leak",
+        "file descriptor leak",
+        "descriptor leak",
+        "unclosed fd",
+        "unclosed descriptor",
+        "cwe-775",
+    ),
+    "alignment": ("alignment", "unaligned", "strict alias", "cwe-704"),
+    "stale_fd": ("stale fd", "file descriptor", "closed fd", "cwe-672"),
+    "path_traversal": ("path traversal", "路径遍历"),
+    "state_inconsistency": ("state inconsistency", "state not restored", "rollback", "cwe-672"),
+    "unchecked_return": ("unchecked return", "unchecked result", "return success", "cwe-252"),
+    "busy_loop": (
+        "busy loop",
+        "infinite loop",
+        "spin",
+        "no delay",
+        "resource exhaustion",
+        "cwe-400",
+        "cwe-835",
+    ),
+    "log_amplification": ("log amplification", "log storm", "resource exhaustion", "cwe-400"),
+    "key_truncation": ("key truncation", "truncated key", "partial comparison", "cwe-187"),
+    "size_limit_mismatch": (
+        "size limit",
+        "fixed limit",
+        "buffer limit",
+        "spec mismatch",
+        "cwe-131",
+    ),
+    "fd_type_mismatch": ("fd type", "reliable fd", "raw fd", "mismatched parameter", "cwe-628"),
+    "protocol_mixup": (
+        "protocol mixup",
+        "protocol mismatch",
+        "auth level",
+        "origin validation",
+        "cwe-346",
+    ),
+    "partial_resource_leak": ("partial resource leak", "retry leak"),
+    "dynamic_array_race": ("dynamic array", "array expansion"),
+    "version_filtering": (
+        "version filtering",
+        "missing version",
+        "low version",
+        "version filter",
+        "cwe-20",
+    ),
+    "missing_refcount": (
+        "missing refcount",
+        "reference count",
+        "refcount",
+        "shared resource",
+        "cwe-772",
+    ),
+    "sigpipe_unhandled": ("sigpipe", "closed peer", "signal", "cwe-404"),
+    "premature_destroy": (
+        "premature destroy",
+        "destroyed while active",
+        "active tasks",
+        "cwe-416",
+    ),
+    "registration_race": ("registration race", "check then act", "ops registration", "cwe-362"),
+    "alloc_free_mismatch": (
+        "allocator mismatch",
+        "alloc free mismatch",
+        "allocator pairing",
+        "cwe-762",
+    ),
+    "key_generation_race": ("ftok", "key generation", "key collision", "cwe-362"),
+    "fd_encoding_mismatch": ("fd encoding", "encoded fd", "raw fd", "check value", "cwe-587"),
+    "semantic_mismatch": (
+        "semantic mismatch",
+        "semantic unit",
+        "callback parameter",
+        "counter domain",
+        "cwe-628",
+    ),
+    "byte_order_logic": ("byte order", "endian", "ctz", "trailing zero", "cwe-682"),
+    "reader_state_race": (
+        "reader state",
+        "reader pid",
+        "multiple readers",
+        "rwlock",
+        "cwe-362",
+    ),
+    "uninitialized_output": (
+        "uninitialized output",
+        "partially initialized",
+        "output parameter",
+        "cwe-457",
+    ),
+    "file_type_validation": (
+        "file type",
+        "character device",
+        "regular file",
+        "mapping size",
+        "cwe-20",
+    ),
+    "log_level_misuse": ("log level", "logged at error", "alert noise", "cwe-778"),
+    "logic_error": (
+        "logic error",
+        "wrong group",
+        "wrong index",
+        "semantic mismatch",
+        "cwe-682",
+    ),
+    "global_mode_race": ("global mode", "mutable global mode", "cwe-362"),
+    "slot_race": ("slot race", "cas result", "process slot", "stolen slot", "cwe-362"),
+    "shared_memory_race": (
+        "shared memory race",
+        "lookup before lock",
+        "concurrent create",
+        "memzone",
+        "cwe-362",
+    ),
+    "state_machine": ("state machine", "missing transition", "lifecycle state", "cwe-672"),
+    "signal_deadlock": (
+        "signal deadlock",
+        "signal handler",
+        "async signal",
+        "semaphore",
+        "cwe-833",
+    ),
+    "signal_race": ("signal race", "signal handler", "async signal", "callstack", "cwe-479"),
+    "callback_self_destroy_race": (
+        "callback self destroy",
+        "self destruction",
+        "callback can free",
+        "cwe-416",
+    ),
+    "backend_signal": ("backend signal", "svf", "saber", "knowledge db"),
+}
+_CATEGORY_PRIORITY_GROUPS = (
+    "key_truncation",
+    "log_amplification",
+    "busy_loop",
+    "size_limit_mismatch",
+    "fd_type_mismatch",
+    "protocol_mixup",
+    "partial_resource_leak",
+    "fd_leak",
+    "dynamic_array_race",
+    "version_filtering",
+    "missing_refcount",
+    "signal_race",
+    "sigpipe_unhandled",
+    "premature_destroy",
+    "registration_race",
+    "alloc_free_mismatch",
+    "key_generation_race",
+    "fd_encoding_mismatch",
+    "semantic_mismatch",
+    "byte_order_logic",
+    "reader_state_race",
+    "uninitialized_output",
+    "file_type_validation",
+    "log_level_misuse",
+    "logic_error",
+    "global_mode_race",
+    "slot_race",
+    "shared_memory_race",
+    "state_machine",
+    "signal_deadlock",
+    "callback_self_destroy_race",
+)
+_CATEGORY_PRIORITY_SET = frozenset(_CATEGORY_PRIORITY_GROUPS)
+_CATEGORY_REMAINING_GROUPS = tuple(
+    canonical for canonical in _CATEGORY_GROUPS if canonical not in _CATEGORY_PRIORITY_SET
+)
+_STACK_TERMS_RE = re.compile("|".join(re.escape(term) for term in _STACK_TERMS))
+_PTHREAD_STACK_RE = re.compile("|".join(re.escape(term) for term in _PTHREAD_STACK_TERMS))
+_CATEGORY_GROUP_RES: Dict[str, re.Pattern[str]] = {
+    canonical: re.compile("|".join(re.escape(needle) for needle in needles))
+    for canonical, needles in _CATEGORY_GROUPS.items()
+}
+_PRIORITY_ALL_RE = re.compile(
+    "|".join(
+        re.escape(needle)
+        for canonical in _CATEGORY_PRIORITY_GROUPS
+        for needle in _CATEGORY_GROUPS[canonical]
+    )
+)
+_REMAINING_ALL_RE = re.compile(
+    "|".join(
+        re.escape(needle)
+        for canonical in _CATEGORY_REMAINING_GROUPS
+        for needle in _CATEGORY_GROUPS[canonical]
+    )
+)
+
+
 def normalize_issue_category(value: str) -> str:
     text = value.replace("_", " ").replace("-", " ").lower()
     compact = re.sub(r"\s+", "", text)
-    stack_terms = (
-        "stack escape",
-        "stack address",
-        "stack memory escape",
-        "use after return",
-        "use after scope",
-        "useafterscope",
-        "return stack",
-        "栈地址逃逸",
-        "栈内存逃逸",
-        "栈指针",
-        "cwe-562",
-    )
-    if any(term in text or term in compact for term in stack_terms):
+    if _STACK_TERMS_RE.search(text) is not None or _STACK_TERMS_RE.search(compact) is not None:
         return "stack_escape"
-    if ("pthread_create" in text or "pthread create" in text) and any(
-        term in text or term in compact
-        for term in ("stack", "local address", "栈", "&job", "&ctx", "&arg")
+    if ("pthread_create" in text or "pthread create" in text) and (
+        _PTHREAD_STACK_RE.search(text) is not None or _PTHREAD_STACK_RE.search(compact) is not None
     ):
         return "stack_escape"
-    groups = {
-        "format_string": ("format string", "格式化字符串", "cwe-134"),
-        "command_injection": (
-            "command injection",
-            "shell injection",
-            "命令注入",
-            "system(",
-            "cwe-78",
-        ),
-        "double_checked_locking": ("double checked locking", "double checked", "双重检查"),
-        "signed_unsigned": (
-            "signed unsigned",
-            "negative length",
-            "size_max",
-            "sizemax",
-            "有符号",
-            "无符号",
-            "cwe-195",
-        ),
-        "off_by_one": ("off by one", "off-by-one", "sizeof index", "差一", "cwe-193"),
-        "uninitialized_read": ("uninitialized read", "未初始化", "栈上垃圾", "cwe-457"),
-        "stack_escape": (
-            "stack escape",
-            "use after return",
-            "return stack",
-            "栈地址逃逸",
-            "栈指针",
-            "cwe-562",
-        ),
-        "stack_overflow": ("stack overflow", "vla", "栈溢出", "cwe-121"),
-        "double_free": ("double free", "free twice", "same object released twice", "cwe-415"),
-        "invalid_free": ("invalid free", "non owner", "非堆", "栈缓冲区内部", "cwe-590"),
-        "type_confusion": (
-            "type confusion",
-            "wrong type",
-            "invalid mutex",
-            "sharedresources",
-            "类型混淆",
-            "cwe-843",
-        ),
-        "use_after_free": (
-            "use after free",
-            "use-after-free",
-            "uaf",
-            "dangling",
-            "释放后使用",
-            "悬垂",
-            "cwe-416",
-        ),
-        "null_pointer_dereference": ("null pointer", "null dereference", "空指针", "cwe-476"),
-        "realloc_misuse": ("realloc misuse", "direct realloc", "realloc返回值直接", "cwe-401"),
-        "missing_unlock": ("missing unlock", "return while lock", "锁泄漏", "未释放锁", "cwe-667"),
-        "held_lock_callback": (
-            "callback while lock",
-            "held lock callback",
-            "under lock",
-            "cwe-667",
-        ),
-        "lost_wakeup": (
-            "lost wakeup",
-            "condition variable",
-            "虚假唤醒",
-            "pthread cond wait",
-            "cwe-366",
-        ),
-        "refcount_race": ("refcount race", "reference count", "ref count"),
-        "object_publication": (
-            "object publication",
-            "published before initialization",
-            "half initialized",
-        ),
-        "integer_overflow": ("integer overflow", "overflow", "wrap", "整数溢出", "回绕", "cwe-190"),
-        "bounds": (
-            "bounds",
-            "out of bounds",
-            "buffer overflow",
-            "buffer overread",
-            "越界",
-            "缓冲区",
-            "cwe-125",
-            "cwe-787",
-        ),
-        "race": (
-            "race",
-            "data race",
-            "toctou",
-            "concurrency",
-            "竞态",
-            "无锁",
-            "cwe-362",
-            "cwe-367",
-        ),
-        "deadlock": ("deadlock", "lock order", "死锁", "重入", "cwe-833"),
-        "memory_leak": (
-            "memory leak",
-            "resource leak",
-            "leak",
-            "内存泄漏",
-            "资源泄漏",
-            "未释放",
-            "cwe-401",
-            "cwe-772",
-        ),
-        "fd_leak": (
-            "fd leak",
-            "file descriptor leak",
-            "descriptor leak",
-            "unclosed fd",
-            "unclosed descriptor",
-            "cwe-775",
-        ),
-        "alignment": ("alignment", "unaligned", "strict alias", "cwe-704"),
-        "stale_fd": ("stale fd", "file descriptor", "closed fd", "cwe-672"),
-        "path_traversal": ("path traversal", "路径遍历"),
-        "state_inconsistency": ("state inconsistency", "state not restored", "rollback", "cwe-672"),
-        "unchecked_return": ("unchecked return", "unchecked result", "return success", "cwe-252"),
-        "busy_loop": (
-            "busy loop",
-            "infinite loop",
-            "spin",
-            "no delay",
-            "resource exhaustion",
-            "cwe-400",
-            "cwe-835",
-        ),
-        "log_amplification": ("log amplification", "log storm", "resource exhaustion", "cwe-400"),
-        "key_truncation": ("key truncation", "truncated key", "partial comparison", "cwe-187"),
-        "size_limit_mismatch": (
-            "size limit",
-            "fixed limit",
-            "buffer limit",
-            "spec mismatch",
-            "cwe-131",
-        ),
-        "fd_type_mismatch": ("fd type", "reliable fd", "raw fd", "mismatched parameter", "cwe-628"),
-        "protocol_mixup": (
-            "protocol mixup",
-            "protocol mismatch",
-            "auth level",
-            "origin validation",
-            "cwe-346",
-        ),
-        "partial_resource_leak": ("partial resource leak", "retry leak"),
-        "dynamic_array_race": ("dynamic array", "array expansion"),
-        "version_filtering": (
-            "version filtering",
-            "missing version",
-            "low version",
-            "version filter",
-            "cwe-20",
-        ),
-        "missing_refcount": (
-            "missing refcount",
-            "reference count",
-            "refcount",
-            "shared resource",
-            "cwe-772",
-        ),
-        "sigpipe_unhandled": ("sigpipe", "closed peer", "signal", "cwe-404"),
-        "premature_destroy": (
-            "premature destroy",
-            "destroyed while active",
-            "active tasks",
-            "cwe-416",
-        ),
-        "registration_race": ("registration race", "check then act", "ops registration", "cwe-362"),
-        "alloc_free_mismatch": (
-            "allocator mismatch",
-            "alloc free mismatch",
-            "allocator pairing",
-            "cwe-762",
-        ),
-        "key_generation_race": ("ftok", "key generation", "key collision", "cwe-362"),
-        "fd_encoding_mismatch": ("fd encoding", "encoded fd", "raw fd", "check value", "cwe-587"),
-        "semantic_mismatch": (
-            "semantic mismatch",
-            "semantic unit",
-            "callback parameter",
-            "counter domain",
-            "cwe-628",
-        ),
-        "byte_order_logic": ("byte order", "endian", "ctz", "trailing zero", "cwe-682"),
-        "reader_state_race": (
-            "reader state",
-            "reader pid",
-            "multiple readers",
-            "rwlock",
-            "cwe-362",
-        ),
-        "uninitialized_output": (
-            "uninitialized output",
-            "partially initialized",
-            "output parameter",
-            "cwe-457",
-        ),
-        "file_type_validation": (
-            "file type",
-            "character device",
-            "regular file",
-            "mapping size",
-            "cwe-20",
-        ),
-        "log_level_misuse": ("log level", "logged at error", "alert noise", "cwe-778"),
-        "logic_error": (
-            "logic error",
-            "wrong group",
-            "wrong index",
-            "semantic mismatch",
-            "cwe-682",
-        ),
-        "global_mode_race": ("global mode", "mutable global mode", "cwe-362"),
-        "slot_race": ("slot race", "cas result", "process slot", "stolen slot", "cwe-362"),
-        "shared_memory_race": (
-            "shared memory race",
-            "lookup before lock",
-            "concurrent create",
-            "memzone",
-            "cwe-362",
-        ),
-        "state_machine": ("state machine", "missing transition", "lifecycle state", "cwe-672"),
-        "signal_deadlock": (
-            "signal deadlock",
-            "signal handler",
-            "async signal",
-            "semaphore",
-            "cwe-833",
-        ),
-        "signal_race": ("signal race", "signal handler", "async signal", "callstack", "cwe-479"),
-        "callback_self_destroy_race": (
-            "callback self destroy",
-            "self destruction",
-            "callback can free",
-            "cwe-416",
-        ),
-        "backend_signal": ("backend signal", "svf", "saber", "knowledge db"),
-    }
-    priority_groups = (
-        "key_truncation",
-        "log_amplification",
-        "busy_loop",
-        "size_limit_mismatch",
-        "fd_type_mismatch",
-        "protocol_mixup",
-        "partial_resource_leak",
-        "fd_leak",
-        "dynamic_array_race",
-        "version_filtering",
-        "missing_refcount",
-        "signal_race",
-        "sigpipe_unhandled",
-        "premature_destroy",
-        "registration_race",
-        "alloc_free_mismatch",
-        "key_generation_race",
-        "fd_encoding_mismatch",
-        "semantic_mismatch",
-        "byte_order_logic",
-        "reader_state_race",
-        "uninitialized_output",
-        "file_type_validation",
-        "log_level_misuse",
-        "logic_error",
-        "global_mode_race",
-        "slot_race",
-        "shared_memory_race",
-        "state_machine",
-        "signal_deadlock",
-        "callback_self_destroy_race",
-    )
-    for canonical in priority_groups:
-        needles = groups.get(canonical, ())
-        if any(needle in text or needle in compact for needle in needles):
-            return canonical
-    for canonical, needles in groups.items():
-        if any(needle in text or needle in compact for needle in needles):
-            return canonical
+    if _PRIORITY_ALL_RE.search(text) is not None or _PRIORITY_ALL_RE.search(compact) is not None:
+        for canonical in _CATEGORY_PRIORITY_GROUPS:
+            pattern = _CATEGORY_GROUP_RES[canonical]
+            if pattern.search(text) is not None or pattern.search(compact) is not None:
+                return canonical
+    if _REMAINING_ALL_RE.search(text) is not None or _REMAINING_ALL_RE.search(compact) is not None:
+        for canonical in _CATEGORY_REMAINING_GROUPS:
+            pattern = _CATEGORY_GROUP_RES[canonical]
+            if pattern.search(text) is not None or pattern.search(compact) is not None:
+                return canonical
     stripped = text.strip()
     if stripped in {"memory safety", "memory_safety"}:
         return "memory_safety"
@@ -3026,15 +3116,32 @@ _NON_SEMANTIC_IDENTITY_FIELDS = {
 }
 
 
+_FLATTEN_REF_CACHE: Dict[str, str] = {}
+_FLATTEN_REF_CACHE_MAX = 4096
+
+
 def flatten_issue_text(value: Any) -> str:
-    if isinstance(value, dict):
-        return " ".join(
-            flatten_issue_text(item)
-            for key, item in value.items()
-            if str(key) not in _NON_SEMANTIC_IDENTITY_FIELDS
+    if isinstance(value, (dict, list)):
+        ref_key = (
+            getattr(value, "_ref_key", None)
+            if not getattr(value, "_dirty", True)
+            else None
         )
-    if isinstance(value, list):
-        return " ".join(flatten_issue_text(v) for v in value)
+        if isinstance(ref_key, str) and ref_key in _FLATTEN_REF_CACHE:
+            return _FLATTEN_REF_CACHE[ref_key]
+        if isinstance(value, dict):
+            result = " ".join(
+                flatten_issue_text(item)
+                for key, item in value.items()
+                if str(key) not in _NON_SEMANTIC_IDENTITY_FIELDS
+            )
+        else:
+            result = " ".join(flatten_issue_text(v) for v in value)
+        if isinstance(ref_key, str):
+            if len(_FLATTEN_REF_CACHE) >= _FLATTEN_REF_CACHE_MAX:
+                _FLATTEN_REF_CACHE.clear()
+            _FLATTEN_REF_CACHE[ref_key] = result
+        return result
     return "" if value is None else str(value)
 
 

@@ -75,3 +75,56 @@ def test_candidate_keeps_the_selected_build_with_conditional_source():
             },
         )
         assert issue.get("build_context_id") == expected
+
+
+def test_function_source_fragment_does_not_steal_next_macro_or_function_body(tmp_path: Path) -> None:
+    source = tmp_path / "xfade.c"
+    text = (
+        "DIAGTL_TRANSITION(8, uint8_t, 1)\n"
+        "DIAGTL_TRANSITION(16, uint16_t, 2)\n"
+        "\n"
+        "#define DIAGTR_TRANSITION(name, type, div) \\\n"
+        "static void diagtr##name##_transition(int n) { \\\n"
+        "    for (int i = 0; i < n; i++) out->data[i] = 0; \\\n"
+        "}\n"
+        "\n"
+        "DEFINE_MULTI(\n"
+        "    foo,\n"
+        "    bar)\n"
+        "static void real_next_fn(int x) {\n"
+        "    return;\n"
+        "}\n"
+    )
+    source.write_text(text, encoding="utf-8")
+    off1 = text.index("DIAGTL_TRANSITION(8")
+    body1 = {
+        "owner": {"file": str(source), "line": 1, "name": "diagtl8_transition"},
+        "definition_start": {"file": str(source), "line": 1, "offset": off1},
+        "definition_end": {"file": str(source), "line": 1, "offset": off1},
+    }
+    code1, s1, e1 = function_source_fragment(body1, source_cache={})
+    assert (code1, s1, e1) == ("DIAGTL_TRANSITION(8, uint8_t, 1)", 1, 1)
+    assert "DIAGTR_TRANSITION" not in code1
+
+    off_multi = text.index("DEFINE_MULTI(")
+    body_multi = {
+        "owner": {"file": str(source), "line": 9, "name": "multi_fn"},
+        "definition_start": {"file": str(source), "line": 9, "offset": off_multi},
+        "definition_end": {"file": str(source), "line": 9, "offset": off_multi},
+    }
+    code_m, sm, em = function_source_fragment(body_multi, source_cache={})
+    assert (sm, em) == (9, 11)
+    assert "DEFINE_MULTI(" in code_m and "bar)" in code_m
+    assert "real_next_fn" not in code_m
+
+    # Normal function whose definition_end is '}' still extracts full body.
+    off_real = text.index("static void real_next_fn")
+    end_real = text.rindex("}")
+    body_real = {
+        "owner": {"file": str(source), "line": 12, "name": "real_next_fn"},
+        "definition_start": {"file": str(source), "line": 12, "offset": off_real},
+        "definition_end": {"file": str(source), "line": 14, "offset": end_real},
+    }
+    code_r, sr, er = function_source_fragment(body_real, source_cache={})
+    assert (sr, er) == (12, 14)
+    assert "return;" in code_r

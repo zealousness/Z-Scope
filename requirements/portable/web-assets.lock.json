@@ -198,7 +198,7 @@
   },
   "first_party": {
     "index.html": {
-      "sha256": "4adcd5919d29091ac9ad8711201b2ab21cddb7694ac1515ff4526a99268f3e7e",
+      "sha256": "5e98da1b2361c37dfc3822d4947ca2a3245956dcc15436cff0e5cefa05cdc3e6",
       "license": "MIT"
     },
     "report_view.js": {
@@ -214,7 +214,7 @@
       "license": "MIT"
     },
     "dashboard_reports.js": {
-      "sha256": "61bf1fa01cec4c9d5520cb26168e7f858e8f922685b7dd10d6116dc2958dd2bf",
+      "sha256": "30cc83369767f6f301e74a55b43c96f738424bde16a59351012d54b16d993198",
       "license": "MIT"
     },
     "dashboard_config.js": {
@@ -222,7 +222,7 @@
       "license": "MIT"
     },
     "dashboard_workbench.js": {
-      "sha256": "6f7f716fa15ded2ad5c92deb3f66cca4e3551dfdd35ed60d52c83553fb50ab7a",
+      "sha256": "52b952084579520f6cae0b95e7dc0da616877177dd924305d0ddebfd479b2bed",
       "license": "MIT"
     },
     "dashboard_workbench.css": {
@@ -230,7 +230,7 @@
       "license": "MIT"
     },
     "dashboard_navigation.js": {
-      "sha256": "1d4ae39fabbedff73e427e059c4e0c0b5ffa665d59d50f420d3741212b6ac68d",
+      "sha256": "1e8729a4b9dbc0afd14a40a55b31578f83bb933a6fac0d51648c8d37993e508f",
       "license": "MIT"
     },
     "dashboard_redesign.css": {
@@ -242,7 +242,7 @@
       "license": "MIT"
     },
     "dashboard_schedules.js": {
-      "sha256": "aba51252a158aebe531f443ba7867de55bf579e1a597a7fc24a8d0dafc378329",
+      "sha256": "30eaaf41d5c844bc2b9cb21c414e7133093e4086f7659508232a21ffc4f6a2c7",
       "license": "MIT"
     },
     "dashboard_semantics.js": {
@@ -254,7 +254,7 @@
       "license": "MIT"
     },
     "dashboard_wiki.js": {
-      "sha256": "5cbb03d1b72ce8a9318afe9b42e4fa1813ea1612305d4f1b43afa922b4baa1df",
+      "sha256": "f877275552ad6ce99dc6c7823fd1f2dbb0c6416fe8a46e5cec2e836813347a3a",
       "license": "MIT"
     },
     "dashboard_wiki.css": {

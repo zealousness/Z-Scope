@@ -184,18 +184,22 @@ class ReportAssembler:
             state,
             all_issues,
             state.get("observations", []),
+            canonical_outcomes=canonical_outcomes,
         )
+        seen_terminal_identities = {
+            str(existing.get("occurrence_uid") or existing.get("candidate_uid") or "")
+            for existing in terminal_states
+            if str(existing.get("occurrence_uid") or existing.get("candidate_uid") or "")
+        }
         for item in engine_failure_terminal_states(
             state.get("engine_capabilities") or {},
             scope=str(state.get("entry_identity") or state.get("entry_func") or ""),
         ):
             identity = str(item.get("occurrence_uid") or item.get("candidate_uid") or "")
-            if not identity or not any(
-                identity
-                == str(existing.get("occurrence_uid") or existing.get("candidate_uid") or "")
-                for existing in terminal_states
-            ):
+            if not identity or identity not in seen_terminal_identities:
                 terminal_states.append(item)
+                if identity:
+                    seen_terminal_identities.add(identity)
         if finding == "clean" and any(
             str(item.get("candidate_disposition") or "").lower() == "needs_review"
             for item in terminal_states
@@ -351,13 +355,14 @@ class ReportAssembler:
             final_report.run_manifest["unresolved_obligation_count"] = int(
                 governance.get("displayed_review_count") or 0
             ) + int(governance.get("operational_obligation_count") or 0)
-        final_report.metadata["report_view_summary"] = report_view_summary(final_report.to_dict())
+        report_snapshot = final_report.to_dict()
+        final_report.metadata["report_view_summary"] = report_view_summary(report_snapshot)
         # Keep the lifecycle funnel in the product artifact as well as the
         # benchmark score.  The local import avoids making reporting module
         # import-time initialization depend on the benchmark package.
         from ..benchmarking.protocol import candidate_funnel
 
-        final_report.metadata["candidate_funnel"] = candidate_funnel(final_report.to_dict())
+        final_report.metadata["candidate_funnel"] = candidate_funnel(report_snapshot)
 
     def persist(self, state: Dict[str, Any], *, write_root_reports: bool = True) -> Dict[str, Any]:
         final_report = state["final_report"]
@@ -442,8 +447,14 @@ class ReportAssembler:
         state: Dict[str, Any],
         issues: List[Any],
         observations: List[Any],
+        *,
+        canonical_outcomes: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
-        canonical = ReportAssembler._canonical_outcome_items(state)
+        canonical = (
+            canonical_outcomes
+            if canonical_outcomes is not None
+            else ReportAssembler._canonical_outcome_items(state)
+        )
         if canonical is not None:
             return [deepcopy(item) for item in canonical]
 

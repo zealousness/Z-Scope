@@ -866,7 +866,7 @@
         <section class="wb-card" x-show="acceptanceFilter !== 'gaps' && !acceptanceLoading && !acceptanceCounts" :aria-busy="acceptanceLoading"
                  x-data="{ visibleIssues: [] }" x-effect="visibleIssues = activeTab==='acceptance' ? acceptanceFiltered() : []">
             <div class="wb-card-head"><h3 x-text="acceptanceLabel(acceptanceFilter) + '问题'"></h3><button type="button" class="wb-button" @click="setAcceptanceFilter('ruled_out')" x-text="'已排除（' + acceptanceCount('ruled_out') + '）'"></button></div>
-            <label class="wb-field">查找问题<input class="wb-search" type="search" x-model="acceptanceSearch" @input="acceptanceLimit=30" placeholder="函数、文件、资源、触发条件或构建"></label>
+            <label class="wb-field">查找问题<input class="wb-search" type="search" x-model.debounce.150ms="acceptanceSearch" @input="acceptanceLimit=30" placeholder="函数、文件、资源、触发条件或构建"></label>
             <p class="ui-state" x-show="!visibleIssues.length" x-text="!acceptanceLoaded ? '尚无可验收报告。完成扫描后在这里查看结果。' : acceptanceSearch ? '没有匹配的问题，试试其他关键词。' : '此分类暂无问题。请同时检查其他分类与覆盖缺口。'"></p>
             <template x-for="(issue, index) in visibleIssues.slice(0, acceptanceLimit)" :key="issue.issue_id || index"><article class="wb-result">
                 <div><span class="ui-tag" :class="'is-' + acceptanceState(issue)" x-text="acceptanceLabel(acceptanceState(issue))"></span><span class="ui-tag" :class="getSeverityClass(issue.impact_level)" x-text="severityLabel(issue.impact_level)"></span><span class="ui-tag" :title="issue.category || issue.defect_class" x-text="uiLabel(issue.category || issue.defect_class, '自定义类别')"></span></div>
@@ -955,7 +955,7 @@
                     <input
                         class="ui-search-input"
                         placeholder="搜索函数、文件、类别或描述（/）"
-                        x-model="filterQuery" aria-label="查找问题">
+                        x-model.debounce.150ms="filterQuery" aria-label="查找问题">
                     <label class="ui-filter-label">系统结论<select aria-label="系统结论筛选" x-model="findingAcceptanceFilter"><template x-for="option in [['active','全部未排除'],['confirmed','已确认'],['business_conditional','业务前提待确认'],['pending','待确认'],['ruled_out','已排除'],['all','全部问题']]" :key="option[0]"><option :value="option[0]" :selected="findingAcceptanceFilter === option[0]" x-text="option[1] + '（' + findingFacetCount('acceptance', option[0]) + '）'"></option></template></select></label>
 
                     <div class="ui-active-filters" x-show="activeFindingFilterChips().length">
@@ -981,7 +981,7 @@
                     </div></div>
 
                     <div class="ui-filter-section"><span>范围</span>
-                    <div class="ui-scope-filters"><input aria-label="按文件筛选" placeholder="文件路径" x-model="findingFileFilter"><input aria-label="按构建筛选" placeholder="构建变体" x-model="findingBuildFilter"></div></div>
+                    <div class="ui-scope-filters"><input aria-label="按文件筛选" placeholder="文件路径" x-model.debounce.150ms="findingFileFilter"><input aria-label="按构建筛选" placeholder="构建变体" x-model.debounce.150ms="findingBuildFilter"></div></div>
 
                     <div class="ui-queue-summary" x-show="viewSummary">
                         <span x-text="'本视图共 ' + (viewSummary?.[reportView]?.issue_count ?? findings.length) + ' 条，其中需复核 ' + (viewSummary?.[reportView]?.included_needs_review_count ?? 0) + ' 条'"></span>
@@ -1220,7 +1220,7 @@
                             <template x-for="item in riskDistribution()" :key="item.label">
                                 <div class="risk-row">
                                     <span x-text="item.label"></span>
-                                    <div class="risk-bar"><i :style="`width:${riskBarWidth(item.count)}%`"></i></div>
+                                    <div class="risk-bar"><i :style="`width:${item.width}%`"></i></div>
                                     <b x-text="item.count"></b>
                                 </div>
                             </template>
@@ -1767,7 +1767,7 @@
                 findingsSharedScope: false,
                 findingsJobError: '',
                 findingsMissing: false,
-                appVersion: 'v1.3.8',
+                appVersion: 'v1.3.9',
                 statusText: '就绪',
                 statusClass: '',
                 toastMessage: '',
@@ -2485,6 +2485,7 @@
                         this.showToast('没有需要回写的验证改动', 'info');
                         return;
                     }
+                    clearTimeout(this._rebuttalTimer);
                     if (isSingleFindingSave) {
                         this.savingSingleFinding = true;
                     } else {
@@ -2517,7 +2518,7 @@
                             if (data.success) {
                                 if (this.currentReportId !== reportId || this.findingsJobId !== jobId) return;
                                 this.followEditedProjectReport(jobId, reportId);
-                                if (this.projectPickerEnabled) this.loadMemoryOverview?.().catch(() => {});
+                                if (this.projectPickerEnabled) this.loadMemoryBadges?.().catch(() => {});
                                 const persistence = data.feedback_persistence || {};
                                 const snapshotPersistence = data.snapshot_persistence || {};
                                 const snapshotPending = Boolean(data.snapshot_sync_pending || snapshotPersistence.pending || snapshotPersistence.skipped);
@@ -2525,7 +2526,7 @@
                                     snapshotPending,
                                 });
                                 if (issuesToSave.includes(this.selectedFinding)) {
-                                    this.loadMarkdownReport(this.selectedFinding);
+                                    this.loadMarkdownReport(this.selectedFinding, { quiet: true });
                                 }
                                 if (isSingleFindingSave && snapshotPersistence.skipped) {
                                     const count = persistence.baseline_upserts ?? 0;
@@ -2786,30 +2787,42 @@
                     ).map(row => row.item);
                 },
 
+                _findingSummaryCounts() {
+                    const severity = { critical: 0, high: 0, medium: 0, low: 0 };
+                    const validation = {
+                        needs_review: 0,
+                        pending: 0,
+                        validated: 0,
+                        rejected: 0,
+                        uncertain: 0,
+                        unvalidated: 0,
+                    };
+                    const rows = this.findings || [];
+                    for (let i = 0; i < rows.length; i++) {
+                        const item = rows[i];
+                        const sev = String(item.impact_level || '').toLowerCase();
+                        if (Object.hasOwn(severity, sev)) severity[sev]++;
+                        const val = String(item.validation_status || '').toLowerCase();
+                        if (Object.hasOwn(validation, val)) validation[val]++;
+                    }
+                    return { severity, validation };
+                },
+
                 countBy(field, value) {
-                    return this.findings.filter(item =>
-                        String(item[field] || '').toLowerCase() === value
-                    ).length;
+                    const rows = this.findings || [];
+                    let total = 0;
+                    for (let i = 0; i < rows.length; i++) {
+                        if (String(rows[i][field] || '').toLowerCase() === value) total++;
+                    }
+                    return total;
                 },
 
                 severityCounts() {
-                    return {
-                        critical: this.countBy('impact_level', 'critical'),
-                        high: this.countBy('impact_level', 'high'),
-                        medium: this.countBy('impact_level', 'medium'),
-                        low: this.countBy('impact_level', 'low'),
-                    };
+                    return this._findingSummaryCounts().severity;
                 },
 
                 validationCounts() {
-                    return {
-                        needs_review: this.countBy('validation_status', 'needs_review'),
-                        pending: this.countBy('validation_status', 'pending'),
-                        validated: this.countBy('validation_status', 'validated'),
-                        rejected: this.countBy('validation_status', 'rejected'),
-                        uncertain: this.countBy('validation_status', 'uncertain'),
-                        unvalidated: this.countBy('validation_status', 'unvalidated'),
-                    };
+                    return this._findingSummaryCounts().validation;
                 },
 
                 validationStatusItems() {
@@ -2825,12 +2838,14 @@
                 },
 
                 validationStatusTotal() {
-                    return this.validationStatusItems().reduce((sum, item) => sum + item.count, 0);
+                    const counts = this.validationCounts();
+                    return counts.validated + counts.needs_review + counts.pending
+                        + counts.uncertain + counts.unvalidated + counts.rejected;
                 },
 
                 validationPieStyle() {
                     const items = this.validationStatusItems();
-                    const total = Math.max(this.validationStatusTotal(), 1);
+                    const total = Math.max(items.reduce((sum, item) => sum + item.count, 0), 1);
                     let cursor = 0;
                     const stops = [];
                     items.forEach(item => {
@@ -2844,9 +2859,8 @@
                 },
 
                 riskDistribution() {
-                    const severity = this.severityCounts();
-                    const validation = this.validationCounts();
-                    return [
+                    const { severity, validation } = this._findingSummaryCounts();
+                    const items = [
                         { label: '严重', count: severity.critical },
                         { label: '高危', count: severity.high },
                         { label: '中危', count: severity.medium },
@@ -2856,6 +2870,16 @@
                         { label: '已验证', count: validation.validated },
                         { label: '误报', count: validation.rejected },
                     ];
+                    let max = 1;
+                    for (let i = 0; i < items.length; i++) {
+                        const value = Number(items[i].count) || 0;
+                        if (value > max) max = value;
+                    }
+                    for (let i = 0; i < items.length; i++) {
+                        const value = Number(items[i].count) || 0;
+                        items[i].width = value > 0 ? Math.max(6, Math.round((value / max) * 100)) : 0;
+                    }
+                    return items;
                 },
 
                 riskBarWidth(count) {
@@ -3533,9 +3557,11 @@
                         if(d.success) {
                             this.cpgStatus='building';
                             this.showToast('CPG 构建已启动', 'info');
-                            const iv=setInterval(()=>{
+                            clearInterval(this.cpgPollTimer);
+                            this.cpgPollTimer = setInterval(()=>{
+                                if(this.jobDestroyed) { clearInterval(this.cpgPollTimer); this.cpgPollTimer = null; return; }
                                 this.pollCpgStatus();
-                                if(this.cpgStatus!=='building') clearInterval(iv);
+                                if(this.cpgStatus!=='building') { clearInterval(this.cpgPollTimer); this.cpgPollTimer = null; }
                             },3000);
                         } else {
                             this.showToast(d.error || 'CPG 构建失败', 'error');

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from typing import Any, Dict, List, Mapping, Optional, Set, cast
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, cast
 
 from ...common.issue_identity import (
     issue_build_context_id,
@@ -28,6 +28,7 @@ def clang_tooling_matcher_candidates_from_evidence(
     allowed_skills: Optional[List[str]] = None,
     rule_policy: Optional[Any] = None,
     program_facts: Optional[Mapping[str, Any]] = None,
+    contracts: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     ast_dump = tooling_evidence.get("ast_dump") if isinstance(tooling_evidence, dict) else {}
     ast_summary = ast_dump.get("summary") if isinstance(ast_dump, dict) else {}
@@ -50,7 +51,11 @@ def clang_tooling_matcher_candidates_from_evidence(
                 slot = calls[0]["callee"].get("printf_format_slot")
                 args = calls[0].get("arguments") or []
                 if isinstance(slot, int) and 0 <= slot < len(args):
-                    if closed_literal_forward(program_facts, line, callee, slot, args[slot]):
+                    if closed_literal_forward(
+                        program_facts, line, callee, slot, args[slot]
+                    ) or variadic_format_forward(
+                        program_facts, line, callee, slot, args[slot], contracts=contracts
+                    ):
                         continue
                     fact = {**fact, "format_operand": args[slot]}
         if rule_policy is not None:
@@ -107,6 +112,220 @@ def closed_literal_forward(
         and call["argument_objects"][slot].get("name") == expression
         for call in calls
     )
+
+
+_VA_LIST_FORMAT_SINKS = frozenset(
+    {
+        "vprintf",
+        "vfprintf",
+        "vsprintf",
+        "vsnprintf",
+        "vdprintf",
+        "vasprintf",
+        "vsyslog",
+        "vwprintf",
+        "vfwprintf",
+        "vswprintf",
+        "_vsnprintf",
+        "vsnprintf_s",
+    }
+)
+_VA_START_CALLEES = frozenset({"va_start", "__builtin_va_start"})
+_VA_COPY_CALLEES = frozenset({"va_copy", "__builtin_va_copy"})
+
+
+def _event_pos(event: Mapping[str, Any]) -> Tuple[int, int]:
+    loc = event.get("location") or {}
+    return (int(loc.get("line") or 0), int(loc.get("offset") or 0))
+
+
+def variadic_format_forward(
+    program: Optional[Mapping[str, Any]],
+    line: int,
+    callee: str,
+    slot: int,
+    expression: str,
+    *,
+    contracts: Optional[Any] = None,
+) -> bool:
+    """Return True only when compiled current-build facts prove a ``v*printf``/``vsyslog``
+    sink forwards an unmodified format parameter together with its paired ``va_list``
+    (``va_start(ap, fmt)`` or a ``va_list`` parameter) inside a variadic or
+    ``va_list``-forwarding wrapper whose enclosing function already carries a trusted
+    caller-side ``format_sink`` contract at that exact format parameter index.
+
+    Requiring the enclosing function's trusted ``format_sink`` contract guarantees that
+    callers passing non-literal arguments to the wrapper are checked at call sites,
+    while unmodeled wrappers whose callers are not checked keep their candidates.
+    Without complete current-build compiler facts this returns False.
+    """
+    if callee not in _VA_LIST_FORMAT_SINKS or contracts is None:
+        return False
+    expr = str(expression or "").strip()
+    if not re.fullmatch(r"[A-Za-z_]\w*", expr):
+        return False
+    bodies = (program or {}).get("functions") or []
+    if (
+        not program
+        or not program.get("complete")
+        or not program.get("build_context_id")
+        or len(bodies) != 1
+    ):
+        return False
+    body = bodies[0]
+    if body.get("complete") is False:
+        return False
+    owner = body.get("owner") or {}
+    callable_info = body.get("callable") or {}
+    owner_name = str(owner.get("name") or callable_info.get("name") or "")
+    owner_usr = str(owner.get("usr") or callable_info.get("usr") or "")
+    if not owner_name or not owner_usr:
+        return False
+    signature = str(
+        callable_info.get("canonical_signature") or callable_info.get("signature") or ""
+    )
+    find_for_call = getattr(contracts, "find_for_call", None)
+    if not callable(find_for_call):
+        return False
+    wrapper_contracts = find_for_call(
+        owner_name,
+        usr=owner_usr,
+        build_context_id=str(program.get("build_context_id") or ""),
+    )
+    delegated_slots = {
+        c.carrier.argument_index
+        for c in wrapper_contracts
+        if getattr(c, "role", "") == "format_sink"
+        and getattr(c, "effects_trusted", False)
+        and getattr(c, "source", "") != "builtin_defaults"
+        and getattr(getattr(c, "carrier", None), "kind", "") == "argument"
+        and isinstance(getattr(getattr(c, "carrier", None), "argument_index", None), int)
+    }
+    if not delegated_slots:
+        return False
+    events = body.get("events") or ()
+    calls = [
+        event
+        for event in events
+        if event.get("event_kind") == "call"
+        and (event.get("location") or {}).get("line") == line
+        and (event.get("callee") or {}).get("name") == callee
+    ]
+    if not calls:
+        return False
+    params_by_usr = {
+        p["usr"]: p for p in body.get("parameters", ()) if isinstance(p, dict) and p.get("usr")
+    }
+    if not params_by_usr:
+        return False
+    memory = body.get("memory_bounds") or {}
+    modified_usrs: Set[str] = {
+        str(a["target_usr"])
+        for a in memory.get("assignments", ())
+        if isinstance(a, dict) and a.get("target_usr")
+    }
+    for call_item in memory.get("calls", ()):
+        if not isinstance(call_item, dict):
+            continue
+        for arg in call_item.get("arguments", ()):
+            if isinstance(arg, dict) and arg.get("op") == "&" and arg.get("operand_usr"):
+                modified_usrs.add(str(arg["operand_usr"]))
+    for eff in memory.get("scalar_effects") or ():
+        if isinstance(eff, dict) and eff.get("usr") and eff.get("kind") != "read":
+            modified_usrs.add(str(eff["usr"]))
+    for event in events:
+        if event.get("assignment_target") == expr:
+            # Conservative: any direct assignment to `expr` disqualifies forwarding.
+            for p_usr, param in params_by_usr.items():
+                if param.get("name") == expr:
+                    modified_usrs.add(p_usr)
+        for d in event.get("defs", ()):
+            if isinstance(d, dict) and d.get("usr") in params_by_usr:
+                modified_usrs.add(str(d["usr"]))
+
+    is_variadic = "..." in signature
+    has_va_list_sig = "va_list" in signature or "__va_list" in signature
+
+    # Collect (va_usr -> list of (pos, fmt_usr)) from va_start and va_copy events.
+    va_start_bindings: Dict[str, List[Tuple[Tuple[int, int], str]]] = {}
+    va_copy_edges: List[Tuple[Tuple[int, int], str, str]] = []
+    for event in events:
+        if event.get("event_kind") != "call":
+            continue
+        cname = str((event.get("callee") or {}).get("name") or "")
+        objs = list(event.get("argument_objects") or ())
+        if len(objs) < 2:
+            continue
+        first_usr = str((objs[0] or {}).get("usr") or "")
+        second_usr = str((objs[1] or {}).get("usr") or "")
+        if not first_usr or not second_usr:
+            continue
+        pos = _event_pos(event)
+        if cname in _VA_START_CALLEES:
+            va_start_bindings.setdefault(first_usr, []).append((pos, second_usr))
+        elif cname in _VA_COPY_CALLEES:
+            va_copy_edges.append((pos, first_usr, second_usr))
+
+    def _va_copied_from_param(va_usr: str, before_pos: Tuple[int, int], fmt_index: int) -> bool:
+        seen: Set[str] = {va_usr}
+        queue: List[Tuple[str, Tuple[int, int]]] = [(va_usr, before_pos)]
+        while queue:
+            cur_usr, limit = queue.pop()
+            param = params_by_usr.get(cur_usr)
+            if (
+                param is not None
+                and int(param.get("index", -1)) > fmt_index
+                and cur_usr not in modified_usrs
+                and (has_va_list_sig or "va_list" in str(param))
+            ):
+                return True
+            for edge_pos, dst_usr, src_usr in va_copy_edges:
+                if dst_usr == cur_usr and edge_pos < limit and src_usr not in seen:
+                    seen.add(src_usr)
+                    queue.append((src_usr, edge_pos))
+        return False
+
+    def _va_started_from_fmt(va_usr: str, fmt_usr: str, before_pos: Tuple[int, int]) -> bool:
+        seen: Set[str] = {va_usr}
+        queue: List[Tuple[str, Tuple[int, int]]] = [(va_usr, before_pos)]
+        while queue:
+            cur_usr, limit = queue.pop()
+            for start_pos, bound_fmt in va_start_bindings.get(cur_usr, ()):
+                if bound_fmt == fmt_usr and start_pos < limit:
+                    return True
+            for edge_pos, dst_usr, src_usr in va_copy_edges:
+                if dst_usr == cur_usr and edge_pos < limit and src_usr not in seen:
+                    seen.add(src_usr)
+                    queue.append((src_usr, edge_pos))
+        return False
+
+    for call in calls:
+        objs = list(call.get("argument_objects") or ())
+        args = list(call.get("arguments") or ())
+        if slot < 0 or slot + 1 >= len(objs) or slot >= len(args):
+            return False
+        fmt_obj = objs[slot] or {}
+        va_obj = objs[slot + 1] or {}
+        fmt_usr = str(fmt_obj.get("usr") or "")
+        va_usr = str(va_obj.get("usr") or "")
+        if (
+            not fmt_usr
+            or not va_usr
+            or str(args[slot]).strip() != expr
+            or fmt_obj.get("name") != expr
+            or fmt_usr not in params_by_usr
+            or fmt_usr in modified_usrs
+        ):
+            return False
+        sink_pos = _event_pos(call)
+        fmt_index = int(params_by_usr[fmt_usr].get("index", -1))
+        if fmt_index not in delegated_slots:
+            return False
+        variadic_ok = is_variadic and _va_started_from_fmt(va_usr, fmt_usr, sink_pos)
+        va_param_ok = _va_copied_from_param(va_usr, sink_pos, fmt_index)
+        if not (variadic_ok or va_param_ok):
+            return False
+    return True
 
 
 def clang_native_matcher_candidates_from_program_facts(
@@ -184,6 +403,7 @@ def clang_native_matcher_candidates_from_program_facts(
         operands = typed.get("arguments", [])
         base = {
             "line": loc.get("line", 0),
+            "call_offset": loc.get("offset"),
             "callee": name,
             "callee_usr": usr,
             "block": block,
@@ -288,7 +508,20 @@ def clang_native_matcher_candidates_from_program_facts(
                 if i >= len(operands) or operands[i].get("kind") == "StringLiteral":
                     continue
                 if role == "format_sink" and i < len(args):
-                    if closed_literal_forward(program_facts, loc["line"], name, i, args[i]):
+                    from ...semantics.call_operands import is_literal_string
+
+                    if (
+                        is_literal_string(args[i])
+                        or closed_literal_forward(program_facts, loc["line"], name, i, args[i])
+                        or variadic_format_forward(
+                            program_facts,
+                            loc["line"],
+                            name,
+                            i,
+                            args[i],
+                            contracts=semantics.contracts,
+                        )
+                    ):
                         continue
                     matcher_facts.append({**base, **descriptor, "format_operand": args[i]})
                 else:
@@ -387,6 +620,7 @@ def clang_native_matcher_candidates_from_program_facts(
         allowed_skills=allowed_skills,
         rule_policy=rule_policy,
     )
+    build_context_id = str(program_facts.get("build_context_id") or "")
     for issue in issues:
         issue["candidate_source"] = "clang_native_fact"
         issue["finding_kind"] = "clang_native_fact_candidate"
@@ -398,6 +632,9 @@ def clang_native_matcher_candidates_from_program_facts(
         issue["confidence"] = 0.82
         issue["rule_confidence"] = 0.82
         pack = _as_dict(issue.get("evidence_pack"))
+        if build_context_id:
+            issue["build_context_id"] = build_context_id
+            pack["build_context_id"] = build_context_id
         pack["candidate_source"] = "clang_native_fact"
         pack["checker"] = "clang_native_fact_checker"
         pack["candidate_priority_group"] = "semantic_suspicious_point"
@@ -582,6 +819,261 @@ def compact_clang_tooling_evidence(tooling_evidence: Dict[str, Any]) -> Dict[str
     }
 
 
+def _native_call_site_key(issue: Dict[str, Any]) -> Optional[Tuple[str, str, str, int, int, str]]:
+    """Return exact compiler ``CallExpr`` identity when present on native copy/size candidates."""
+    pack = _as_dict(issue.get("evidence_pack"))
+    build_id = issue_build_context_id(issue)
+    file_path, _line = candidate_file_line(issue)
+    func = str(issue.get("function") or "")
+    if not file_path:
+        return None
+    call_site = pack.get("native_call_site")
+    if isinstance(call_site, dict) and call_site.get("offset") is not None:
+        return (
+            build_id,
+            file_path,
+            func,
+            int(call_site.get("line") or 0),
+            int(call_site["offset"]),
+            str(call_site.get("callee_usr") or ""),
+        )
+    matcher_fact = pack.get("clang_matcher_fact")
+    if isinstance(matcher_fact, dict) and matcher_fact.get("call_offset") is not None:
+        return (
+            build_id,
+            file_path,
+            func,
+            int(matcher_fact.get("line") or 0),
+            int(matcher_fact["call_offset"]),
+            str(matcher_fact.get("callee_usr") or ""),
+        )
+    return None
+
+
+def _attach_companion_size_evidence(
+    primary: Dict[str, Any], secondary: Dict[str, Any], secondary_rule: str
+) -> None:
+    merge_rule_candidate_duplicate(primary, secondary)
+    companions = primary.setdefault("companion_rules", [])
+    if isinstance(companions, list) and secondary_rule not in companions:
+        companions.append(secondary_rule)
+    primary_pack = _as_dict(primary.get("evidence_pack"))
+    if not primary_pack:
+        primary["evidence_pack"] = primary_pack
+    primary_pack["companion_rules"] = list(companions)
+    secondary_pack = _as_dict(secondary.get("evidence_pack"))
+    if secondary_pack.get("ast_cfg") and not primary_pack.get("ast_cfg"):
+        primary_pack["ast_cfg"] = secondary_pack["ast_cfg"]
+    if secondary_pack.get("native_memory_witness"):
+        primary_pack.setdefault(
+            "companion_native_memory_witness",
+            secondary_pack["native_memory_witness"],
+        )
+    if secondary_rule == "clang_cfg_negative_length_cast_to_size_t":
+        note = (
+            f"Signed-to-unsigned length cast (`{secondary.get('source') or ''}`) also feeds "
+            f"this copy size argument; Validator must verify both negative-length wraparound "
+            f"and upper-bound buffer capacity."
+        )
+    else:
+        note = (
+            f"Size arithmetic (`{secondary.get('source') or ''}`) also feeds this call's size "
+            f"argument; Validator must verify overflow/wraparound together with buffer bounds."
+        )
+    pos = primary.setdefault("positive_evidence", [])
+    if isinstance(pos, list) and note not in pos:
+        pos.append(note)
+
+
+def _merge_companion_copy_length_candidates(
+    issues: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Merge companion size/bounds rules attached to the exact same ``CallExpr`` site.
+
+    ``NativeMemoryFacts.copy_length_risk()`` reuses ``integer_sinks()``, so a single
+    ``memcpy(dst, src, len * sizeof(T))`` (including multi-line calls where the call
+    expression starts on line L and the length argument is on line L+1) often emits
+    ``clang_ast_copy_size_relation``, ``clang_cfg_negative_length_cast_to_size_t``,
+    and ``clang_cfg_allocation_size_arithmetic_without_overflow_guard`` together.
+    Consolidate them into one comprehensive validation obligation while preserving
+    all companion rules and structured witnesses so recall stays 100% intact.
+    """
+    copy_by_site: Dict[Tuple[str, str, int, str], Dict[str, Any]] = {}
+    copy_by_call: Dict[Tuple[str, str, str, int, int, str], Dict[str, Any]] = {}
+    for issue in issues:
+        if str(issue.get("rule") or "") == "clang_ast_copy_size_relation":
+            file_path, line = candidate_file_line(issue)
+            if file_path and line:
+                key = (
+                    issue_build_context_id(issue),
+                    file_path,
+                    line,
+                    str(issue.get("function") or ""),
+                )
+                copy_by_site.setdefault(key, issue)
+            call_key = _native_call_site_key(issue)
+            if call_key is not None:
+                copy_by_call.setdefault(call_key, issue)
+
+    # Pass 1: absorb negative_length & allocation_size_arithmetic into same-call copy_size_relation.
+    after_copy_merge: List[Dict[str, Any]] = []
+    companion_to_copy = {
+        "clang_cfg_negative_length_cast_to_size_t",
+        "clang_cfg_allocation_size_arithmetic_without_overflow_guard",
+    }
+    for issue in issues:
+        rule = str(issue.get("rule") or "")
+        if rule in companion_to_copy and (copy_by_site or copy_by_call):
+            primary = None
+            call_key = _native_call_site_key(issue)
+            if call_key is not None:
+                primary = copy_by_call.get(call_key)
+            if primary is None:
+                file_path, line = candidate_file_line(issue)
+                if file_path and line:
+                    primary = copy_by_site.get(
+                        (
+                            issue_build_context_id(issue),
+                            file_path,
+                            line,
+                            str(issue.get("function") or ""),
+                        )
+                    )
+            if primary is not None:
+                _attach_companion_size_evidence(primary, issue, rule)
+                continue
+        after_copy_merge.append(issue)
+
+    # Pass 2: for remaining calls without copy_size_relation (e.g., `memset(p, 0, len * sizeof(T))`),
+    # absorb `allocation_size_arithmetic` into the same-call `negative_length_cast_to_size_t`.
+    neg_by_site: Dict[Tuple[str, str, int, str], Dict[str, Any]] = {}
+    neg_by_call: Dict[Tuple[str, str, str, int, int, str], Dict[str, Any]] = {}
+    for issue in after_copy_merge:
+        if str(issue.get("rule") or "") == "clang_cfg_negative_length_cast_to_size_t":
+            file_path, line = candidate_file_line(issue)
+            if file_path and line:
+                neg_by_site.setdefault(
+                    (
+                        issue_build_context_id(issue),
+                        file_path,
+                        line,
+                        str(issue.get("function") or ""),
+                    ),
+                    issue,
+                )
+            call_key = _native_call_site_key(issue)
+            if call_key is not None:
+                neg_by_call.setdefault(call_key, issue)
+    if not neg_by_site and not neg_by_call:
+        return after_copy_merge
+
+    result: List[Dict[str, Any]] = []
+    for issue in after_copy_merge:
+        rule = str(issue.get("rule") or "")
+        if rule == "clang_cfg_allocation_size_arithmetic_without_overflow_guard":
+            primary = None
+            call_key = _native_call_site_key(issue)
+            if call_key is not None:
+                primary = neg_by_call.get(call_key)
+            if primary is None:
+                file_path, line = candidate_file_line(issue)
+                if file_path and line:
+                    primary = neg_by_site.get(
+                        (
+                            issue_build_context_id(issue),
+                            file_path,
+                            line,
+                            str(issue.get("function") or ""),
+                        )
+                    )
+            if primary is not None:
+                _attach_companion_size_evidence(primary, issue, rule)
+                continue
+        result.append(issue)
+    return result
+
+
+_CROSS_ENGINE_SAME_SITE_PRECEDENCE: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("clang_cfg_return_with_lock_held", ("return_while_lock_held",)),
+    ("clang_cfg_unchecked_strchr_result", ("unchecked_strchr_result",)),
+    ("clang_cfg_unbounded_vla_or_stack_array", ("unbounded_vla_or_stack_array",)),
+    (
+        "clang_ast_format_string_control",
+        ("clang_cfg_nonliteral_format_string", "nonliteral_format_string"),
+    ),
+    ("clang_cfg_nonliteral_format_string", ("nonliteral_format_string",)),
+    (
+        "zscope.c_cpp.cpp_clang_cfg.typed_resource_leak",
+        ("clang_cfg_acquire_without_release_on_exit",),
+    ),
+    (
+        "clang_cfg_external_length_field_reaches_copy",
+        ("external_length_field_reaches_copy",),
+    ),
+    (
+        "clang_cfg_unbounded_count_indexes_fixed_array",
+        ("caller_limit_indexes_fixed_local_array",),
+    ),
+    (
+        "clang_cfg_container_unlink_without_release",
+        ("container_unlink_without_release",),
+    ),
+)
+
+
+def _merge_cross_engine_same_site_overlaps(
+    issues: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Collapse exact same-site regex/AST/CFG duplicate emissions into the stronger rule."""
+    if len(issues) < 2:
+        return issues
+    by_rule_site: Dict[Tuple[str, str, str, int, str], Dict[str, Any]] = {}
+    for issue in issues:
+        rule = str(issue.get("rule") or "")
+        file_path, line = candidate_file_line(issue)
+        if not rule or not file_path or not line:
+            continue
+        site = (
+            rule,
+            issue_build_context_id(issue),
+            file_path,
+            line,
+            str(issue.get("function") or ""),
+        )
+        by_rule_site.setdefault(site, issue)
+
+    absorbed: Set[int] = set()
+    for preferred_rule, secondary_rules in _CROSS_ENGINE_SAME_SITE_PRECEDENCE:
+        for issue in issues:
+            if id(issue) in absorbed:
+                continue
+            rule = str(issue.get("rule") or "")
+            if rule not in secondary_rules:
+                continue
+            file_path, line = candidate_file_line(issue)
+            if not file_path or not line:
+                continue
+            primary = by_rule_site.get(
+                (
+                    preferred_rule,
+                    issue_build_context_id(issue),
+                    file_path,
+                    line,
+                    str(issue.get("function") or ""),
+                )
+            )
+            if primary is None or primary is issue or id(primary) in absorbed:
+                continue
+            merge_rule_candidate_duplicate(primary, issue)
+            companions = primary.setdefault("companion_rules", [])
+            if isinstance(companions, list) and rule not in companions:
+                companions.append(rule)
+            absorbed.add(id(issue))
+    if not absorbed:
+        return issues
+    return [issue for issue in issues if id(issue) not in absorbed]
+
+
 def dedupe_rule_candidates(issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     deduped: Dict[str, Dict[str, Any]] = {}
     for issue in issues:
@@ -591,7 +1083,9 @@ def dedupe_rule_candidates(issues: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             deduped[key] = issue
         else:
             merge_rule_candidate_duplicate(existing, issue)
-    return list(deduped.values())
+    return _merge_cross_engine_same_site_overlaps(
+        _merge_companion_copy_length_candidates(list(deduped.values()))
+    )
 
 
 def rule_candidate_dedup_key(issue: Dict[str, Any]) -> str:
@@ -674,6 +1168,16 @@ def merge_rule_candidate_duplicate(primary: Dict[str, Any], duplicate: Dict[str,
                 edge_sets.append(duplicate_edges)
 
 
+_UNIFIED_CLANG_SOURCES = frozenset(
+    {
+        "clang_ast_cfg",
+        "clang_ast_matcher",
+        "clang_native_fact",
+        "clang_knowledgedb_call_edges",
+    }
+)
+
+
 def merge_unified_evidence_candidates(
     candidates: List[Dict[str, Any]], *, enabled: bool
 ) -> List[Dict[str, Any]]:
@@ -681,17 +1185,47 @@ def merge_unified_evidence_candidates(
     if not enabled:
         return candidates
     merged: List[Dict[str, Any]] = []
+    # Bucket merged items by (build_context_id, role_group, file_path) so SVF
+    # candidates only compare against Clang candidates in the same build/file
+    # (plus empty-file wildcards) instead of scanning all merged items O(C^2).
+    buckets: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
     for candidate in candidates:
-        match = next(
-            (
-                existing
-                for existing in merged
-                if unified_candidates_may_refer_same_issue(existing, candidate)
-            ),
-            None,
-        )
+        source = candidate_source_name(candidate)
+        if source == "svf_value_flow":
+            own_group, peer_group = "svf", "clang"
+        elif source in _UNIFIED_CLANG_SOURCES:
+            own_group, peer_group = "clang", "svf"
+        else:
+            merged.append(candidate)
+            continue
+        build = issue_build_context_id(candidate)
+        file_path, _line = candidate_file_line(candidate)
+        match = None
+        if file_path:
+            peer_lists = (
+                buckets.get((build, peer_group, file_path), ()),
+                buckets.get((build, peer_group, ""), ()),
+            )
+            for peer_list in peer_lists:
+                for existing in peer_list:
+                    if unified_candidates_may_refer_same_issue(existing, candidate):
+                        match = existing
+                        break
+                if match is not None:
+                    break
+        else:
+            for (b_build, b_group, _b_file), peer_list in buckets.items():
+                if b_build != build or b_group != peer_group:
+                    continue
+                for existing in peer_list:
+                    if unified_candidates_may_refer_same_issue(existing, candidate):
+                        match = existing
+                        break
+                if match is not None:
+                    break
         if match is None:
             merged.append(candidate)
+            buckets.setdefault((build, own_group, file_path), []).append(candidate)
             continue
         attach_unified_secondary_evidence(match, candidate)
     return merged

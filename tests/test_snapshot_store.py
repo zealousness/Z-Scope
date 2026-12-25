@@ -1145,3 +1145,59 @@ def test_validation_cache_requires_exact_v3_environment(tmp_path) -> None:
         )
         is None
     )
+
+
+def test_snapshot_issue_index_skips_unrelated_snapshots_and_backfills_legacy(tmp_path) -> None:
+    from zscope.web.services import ReportFeedbackService
+
+    store = SnapshotStore(tmp_path / "snapshots")
+    for idx in range(12):
+        entry = f"fn_{idx}@src/f{idx}.c:10-20"
+        store.save_snapshot(entry, _snapshot(index_name=entry), f"int fn_{idx}(void) {{ return {idx}; }}")
+        issue_a = {
+            "id": f"ISSUE_{idx}",
+            "function": f"fn_{idx}",
+            "location": f"src/f{idx}.c:15",
+            "dedup_key": f"key_{idx}",
+            "build_context_id": "build-a",
+            "validation_status": "needs_review",
+        }
+        issue_b = dict(issue_a, build_context_id="build-b")
+        assert store.save_final_report(entry, {"issues": [issue_a, issue_b]})
+
+    store.clear_read_cache()
+    service = ReportFeedbackService(snapshot_store=store)
+    target = {
+        "id": "ISSUE_7",
+        "function": "fn_7",
+        "location": "src/f7.c:15",
+        "dedup_key": "key_7",
+        "build_context_id": "build-a",
+        "validation_status": "rejected",
+        "user_rebuttal": "verified false positive",
+    }
+    first = service.apply_validation_to_snapshots([target])
+    assert first["final_reports_scanned"] == 1
+    assert first["final_reports_updated"] == 1
+    assert first["issues_updated"] == 1
+    updated_issues = store.load_final_report("fn_7@src/f7.c:10-20", cache_read=False)["issues"]
+    assert updated_issues[0]["validation_status"] == "rejected"
+    assert updated_issues[1]["validation_status"] == "needs_review"
+
+    # Scanning with cache_read=False must not pollute the read LRU cache for untouched entries.
+    store.clear_read_cache()
+    assert store.load_final_report("fn_0@src/f0.c:10-20", cache_read=False) is not None
+    assert store.cache_stats()["entries"] == 0
+
+    # Simulate a legacy unindexed DB: first sync scans and backfills, second sync uses the index.
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute("DELETE FROM snapshot_final_issue_index")
+        conn.execute("DELETE FROM snapshot_final_indexed")
+    legacy_pass = service.apply_validation_to_snapshots([dict(target, user_rebuttal="backfill")])
+    assert legacy_pass["final_reports_scanned"] == 12
+    assert legacy_pass["final_reports_updated"] == 1
+    # Unchanged snapshots were lazily backfilled without filling the read LRU cache (only 1 updated entry cached).
+    assert store.cache_stats()["entries"] <= 1
+    indexed_pass = service.apply_validation_to_snapshots([dict(target, user_rebuttal="indexed")])
+    assert indexed_pass["final_reports_scanned"] == 1
+    assert indexed_pass["final_reports_updated"] == 1

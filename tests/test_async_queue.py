@@ -231,7 +231,8 @@ def test_unsupported_queue_paths_remain_gaps(queue_project, name, gap):
     assert not result["complete"] and not result["observations"]
 
 
-def test_queue_candidate_current_replay_and_default_off(queue_project):
+def test_queue_candidate_current_replay_and_rule_policy(queue_project):
+    from test_lifecycle_paths import RULE
     from zscope.rules.catalog import EffectiveRuleSet, RuleCatalog
 
     (issue,) = candidates(queue_project, "cancel_active")
@@ -242,7 +243,11 @@ def test_queue_candidate_current_replay_and_default_off(queue_project):
         == "conditional"
     )
     policy = EffectiveRuleSet.build(RuleCatalog.builtin(), language="c_cpp", backend="clang").policy
-    assert not candidates(queue_project, "cancel_active", policy)
+    assert candidates(queue_project, "cancel_active", policy)
+    disabled_policy = EffectiveRuleSet.build(
+        RuleCatalog.builtin(), language="c_cpp", backend="clang", disabled_ids=[RULE]
+    ).policy
+    assert not candidates(queue_project, "cancel_active", disabled_policy)
     altered = deepcopy(issue)
     altered["evidence_pack"]["object_protocol_path"]["trace"].pop()
     assert (

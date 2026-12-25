@@ -480,6 +480,7 @@ class ScanTokenUsageLedger:
         self._stage_reserved_tokens = {stage: 0 for stage in TOKEN_USAGE_STAGES}
         self._events: list[LLMUsageEvent] = []
         self._event_sink_path = Path(event_sink_path) if event_sink_path else None
+        self._event_sink_dir_ready = False
         self._persisted_event_count = 0
         self._event_sink_error = ""
         self._aggregator = LLMUsageEventAggregator()
@@ -670,12 +671,15 @@ class ScanTokenUsageLedger:
         self._aggregator.record(event)
         if self._event_sink_path is not None:
             try:
-                self._event_sink_path.parent.mkdir(parents=True, exist_ok=True)
+                if not self._event_sink_dir_ready:
+                    self._event_sink_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._event_sink_dir_ready = True
                 with self._event_sink_path.open("a", encoding="utf-8", newline="\n") as handle:
                     handle.write(json.dumps(event.to_dict(), ensure_ascii=False, sort_keys=True))
                     handle.write("\n")
                 self._persisted_event_count += 1
             except OSError as exc:
+                self._event_sink_dir_ready = False
                 # Accounting remains available in memory, but a formal run can
                 # now fail closed on telemetry_complete instead of silently
                 # treating a missing call ledger as authoritative.

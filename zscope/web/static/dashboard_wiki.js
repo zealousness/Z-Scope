@@ -137,9 +137,12 @@ window.ZScopeWiki = {
   },
   pollWiki() {
     clearTimeout(this.wikiPoll);
+    if (this.jobDestroyed) return;
     this.wikiPoll = setTimeout(async () => {
+      if (this.jobDestroyed) return;
       try {
         const task = await this.managementRequest('wiki/rebuild');
+        if (this.jobDestroyed) return;
         this.wikiOverview.task = task;
         if (task.status === 'running') this.pollWiki();
         else if (this.activeTab === 'wiki') await this.loadWiki();

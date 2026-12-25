@@ -1105,13 +1105,23 @@ def build_instance_semantics(
         )
         # An explicit review applies to its exact compiled definition. Also
         # withhold dependents by excluding the definition before the worklist.
-        excluded_usrs = frozenset(
-            variant["usr"]
-            for entry in _strict_json_loads(workbook.project_document).get("interfaces", [])
-            if entry.get("status") in {"rejected", "stale"}
-            for variant in entry.get("variants", [])
-            if variant.get("build_context_id") == scope.build_context_id and variant.get("usr")
-        )
+        excluded_cache = getattr(workbook, "_excluded_usrs_by_build", None)
+        if excluded_cache is None:
+            by_build_excluded: dict[str, set[str]] = {}
+            for entry in _strict_json_loads(workbook.project_document).get("interfaces", []):
+                if entry.get("status") not in {"rejected", "stale"}:
+                    continue
+                for variant in entry.get("variants", []):
+                    v_build = variant.get("build_context_id")
+                    v_usr = variant.get("usr")
+                    if v_build and v_usr:
+                        by_build_excluded.setdefault(str(v_build), set()).add(str(v_usr))
+            excluded_cache = {k: frozenset(v) for k, v in by_build_excluded.items()}
+            try:
+                object.__setattr__(workbook, "_excluded_usrs_by_build", excluded_cache)
+            except (AttributeError, TypeError):
+                pass
+        excluded_usrs = excluded_cache.get(scope.build_context_id, frozenset())
         automatic_payload["automatic_derivation"] = derive_build_payload(
             scoped_index,
             automatic_payload,

@@ -148,3 +148,46 @@ def test_markdown_review_section_renders_sub_state_and_action(tmp_path) -> None:
     assert "`model_rejected_unproven`（模型否决但未获确定性证明）" in content
     assert "**缺失事实清单**: `event:acquire`" in content
     assert "补齐缺失证据并重新验证后" in content
+
+
+def test_markdown_review_section_stratifies_active_before_unproven_rejected(tmp_path) -> None:
+    from zscope.reporting.report import ReportGenerator
+
+    active = _issue(
+        id="MD-ACTIVE",
+        validation_cluster_uid="VAL-ACTIVE",
+        description="Needs active human review.",
+    )
+    active["needs_review_sub_state"] = "model_uncertain"
+    unproven = _issue(
+        id="MD-UNPROVEN",
+        validation_cluster_uid="VAL-UNPROVEN",
+        code_snippet="int should_not_render_inline_snippet = 1;",
+        validation_reasoning="Verified safe by local guard.",
+    )
+    unproven["needs_review_sub_state"] = "model_rejected_unproven"
+    unproven["needs_review_presentation"] = {
+        "missing_fact_kinds": ["guard_dominance"],
+        "suggested_action": "补齐缺失证据并重新验证后，才能最终定论（确认或拒绝）。",
+    }
+
+    report = ReportGenerator.__new__(ReportGenerator)
+    report.project_root = tmp_path
+    final_report = FinalReport(
+        entry_function="td_main",
+        overall_verdict="issues_found",
+        report_views={
+            "with_needs_review": {
+                "issues": [unproven, active],
+                "included_needs_review_count": 2,
+            }
+        },
+    )
+
+    content = report.save_markdown_report(final_report).read_text(encoding="utf-8")
+    assert content.index("Needs active human review.") < content.index(
+        "### 模型已否决但未获确定性证明（`model_rejected_unproven`，1 条）"
+    )
+    assert "`MD-UNPROVEN`" in content
+    assert "**缺失事实清单**: `guard_dominance`" in content
+    assert "should_not_render_inline_snippet" not in content

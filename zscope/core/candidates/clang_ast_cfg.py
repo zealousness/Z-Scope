@@ -356,8 +356,13 @@ class ClangAstCfgCandidateGenerator(
                     return False
                 sites.append(matches[0])
             (first, origin), (second, sink) = sites
-            if first != second or origin == sink:
+            if first != second:
                 return False
+            if origin == sink:
+                # A double-free candidate whose source and sink collapse to one
+                # single native release site is a degenerate duplicate, never a
+                # real second free.
+                return issue["rule"] == "clang_cfg_same_object_released_twice"
             if (issue["rule"], first, origin, sink) in witnesses:
                 return True
             # A pair of mutually exclusive branches cannot execute in this order.
@@ -980,9 +985,10 @@ class ClangAstCfgCandidateGenerator(
         lines: Sequence[ClangCfgLine],
         line: ClangCfgLine,
     ) -> bool:
-        branch_start = self._enclosing_branch_start(lines, line)
-        if branch_start is None:
-            return False
+        if not line.conditional_macro_branch:
+            branch_start = self._enclosing_branch_start(lines, line)
+            if branch_start is None:
+                return False
         for item in lines[line.index :]:
             if item.block_id != line.block_id:
                 break
@@ -1426,7 +1432,34 @@ class ClangAstCfgCandidateGenerator(
         return constraints[:8]
 
     def _context(self, lines: Sequence[ClangCfgLine], start: int, end: int) -> str:
-        return "\n".join(line.raw for line in lines[max(0, start) : min(len(lines), end)])
+        if not lines:
+            return ""
+        lo = max(0, start)
+        hi = min(len(lines), end)
+        if lo >= hi:
+            return ""
+        target_count = hi - lo
+        seen: List[Tuple[int, str]] = []
+        for item in lines[lo:hi]:
+            key = (item.number, item.raw)
+            if not seen or seen[-1] != key:
+                seen.append(key)
+        left = lo - 1
+        right = hi
+        while len(seen) < target_count and (left >= 0 or right < len(lines)):
+            if left >= 0:
+                key = (lines[left].number, lines[left].raw)
+                if key != seen[0]:
+                    seen.insert(0, key)
+                left -= 1
+                if len(seen) >= target_count:
+                    break
+            if right < len(lines):
+                key = (lines[right].number, lines[right].raw)
+                if key != seen[-1]:
+                    seen.append(key)
+                right += 1
+        return "\n".join(raw for _, raw in seen)
 
     @staticmethod
     def _candidate_id(

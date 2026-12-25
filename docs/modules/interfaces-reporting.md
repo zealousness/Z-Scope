@@ -165,7 +165,7 @@ Web 和 MCP 在原始 `rows` 旁返回当前页的 `pair_reviews`（含结构化
 
 - `ReportAssembler` 接收已验证/待复核 finding、元数据和去重结果，构建默认与 `with_needs_review` 视图并持久化。
 - Review 实验报告保留检查范围、编译事实身份、检查器结果与证明、复核封套、checkpoint 引用、父子候选关系和条件构建触发条件。`rejection_refuted_unconfirmed` 仅作为人工优先级信号；条件风险计入 review，不能由当前构建的安全结论覆盖。旧报告缺少这些字段时不获得新拒绝权限。
-- 批量 Markdown 报告必须从与 JSON 相同的扫描级最终投影渲染；入口级结果仅作中间 provenance，不能覆盖共享 Validator 队列完成后的 confirmed/needs_review 终态。单入口 `ScanSessionResult` 同时返回 JSON 与 Markdown 报告路径（带 task id 时使用对应文件名）。
+- 批量 Markdown 报告必须从与 JSON 相同的扫描级最终投影渲染；入口级结果仅作中间 provenance，不能覆盖共享 Validator 队列完成后的 confirmed/needs_review 终态。单入口 `ScanSessionResult` 同时返回 JSON 与 Markdown 报告路径（带 task id 时使用对应文件名）。批量与单入口 Markdown 报告在待复核章节中将活跃待复核项（`model_uncertain`、`business_conditional`、`protocol_pending` 等）优先完整展开，并将 `model_rejected_unproven` 收纳为紧凑摘要表；完整理由与代码证据在 JSON、SQLite 与 WebUI 中无损保留。
 - 报告同时输出 effective scan depth、持久 rollout stage/enrollment/active_discovery_mode、实际 token usage、按 agent/stage 的 usage、finish reason、补证转换、分层发现状态、摘要数、候选数和覆盖缺口。
 - C/C++ fast 的 `zscope.fast-static-scan.v1` 同时输出 packaged catalog 版本和 active/neutral/unsupported 完整性、项目 YAML 摘要、primitive/derived/pending/stale 数量、逐 BuildContext 授权/拒绝、pointer/dispatcher 精度、confirmed contract 的规则消费者及未分类系统调用。正常扫描不得在报告生成过程中触发原语 discovery 或修改 YAML。
 - 当前 Web `/api/jobs` 与 Linux MCP 作业工具复用 `ScanJobService`；MCP `zscope.scan.run` 要求 `request_id`，可选 `scan_depth`/绝对 `stop_at`，`zscope.scan.status` 使用 `job_id`。list/events/result/cancel/resume 由 `mcp/jobs_adapter.py` 适配同源服务，取消和恢复核对 `base_revision`/`request_id`，事件使用 `after_seq`。创建时保存配置的 `execution.stop_at` 若已过期，两个入口都返回 `stop_window_closed`（400）而不是接受一个开局即停的作业；显式 `stop_at` 请求按原语义处理。边界在定位 store 前拒绝显式 null、类型错误及未知字段，默认 ToolPolicy 未启用 strict_schema 时也保持此行为。read_only/candidate_blind 不创建该服务。MCP result 经 `reporting/job_result_projection.py` 读取本轮不可变报告快照并复用轻量 finding/acceptance 投影；在信封读取前后和快照加载后核对 job/run/input/report 绑定，变动时有限重试或返回 `attempt_changed`，相同字节不代表相同 run。外层 `report_id` 仍为快照字节摘要，内层为复核 scope 身份；仅当完整逻辑报告与保存配置所定位的当前报告相等时共享 scope，否则保持历史快照 scope。无报告、丢失、篡改、损坏或未测 coverage 不伪装为空且完整。旧 `/api/scan` 内存状态不具持久作业身份。MCP 只读资源保留，接口不接受任意命令、环境、cwd 或输出路径。
@@ -316,7 +316,7 @@ hash 中的 `tab` 在项目与原语引导加载前同步决定首屏页签，�
 
 `/api/findings` 支持按用途选择 `projection`。概览用 `overview` 读取验收计数和覆盖摘要，覆盖页用 `coverage` 增加实例身份与执行结果，问题队列和验收列表用 `queue` 读取筛选所需字段。单条 `/api/issue_report?details=1` 随 Markdown 补充证据包、知识摘录和关联项。前端核对请求序号、报告和问题身份，保留本地复核草稿。搜索、分面计数和键盘导航覆盖当前视图的全部问题。列表每次显示 50 条，深链接直接显示目标所在的一批。
 
-当前工程报告由 `ReportFeedbackService` 按文件版本共用一次读取和各视图的投影。对于至少 16 MiB 的紧凑 `zscope.shared-json.v1` 报告，`json_io.read_report(indexed=True)` 顺序检查对象摘要和引用，记录对象位置，访问时再从同一文件句柄读取并校验节点结构。原子替换后，新请求重建索引，旧请求仍读取原文件。小文件、旧格式和严格校验沿用原读取路径。
+当前工程报告由 `ReportFeedbackService` 按文件版本共用一次读取和各视图的投影。对于至少 512 KiB 的紧凑 `zscope.shared-json.v1` 报告，`json_io.read_report(indexed=True)` 顺序检查对象摘要和引用，记录对象位置，访问时按单键/单索引惰性读取并校验节点结构。复核写回对未修改对象采用基于偏移表的块拷贝增量追加（达到追加次数或冗余比例上限后自动回退全量重压），并在原子替换后直接将新句柄交接为热缓存，在视图结构未变时重绑目录并复用未受影响的派生索引。外部原子替换后，新请求重建索引，旧请求仍读取原文件。小文件、旧格式和严格校验沿用原读取路径。快照复核同步通过 `snapshots.db` 中按 `build_context_id` 隔离的反向问题索引只扫描命中快照（旧库首次扫描后懒回填），且扫描读不写回 512 MiB LRU 缓存。
 
 普通 `/api/findings` 的 `summary` 和 `run_manifest` 保留标量，省去逐项分析记录和调用日志。单条详情和处置仍从原始问题计算证据版本，显式 `full_report=1` 仍返回完整报告。浏览器支持 gzip 时，服务端压缩较大的 JSON 响应。长读取期间，`/api/report_progress` 可独立返回当前报告、任务快照和原语证据的读取进度。进度只用于显示，加载失败或尚未完成时不能据此判断零问题或工程就绪。
 

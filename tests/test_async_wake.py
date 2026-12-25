@@ -338,5 +338,11 @@ def test_wake_acceptance_retraction_and_default_policy(wake_project, tmp_path):
     answer(store, assumption, "unknown", "截止时间及调度业务前提撤回", revision=1)
     assert not deterministic_decision_proof(issue, outcome="confirm")
     assert not validate(wake_project, store, issue)["issues"]
+    from test_lifecycle_paths import RULE
+
     policy = EffectiveRuleSet.build(RuleCatalog.builtin(), language="c_cpp", backend="clang").policy
-    assert not candidates(wake_project, "timeout_uaf", policy)
+    assert candidates(wake_project, "timeout_uaf", policy)
+    disabled_policy = EffectiveRuleSet.build(
+        RuleCatalog.builtin(), language="c_cpp", backend="clang", disabled_ids=[RULE]
+    ).policy
+    assert not candidates(wake_project, "timeout_uaf", disabled_policy)

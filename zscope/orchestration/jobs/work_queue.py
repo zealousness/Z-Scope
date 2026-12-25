@@ -189,6 +189,10 @@ CREATE TABLE IF NOT EXISTS items (
     UNIQUE (kind, scope_key, build_key)
 );
 CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
+CREATE INDEX IF NOT EXISTS idx_items_status_batch ON items(status, batch_no, item_id);
+CREATE INDEX IF NOT EXISTS idx_items_status_completed ON items(status, completed_at, item_id);
+CREATE INDEX IF NOT EXISTS idx_items_status_failed ON items(status, failed_at, item_id);
+CREATE INDEX IF NOT EXISTS idx_items_status_eligible ON items(status, next_eligible_at);
 CREATE TABLE IF NOT EXISTS recoveries (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
@@ -1286,6 +1290,27 @@ class WorkQueue:
                 epoch_to_iso(next_eligible_at) if next_eligible_at is not None else None
             )
         return result
+
+    def counts_snapshot(self) -> Dict[str, Any]:
+        """Fast SQL counts and frontier metadata without materializing row lists."""
+
+        try:
+            with self._read() as connection:
+                meta = _read_meta_map(connection)
+                counts = {status: 0 for status in ITEM_STATUSES}
+                for row in connection.execute(
+                    "SELECT status, COUNT(*) AS n FROM items GROUP BY status"
+                ):
+                    counts[str(row["status"])] = int(row["n"])
+        except sqlite3.Error as exc:
+            raise JobError(
+                "queue_unavailable", f"cannot read work queue counts: {exc}", status_code=503
+            ) from exc
+        return {
+            "counts": counts,
+            "unresolved_count": counts["pending"] + counts["active"] + counts["deferred"],
+            "frontier_batch": int(meta.get("frontier_batch", "0") or 0),
+        }
 
     def snapshot(self, *, now: Optional[float] = None) -> Dict[str, Any]:
         """Return the machine-readable queue state; counts are real SQL counts."""

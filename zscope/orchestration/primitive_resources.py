@@ -423,6 +423,24 @@ def split_for_review(
             manual.append(row)
         elif row.get("selector", {}).get("kind") != "function" or not keys or not keys <= automatic:
             optional.append(row)
+    # Pair closure runs before automatic/optional interfaces are split out of the
+    # YAML review queue.  Keep only pair targets that will remain persisted in
+    # YAML (or builtin roots) so validate_project_semantics never fails on an
+    # auto-adopted or optional partner ID.
+    persisted_ids = {str(r.get("id") or "") for r in manual} | {
+        str(r.get("id") or "")
+        for r in previous
+        if r.get("primitive") is True or r.get("status") in {"confirmed", "rejected", "stale"}
+    }
+    for row in manual:
+        pairs = row.get("pairs")
+        if not pairs:
+            continue
+        filtered_pairs = [
+            p for p in pairs if str(p).startswith("builtin:") or str(p) in persisted_ids
+        ]
+        if len(filtered_pairs) != len(pairs):
+            row["pairs"] = filtered_pairs
     return manual, optional, conflicts
 
 

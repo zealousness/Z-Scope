@@ -584,6 +584,30 @@ class SnapshotStore:
                 timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
             )
             """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_validation_cache_time "
+            "ON validation_cache(timestamp DESC, cache_key DESC)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS snapshot_final_issue_index (
+                index_name TEXT NOT NULL,
+                final_report_file TEXT NOT NULL,
+                key_kind TEXT NOT NULL,
+                key_value TEXT NOT NULL,
+                build_context_id TEXT NOT NULL,
+                PRIMARY KEY (index_name, final_report_file, key_kind, key_value, build_context_id)
+            )
+            """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS snapshot_final_issue_lookup "
+            "ON snapshot_final_issue_index(key_kind, key_value, build_context_id)"
+        )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS snapshot_final_indexed (
+                index_name TEXT PRIMARY KEY,
+                final_report_file TEXT NOT NULL
+            )
+            """)
 
     def _init_db(self) -> None:
         # Multiple Analyzers can open the same store before modeling joins its
@@ -688,6 +712,14 @@ class SnapshotStore:
             )
             conn.execute(
                 "UPDATE snapshots SET final_report_file = NULL " "WHERE final_report_file = ?",
+                (final_report_file,),
+            )
+            conn.execute(
+                "DELETE FROM snapshot_final_issue_index WHERE final_report_file = ?",
+                (final_report_file,),
+            )
+            conn.execute(
+                "DELETE FROM snapshot_final_indexed WHERE final_report_file = ?",
                 (final_report_file,),
             )
         conn.commit()
@@ -1169,6 +1201,7 @@ class SnapshotStore:
                         snapshot_file,
                     ),
                 )
+                self._clear_final_report_index(conn, index_name)
                 conn.commit()
                 committed = True
             finally:
@@ -1193,6 +1226,219 @@ class SnapshotStore:
         )
 
         return snapshot_file
+
+    @staticmethod
+    def _clear_final_report_index(conn: sqlite3.Connection, index_name: str) -> None:
+        conn.execute("DELETE FROM snapshot_final_issue_index WHERE index_name = ?", (index_name,))
+        conn.execute("DELETE FROM snapshot_final_indexed WHERE index_name = ?", (index_name,))
+
+    @staticmethod
+    def _write_final_report_index(
+        conn: sqlite3.Connection,
+        index_name: str,
+        final_file: str,
+        issue_keys: list[tuple[str, str, str]],
+    ) -> None:
+        conn.execute("DELETE FROM snapshot_final_issue_index WHERE index_name = ?", (index_name,))
+        if issue_keys:
+            conn.executemany(
+                "INSERT OR IGNORE INTO snapshot_final_issue_index "
+                "(index_name, final_report_file, key_kind, key_value, build_context_id) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [
+                    (index_name, final_file, kind, value, build)
+                    for kind, value, build in issue_keys
+                ],
+            )
+        conn.execute(
+            "INSERT OR REPLACE INTO snapshot_final_indexed (index_name, final_report_file) "
+            "VALUES (?, ?)",
+            (index_name, final_file),
+        )
+
+    @staticmethod
+    def _issue_key_part(value: Any) -> Any:
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        try:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
+        except TypeError:
+            return str(value)
+
+    @classmethod
+    def _legacy_issue_key_value(cls, issue: Dict[str, Any]) -> str:
+        return json.dumps(
+            [
+                cls._issue_key_part(issue.get("id")),
+                cls._issue_key_part(issue.get("function")),
+                cls._issue_key_part(issue.get("location")),
+                cls._issue_key_part(issue.get("subcategory")),
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+
+    @classmethod
+    def _extract_final_report_issue_keys(
+        cls, report: Dict[str, Any]
+    ) -> list[tuple[str, str, str]]:
+        from ..common.issue_identity import issue_build_context_id
+        from ..reporting.indexed_report import iter_report_rows
+        from ..reporting.issue_markdown import issue_identity
+
+        keys: set[tuple[str, str, str]] = set()
+        seen_refs: set[str] = set()
+
+        def collect_list(items: Any) -> None:
+            if not isinstance(items, list):
+                return
+            for item in iter_report_rows(items):
+                if not isinstance(item, dict):
+                    continue
+                ref_key = (
+                    getattr(item, "_ref_key", None)
+                    if not getattr(item, "_dirty", True)
+                    else None
+                )
+                if ref_key is not None:
+                    if ref_key in seen_refs:
+                        continue
+                    seen_refs.add(ref_key)
+                build = issue_build_context_id(item)
+                keys.add(("strict", issue_identity(item), build))
+                keys.add(("legacy", cls._legacy_issue_key_value(item), build))
+                dedup = item.get("dedup_key")
+                if dedup:
+                    keys.add(("dedup", str(dedup), build))
+
+        collect_list(report.get("issues"))
+        collect_list(report.get("findings"))
+        results = report.get("results")
+        if isinstance(results, dict):
+            for nested in results.values():
+                if isinstance(nested, dict):
+                    collect_list(nested.get("issues"))
+        func_results = report.get("function_results")
+        if isinstance(func_results, list):
+            for nested in iter_report_rows(func_results):
+                if isinstance(nested, dict):
+                    collect_list(nested.get("issues"))
+        by_sev = report.get("issues_by_severity")
+        if isinstance(by_sev, dict):
+            for bucket in by_sev.values():
+                collect_list(bucket)
+        report_views = report.get("report_views")
+        if isinstance(report_views, dict):
+            for view in report_views.values():
+                if not isinstance(view, dict):
+                    continue
+                collect_list(view.get("issues"))
+                view_sev = view.get("issues_by_severity")
+                if isinstance(view_sev, dict):
+                    for bucket in view_sev.values():
+                        collect_list(bucket)
+        return sorted(keys)
+
+    def candidate_final_report_versions(
+        self, updates: list[Any], *, strict_identity: bool = False
+    ) -> tuple[Dict[str, tuple[str, str]], Dict[str, tuple[str, str]]]:
+        """Return (indexed_matches, unindexed_versions) to avoid scanning untouched snapshots."""
+        from ..common.issue_identity import issue_build_context_id
+        from ..reporting.issue_markdown import issue_identity
+
+        terms: set[tuple[str, str, str]] = set()
+        for issue in updates:
+            if not isinstance(issue, dict):
+                continue
+            build = issue_build_context_id(issue)
+            if strict_identity:
+                terms.add(("strict", issue_identity(issue), build))
+            else:
+                terms.add(("legacy", self._legacy_issue_key_value(issue), build))
+                dedup = issue.get("dedup_key")
+                if dedup:
+                    terms.add(("dedup", str(dedup), build))
+
+        conn = self._connect()
+        try:
+            unindexed = {
+                str(filename): (str(index_name), str(generation))
+                for filename, index_name, generation in conn.execute(
+                    "SELECT s.final_report_file, s.index_name, s.snapshot_file "
+                    "FROM snapshots AS s "
+                    "LEFT JOIN snapshot_final_indexed AS idx "
+                    "  ON idx.index_name = s.index_name "
+                    " AND idx.final_report_file = s.final_report_file "
+                    "WHERE s.final_report_file IS NOT NULL AND s.final_report_file <> '' "
+                    "  AND idx.index_name IS NULL"
+                )
+            }
+            matched: Dict[str, tuple[str, str]] = {}
+            if not terms:
+                return matched, unindexed
+            if len(terms) <= 200:
+                query = (
+                    "SELECT s.final_report_file, s.index_name, s.snapshot_file "
+                    "FROM snapshot_final_issue_index AS idx "
+                    "JOIN snapshots AS s "
+                    "  ON s.index_name = idx.index_name "
+                    " AND s.final_report_file = idx.final_report_file "
+                    "WHERE idx.key_kind = ? AND idx.key_value = ? AND idx.build_context_id = ?"
+                )
+                for term in terms:
+                    for filename, index_name, generation in conn.execute(query, term):
+                        matched[str(filename)] = (str(index_name), str(generation))
+            else:
+                conn.execute(
+                    "CREATE TEMP TABLE IF NOT EXISTS _snapshot_lookup "
+                    "(key_kind TEXT NOT NULL, key_value TEXT NOT NULL, build_context_id TEXT NOT NULL)"
+                )
+                conn.execute("DELETE FROM _snapshot_lookup")
+                conn.executemany(
+                    "INSERT INTO _snapshot_lookup VALUES (?, ?, ?)", list(terms)
+                )
+                for filename, index_name, generation in conn.execute(
+                    "SELECT DISTINCT s.final_report_file, s.index_name, s.snapshot_file "
+                    "FROM _snapshot_lookup AS q "
+                    "JOIN snapshot_final_issue_index AS idx "
+                    "  ON idx.key_kind = q.key_kind "
+                    " AND idx.key_value = q.key_value "
+                    " AND idx.build_context_id = q.build_context_id "
+                    "JOIN snapshots AS s "
+                    "  ON s.index_name = idx.index_name "
+                    " AND s.final_report_file = idx.final_report_file"
+                ):
+                    matched[str(filename)] = (str(index_name), str(generation))
+            return matched, unindexed
+        finally:
+            conn.close()
+
+    def record_final_report_index(
+        self, index_name: str, final_report_file: str, final_report: Dict[str, Any]
+    ) -> None:
+        """Lazily backfill the reverse issue index for a legacy unindexed final report."""
+        issue_keys = self._extract_final_report_issue_keys(final_report)
+        self.record_final_report_indices([(index_name, final_report_file, issue_keys)])
+
+    def record_final_report_indices(
+        self, entries: list[tuple[str, str, list[tuple[str, str, str]]]]
+    ) -> None:
+        """Batch-backfill reverse issue index rows for legacy unindexed final reports."""
+        if not entries:
+            return
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for index_name, final_report_file, issue_keys in entries:
+                row = conn.execute(
+                    "SELECT final_report_file FROM snapshots WHERE index_name = ?",
+                    (index_name,),
+                ).fetchone()
+                if row and str(row[0] or "") == final_report_file:
+                    self._write_final_report_index(conn, index_name, final_report_file, issue_keys)
+            conn.commit()
+        finally:
+            conn.close()
 
     def final_report_versions(self) -> Dict[str, tuple[str, str]]:
         """Map committed final filenames to the entry and snapshot generation they belong to."""
@@ -1233,6 +1479,7 @@ class SnapshotStore:
         try:
             from ..reporting.json_io import write_report_atomic
 
+            issue_keys = self._extract_final_report_issue_keys(final_report)
             write_report_atomic(final_path, final_report)
             conn = self._connect()
             try:
@@ -1268,6 +1515,7 @@ class SnapshotStore:
                     "UPDATE snapshots SET final_report_file=? WHERE index_name=? AND snapshot_file=?",
                     (final_file, index_name, expected),
                 )
+                self._write_final_report_index(conn, index_name, final_file, issue_keys)
                 conn.commit()
                 committed = True
             finally:
@@ -1377,7 +1625,9 @@ class SnapshotStore:
             return None
         return value if isinstance(value, dict) else None
 
-    def _load_committed(self, index_name: str, *, report: bool) -> Optional[Dict[str, Any]]:
+    def _load_committed(
+        self, index_name: str, *, report: bool, cache_read: bool = True
+    ) -> Optional[Dict[str, Any]]:
         index_name = str(index_name or "").strip()
         for _attempt in range(4):
             conn = self._connect()
@@ -1433,9 +1683,9 @@ class SnapshotStore:
                 if value.get("index_name") != index_name:
                     return None
                 _ensure_snapshot_symbol_context(value)
-                if cached is None:
+                if cached is None and cache_read:
                     self._cache_snapshot(filename, value)
-            elif cached is None:
+            elif cached is None and cache_read:
                 self._cache_final_report(filename, value)
             self._observe_generation(index_name, str(row[0]))
             return value
@@ -1451,8 +1701,10 @@ class SnapshotStore:
         value = self.load_snapshot(index_name)
         return value, self.observed_generation(index_name) if value is not None else None
 
-    def load_final_report(self, index_name: str) -> Optional[Dict[str, Any]]:
-        return self._load_committed(index_name, report=True)
+    def load_final_report(
+        self, index_name: str, *, cache_read: bool = True
+    ) -> Optional[Dict[str, Any]]:
+        return self._load_committed(index_name, report=True, cache_read=cache_read)
 
     def get_fingerprints(self, index_name: str) -> Optional[Dict[str, str]]:
         conn = self._connect()
@@ -1560,6 +1812,7 @@ class SnapshotStore:
                         "snapshot_file=?, final_report_file=NULL WHERE index_name=? AND snapshot_file=?",
                         (desired_hash, snapshot_file, index_name, expected),
                     )
+                    self._clear_final_report_index(conn, index_name)
                     conn.commit()
                     committed = True
                 finally:
@@ -1731,6 +1984,7 @@ class SnapshotStore:
                             references,
                         )
             conn.execute("DELETE FROM snapshots WHERE index_name = ?", (index_name,))
+            self._clear_final_report_index(conn, index_name)
             conn.commit()
         finally:
             conn.close()

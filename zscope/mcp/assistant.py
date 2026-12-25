@@ -681,6 +681,20 @@ class AssistantProvider:
         self.review_inbox = ReviewInbox()
         self._library = library
         self._lock = threading.Lock()
+        self._job_adapters: dict[tuple[type[Any], Path, bool], Any] = {}
+
+    def _jobs_adapter(self, path: Path, *, static_only: bool = False) -> Any:
+        from .jobs_adapter import McpJobsAdapter
+
+        key = (McpJobsAdapter, path, static_only)
+        with self._lock:
+            adapter = self._job_adapters.get(key)
+            if adapter is None:
+                if len(self._job_adapters) >= 32:
+                    self._job_adapters.clear()
+                adapter = McpJobsAdapter(path, static_only=static_only)
+                self._job_adapters[key] = adapter
+            return adapter
 
     @property
     def library(self) -> ProjectLibrary:
@@ -692,6 +706,8 @@ class AssistantProvider:
             return self._library
 
     def close(self) -> None:
+        with self._lock:
+            self._job_adapters.clear()
         if self._library is not None:
             self._library.close()
 
@@ -914,7 +930,7 @@ class AssistantProvider:
         if name == "jobs.list":
             from .assistant_jobs import list_jobs
 
-            return list_jobs(path, args)
+            return list_jobs(path, args, adapter=self._jobs_adapter(path, static_only=False))
         if name.startswith("semantics."):
             action = name.split(".")[1]
             from ..web.semantics_service import SemanticsService
@@ -1021,8 +1037,6 @@ class AssistantProvider:
                 ),
             }
         if name.startswith("scan."):
-            from .jobs_adapter import McpJobsAdapter
-
             action = name.split(".")[1]
             log_tail_bytes = 4096
             if action == "status":
@@ -1031,7 +1045,7 @@ class AssistantProvider:
                     raise ValueError("log_tail_bytes must be between 0 and 32768")
             result = dict(
                 getattr(
-                    McpJobsAdapter(path, static_only=action == "run"),
+                    self._jobs_adapter(path, static_only=action == "run"),
                     "start" if action == "run" else action,
                 )(args)
             )

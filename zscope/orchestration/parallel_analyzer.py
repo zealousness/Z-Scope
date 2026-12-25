@@ -139,7 +139,9 @@ from ..reporting.schema import apply_report_schema_v2, coalesce_terminal_candida
 from ..reporting.assembler import ReportAssembler
 from ..rules.extensions import preflight_rules
 from ..rules.catalog import serialize_effective_rules
+from ..retrieval.build_context import semantic_build_context_id
 from .fast_static_build import (
+    _FAST_STATIC_CACHE_DIRECTORY,
     _FAST_STATIC_CACHE_SCHEMA,
     CandidateGroup,
     FastStaticBuildRunner,
@@ -3170,6 +3172,9 @@ class ParallelAnalyzer:
             }
             return
 
+        semantic_aliases: List[Dict[str, Any]] = []
+        if instance_scoped and len(pending) > 1:
+            pending, semantic_aliases = self._coalesce_semantic_equivalent_obligations(pending)
         all_pending = list(pending)
         pending, fast_deferred, fast_admission = self._partition_fast_validation_queue(pending)
         for issue in fast_deferred:
@@ -3257,6 +3262,10 @@ class ParallelAnalyzer:
             "snapshot_model_call_count": 0,
             "fact_query_cache_hit_count": 0,
             "fast_validation_admission": fast_admission,
+            "semantic_equivalence_dedup": {
+                "coalesced_aliases": len(semantic_aliases),
+                "unique_obligations": len(all_pending),
+            },
         }
         started = time.monotonic()
         validator_workers = (
@@ -3535,15 +3544,21 @@ class ParallelAnalyzer:
             candidate["discovery_status"] = "hypothesis"
             candidate["validation_scope_identity"] = scope.identity
             helper = self._instance_validation_helper(scope)
-            helper._register_candidate_issues(
-                {
-                    "candidate_ledger": self._candidate_ledger,
-                    "entry_identity": data["representative_identity"],
-                    "run_id": self.run_id,
-                },
-                [candidate],
-                source="hierarchical_discovery",
-            )
+            try:
+                helper._register_candidate_issues(
+                    {
+                        "candidate_ledger": self._candidate_ledger,
+                        "entry_identity": data["representative_identity"],
+                        "run_id": self.run_id,
+                    },
+                    [candidate],
+                    source="hierarchical_discovery",
+                )
+            finally:
+                helper.validation_runner.close()
+                close_helper = getattr(helper, "close", None)
+                if callable(close_helper):
+                    close_helper()
             candidate["deep_contribution"] = (
                 "existing_candidate_evidence"
                 if candidate.get("validation_cluster_uid") in static_clusters
@@ -4305,52 +4320,229 @@ class ParallelAnalyzer:
                 continue
             self._cancellation_token.raise_if_cancelled()
             analyzer = self._instance_validation_helper(scope)
-            snapshot = analyzer._instance_semantics_snapshot
-            assert snapshot is not None
-            keys, hashes = self._validation_keys(run, analyzer, snapshot, issues)
-            matches = [
-                next((result for result in previous[issue["obligation_uid"]] if result.key == keys[id(issue)]), None)
-                for issue in issues
-            ]
-            # Keep the original short-circuit order. A sibling skipped because its
-            # group failed has not itself been proven to have stale feedback.
-            failed = next((
-                index for index, result in enumerate(matches)
-                if result is None or not analyzer.validation_runner.checkpoint_feedback_current(result.issue)
-            ), None)
-            if failed is None:
-                self._require_validation_snapshot_current(scope, snapshot)
-                analyzer._require_instance_semantics_current()
-                for issue, result in zip(issues, matches):
-                    assert result is not None
-                    issue.clear()
-                    issue.update(result.issue)
-                    if result.bucket:
-                        state.setdefault(result.bucket, []).append(issue)
-                    self._candidate_ledger.mark_issue_terminal(
-                        issue, disposition=result.disposition, status=result.status,
-                    )
-                    analyzer.validation_runner.restore_checkpoint_stats(state, result.stats)
-                    resumed.append(result)
-                restored.add(scope.identity)
-                state["validation_group_count"] = state.get("validation_group_count", 0) + len(issues)
-            else:
-                for index, (issue, match) in enumerate(zip(issues, matches)):
-                    if match is None:
-                        reason = mismatch_reason(
-                            keys[id(issue)], hashes, previous[issue["obligation_uid"]]
+            try:
+                snapshot = analyzer._instance_semantics_snapshot
+                assert snapshot is not None
+                keys, hashes = self._validation_keys(run, analyzer, snapshot, issues)
+                matches = [
+                    next((result for result in previous[issue["obligation_uid"]] if result.key == keys[id(issue)]), None)
+                    for issue in issues
+                ]
+                # Keep the original short-circuit order. A sibling skipped because its
+                # group failed has not itself been proven to have stale feedback.
+                failed = next((
+                    index for index, result in enumerate(matches)
+                    if result is None or not analyzer.validation_runner.checkpoint_feedback_current(result.issue)
+                ), None)
+                if failed is None:
+                    self._require_validation_snapshot_current(scope, snapshot)
+                    analyzer._require_instance_semantics_current()
+                    for issue, result in zip(issues, matches):
+                        assert result is not None
+                        issue.clear()
+                        issue.update(result.issue)
+                        if result.bucket:
+                            state.setdefault(result.bucket, []).append(issue)
+                        self._candidate_ledger.mark_issue_terminal(
+                            issue, disposition=result.disposition, status=result.status,
                         )
-                    else:
-                        reason = "changed_feedback" if index == failed else "scope_member_mismatch"
-                    summary.reasons[reason] += 1
-            self._validation_semantics_snapshots.pop(scope.identity, None)
-            self._validation_semantics_receipts.pop(scope.identity, None)
-            self._validation_semantics_fact_receipts.pop(scope.identity, None)
+                        analyzer.validation_runner.restore_checkpoint_stats(state, result.stats)
+                        resumed.append(result)
+                    restored.add(scope.identity)
+                    state["validation_group_count"] = state.get("validation_group_count", 0) + len(issues)
+                else:
+                    for index, (issue, match) in enumerate(zip(issues, matches)):
+                        if match is None:
+                            reason = mismatch_reason(
+                                keys[id(issue)], hashes, previous[issue["obligation_uid"]]
+                            )
+                        else:
+                            reason = "changed_feedback" if index == failed else "scope_member_mismatch"
+                        summary.reasons[reason] += 1
+            finally:
+                analyzer.validation_runner.close()
+                close_helper = getattr(analyzer, "close", None)
+                if callable(close_helper):
+                    close_helper()
+                self._validation_semantics_snapshots.pop(scope.identity, None)
+                self._validation_semantics_receipts.pop(scope.identity, None)
+                self._validation_semantics_fact_receipts.pop(scope.identity, None)
         logger.info(
             "[validation-queue] resume_summary %s",
             json.dumps(summary.payload(len(resumed)), sort_keys=True),
         )
         return restored, resumed
+
+    def _coalesce_semantic_equivalent_obligations(
+        self, pending: List[Dict[str, Any]]
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Coalesce obligations across provably semantically equivalent builds or header TUs.
+
+        Never collapses unknown/empty ``build_context_id`` values, never merges
+        distinct macro variants (such as ``-DFIPS_MODULE``), and preserves all
+        covered build context IDs in ``affected_build_context_ids`` for audit.
+        """
+        sem_ctx_by_build: Dict[str, str] = {}
+        contexts_getter = getattr(self.code_index, "get_build_contexts", None)
+        if callable(contexts_getter):
+            try:
+                raw_contexts = contexts_getter() or {}
+            except Exception:
+                raw_contexts = {}
+            iterable = (
+                raw_contexts.values()
+                if isinstance(raw_contexts, Mapping)
+                else raw_contexts
+                if isinstance(raw_contexts, (list, tuple))
+                else ()
+            )
+            for ctx in iterable:
+                if isinstance(ctx, Mapping):
+                    bid = str(ctx.get("build_context_id") or "")
+                    if bid:
+                        sem_id = semantic_build_context_id(ctx)
+                        if sem_id:
+                            sem_ctx_by_build[bid] = sem_id
+
+        snap_policy_by_scope: Dict[str, str] = {}
+        sem_context = getattr(self, "_instance_semantics_context", None)
+        snapshots = getattr(sem_context, "snapshots", None)
+        if isinstance(snapshots, Mapping):
+            for identity, snap in snapshots.items():
+                wb = str(getattr(snap, "workbook_sha256", "") or "")
+                pol = str(getattr(snap, "authority_policy", "") or "")
+                if wb or pol:
+                    snap_policy_by_scope[str(identity)] = f"{wb}|{pol}"
+
+        def _equivalence_key(issue: Dict[str, Any]) -> Optional[Tuple[Any, ...]]:
+            bid = issue_build_context_id(issue)
+            if not bid:
+                return None
+            pack = issue.get("evidence_pack")
+            pack = pack if isinstance(pack, Mapping) else {}
+            if pack.get("cross_build_contexts") or issue.get("link_group_id"):
+                return None
+            loc_str = str(issue.get("location") or issue.get("file_path") or issue.get("file") or "")
+            norm_file, line_no = parse_issue_location(loc_str)
+            func = str(issue.get("function") or issue.get("function_name") or "")
+            defect_class = str(issue.get("defect_class") or issue.get("category") or "")
+            rule = str(issue.get("rule") or pack.get("rule") or "")
+            source_text = str(issue.get("source") or "")
+            sink_text = str(issue.get("sink") or "")
+            obligation_shape = str(issue.get("obligation_shape") or pack.get("obligation_shape") or "")
+            contract = issue.get("validator_contract") or pack.get("validator_contract") or ""
+            contract_sig = (
+                json.dumps(contract, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                if isinstance(contract, (dict, list))
+                else str(contract)
+            )
+            common = (
+                norm_file,
+                line_no,
+                func,
+                defect_class,
+                rule,
+                source_text,
+                sink_text,
+                obligation_shape,
+                contract_sig,
+            )
+            fn_fp = str(pack.get("semantic_function_fingerprint") or "")
+            is_hdr = bool(
+                pack.get("is_header_function")
+                or norm_file.endswith((".h", ".hpp", ".hh", ".hxx", ".inc", ".inl"))
+            )
+            if is_hdr and fn_fp:
+                return ("hdr_fn", fn_fp, common)
+            sem_ctx = str(
+                issue.get("semantic_context_id")
+                or pack.get("semantic_context_id")
+                or sem_ctx_by_build.get(bid)
+                or ""
+            )
+            if sem_ctx:
+                scope_id = str(issue.get("validation_scope_identity") or "")
+                snap_policy = snap_policy_by_scope.get(scope_id, "")
+                return ("sem_build", sem_ctx, snap_policy, common)
+            return None
+
+        grouped: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+        order: List[Tuple[str, Any]] = []
+        for issue in pending:
+            key = _equivalence_key(issue)
+            if key is None:
+                order.append(("single", issue))
+                continue
+            if key not in grouped:
+                grouped[key] = []
+                order.append(("group", key))
+            grouped[key].append(issue)
+
+        completeness_rank = {"complete": 3, "partial": 2, "unknown": 1}
+        deduped: List[Dict[str, Any]] = []
+        aliases: List[Dict[str, Any]] = []
+        for kind, ref in order:
+            if kind == "single":
+                deduped.append(ref)
+                continue
+            members = grouped[ref]
+            if len(members) == 1:
+                deduped.append(members[0])
+                continue
+            members_sorted = sorted(
+                members,
+                key=lambda item: (
+                    -completeness_rank.get(str(item.get("evidence_completeness") or "unknown"), 0),
+                    issue_build_context_id(item),
+                    str(item.get("obligation_uid") or ""),
+                ),
+            )
+            rep = members_sorted[0]
+            affected_builds = sorted(
+                {
+                    b
+                    for item in members_sorted
+                    for b in (
+                        [issue_build_context_id(item)]
+                        + [
+                            str(v)
+                            for v in (item.get("affected_build_context_ids") or [])
+                            if v
+                        ]
+                    )
+                    if b
+                }
+            )
+            eq_uids = sorted(
+                {str(item.get("obligation_uid") or "") for item in members_sorted if item.get("obligation_uid")}
+            )
+            rep["affected_build_context_ids"] = affected_builds
+            rep["equivalent_build_count"] = len(affected_builds)
+            rep["equivalent_obligation_uids"] = eq_uids
+            rep_pack = rep.get("evidence_pack")
+            if isinstance(rep_pack, dict):
+                rep_pack["affected_build_context_ids"] = list(affected_builds)
+                rep_pack["equivalent_build_count"] = len(affected_builds)
+            deduped.append(rep)
+            rep_uid = str(rep.get("obligation_uid") or "")
+            for alias in members_sorted[1:]:
+                alias["validation_status"] = "deduplicated_alias"
+                alias["candidate_disposition"] = "deduplicated_alias"
+                alias["validation_attempted"] = False
+                alias["semantic_equivalent_representative_uid"] = rep_uid
+                self._candidate_ledger.mark_issue_terminal(
+                    alias,
+                    disposition="deduplicated_alias",
+                    status="deduplicated_alias",
+                )
+                aliases.append(alias)
+        if aliases:
+            logger.info(
+                "[validation-queue] semantic equivalence coalesced %d duplicate obligation(s) -> %d unique",
+                len(aliases),
+                len(deduped),
+            )
+        return deduped, aliases
 
     @staticmethod
     def _commit_unscoped_validation(run: ValidationRun, issues: list[dict[str, Any]]) -> None:
@@ -4419,20 +4611,37 @@ class ParallelAnalyzer:
         track_validation_objects(self, helper)
         return helper
 
+    def _scope_index_for_build(self, build_id: str) -> Dict[str, List[InstanceScope]]:
+        scopes = self._instance_scopes_by_build.get(build_id) or []
+        cache: Dict[str, Tuple[int, int, Dict[str, List[InstanceScope]]]] = getattr(
+            self, "_instance_scope_index_cache", None
+        )  # type: ignore[assignment]
+        if cache is None:
+            cache = {}
+            self._instance_scope_index_cache = cache
+        entry = cache.get(build_id)
+        if entry is not None and entry[0] == id(scopes) and entry[1] == len(scopes):
+            return entry[2]
+        index: Dict[str, List[InstanceScope]] = {}
+        for scope in scopes:
+            index.setdefault(scope.identity, []).append(scope)
+        cache[build_id] = (id(scopes), len(scopes), index)
+        return index
+
     def _scope_for_pending_issue(self, issue: Dict[str, Any]) -> Optional[InstanceScope]:
         """The exact scheduled scope an obligation belongs to, or ``None``."""
 
         build_id = str(issue.get("build_context_id") or "")
         if not build_id:
             return None
-        scopes = self._instance_scopes_by_build.get(build_id) or []
+        scope_index = self._scope_index_for_build(build_id)
         requested_scope = str(issue.get("validation_scope_identity") or "")
         if requested_scope:
-            matches = [scope for scope in scopes if scope.identity == requested_scope]
+            matches = scope_index.get(requested_scope)
             # The fast project pass writes this field from the frozen
             # coordinator scope.  A missing or ambiguous identity is never a
             # request to pick the first build member.
-            return matches[0] if len(matches) == 1 else None
+            return matches[0] if matches and len(matches) == 1 else None
         aliases = getattr(self, "_instance_entry_owners", {})
         cluster = str(issue.get("validation_cluster_uid") or "")
         if not cluster or not aliases:
@@ -4455,7 +4664,8 @@ class ParallelAnalyzer:
         owner = next(iter(owners))
         if owner is None:
             return None
-        return next((scope for scope in scopes if scope.identity == owner.identity), None)
+        matches = scope_index.get(owner.identity)
+        return matches[0] if matches else None
 
     def _instance_validation_groups(
         self, pending: List[Dict[str, Any]]
@@ -5157,6 +5367,67 @@ class ParallelAnalyzer:
         streamed_unlinked_builds = [
             bid for bid in sorted(representatives) if bid not in cross_tu_builds
         ]
+        semantic_build_groups: Dict[str, List[str]] = {}
+        semantic_id_by_build: Dict[str, str] = {}
+        if len(streamed_unlinked_builds) > 1:
+            contexts_getter = getattr(self.code_index, "get_build_contexts", None)
+            ctx_by_build: Dict[str, Mapping[str, Any]] = {}
+            if callable(contexts_getter):
+                try:
+                    raw_contexts = contexts_getter() or {}
+                except Exception:
+                    raw_contexts = {}
+                ctx_iter = (
+                    raw_contexts.values()
+                    if isinstance(raw_contexts, Mapping)
+                    else raw_contexts
+                    if isinstance(raw_contexts, (list, tuple))
+                    else ()
+                )
+                for ctx in ctx_iter:
+                    if isinstance(ctx, Mapping) and ctx.get("build_context_id"):
+                        ctx_by_build[str(ctx["build_context_id"])] = ctx
+            by_sem_key: Dict[Tuple[str, str], str] = {}
+            deduped_streamed: List[str] = []
+            for bid in streamed_unlinked_builds:
+                sem_id = semantic_build_context_id(ctx_by_build.get(bid, {}))
+                if sem_id:
+                    semantic_id_by_build[bid] = sem_id
+                snap_policy = ""
+                if sem_id:
+                    try:
+                        snap = self._frozen_instance_semantic_snapshot(representatives[bid])
+                        wb = str(getattr(snap, "workbook_sha256", "") or "")
+                        pol = str(getattr(snap, "authority_policy", "") or "")
+                        snap_policy = f"{wb}|{pol}"
+                    except Exception:
+                        snap_policy = ""
+                if sem_id and snap_policy:
+                    group_key = (sem_id, snap_policy)
+                    rep_bid = by_sem_key.get(group_key)
+                    if rep_bid is None:
+                        by_sem_key[group_key] = bid
+                        semantic_build_groups[bid] = [bid]
+                        deduped_streamed.append(bid)
+                    else:
+                        semantic_build_groups[rep_bid].append(bid)
+                else:
+                    deduped_streamed.append(bid)
+            skipped_equiv = len(streamed_unlinked_builds) - len(deduped_streamed)
+            if skipped_equiv:
+                state["semantic_build_dedup"] = {
+                    "equivalent_builds_skipped": skipped_equiv,
+                    "equivalent_groups": sum(
+                        1 for members in semantic_build_groups.values() if len(members) > 1
+                    ),
+                }
+                logger.info(
+                    "[fast-static] semantic build equivalence skipped %d output-only duplicate TU(s) (%d -> %d)",
+                    skipped_equiv,
+                    len(streamed_unlinked_builds),
+                    len(deduped_streamed),
+                )
+            streamed_unlinked_builds = deduped_streamed
         build_runtime: Dict[str, Dict[str, Any]] = {}
         prepared_builds: Set[str] = set()
         all_project_functions: Set[str] = set()
@@ -6161,6 +6432,14 @@ class ParallelAnalyzer:
             for group in link_groups
             if failed_builds.intersection(group["members"])
         }
+        if semantic_build_groups:
+            completed_set = set(state["completed_build_contexts"])
+            for rep_bid, members in semantic_build_groups.items():
+                if rep_bid in completed_set and rep_bid not in failed_builds:
+                    for alias_bid in members[1:]:
+                        if alias_bid not in failed_builds:
+                            completed_set.add(alias_bid)
+            state["completed_build_contexts"] = sorted(completed_set)
         if failed_builds:
             state["completed_build_contexts"] = [
                 b for b in state["completed_build_contexts"] if b not in failed_builds
@@ -6185,6 +6464,20 @@ class ParallelAnalyzer:
                     )
                 ]
                 for candidate in candidates:
+                    cand_build = str(candidate.get("build_context_id") or "")
+                    group_members = semantic_build_groups.get(cand_build)
+                    if group_members and len(group_members) > 1:
+                        sorted_members = sorted(group_members)
+                        candidate["affected_build_context_ids"] = sorted_members
+                        candidate["equivalent_build_count"] = len(sorted_members)
+                        cpack = candidate.get("evidence_pack")
+                        if isinstance(cpack, dict):
+                            cpack["affected_build_context_ids"] = list(sorted_members)
+                            cpack["equivalent_build_count"] = len(sorted_members)
+                            if semantic_id_by_build.get(cand_build):
+                                cpack.setdefault(
+                                    "semantic_context_id", semantic_id_by_build[cand_build]
+                                )
                     function = str(
                         candidate.get("function")
                         or candidate.get("function_name")
@@ -9116,31 +9409,47 @@ class ParallelAnalyzer:
                 for key, result in sorted(getattr(self, "_last_markdown_results", {}).items())
             ]
 
-        def belongs_to(item: Dict[str, Any], function_result: Dict[str, Any]) -> bool:
-            aliases = {
-                str(function_result.get(key) or "").strip()
-                for key in ("function", "entry_identity", "entry_key", "entry_file_path")
-                if str(function_result.get(key) or "").strip()
-            }
-            values = {
-                str(item.get(key) or "").strip()
-                for key in (
-                    "analyzed_from",
-                    "function",
-                    "entry_function",
-                    "entry_identity",
-                    "reported_from_entry",
-                    "entry_key",
-                    "entry_file_path",
-                )
-                if str(item.get(key) or "").strip()
-            }
-            return bool(aliases.intersection(values))
+        item_alias_keys = (
+            "analyzed_from",
+            "function",
+            "entry_function",
+            "entry_identity",
+            "reported_from_entry",
+            "entry_key",
+            "entry_file_path",
+        )
+        fn_alias_keys = ("function", "entry_identity", "entry_key", "entry_file_path")
+
+        def build_alias_index(rows: List[Dict[str, Any]]) -> Dict[str, List[int]]:
+            index: Dict[str, List[int]] = {}
+            for idx, row in enumerate(rows):
+                seen_values: set[str] = set()
+                for key in item_alias_keys:
+                    val = str(row.get(key) or "").strip()
+                    if val and val not in seen_values:
+                        seen_values.add(val)
+                        index.setdefault(val, []).append(idx)
+            return index
+
+        issue_index = build_alias_index(issues)
+        review_index = build_alias_index(review_items)
 
         function_rows: List[Dict[str, Any]] = []
         for item in function_results:
-            matched_issues = [issue for issue in issues if belongs_to(issue, item)]
-            matched_review = [review for review in review_items if belongs_to(review, item)]
+            aliases = {
+                str(item.get(key) or "").strip()
+                for key in fn_alias_keys
+                if str(item.get(key) or "").strip()
+            }
+            matched_issue_idxs: set[int] = set()
+            matched_review_idxs: set[int] = set()
+            for alias in aliases:
+                if alias in issue_index:
+                    matched_issue_idxs.update(issue_index[alias])
+                if alias in review_index:
+                    matched_review_idxs.update(review_index[alias])
+            matched_issues = [issues[i] for i in sorted(matched_issue_idxs)]
+            matched_review = [review_items[i] for i in sorted(matched_review_idxs)]
             display_verdict = str(item.get("verdict") or "unknown")
             if matched_issues:
                 display_verdict = "issues_found"
@@ -9306,18 +9615,124 @@ class ParallelAnalyzer:
         if not review_items:
             md.append("*No needs_review observations.*")
         else:
-            grouped_review: Dict[str, List[Dict[str, Any]]] = {}
+            primary_reviews: List[Dict[str, Any]] = []
+            unproven_rejected: List[Dict[str, Any]] = []
             for item in review_items:
-                grouped_review.setdefault(self._markdown_issue_entry(item), []).append(item)
-            for entry, entry_issues in sorted(grouped_review.items()):
-                md.extend([f"### Entry Function: `{entry}`", ""])
-                for index, issue in enumerate(entry_issues, 1):
-                    append_issue(md, issue, index)
+                if self._markdown_review_sub_state(item) == "model_rejected_unproven":
+                    unproven_rejected.append(item)
+                else:
+                    primary_reviews.append(item)
+            if primary_reviews:
+                grouped_review: Dict[str, List[Dict[str, Any]]] = {}
+                for item in primary_reviews:
+                    grouped_review.setdefault(self._markdown_issue_entry(item), []).append(item)
+                for entry, entry_issues in sorted(grouped_review.items()):
+                    md.extend([f"### Entry Function: `{entry}`", ""])
+                    for index, issue in enumerate(entry_issues, 1):
+                        append_issue(md, issue, index)
+            elif unproven_rejected:
+                md.extend(
+                    [
+                        "*No active needs_review observations; see model-rejected summary below.*",
+                        "",
+                    ]
+                )
+            if unproven_rejected:
+                self._append_unproven_rejected_table(md, unproven_rejected)
 
         content = "\n".join(md)
         output_path.write_text(content, encoding="utf-8")
         logger.info("Markdown report saved to: %s", output_path)
         return content
+
+    @staticmethod
+    def _markdown_review_sub_state(issue: Dict[str, Any]) -> str:
+        from ..core.validation.pipeline import needs_review_sub_state
+
+        sub = str(issue.get("needs_review_sub_state") or "").strip()
+        if sub:
+            return sub
+        ep = issue.get("evidence_pack")
+        if isinstance(ep, dict):
+            sub = str(ep.get("needs_review_sub_state") or "").strip()
+            if sub:
+                return sub
+        return needs_review_sub_state(issue)
+
+    def _md_table_cell(self, value: Any, max_len: int = 160) -> str:
+        text = " ".join(self._normalize_md_text(value).split()).replace("|", "\\|")
+        if max_len > 3 and len(text) > max_len:
+            return text[: max_len - 3].rstrip() + "..."
+        return text
+
+    @staticmethod
+    def _markdown_missing_facts(issue: Dict[str, Any]) -> List[str]:
+        presentation = issue.get("needs_review_presentation")
+        raw = (
+            presentation.get("missing_fact_kinds")
+            if isinstance(presentation, dict) and presentation.get("missing_fact_kinds")
+            else issue.get("missing_fact_kinds")
+        )
+        if not raw:
+            closure = issue.get("v3_evidence_closure")
+            if isinstance(closure, dict):
+                raw = closure.get("remaining_fact_kinds")
+        if not isinstance(raw, list):
+            return []
+        return [str(kind).strip() for kind in raw if str(kind).strip()]
+
+    def _append_unproven_rejected_table(
+        self,
+        md_lines: List[str],
+        items: List[Dict[str, Any]],
+        *,
+        entry_map: Optional[Dict[int, str]] = None,
+    ) -> None:
+        md_lines.extend(
+            [
+                f"### Model-Rejected Without Deterministic Proof (`model_rejected_unproven`, {len(items)})",
+                "",
+                "> Validator rejected these candidates during investigation, but deterministic proof closure "
+                "was incomplete. Full details and evidence remain lossless in the JSON report / SQLite / WebUI.",
+                "",
+                "| ID | Severity | Entry | Function | Location | Category / Rule | Missing Facts | Summary |",
+                "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
+
+        def sort_key(pair: tuple[int, Dict[str, Any]]) -> tuple[str, str, str]:
+            idx, item = pair
+            entry = entry_map[idx] if entry_map is not None else self._markdown_issue_entry(item)
+            return (entry, str(item.get("location") or ""), str(item.get("id") or ""))
+
+        for idx, item in sorted(enumerate(items), key=sort_key):
+            entry = entry_map[idx] if entry_map is not None else self._markdown_issue_entry(item)
+            impact = str(item.get("impact_level") or "UNKNOWN").upper()
+            issue_id = self._md_table_cell(item.get("id") or f"REVIEW_{idx + 1}", 64)
+            func_name = self._md_table_cell(item.get("function") or "N/A", 80)
+            location = self._md_table_cell(item.get("location") or "N/A", 120)
+            cat = str(item.get("category") or "N/A")
+            rule = str(item.get("rule_id") or item.get("rule") or item.get("subcategory") or "")
+            cat_rule = self._md_table_cell(f"{cat} ({rule})" if rule else cat, 80)
+            missing = self._markdown_missing_facts(item)
+            if missing:
+                shown = ", ".join(f"`{k}`" for k in missing[:4])
+                if len(missing) > 4:
+                    shown += f" (+{len(missing) - 4})"
+            else:
+                shown = "-"
+            summary_raw = (
+                item.get("validation_reasoning")
+                or item.get("llm_explanation")
+                or item.get("description")
+                or "-"
+            )
+            summary = self._md_table_cell(summary_raw, 160)
+            md_lines.append(
+                f"| `{issue_id}` | {impact} | `{self._md_table_cell(entry, 80)}` | "
+                f"`{func_name}` | `{location}` | {cat_rule} | {shown} | {summary} |"
+            )
+        md_lines.append("")
 
     @timed("report_dedup_and_persist_s")
     def generate_combined_markdown_report(
@@ -9529,51 +9944,66 @@ class ParallelAnalyzer:
 
                     md.append("")
 
-        needs_review_by_entry = {}
+        primary_needs_review_by_entry: Dict[str, List[Dict[str, Any]]] = {}
+        unproven_rejected_items: List[Dict[str, Any]] = []
+        unproven_entry_map: Dict[int, str] = {}
         for entry_key, r in results.items():
-            review_items = [
-                issue
-                for issue in r.audit_observations
-                if str(issue.get("validation_status") or "").lower() == "needs_review"
-            ]
-            if review_items:
-                needs_review_by_entry[entry_key] = review_items
+            for issue in r.audit_observations:
+                if str(issue.get("validation_status") or "").lower() != "needs_review":
+                    continue
+                if self._markdown_review_sub_state(issue) == "model_rejected_unproven":
+                    unproven_entry_map[len(unproven_rejected_items)] = entry_key
+                    unproven_rejected_items.append(issue)
+                else:
+                    primary_needs_review_by_entry.setdefault(entry_key, []).append(issue)
 
         md.append("")
         md.append("## Needs Review Findings")
         md.append("")
-        if not needs_review_by_entry:
+        if not primary_needs_review_by_entry and not unproven_rejected_items:
             md.append("*No needs_review observations.*")
         else:
-            for entry_func, issues in sorted(needs_review_by_entry.items()):
-                md.append(f"### Entry Function: `{entry_func}`")
-                md.append("")
-                for idx, issue in enumerate(issues, 1):
-                    impact = str(issue.get("impact_level", "UNKNOWN")).upper()
-                    conf = issue.get("confidence", "N/A")
-                    if isinstance(conf, float):
-                        conf = f"{conf:.2f}"
-                    md.extend(
-                        [
-                            f"#### {idx}. [{impact}] {issue.get('id', f'REVIEW_{idx}')}: {issue.get('function', 'N/A')}",
-                            f"- **Location**: `{issue.get('location', 'N/A')}`",
-                            f"- **Confidence**: `{conf}`",
-                            f"- **Category**: {issue.get('category', 'N/A')} ({issue.get('subcategory', 'N/A')})",
-                            f"- **Description**: {self._normalize_md_text(issue.get('description', 'N/A'))}",
-                            f"- **Root Cause**: {self._normalize_md_text(issue.get('root_cause', 'N/A'))}",
-                            f"- **Suggested Fix**: {self._normalize_md_text(issue.get('suggested_fix', 'N/A'))}",
-                        ]
-                    )
-                    val_reasoning = issue.get("validation_reasoning")
-                    if val_reasoning:
-                        md.append(
-                            f"- **Validation Reasoning**: {self._normalize_md_text(val_reasoning)}"
-                        )
-                    if issue.get("llm_explanation"):
-                        md.append(
-                            f"- **决策解释**: {self._normalize_md_text(issue.get('llm_explanation'))}"
-                        )
+            if primary_needs_review_by_entry:
+                for entry_func, issues in sorted(primary_needs_review_by_entry.items()):
+                    md.append(f"### Entry Function: `{entry_func}`")
                     md.append("")
+                    for idx, issue in enumerate(issues, 1):
+                        impact = str(issue.get("impact_level", "UNKNOWN")).upper()
+                        conf = issue.get("confidence", "N/A")
+                        if isinstance(conf, float):
+                            conf = f"{conf:.2f}"
+                        md.extend(
+                            [
+                                f"#### {idx}. [{impact}] {issue.get('id', f'REVIEW_{idx}')}: {issue.get('function', 'N/A')}",
+                                f"- **Location**: `{issue.get('location', 'N/A')}`",
+                                f"- **Confidence**: `{conf}`",
+                                f"- **Category**: {issue.get('category', 'N/A')} ({issue.get('subcategory', 'N/A')})",
+                                f"- **Description**: {self._normalize_md_text(issue.get('description', 'N/A'))}",
+                                f"- **Root Cause**: {self._normalize_md_text(issue.get('root_cause', 'N/A'))}",
+                                f"- **Suggested Fix**: {self._normalize_md_text(issue.get('suggested_fix', 'N/A'))}",
+                            ]
+                        )
+                        val_reasoning = issue.get("validation_reasoning")
+                        if val_reasoning:
+                            md.append(
+                                f"- **Validation Reasoning**: {self._normalize_md_text(val_reasoning)}"
+                            )
+                        if issue.get("llm_explanation"):
+                            md.append(
+                                f"- **决策解释**: {self._normalize_md_text(issue.get('llm_explanation'))}"
+                            )
+                        md.append("")
+            elif unproven_rejected_items:
+                md.extend(
+                    [
+                        "*No active needs_review observations; see model-rejected summary below.*",
+                        "",
+                    ]
+                )
+            if unproven_rejected_items:
+                self._append_unproven_rejected_table(
+                    md, unproven_rejected_items, entry_map=unproven_entry_map
+                )
 
         content = "\n".join(md)
         with open(output_path, "w", encoding="utf-8") as f:

@@ -276,14 +276,29 @@ def _issue_file_and_line(issue: Dict[str, Any]) -> Tuple[str, int]:
     return file_path, line
 
 
+_ARTIFACT_URI_CACHE: Dict[Tuple[str, str], str] = {}
+_ARTIFACT_URI_CACHE_MAX = 16384
+
+
 def _artifact_uri(file_path: str, source_root: Optional[Path]) -> str:
+    root_key = str(source_root) if source_root is not None else ""
+    cache_key = (file_path, root_key)
+    cached = _ARTIFACT_URI_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     path = Path(file_path)
+    result = ""
     if path.is_absolute() and source_root:
         try:
-            return quote(path.resolve().relative_to(source_root.resolve()).as_posix(), safe="/:")
+            result = quote(path.resolve().relative_to(source_root.resolve()).as_posix(), safe="/:")
         except ValueError:
             pass
-    return quote(str(file_path).replace("\\", "/"), safe="/:")
+    if not result:
+        result = quote(str(file_path).replace("\\", "/"), safe="/:")
+    if len(_ARTIFACT_URI_CACHE) >= _ARTIFACT_URI_CACHE_MAX:
+        _ARTIFACT_URI_CACHE.clear()
+    _ARTIFACT_URI_CACHE[cache_key] = result
+    return result
 
 
 def _rule_id(issue: Dict[str, Any]) -> str:

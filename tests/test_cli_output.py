@@ -10,7 +10,7 @@ from zscope.orchestration.scan_session import ScanSessionResult
 
 
 def test_cli_version_reports_package_version() -> None:
-    assert __version__ == "1.3.8"
+    assert __version__ == "1.3.9"
 
     result = CliRunner().invoke(main, ["--version"])
 

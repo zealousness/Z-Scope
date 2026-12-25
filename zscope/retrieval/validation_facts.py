@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import threading
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from ..common.scan_profile import current_profile, external_command
 from typing import Any, Callable, Dict, Iterable, Optional, cast
@@ -155,6 +156,7 @@ def split_cfg(text: str, *, identity: str = "") -> list[Dict[str, Any]]:
         for item in blocks:
             item["qualified_id"] = fn["function_local_id"] + ":" + item["id"]
         ids = {b["id"] for b in blocks}
+        blocks_by_id = {b["id"]: b for b in blocks}
         fn["complete"] = bool(
             blocks
             and len(ids) == len(blocks)
@@ -163,7 +165,7 @@ def split_cfg(text: str, *, identity: str = "") -> list[Dict[str, Any]]:
             and all(not b.get("unresolved_edge") for b in blocks)
             and all(e in ids for b in blocks for e in b["successors"] + b["predecessors"])
             and all(
-                b["id"] in next(other for other in blocks if other["id"] == edge)["predecessors"]
+                b["id"] in blocks_by_id[edge]["predecessors"]
                 for b in blocks
                 for edge in b["successors"]
                 if edge in ids
@@ -249,7 +251,36 @@ class CompleteFactStore:
         self._current_by_tu: dict[tuple[str, str], str] = {}
         self._probe_stamps: dict[str, dict[str, tuple[int, ...]]] = {}
         self._decode_locks: dict[str, threading.Lock] = {}
-        self._decoded_facts: Dict[str, Any] = {}
+        self._decoded_facts: "OrderedDict[str, Any]" = OrderedDict()
+        self._max_decoded_facts = 16
+        self._compile_db_cache: Optional[
+            tuple[tuple[int, int], list[Dict[str, Any]], dict[Path, list[Dict[str, Any]]]]
+        ] = None
+
+    def _compile_db_snapshot(
+        self,
+    ) -> tuple[list[Dict[str, Any]], dict[Path, list[Dict[str, Any]]]]:
+        stat = self.compile_commands.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            cached = self._compile_db_cache
+            if cached is not None and cached[0] == stamp:
+                return cached[1], cached[2]
+        rows = json.loads(self.compile_commands.read_text(encoding="utf-8"))
+        if not isinstance(rows, list):
+            return [], {}
+        by_file: dict[Path, list[Dict[str, Any]]] = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            cwd = Path(row.get("directory") or self.project_root)
+            source = Path(row.get("file") or "")
+            if not source.is_absolute():
+                source = cwd / source
+            by_file.setdefault(source.resolve(), []).append(row)
+        with self._lock:
+            self._compile_db_cache = (stamp, rows, by_file)
+        return rows, by_file
 
     def driver_bound(self) -> bool:
         """Return True when every compile_commands driver is the fact compiler.
@@ -261,7 +292,7 @@ class CompleteFactStore:
         """
         fact_clang = Path(self.clang).resolve()
         try:
-            rows = json.loads(self.compile_commands.read_text(encoding="utf-8"))
+            rows, _ = self._compile_db_snapshot()
         except (OSError, ValueError):
             return False
         if not isinstance(rows, list) or not rows:
@@ -320,15 +351,8 @@ class CompleteFactStore:
             )
 
     def _row(self, file: Path) -> Dict[str, Any]:
-        rows = json.loads(self.compile_commands.read_text(encoding="utf-8"))
-        matches = []
-        for row in rows:
-            cwd = Path(row.get("directory") or self.project_root)
-            source = Path(row.get("file") or "")
-            if not source.is_absolute():
-                source = cwd / source
-            if source.resolve() == file.resolve():
-                matches.append(row)
+        _rows, by_file = self._compile_db_snapshot()
+        matches = by_file.get(file.resolve(), [])
         unique = {digest(row): row for row in matches}
         if len(unique) != 1:
             raise ValueError("compile_command_missing_or_ambiguous")
@@ -675,6 +699,8 @@ class CompleteFactStore:
                 stamp = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
                 with self._lock:
                     cached = self._decoded_facts.get(uid)
+                    if cached is not None and cached[0] == stamp:
+                        self._decoded_facts.move_to_end(uid)
                 if cached is not None and cached[0] == stamp:
                     decoder = cached[1]
                     data = decoder.decode(decoder.root_node)
@@ -687,6 +713,9 @@ class CompleteFactStore:
                     decoder = ObjectDecoder(envelope)
                     with self._lock:
                         self._decoded_facts[uid] = (stamp, decoder)
+                        self._decoded_facts.move_to_end(uid)
+                        while len(self._decoded_facts) > self._max_decoded_facts:
+                            self._decoded_facts.popitem(last=False)
                     data = decoder.root
             inputs_current = self.probe_cached(uid)
             if (

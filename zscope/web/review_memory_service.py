@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ..common.issue_identity import issue_build_context_id
 from ..framework.llm_client import LLMClient
+from ..reporting.indexed_report import ReportRowReader, _IndexedList
 from ..reporting.issue_markdown import issue_identity, scoped_issue_id
 from ..reporting.views import (
     build_suppressed_view,
@@ -23,6 +24,7 @@ from .review_reports import report_identity
 
 _PENDING = ("local_only", "needs_clarification", "proposal_failed")
 _PAGE_SIZE = 30
+_INDEXED_FINDING_VIEWS = ("with_needs_review", "default", "suppressed")
 
 
 class ReviewMemoryService:
@@ -34,6 +36,135 @@ class ReviewMemoryService:
         self.settings = feedback.project_config.review_memory
         self.store = feedback.review_memory_store
 
+    def _ref_cache(self):
+        getter = getattr(self.feedback, "_ref_identities_cache", None)
+        return getter() if callable(getter) else None
+
+    def _build_finding_index(self, report):
+        report_views = report.get("report_views")
+        if not isinstance(report_views, dict):
+            return {}
+        ref_cache = self._ref_cache()
+        index = {}
+        for view in _INDEXED_FINDING_VIEWS:
+            section = report_views.get(view)
+            raw_rows = section.get("issues") if isinstance(section, dict) else None
+            if not isinstance(raw_rows, list):
+                continue
+            view_map = {}
+            if isinstance(raw_rows, _IndexedList) and raw_rows._cache is None:
+                loaded = raw_rows._loaded
+                decoder = raw_rows._decoder
+                for idx, elem in enumerate(raw_rows._body):
+                    pair = None
+                    if idx in loaded:
+                        row = loaded[idx]
+                        if not isinstance(row, dict):
+                            continue
+                        ref_key = (
+                            getattr(row, "_ref_key", None)
+                            if not getattr(row, "_dirty", True)
+                            else None
+                        )
+                        if ref_key is not None and ref_cache is not None and ref_key in ref_cache:
+                            pair = ref_cache[ref_key]
+                        else:
+                            pair = (issue_identity(row), issue_build_context_id(row) or "")
+                            if ref_key is not None and ref_cache is not None:
+                                ref_cache[ref_key] = pair
+                    elif (
+                        isinstance(elem, list)
+                        and len(elem) == 2
+                        and elem[0] == "ref"
+                        and isinstance(elem[1], str)
+                    ):
+                        uid = elem[1]
+                        if ref_cache is not None and uid in ref_cache:
+                            pair = ref_cache[uid]
+                        else:
+                            row = decoder.decode(elem)
+                            if not isinstance(row, dict):
+                                continue
+                            pair = (issue_identity(row), issue_build_context_id(row) or "")
+                            if ref_cache is not None:
+                                ref_cache[uid] = pair
+                    else:
+                        row = decoder.decode(elem)
+                        if not isinstance(row, dict):
+                            continue
+                        pair = (issue_identity(row), issue_build_context_id(row) or "")
+                    view_map[pair] = None if pair in view_map else idx
+            else:
+                for idx, row in enumerate(raw_rows):
+                    if not isinstance(row, dict):
+                        continue
+                    ref_key = (
+                        getattr(row, "_ref_key", None)
+                        if not getattr(row, "_dirty", True)
+                        else None
+                    )
+                    if ref_key is not None and ref_cache is not None and ref_key in ref_cache:
+                        pair = ref_cache[ref_key]
+                    else:
+                        pair = (issue_identity(row), issue_build_context_id(row) or "")
+                        if ref_key is not None and ref_cache is not None:
+                            ref_cache[ref_key] = pair
+                    view_map[pair] = None if pair in view_map else idx
+            index[view] = view_map
+        return index
+
+    def _find_in_view(self, report, view, identifiers, build):
+        report_views = report.get("report_views")
+        section = report_views.get(view) if isinstance(report_views, dict) else None
+        raw_rows = section.get("issues") if isinstance(section, dict) else None
+        if isinstance(raw_rows, _IndexedList) and raw_rows._cache is None:
+            ref_cache = self._ref_cache()
+            loaded = raw_rows._loaded
+            decoder = raw_rows._decoder
+            wanted = set(identifiers)
+            found = []
+            for idx, elem in enumerate(raw_rows._body):
+                if idx in loaded:
+                    item = loaded[idx]
+                    if (
+                        isinstance(item, dict)
+                        and issue_identity(item) in wanted
+                        and (issue_build_context_id(item) or "") == build
+                    ):
+                        found.append(item)
+                elif (
+                    isinstance(elem, list)
+                    and len(elem) == 2
+                    and elem[0] == "ref"
+                    and isinstance(elem[1], str)
+                ):
+                    uid = elem[1]
+                    pair = ref_cache.get(uid) if ref_cache is not None else None
+                    if pair is None:
+                        decoded = decoder.decode(elem)
+                        if not isinstance(decoded, dict):
+                            continue
+                        pair = (issue_identity(decoded), issue_build_context_id(decoded) or "")
+                        if ref_cache is not None:
+                            ref_cache[uid] = pair
+                    if pair[0] in wanted and pair[1] == build:
+                        found.append(raw_rows[idx])
+                else:
+                    decoded = decoder.decode(elem)
+                    if (
+                        isinstance(decoded, dict)
+                        and issue_identity(decoded) in wanted
+                        and (issue_build_context_id(decoded) or "") == build
+                    ):
+                        found.append(raw_rows[idx])
+            return found
+        return [
+            item
+            for item in findings_for_view(report, view)
+            if issue_identity(item) in identifiers
+            and (issue_build_context_id(item) or "") == build
+        ]
+
     def _finding(self, report, data, views):
         if data.get("report_id") != report_identity(report, self.feedback.report_filename):
             raise ValueError("报告已变化，请刷新")
@@ -41,19 +172,116 @@ class ReviewMemoryService:
         if not isinstance(build, str):
             raise ValueError("缺少构建身份")
         key = data.get("issue_id")
-        identifiers = (key, scoped_issue_id(key, build))
+        identifiers = tuple(dict.fromkeys((key, scoped_issue_id(key, build))))
+        cached_report = getattr(self.feedback, "_report_cache", None)
+        if report is cached_report and hasattr(self.feedback, "cached_report_value"):
+            finding_index = self.feedback.cached_report_value(
+                "review_memory:finding_index", self._build_finding_index
+            )
+            if isinstance(finding_index, dict):
+                report_views = report.get("report_views")
+                for view in views:
+                    if view in finding_index and isinstance(report_views, dict):
+                        view_map = finding_index[view]
+                        matched_indices = set()
+                        for ident in identifiers:
+                            pair = (ident, build)
+                            if pair in view_map:
+                                idx = view_map[pair]
+                                if idx is None:
+                                    raise ValueError("问题身份有歧义")
+                                matched_indices.add(idx)
+                        if len(matched_indices) == 1:
+                            idx = next(iter(matched_indices))
+                            raw_rows = report_views[view]["issues"]
+                            reader = ReportRowReader()
+                            if (
+                                isinstance(raw_rows, _IndexedList)
+                                and raw_rows._cache is None
+                                and idx not in raw_rows._loaded
+                            ):
+                                return reader.read(raw_rows._decoder.decode(raw_rows._body[idx]))
+                            return reader.read(raw_rows[idx])
+                        if matched_indices:
+                            raise ValueError("问题身份有歧义")
+                        continue
+                    found = self._find_in_view(report, view, identifiers, build)
+                    if len(found) == 1:
+                        return found[0]
+                    if found:
+                        raise ValueError("问题身份有歧义")
+                raise KeyError("当前工程和构建中没有该问题")
         for view in views:
-            found = [
-                item
-                for item in findings_for_view(report, view)
-                if issue_identity(item) in identifiers
-                and (issue_build_context_id(item) or "") == build
-            ]
+            found = self._find_in_view(report, view, identifiers, build)
             if len(found) == 1:
                 return found[0]
             if found:
                 raise ValueError("问题身份有歧义")
         raise KeyError("当前工程和构建中没有该问题")
+
+    def _has_matching_rejected_row(self, report, identity, build, expected_rebuttal):
+        report_views = report.get("report_views")
+        section = report_views.get("with_needs_review") if isinstance(report_views, dict) else None
+        raw_rows = section.get("issues") if isinstance(section, dict) else None
+        if isinstance(raw_rows, _IndexedList) and raw_rows._cache is None:
+            ref_cache = self._ref_cache()
+            loaded = raw_rows._loaded
+            decoder = raw_rows._decoder
+            reader = ReportRowReader()
+            for idx, elem in enumerate(raw_rows._body):
+                row = None
+                if idx in loaded:
+                    row = loaded[idx]
+                    if not isinstance(row, dict):
+                        continue
+                    if (
+                        issue_identity(row) == identity
+                        and issue_build_context_id(row) == build
+                        and row.get("validation_status") == "rejected"
+                        and row.get("user_rebuttal") == expected_rebuttal
+                    ):
+                        return True
+                    continue
+                if (
+                    isinstance(elem, list)
+                    and len(elem) == 2
+                    and elem[0] == "ref"
+                    and isinstance(elem[1], str)
+                ):
+                    uid = elem[1]
+                    pair = ref_cache.get(uid) if ref_cache is not None else None
+                    if pair is not None and pair != (identity, build):
+                        continue
+                    decoded = decoder.decode(elem)
+                    if not isinstance(decoded, dict):
+                        continue
+                    if pair is None:
+                        pair = (issue_identity(decoded), issue_build_context_id(decoded) or "")
+                        if ref_cache is not None:
+                            ref_cache[uid] = pair
+                        if pair != (identity, build):
+                            continue
+                    row = reader.read(decoded)
+                else:
+                    decoded = decoder.decode(elem)
+                    if not isinstance(decoded, dict):
+                        continue
+                    if issue_identity(decoded) != identity or issue_build_context_id(decoded) != build:
+                        continue
+                    row = reader.read(decoded)
+                if (
+                    row.get("validation_status") == "rejected"
+                    and row.get("user_rebuttal") == expected_rebuttal
+                ):
+                    return True
+            return False
+        return any(
+            issue_identity(row) == identity
+            and issue_build_context_id(row) == build
+            and row.get("validation_status") == "rejected"
+            and row.get("user_rebuttal") == expected_rebuttal
+            for row in iter_findings_for_view(report, "with_needs_review")
+        )
 
     def promote(self, key, data):
         from ..config.semantics_workflow import project_activity
@@ -279,17 +507,18 @@ class ReviewMemoryService:
             original = record["finding"]
             identity = issue_identity(original)
             build = issue_build_context_id(original)
-            if any(
-                issue_identity(row) == identity
-                and issue_build_context_id(row) == build
-                and row.get("validation_status") == "rejected"
-                and row.get("user_rebuttal") == record["user_rebuttal"]
-                for row in iter_findings_for_view(current_report, "with_needs_review")
+            if self._has_matching_rejected_row(
+                current_report, identity, build, record["user_rebuttal"]
             ):
                 self.feedback.apply_validation_updates(
                     current_report, [new["finding"]], strict_identity=True
                 )
-                self.feedback.save_report(current_report)
+                previous_preserve = getattr(self.feedback, "_preserve_structure_on_save", False)
+                self.feedback._preserve_structure_on_save = True
+                try:
+                    self.feedback.save_report(current_report)
+                finally:
+                    self.feedback._preserve_structure_on_save = previous_preserve
             self.store.update_record(dict(record, status="superseded", superseded_by=new_id))
             baselines = self.feedback.user_config_store
             if baselines:

@@ -82,12 +82,13 @@ def test_serial_and_release_premises_both_required_and_revocable(ref_project, tm
     assert "event:nonconcurrent_reference_count" in issue["missing_fact_kinds"]
 
 
-def test_refcount_paths_remain_experimental_and_default_disabled(ref_project):
+def test_refcount_paths_are_default_enabled_and_respect_disabled(ref_project):
     from zscope.rules.catalog import EffectiveRuleSet, RuleCatalog
 
     index, source = ref_project
     for enabled, disabled, expected in [
-        ([], [], False),
+        ([], [], True),
+        ([], [RULE], False),
         ([RULE], [], True),
         ([RULE], [RULE], False),
     ]:

@@ -38,6 +38,8 @@ class ClangCfgLine:
     ordinal: int = 0
     ordered: bool = True
     offset_basis: str = "function_utf8"
+    spelling_key: Tuple[str, int, int, int] | Tuple[()] = ()
+    conditional_macro_branch: bool = False
 
 
 @dataclass(frozen=True)

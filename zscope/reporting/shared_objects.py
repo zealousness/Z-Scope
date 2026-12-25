@@ -37,6 +37,8 @@ class ObjectEncoder:
 
     def encode(self, value: Any) -> list[Any]:
         if isinstance(value, (SharedDict, SharedList)) and not value._dirty:
+            if value._ref_key and self._has_emitted_ref(value._ref_key):
+                return ["ref", value._ref_key]
             node = ["map" if isinstance(value, SharedDict) else "list", value._body]
             self._import_refs(node, value._decoder)
             return self.intern(node)
@@ -62,6 +64,9 @@ class ObjectEncoder:
                 self._active.remove(identity)
         node = ["value", value]
         return self.intern(node) if isinstance(value, str) and len(value) >= 96 else node
+
+    def _has_emitted_ref(self, uid: str) -> bool:
+        return uid in self.objects
 
     def _import_refs(self, node: Any, decoder: Any) -> None:
         kind, body = node
@@ -97,15 +102,24 @@ class StreamingObjectEncoder(ObjectEncoder):
     _prefix = b'{"storage_schema":"' + STORAGE_SCHEMA.encode() + b'","root":'
     _placeholder = b'["ref","' + b"0" * 64 + b'"]'
 
-    def __init__(self, stream: BinaryIO) -> None:
+    def __init__(self, stream: BinaryIO, *, record_offsets: bool = False) -> None:
         super().__init__()
         self._stream = stream
         self._seen: set[bytes] = set()
         self._buffer = bytearray()
         self._source: Any = None
         self._read_bytes: Any = None
+        self._record_offsets = record_offsets
+        self._written_bytes = 0
+        self.offsets: dict[bytes, int] = {}
+        self.table_start = len(self._prefix) + len(self._placeholder) + len(b',"objects":{')
+        self.table_end = 0
+        self.root_ref: str | None = None
         self.serialization_seconds = 0.0
         self.write_seconds = 0.0
+
+    def _has_emitted_ref(self, uid: str) -> bool:
+        return bytes.fromhex(uid) in self._seen
 
     def _serialize(self, node: Any) -> bytes:
         started = time.monotonic()
@@ -117,6 +131,7 @@ class StreamingObjectEncoder(ObjectEncoder):
         started = time.monotonic()
         self._stream.write(self._buffer)
         self.write_seconds += time.monotonic() - started
+        self._written_bytes += len(self._buffer)
         self._buffer.clear()
 
     def _emit(self, digest: bytes, uid: str, data: bytes) -> None:
@@ -126,6 +141,11 @@ class StreamingObjectEncoder(ObjectEncoder):
             self._buffer.extend(self._prefix + self._placeholder + b',"objects":{')
         self._seen.add(digest)
         self._buffer.extend(b'"' + uid.encode("ascii") + b'":')
+        if self._record_offsets:
+            if len(data) >= (1 << 32):
+                raise ValueError("shared JSON object exceeds 4 GiB")
+            data_offset = self._written_bytes + len(self._buffer)
+            self.offsets[digest] = (data_offset << 32) | len(data)
         self._buffer.extend(data)
         if len(self._buffer) >= 256 * 1024:
             self._flush()
@@ -160,9 +180,19 @@ class StreamingObjectEncoder(ObjectEncoder):
             self._import_refs(original, decoder)
 
     def write(self, value: Any) -> None:
-        root = self._serialize(self.encode(value))
+        encoded_root = self.encode(value)
+        root = self._serialize(encoded_root)
+        if (
+            isinstance(encoded_root, list)
+            and len(encoded_root) == 2
+            and encoded_root[0] == "ref"
+            and isinstance(encoded_root[1], str)
+        ):
+            self.root_ref = encoded_root[1]
         if not self._seen:  # An inline scalar has no table and a variable-width root.
             self._buffer.extend(self._prefix + root + b',"objects":{')
+        if self._record_offsets:
+            self.table_end = self._written_bytes + len(self._buffer)
         self._buffer.extend(b"}}\n")
         self._flush()
         if self._seen:
@@ -299,8 +329,11 @@ class _SharedChanges:
 class SharedDict(_SharedChanges, dict):
     """Each logical occurrence owns its mutations; encoded evidence is shared."""
 
-    def __init__(self, decoder: ObjectDecoder, body: list[Any]) -> None:
+    def __init__(
+        self, decoder: ObjectDecoder, body: list[Any], *, ref_key: str | None = None
+    ) -> None:
         self._decoder, self._body = decoder, body
+        self._ref_key: str | None = ref_key
         self._initialize_tracking()
         self._cache: dict[str, Any] | None = None
         # Real keys preserve interoperability with C-level dict consumers.
@@ -388,7 +421,9 @@ class SharedDict(_SharedChanges, dict):
         return repr(self._data())
 
     def __deepcopy__(self, memo):
-        result = SharedDict(self._decoder, self._body)
+        result = SharedDict(
+            self._decoder, self._body, ref_key=None if self._dirty else self._ref_key
+        )
         memo[id(self)] = result
         if self._dirty:
             result.clear()
@@ -397,8 +432,11 @@ class SharedDict(_SharedChanges, dict):
 
 
 class SharedList(_SharedChanges, list):
-    def __init__(self, decoder: ObjectDecoder, body: list[Any]) -> None:
+    def __init__(
+        self, decoder: ObjectDecoder, body: list[Any], *, ref_key: str | None = None
+    ) -> None:
         self._decoder, self._body = decoder, body
+        self._ref_key: str | None = ref_key
         self._initialize_tracking()
         self._cache: list[Any] | None = None
         super().__init__([None] * len(body))
@@ -515,7 +553,9 @@ class SharedList(_SharedChanges, list):
         return repr(self._data())
 
     def __deepcopy__(self, memo):
-        result = SharedList(self._decoder, self._body)
+        result = SharedList(
+            self._decoder, self._body, ref_key=None if self._dirty else self._ref_key
+        )
         memo[id(self)] = result
         if self._dirty:
             result.clear()

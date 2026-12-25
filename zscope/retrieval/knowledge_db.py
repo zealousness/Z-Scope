@@ -164,6 +164,7 @@ class KnowledgeDB:
         "idx_cf_context_kind_seq": "context_id, kind, sequence",
         "idx_cf_context_usr_kind": "context_id, owner_usr, kind, sequence",
         "idx_cf_sym_kind_ctx": "symbol, kind, file_path, context_id",
+        "idx_cf_usr_kind": "owner_usr, kind",
     }
     SUPPORTS_DEFERRED_TU_COMMITS = True
     DERIVED_INDEX_SYMBOL_CONTEXT = "function_symbol_context"
@@ -282,6 +283,8 @@ class KnowledgeDB:
                 check_same_thread=False,
                 factory=_KnowledgeConnection,
             )
+            conn.execute("PRAGMA cache_size=-65536")
+            conn.execute("PRAGMA temp_store=MEMORY")
             conn.row_factory = sqlite3.Row
             return conn
         conn = sqlite3.connect(
@@ -296,6 +299,8 @@ class KnowledgeDB:
         except sqlite3.OperationalError as exc:
             logger.debug("Unable to enable WAL for %s: %s", self._db_path, exc)
         conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA cache_size=-65536")
+        conn.execute("PRAGMA temp_store=MEMORY")
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -714,6 +719,8 @@ class KnowledgeDB:
             );
             CREATE INDEX IF NOT EXISTS idx_compilation_source
                 ON compilation_instances(source, command_id);
+            CREATE INDEX IF NOT EXISTS idx_compilation_command
+                ON compilation_instances(command_id);
             CREATE TABLE IF NOT EXISTS compilation_facts (
                 context_id TEXT NOT NULL REFERENCES compilation_instances(context_id),
                 sequence INTEGER NOT NULL,
@@ -752,6 +759,7 @@ class KnowledgeDB:
             );
             CREATE INDEX IF NOT EXISTS idx_functions_name ON functions(name);
             CREATE INDEX IF NOT EXISTS idx_functions_tu ON functions(tu_id);
+            CREATE INDEX IF NOT EXISTS idx_functions_file_line ON functions(file_path, start_line);
 
             CREATE TABLE IF NOT EXISTS type_definitions (
                 id          INTEGER PRIMARY KEY,
@@ -950,6 +958,7 @@ class KnowledgeDB:
             CREATE INDEX IF NOT EXISTS idx_ic_caller ON indirect_calls(caller_name);
             CREATE INDEX IF NOT EXISTS idx_ic_callee ON indirect_calls(callee_name);
             CREATE INDEX IF NOT EXISTS idx_ic_file_line ON indirect_calls(call_file, call_line);
+            CREATE INDEX IF NOT EXISTS idx_ic_svf_group ON indirect_calls(svf_group);
 
             CREATE TABLE IF NOT EXISTS taint_signatures (
                 id          INTEGER PRIMARY KEY,
@@ -976,12 +985,14 @@ class KnowledgeDB:
             );
             CREATE INDEX IF NOT EXISTS idx_taint_type ON taint_signatures(bug_type);
             CREATE INDEX IF NOT EXISTS idx_taint_file ON taint_signatures(file_path);
+            CREATE INDEX IF NOT EXISTS idx_taint_svf_group ON taint_signatures(svf_group);
 
             CREATE TABLE IF NOT EXISTS function_program_facts (
                 function TEXT NOT NULL, file_path TEXT NOT NULL, start_line INTEGER NOT NULL,
                 fact_kind TEXT NOT NULL, identity TEXT NOT NULL, data TEXT NOT NULL,
                 PRIMARY KEY(file_path, function, start_line, fact_kind, identity)
             );
+            CREATE INDEX IF NOT EXISTS idx_fpf_function ON function_program_facts(function, fact_kind);
             CREATE TABLE IF NOT EXISTS ir_statements (
                 id          INTEGER PRIMARY KEY,
                 file_path   TEXT NOT NULL,
@@ -3743,11 +3754,14 @@ class KnowledgeDB:
         self,
         changed_files: Iterable[str],
         candidate_files: Iterable[str],
+        extra_candidate_files: Optional[Iterable[str]] = None,
         *,
         max_affected_ratio: float = 0.5,
     ) -> Optional[Set[str]]:
         """Return candidate files affected by base changes via reverse include closure.
 
+        Accepts either ``(changed_files, candidate_files)`` or
+        ``(changed_files, deleted_files, candidate_files)``.
         A candidate is affected when it changed itself or its transitive
         include closure touches any changed path.  Matching is deliberately
         conservative (basename-level prefilter plus canonical path variants)
@@ -3755,9 +3769,18 @@ class KnowledgeDB:
         None when a partial merge would not beat a full rebuild (affected set
         exceeds max_affected_ratio of the candidates).
         """
+        if extra_candidate_files is not None:
+            changed_iter: Iterable[str] = (
+                *list(changed_files or ()),
+                *list(candidate_files or ()),
+            )
+            candidate_iter = extra_candidate_files
+        else:
+            changed_iter = changed_files or ()
+            candidate_iter = candidate_files or ()
         changed_variants: Set[str] = set()
         changed_basenames: Set[str] = set()
-        for raw in changed_files or ():
+        for raw in changed_iter:
             if not str(raw or ""):
                 continue
             for variant in self._path_variants(str(raw)):
@@ -3765,7 +3788,7 @@ class KnowledgeDB:
                 changed_basenames.add(Path(variant).name)
         if not changed_basenames:
             return set()
-        candidates = [str(item or "") for item in candidate_files if str(item or "")]
+        candidates = [str(item or "") for item in candidate_iter if str(item or "")]
         if not candidates:
             return set()
         closures = self.get_transitive_include_closures(candidates)

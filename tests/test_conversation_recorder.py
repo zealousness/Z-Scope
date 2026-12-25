@@ -2,7 +2,10 @@ import json
 
 import pytest
 
-from zscope.framework.conversation_recorder import ConversationRecorder
+from zscope.framework.conversation_recorder import (
+    ConversationRecorder,
+    complete_session_lifecycle,
+)
 
 
 @pytest.mark.parametrize(
@@ -429,3 +432,46 @@ def test_recorder_jsonl_is_append_only(tmp_path):
     grown = session.jsonl_path.read_text(encoding="utf-8")
     assert grown.startswith(baseline)
     assert len(grown) > len(baseline)
+
+
+def test_complete_session_lifecycle_tolerates_released_session_and_closes_open_ones(tmp_path):
+    recorder = ConversationRecorder(tmp_path)
+
+    @complete_session_lifecycle
+    def normal_call():
+        session = recorder.begin_session("validator_agent", "normal")
+        recorder.record_session_end(
+            session,
+            iterations=1,
+            context_tokens=12,
+            finish_reason="stop",
+            terminal_tool_valid=True,
+        )
+        return session
+
+    ended_session = normal_call()
+    assert ended_session.id not in recorder._session_states
+    assert ended_session.id in recorder._ended_sessions
+    ended_events = _jsonl_events(ended_session.jsonl_path)
+    assert [e["event"] for e in ended_events] == ["session_start", "session_end"]
+    assert ended_events[-1]["finish_reason"] == "stop"
+
+    captured = {}
+
+    @complete_session_lifecycle
+    def failing_call():
+        session = recorder.begin_session("validator_agent", "failing")
+        captured["session"] = session
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        failing_call()
+
+    failed_session = captured["session"]
+    assert failed_session.id not in recorder._session_states
+    assert failed_session.id in recorder._ended_sessions
+    failed_events = _jsonl_events(failed_session.jsonl_path)
+    assert [e["event"] for e in failed_events] == ["session_start", "session_end"]
+    assert failed_events[-1]["finish_reason"] == "error"
+    assert failed_events[-1]["truncated"] is True
+    assert failed_events[-1]["terminal_tool_valid"] is False

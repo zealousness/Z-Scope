@@ -51,7 +51,7 @@ def test_clock_consumer_coverage_is_distinct_from_rule_execution():
     )
     support = consumer_support(contract)["async_queue_sync"]
     assert "direct_system_clockwait_constants_only" in support
-    assert "explicit_experimental_rule_only" in support
+    assert "object_protocol_path_default_enabled" in support
 
 
 @pytest.fixture(scope="module", params=["CLOCK_REALTIME", "CLOCK_MONOTONIC"])
@@ -219,8 +219,14 @@ def test_clock_acceptance_current_contract_and_retraction(clock_project, tmp_pat
     answer(store, assumption, "unknown", "时钟及调度前提撤回", revision=1)
     assert not deterministic_decision_proof(issue, outcome="confirm")
     assert not validate(project, store, issue)["issues"]
+    from test_lifecycle_paths import RULE
+
     policy = EffectiveRuleSet.build(RuleCatalog.builtin(), language="c_cpp", backend="clang").policy
-    assert not candidates(project, "timeout_uaf", policy)
+    assert candidates(project, "timeout_uaf", policy)
+    disabled_policy = EffectiveRuleSet.build(
+        RuleCatalog.builtin(), language="c_cpp", backend="clang", disabled_ids=[RULE]
+    ).policy
+    assert not candidates(project, "timeout_uaf", disabled_policy)
     registry = default_local_pattern_semantics().contracts
     (root,) = registry.find_for_call("pthread_cond_clockwait")
     registry.add(

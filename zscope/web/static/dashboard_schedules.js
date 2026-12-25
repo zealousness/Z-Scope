@@ -7,10 +7,20 @@ window.ZScopeSchedules = {
   initSchedules() {
     try { this.scheduleCommand = JSON.parse(sessionStorage.getItem(this.scheduleStorageKey()) || 'null'); } catch {}
     if (['jobs','prepare'].includes(this.activeTab) && !this.schedulesLoading) this.loadSchedules();
-    this.scheduleTimer = setInterval(() => {
+    this.scheduleSchedulesPoll();
+  },
+  scheduleSchedulesPoll() {
+    clearTimeout(this.scheduleTimer);
+    if (this.jobDestroyed) return;
+    const active = Array.isArray(this.schedules) && this.schedules.some(item => item.status === 'running' || item.status === 'waiting');
+    const delay = this.schedulesError ? 20000 : (active ? 5000 : 30000);
+    this.scheduleTimer = setTimeout(async () => {
       if (!document.hidden && !this.schedulesBusy && !this.schedulesLoading
-          && (this.activeTab === 'jobs' || this.activeTab === 'prepare')) this.loadSchedules();
-    }, 5000);
+          && (this.activeTab === 'jobs' || this.activeTab === 'prepare')) {
+        await this.loadSchedules();
+      }
+      this.scheduleSchedulesPoll();
+    }, delay);
   },
   scheduleStorageKey() { return 'zscope.schedule-command.' + (new URLSearchParams(window.location.search).get('project') || 'legacy'); },
   saveScheduleCommand() { try { if (this.scheduleCommand) sessionStorage.setItem(this.scheduleStorageKey(),JSON.stringify(this.scheduleCommand)); else sessionStorage.removeItem(this.scheduleStorageKey()); } catch {} },

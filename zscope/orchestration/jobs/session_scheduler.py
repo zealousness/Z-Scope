@@ -98,7 +98,9 @@ from .store import InstanceCompletionRequest, InstanceSettlementAck, JobStore, S
 from .work_queue import (
     DEFER_REASON_DISCOVERY_BATCH_LIMIT,
     DEFER_REASON_DISCOVERY_QUEUE_LIMIT,
+    WORK_QUEUE_SCHEMA,
     WorkQueue,
+    _MAX_ENQUEUE_ITEMS,
 )
 
 SESSION_SCHEDULER_SCHEMA = "zscope.scan-job-session-scheduler.v1"
@@ -380,8 +382,25 @@ class SessionWorkScheduler:
                 owner_token=self.owner_token,
                 expected_input_revision=self.input_revision,
             ):
-                frontier = int(self._queue.snapshot(now=self._now())["frontier_batch"])
-                result = self._queue.enqueue(list(items), batch_no=frontier + 1)
+                frontier = int(self._queue.counts_snapshot()["frontier_batch"])
+                target_batch = frontier + 1
+                items_list = list(items)
+                enqueued: List[Dict[str, Any]] = []
+                duplicates: List[Dict[str, Any]] = []
+                for start in range(0, len(items_list), _MAX_ENQUEUE_ITEMS):
+                    part = self._queue.enqueue(
+                        items_list[start : start + _MAX_ENQUEUE_ITEMS],
+                        batch_no=target_batch,
+                    )
+                    enqueued.extend(part["enqueued"])
+                    duplicates.extend(part["duplicates"])
+                result: Dict[str, Any] = {
+                    "schema": WORK_QUEUE_SCHEMA,
+                    "batch_no": target_batch,
+                    "enqueued": enqueued,
+                    "duplicates": duplicates,
+                    "frontier_batch": frontier,
+                }
         except JobError as exc:
             if exc.code in (
                 "job_missing",
@@ -1065,7 +1084,7 @@ class SessionWorkScheduler:
         if not force and now - self._last_progress_at < self.progress_interval_seconds:
             return
         self._last_progress_at = now
-        snap = snapshot if snapshot is not None else self._queue.snapshot(now=self._now())
+        snap = snapshot if snapshot is not None else self._queue.counts_snapshot()
         counts = snap["counts"]
         measured = counts["completed"] + counts["failed"] + snap["unresolved_count"]
         if measured <= 0:

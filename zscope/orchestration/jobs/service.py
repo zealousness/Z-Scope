@@ -1031,6 +1031,52 @@ class ScanJobService:
             },
         )
 
+    @_envelope_errors
+    def list_page(
+        self,
+        *,
+        status: Optional[str] = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> ServiceResponse:
+        """Return one descending page of compact job summaries using SQLite indexes."""
+
+        store = self._locate_store()
+        store.initialize()
+        create_blocked: Optional[Dict[str, Any]] = None
+        for active_job in store.list_jobs(active_only=True):
+            reconciled = self._reconcile(store, active_job)
+            if reconciled["status"] in ACTIVE_STATUSES and create_blocked is None:
+                create_blocked = {"job_id": reconciled["job_id"], "status": reconciled["status"]}
+        total, filtered_total, latest_job_id = store.job_list_meta(status=status)
+        page_rows = store.list_jobs(
+            summarize_history=True,
+            status=status,
+            limit=limit,
+            offset=offset,
+            descending=True,
+        )
+        jobs = [self._job_summary(job) for job in page_rows]
+        reasons: List[Dict[str, str]] = []
+        if create_blocked is not None:
+            reasons.append(
+                {
+                    "code": "project_scan_active",
+                    "message": "another scan job is already active for this project",
+                }
+            )
+        return ServiceResponse(
+            200,
+            {
+                "schema": SCHEMA_VERSION,
+                "jobs": jobs,
+                "latest_job_id": latest_job_id,
+                "total": total,
+                "filtered_total": filtered_total,
+                "capabilities": {"create": create_blocked is None, "reasons": reasons},
+            },
+        )
+
     # ------------------------------------------------------------------ API: detail
 
     @_envelope_errors

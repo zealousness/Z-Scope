@@ -781,6 +781,54 @@ class ScopedCodeIndex:
             })
         return spans
 
+    def file_function_spans(
+        self, file_path: str, access: ProjectSourceAccess
+    ) -> list[tuple[str, int, int]] | None:
+        """Return ``(usr, start_line, end_line)`` for all functions defined in ``file_path`` in this TU.
+
+        Returns ``None`` if this build context lacks complete, current native
+        function receipts or any function span in ``file_path`` is incomplete,
+        so callers never mistake missing metadata for an empty function table.
+        """
+        if not file_path or self._receipt_scope_problem():
+            return None
+        target = access.relative_source(file_path)
+        if not target:
+            return None
+        rows = self._context_rows(self._FUNCTION_RECEIPT_KINDS)
+        if not rows:
+            return None
+        spans: list[tuple[str, int, int]] = []
+        seen: set[tuple[str, int, int]] = set()
+        for row in rows:
+            if row.get("kind") == "function" and row.get("is_declaration"):
+                continue
+            owner = self._row_owner(row)
+            raw_loc = row.get("location")
+            loc: dict[str, Any] = raw_loc if isinstance(raw_loc, dict) else {}
+            raw_file = str(owner.get("file") or loc.get("file") or "")
+            owner_file = access.relative_source(self._resolved_source(raw_file) or raw_file)
+            if owner_file != target:
+                continue
+            usr = str(owner.get("usr") or row.get("usr") or "")
+            start_loc = row.get("definition_start") or row.get("begin")
+            end_loc = row.get("definition_end") or row.get("end")
+            start = _as_positive_int(
+                start_loc.get("line") if isinstance(start_loc, dict) else start_loc
+            ) or _as_positive_int(owner.get("line") or loc.get("line"))
+            end = _as_positive_int(
+                end_loc.get("line") if isinstance(end_loc, dict) else end_loc
+            )
+            if not start:
+                continue
+            if not end or end < start:
+                return None
+            entry = (usr, start, end)
+            if entry not in seen:
+                seen.add(entry)
+                spans.append(entry)
+        return spans
+
     def _scoped_callee_view(
         self, func_name: str, file_path: str = ""
     ) -> Optional["ScopedCodeIndex"]:

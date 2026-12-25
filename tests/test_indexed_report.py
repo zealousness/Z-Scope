@@ -170,3 +170,64 @@ def test_scope_comparison_skips_shared_branches_and_detects_nested_changes(path)
     reordered["issues"][0]["a"] = 2
     assert not indexed_report.same_report_content(first, reordered)
     assert indexed_report.same_report_content(changed, reordered)
+
+
+def test_patch_copy_write_hot_handoff_lazy_list_and_orphan_gc(path, monkeypatch):
+    issues = [
+        {"id": f"i{i}", "validation_status": "needs_review", "trace": f"payload-{i}-" + "x" * 64}
+        for i in range(40)
+    ]
+    report = {"issues": issues, "unopened": {"blob": "z" * (256 * 1024)}}
+    json_io.write_report_atomic(path, report)
+    loaded = json_io.read_report(path, indexed=True)
+    assert isinstance(loaded, indexed_report._IndexedDict)
+    assert isinstance(loaded["issues"], indexed_report._IndexedList)
+
+    # Single-index lazy read and edit must not decode untouched sibling rows or branches.
+    edit = indexed_report.verified_edit_copy(path, loaded)
+    assert edit is not None
+    edit["issues"][5]["validation_status"] = "rejected"
+    edit["issues"][5]["user_rebuttal"] = "checked"
+    assert edit["issues"]._cache is None
+    assert list(edit["issues"]._loaded.keys()) == [5]
+    assert "unopened" not in edit._loaded
+
+    _timings, handle = json_io.write_report_atomic_indexed(path, edit)
+    assert handle is not None
+    hot, _stat = handle
+    assert isinstance(hot, indexed_report._IndexedDict)
+    assert hot._decoder.objects.patch_appends == 1
+    assert json_io.read_report(path, strict=True)["issues"][5]["validation_status"] == "rejected"
+    assert hot["issues"][5]["user_rebuttal"] == "checked"
+    assert hot["unopened"]["blob"] == "z" * (256 * 1024)
+
+    # Exceeding _PATCH_MAX_APPENDS triggers a clean full-compaction rewrite.
+    monkeypatch.setattr(indexed_report, "_PATCH_MAX_APPENDS", 2)
+    current = hot
+    appends = []
+    for step in range(2):
+        copy = indexed_report.verified_edit_copy(path, current)
+        assert copy is not None
+        copy["issues"][step]["user_rebuttal"] = f"step-{step}"
+        _timings, next_handle = json_io.write_report_atomic_indexed(path, copy)
+        assert next_handle is not None
+        current = next_handle[0]
+        appends.append(current._decoder.objects.patch_appends)
+    assert appends == [2, 0]
+    strict_final = json_io.read_report(path, strict=True)
+    assert strict_final["issues"][0]["user_rebuttal"] == "step-0"
+    assert strict_final["issues"][1]["user_rebuttal"] == "step-1"
+    assert strict_final["issues"][5]["validation_status"] == "rejected"
+
+
+def test_compact_shared_report_above_512kib_opens_indexed(tmp_path):
+    report_path = tmp_path / "medium_report.json"
+    rows = [{"id": f"i{i}", "detail": f"entry-{i}-" + "a" * 300} for i in range(1800)]
+    json_io.write_report_atomic(report_path, {"issues": rows})
+    size = report_path.stat().st_size
+    assert json_io.INDEXED_REPORT_BYTES <= size < json_io.LARGE_REPORT_BYTES
+    loaded = json_io.read_report(report_path, indexed=True)
+    assert isinstance(loaded, indexed_report._IndexedDict)
+    assert isinstance(loaded["issues"], indexed_report._IndexedList)
+    assert loaded["issues"][42]["id"] == "i42"
+    assert list(loaded["issues"]._loaded.keys()) == [42]

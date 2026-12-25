@@ -204,6 +204,7 @@ def derive_automatic_contracts(
     contracts: dict[str, dict[str, Any]] = {}
     units: dict[str, dict[str, Any]] = {}
     attempts = 0
+    known = {proof_key(c) for c in registry.contracts if c.effects_trusted}
     while queue:
         usr = queue.popleft()
         queued.remove(usr)
@@ -222,7 +223,6 @@ def derive_automatic_contracts(
         except Unsupported as exc:
             reasons.append(str(exc))
         added = False
-        known = {proof_key(c) for c in registry.contracts if c.effects_trusted}
         accepted = []
         for raw in rows:
             raw = deepcopy(raw)

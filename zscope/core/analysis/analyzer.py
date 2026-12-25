@@ -3370,6 +3370,7 @@ class Analyzer:
         return native + clang_tooling_matcher_candidates_from_evidence(
             function, file_path, debug, allowed_skills=allowed_skills, rule_policy=generator.rule_policy,
             program_facts=generator.program_facts,
+            contracts=generator.semantics.contracts,
         )
 
     @staticmethod

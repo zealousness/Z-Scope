@@ -1,16 +1,18 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 from ..common.issue_identity import issue_build_context_id, semantic_category_family
 from .identity import RULE_AUDIT_FIELDS, candidate_projection, normalize_candidate_value
 
 _SYMBOL_FIELDS = ("function", "canonical_source", "canonical_sink", "source_identity", "sink_identity", "resource_identity", "root_cause_key", "symbol", "api")
+_TOKEN_RE = re.compile(r"[^\W_]{3,}")
+_SCOPE_ALIASES = {"rule_id": ("rule_id", "rule"), "rule": ("rule", "rule_id")}
 
 
 def search_tokens(*parts: Any) -> set[str]:
-    return set(re.findall(r"[^\W_]{3,}", " ".join(str(part)[:3000] for part in parts).casefold()))
+    return set(_TOKEN_RE.findall(" ".join(str(part)[:3000] for part in parts).casefold()))
 
 
 def finding_tokens(issue: Mapping[str, Any]) -> set[str]:
@@ -32,22 +34,26 @@ def _families(fields: Mapping[str, Any]) -> Tuple[str, str]:
     )
 
 
-def _scope_matches(issue: Dict[str, Any], scope: Dict[str, Any]) -> bool:
-    current = candidate_projection(issue)["fields"]
-    aliases = {"rule_id": ("rule_id", "rule"), "rule": ("rule", "rule_id")}
+def _scope_matches(
+    issue: Dict[str, Any],
+    scope: Dict[str, Any],
+    *,
+    fields: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    current = fields if fields is not None else candidate_projection(issue)["fields"]
     for path, expected in scope.items():
         if path in RULE_AUDIT_FIELDS or path == "build_context_id":
             continue
         if expected in (None, "", [], {}):
             continue
-        keys = aliases.get(path, (path,))
+        keys = _SCOPE_ALIASES.get(path, (path,))
         actual = next((current.get(key) for key in keys if current.get(key) not in (None, "", [], {})), None)
         if normalize_candidate_value(actual) != normalize_candidate_value(expected):
             return False
     return True
 
 
-def _predicate_matches(fields: Dict[str, Any], predicate: Dict[str, Any]) -> bool:
+def _predicate_matches(fields: Mapping[str, Any], predicate: Dict[str, Any]) -> bool:
     path = str(predicate.get("path") or "")
     if path not in fields:
         return False
@@ -58,11 +64,16 @@ def _predicate_matches(fields: Dict[str, Any], predicate: Dict[str, Any]) -> boo
     return bool(actual == expected)
 
 
-def _contract_matches(issue: Dict[str, Any], contract: Dict[str, Any]) -> Tuple[List[str], bool]:
-    fields = candidate_projection(issue)["fields"]
+def _contract_matches(
+    issue: Dict[str, Any],
+    contract: Dict[str, Any],
+    *,
+    fields: Optional[Mapping[str, Any]] = None,
+) -> Tuple[List[str], bool]:
+    current = fields if fields is not None else candidate_projection(issue)["fields"]
     for group in contract.get("groups", []):
         predicates = group.get("all", []) if isinstance(group, dict) else []
-        if predicates and all(_predicate_matches(fields, predicate) for predicate in predicates):
+        if predicates and all(_predicate_matches(current, predicate) for predicate in predicates):
             return [str(predicate.get("path")) for predicate in predicates], True
     return [], False
 
@@ -93,14 +104,22 @@ def _legacy_matches(issue: Dict[str, Any], pattern: Dict[str, Any]) -> List[str]
     ]
 
 
-def match_patterns(issue: Dict[str, Any], patterns: Iterable[Dict[str, Any]], *, project_id: str,
-                   limit: int = 3, recall_scores: Mapping[str, float] | None = None) -> List[Dict[str, Any]]:
+def match_patterns(
+    issue: Dict[str, Any],
+    patterns: Iterable[Dict[str, Any]],
+    *,
+    project_id: str,
+    limit: int = 3,
+    recall_scores: Mapping[str, float] | None = None,
+    pattern_tokens_map: Mapping[str, set[str]] | None = None,
+) -> List[Dict[str, Any]]:
     if limit <= 0:
         return []
     results: List[Dict[str, Any]] = []
     recalled: List[Tuple[float, Dict[str, Any]]] = []
-    tokens = finding_tokens(issue)
-    family, defect = _families(candidate_projection(issue)["fields"])
+    tokens: Optional[set[str]] = None
+    fields = candidate_projection(issue)["fields"]
+    family, defect = _families(fields)
     build = issue_build_context_id(issue)
     for pattern in patterns:
         if pattern.get("status") != "advisory" or pattern.get("project_id") != project_id:
@@ -113,7 +132,7 @@ def match_patterns(issue: Dict[str, Any], patterns: Iterable[Dict[str, Any]], *,
             continue
         contract = pattern.get("match_contract")
         if isinstance(contract, dict) and contract.get("groups"):
-            bases, matched = _contract_matches(issue, contract)
+            bases, matched = _contract_matches(issue, contract, fields=fields)
         else:
             bases = _legacy_matches(issue, pattern)
             matched = bool(bases)
@@ -129,15 +148,25 @@ def match_patterns(issue: Dict[str, Any], patterns: Iterable[Dict[str, Any]], *,
             "authority": "advisory", "contract_digest": pattern.get("contract_digest", ""),
             "origin_review_ids": pattern.get("origin_review_ids", []),
         }
-        if matched and _scope_matches(issue, scope):
+        if matched and _scope_matches(issue, scope, fields=fields):
             results.append(dict(hint, match_tier="contract"))
-        elif tokens:
+        else:
             other_family, other_defect = _families(scope)
             compatible = family == other_family if family and other_family else bool(defect and defect == other_defect)
             if not compatible:
                 continue
-            overlap = tokens & pattern_tokens(pattern)
-            score = len(overlap) + (recall_scores or {}).get(str(hint["pattern_id"]), 0.0)
+            if tokens is None:
+                tokens = finding_tokens(issue)
+            if not tokens:
+                continue
+            pid = str(hint["pattern_id"] or "")
+            p_tokens = (
+                pattern_tokens_map[pid]
+                if pattern_tokens_map is not None and pid in pattern_tokens_map
+                else pattern_tokens(pattern)
+            )
+            overlap = tokens & p_tokens
+            score = len(overlap) + (recall_scores or {}).get(pid, 0.0)
             if score > 0:
                 recalled.append((score, dict(hint, match_tier="semantic_recall", match_basis=sorted(overlap)[:12])))
         if len(results) >= max(0, limit):

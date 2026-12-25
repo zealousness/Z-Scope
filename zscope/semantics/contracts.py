@@ -880,6 +880,13 @@ class ContractRegistry:
         )
         return self._allows_pair(acquire, release, usrs)
 
+    def _pairs_for(self, acquire: str, release: str) -> Iterable[ApiPair]:
+        return (
+            pair
+            for pair in self.pairs
+            if pair.acquire.name == acquire and pair.release.name == release
+        )
+
     def _allows_pair(
         self,
         acquire: str,
@@ -889,7 +896,7 @@ class ContractRegistry:
         release_variant: ApiContract | None = None,
     ) -> bool:
         endpoints = []
-        pairs = self.pairs
+        pairs = list(self._pairs_for(acquire, release))
         builtin_shadowed = bool({acquire, release} & self.shadowed_symbols)
         for index, name in enumerate((acquire, release)):
             rows = self.find(name)
@@ -1580,6 +1587,16 @@ class _TraceRegistry(ContractRegistry):
         for contract in self.contracts:
             index.setdefault(contract.symbol.name, []).append(contract)
         return index
+
+    @cached_property
+    def pairs_by_names(self) -> dict[tuple[str, str], list[ApiPair]]:
+        index: dict[tuple[str, str], list[ApiPair]] = {}
+        for pair in self.pairs:
+            index.setdefault((pair.acquire.name, pair.release.name), []).append(pair)
+        return index
+
+    def _pairs_for(self, acquire: str, release: str) -> Iterable[ApiPair]:
+        return self.pairs_by_names.get((acquire, release), ())
 
     def _named_contracts(self, name: str) -> Iterable[ApiContract]:
         return self.by_name.get(name, ())

@@ -24,7 +24,7 @@
 
 - 槽位归还路径回归见 `tests/test_retained_slot_teardown.py`。本地摘除只描述槽位值，不能证明归还 guard 成立、代次一致或跨 complete/cancel 安全；未闭合义务必须传到 Validator。新增规则 `zscope.c_cpp.cpp_clang_cfg.retained_slot_release` 仍为实验性、默认关闭，不把显式启用实验的候选结果写成正式准确率。
 
-- 同 TU 对象路径回归见 `tests/test_lifecycle_paths.py`。`object_protocol_path` 使用 native CFG 入口/出口和 `lifecycle-value-facts.v1`，按真实调用帧、参数、字段、池实例及获取代次解释具体路径；没有入口输入、未知调用、循环或未支持的类型转换时保留缺口。获取代次复用 `ObjectRef`，不等于业务计数器永不回绕。源码留存和实际清理路径不能代替业务释放规范；业务责任、责任终点的专门义务不能被普通补证或模型高分关闭。该规则同样实验性、默认关闭。
+- 同 TU 对象路径回归见 `tests/test_lifecycle_paths.py`。`object_protocol_path` 使用 native CFG 入口/出口和 `lifecycle-value-facts.v1`，按真实调用帧、参数、字段、池实例及获取代次解释具体路径；没有入口输入、未知调用、循环或未支持的类型转换时保留缺口。获取代次复用 `ObjectRef`，不等于业务计数器永不回绕。源码留存和实际清理路径不能代替业务释放规范；业务责任、责任终点的专门义务不能被普通补证或模型高分关闭。该规则已默认启用（可通过 `rules.disabled_ids` 关闭）。
 
 ## 验收与业务反馈
 
@@ -38,15 +38,15 @@
 
 ## 跨 TU 对象路径
 
-跨 TU 对象路径的相关回归入口为 `tests/test_link_targets.py`、`tests/test_linked_lifecycle_paths.py` 及现有 lifecycle/protocol 回归。链接归属来自 `zscope-link-record` 实际重建并链接的记录，不来自 compile_commands、文件名或相同 BuildContext。native 签名/const ops 收据改动必须重编译真实工具后验收；各 TU 保留自身身份，未知目标/选择不可推广为全部清理，实验规则仍默认关闭。准备命令会重建所列对象，普通扫描只读记录。
+跨 TU 对象路径的相关回归入口为 `tests/test_link_targets.py`、`tests/test_linked_lifecycle_paths.py` 及现有 lifecycle/protocol 回归。链接归属来自 `zscope-link-record` 实际重建并链接的记录，不来自 compile_commands、文件名或相同 BuildContext。native 签名/const ops 收据改动必须重编译真实工具后验收；各 TU 保留自身身份，未知目标/选择不可推广为全部清理，`object_protocol_path` 默认启用（可通过 `rules.disabled_ids` 关闭）。准备命令会重建所列对象，普通扫描只读记录。
 
 ## 引用计数与池状态
 
-引用计数及池状态的相关回归入口为 `tests/test_refcount_protocols.py`、`tests/test_refcount_integration.py` 和现有单槽池/路径/反馈回归。首批是 signed 32-bit 非原子计数，发布为 `standard_operation`，不能加入 deallocator 配对；零计数的 callback 必须实际重放到对应对象，逻辑归还不是物理 free。非并发执行前提独立进入验收及回答撤回链，默认实验开关不变；位宽、位域或 volatile/atomic 写入事实变化需实际重建 native 工具。
+引用计数及池状态的相关回归入口为 `tests/test_refcount_protocols.py`、`tests/test_refcount_integration.py` 和现有单槽池/路径/反馈回归。首批是 signed 32-bit 非原子计数，发布为 `standard_operation`，不能加入 deallocator 配对；零计数的 callback 必须实际重放到对应对象，逻辑归还不是物理 free。非并发执行前提独立进入验收及回答撤回链，`object_protocol_path` 默认启用；位宽、位域或 volatile/atomic 写入事实变化需实际重建 native 工具。
 
 ## 句柄
 
-句柄子域的相关回归入口为 `tests/test_handle_protocols.py`、`tests/test_handle_integration.py` 及现有 native/路径/反馈回归。当前为源码核验的 2–4 槽 signed 32-bit 自定义表；描述符代次、整数值和 dup 共享的底层对象分开，close 错误的状态不替代实际消费效果。标准 close 错误保持 unknown；此子域不模拟 OS fd/dup2。命名空间顺序独占与业务责任在验收阶段核实，回答撤销必须重开缺口；实验规则默认关闭。调用结果和局部写入的 native 类型事实改动须实际重建工具。
+句柄子域的相关回归入口为 `tests/test_handle_protocols.py`、`tests/test_handle_integration.py` 及现有 native/路径/反馈回归。当前为源码核验的 2–4 槽 signed 32-bit 自定义表；描述符代次、整数值和 dup 共享的底层对象分开，close 错误的状态不替代实际消费效果。标准 close 错误保持 unknown；此子域不模拟 OS fd/dup2。命名空间顺序独占与业务责任在验收阶段核实，回答撤销必须重开缺口；`object_protocol_path` 默认启用（显式禁用优先）。调用结果和局部写入的 native 类型事实改动须实际重建工具。
 
 ## 锁模式与反证
 

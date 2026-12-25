@@ -170,6 +170,36 @@ def load_commands(path: Path) -> List[Dict[str, Any]]:
     return data
 
 
+_OUTPUT_PATH_FLAGS_WITH_ARG = frozenset({"-o", "-MF", "-MT", "-MQ", "-MJ"})
+_OUTPUT_PATH_FLAGS_STANDALONE = frozenset({"-MD", "-MMD", "-MP"})
+
+
+def strip_non_semantic_compiler_arguments(arguments: Sequence[str]) -> List[str]:
+    """Remove output-object and depfile path flags that do not affect TU semantics.
+
+    Preserves every preprocessor, include-search, target/ABI, language-standard,
+    code-generation, optimization, PIC, warning, and response-file argument.
+    """
+    normalized: List[str] = []
+    skip_next = False
+    for raw in arguments:
+        arg = str(raw)
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in _OUTPUT_PATH_FLAGS_WITH_ARG:
+            skip_next = True
+            continue
+        if arg in _OUTPUT_PATH_FLAGS_STANDALONE:
+            continue
+        if len(arg) > 2 and any(
+            arg.startswith(flag) for flag in _OUTPUT_PATH_FLAGS_WITH_ARG
+        ):
+            continue
+        normalized.append(arg)
+    return normalized
+
+
 def command_identity(row: Mapping[str, Any], base: Path) -> Dict[str, Any]:
     directory = Path(str(row.get("directory") or base))
     if not directory.is_absolute():
@@ -195,6 +225,13 @@ def command_identity(row: Mapping[str, Any], base: Path) -> Dict[str, Any]:
         "response_files": responses,
         "environment": environment_identity(),
     }
+
+
+def semantic_command_identity(row: Mapping[str, Any], base: Path) -> Dict[str, Any]:
+    """Command identity stripped only of output-object and depfile path flags."""
+    ident = command_identity(row, base)
+    ident["arguments"] = strip_non_semantic_compiler_arguments(ident["arguments"])
+    return ident
 
 
 def dependency_snapshot(paths: Iterable[Path]) -> Dict[str, str]:

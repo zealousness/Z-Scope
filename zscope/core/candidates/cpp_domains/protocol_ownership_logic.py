@@ -8,7 +8,7 @@ import json
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from ..adapters import closed_literal_forward
+from ..adapters import closed_literal_forward, variadic_format_forward
 from .compiled_structure import structure_body
 from .resource_lifecycle import persistent_call_assignment
 from .models import (
@@ -139,25 +139,47 @@ STAGES = (
 
 class RegexProtocolOwnershipLogicRules:
     def _rule_null_pointer(self, lines: List[CodeLine], emit) -> None:
+        from .memory_bounds_integer import ClangMemoryBoundsIntegerRules
+
         strchr_results: Dict[str, CodeLine] = {}
         guarded: set[str] = set()
-        for line in lines:
+        for idx, line in enumerate(lines):
             assign = re.search(
                 self._literal_api_pattern(r"\b(?P<var>[A-Za-z_]\w*)\s*=\s*strchr\s*\("), line.text
             )
             if assign:
-                strchr_results[assign.group("var")] = line
-                guarded.discard(assign.group("var"))
+                var = assign.group("var")
+                strchr_results[var] = line
+                guarded.discard(var)
+                if re.search(
+                    rf"\b(?:if|while)\s*\([^;]*\(\s*{re.escape(var)}\s*=\s*strchr\s*\([^)]*\)\s*\)\s*(?:!=|==)\s*(?:NULL|nullptr|0)",
+                    line.text,
+                ) or re.search(
+                    rf"\b(?:if|while)\s*\(\s*\(\s*{re.escape(var)}\s*=\s*strchr\s*\([^)]*\)\s*\)\s*(?:\)|&&)",
+                    line.text,
+                ):
+                    guarded.add(var)
                 continue
             for var in list(strchr_results):
+                escaped = re.escape(var)
                 if re.search(
-                    rf"\bif\s*\([^)]*(?:!\s*{re.escape(var)}|{re.escape(var)}\s*==\s*NULL|NULL\s*==\s*{re.escape(var)})",
+                    rf"\b(?:if|while)\s*\([^)]*(?:!\s*{escaped}\b|{escaped}\s*(?:==|!=)\s*(?:NULL|nullptr|0)|(?:NULL|nullptr|0)\s*(?:==|!=)\s*{escaped}\b|\b{escaped}\s*&&)",
                     line.text,
                 ):
                     guarded.add(var)
                 elif var not in guarded and re.search(
-                    rf"(\*{re.escape(var)}\b|{re.escape(var)}\s*\[|{re.escape(var)}\s*-)", line.text
+                    rf"(\*{escaped}\b|{escaped}\s*\[|{escaped}\s*-)", line.text
                 ):
+                    if not ClangMemoryBoundsIntegerRules._has_unguarded_strchr_use(line.text, var):
+                        continue
+                    # Also check multi-line `if ((q = strchr(...)) != NULL && ... && q[1])`.
+                    if re.match(r"^\s*(?:&&|\|\|)", line.text):
+                        src_line = strchr_results[var]
+                        joined = " ".join(
+                            lines[k].text.strip() for k in range(src_line.index, idx + 1)
+                        )
+                        if not ClangMemoryBoundsIntegerRules._has_unguarded_strchr_use(joined, var):
+                            continue
                     src_line = strchr_results[var]
                     emit(
                         defect_class="null_pointer_dereference",
@@ -227,8 +249,19 @@ class RegexProtocolOwnershipLogicRules:
             from ....semantics.call_operands import call_operands, is_literal_string
 
             for fmt in call_operands(self.semantics.contracts, line.text, "format_sink"):
-                if is_literal_string(fmt.expression) or closed_literal_forward(
-                    self.program_facts, line.number, fmt.name, fmt.argument_index, fmt.expression
+                if (
+                    is_literal_string(fmt.expression)
+                    or closed_literal_forward(
+                        self.program_facts, line.number, fmt.name, fmt.argument_index, fmt.expression
+                    )
+                    or variadic_format_forward(
+                        self.program_facts,
+                        line.number,
+                        fmt.name,
+                        fmt.argument_index,
+                        fmt.expression,
+                        contracts=self.semantics.contracts,
+                    )
                 ):
                     continue
                 emit(
@@ -1441,6 +1474,63 @@ class RegexProtocolOwnershipLogicRules:
 
         calls = {c["location"]["offset"]: c for c in memory["calls"]}
         assignments = sorted(memory["assignments"], key=lambda a: a["location"]["offset"])
+        edges_by_block: Dict[int, List[dict]] = {}
+        for edge in body.get("cfg_edges", ()):
+            edges_by_block.setdefault(edge["from"], []).append(edge)
+        comparisons = memory.get("comparisons") or ()
+
+        def _inline_checked_success_edges(assign_event: dict) -> set[tuple[int, int]]:
+            """Return CFG edges proven non-failure by an enclosing comparison of ``assign_event``.
+
+            Handles ``if ((ret = fn()) < 0) return ret;`` and ``if ((ret = fn1()) < 0 || ...)``
+            where Clang represents the assignment directly as a comparison operand rather than
+            emitting a separate ``DeclRefExpr`` in ``memory["status_uses"]``. Only the checked
+            success edge is blocked, so failure paths that merely log and fall through to an
+            overwrite (e.g., ``if ((ret = fn()) < 0) { log(); } ret = fn2();``) remain detectable.
+            """
+            block = assign_event.get("block", -1)
+            edges = edges_by_block.get(block, ())
+            if len(edges) != 2:
+                return set()
+            a_off = (assign_event.get("location") or {}).get("offset")
+            if a_off is None:
+                return set()
+            flip = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
+            blocked: set[tuple[int, int]] = set()
+            for cmp in comparisons:
+                if cmp.get("block") != block:
+                    continue
+                op_str = cmp.get("op")
+                if op_str not in flip:
+                    continue
+                left, right = cmp.get("left") or {}, cmp.get("right") or {}
+                if left.get("offset") == a_off and right.get("constant") is not None:
+                    norm_op, raw_const = op_str, right["constant"]
+                elif right.get("offset") == a_off and left.get("constant") is not None:
+                    norm_op, raw_const = flip[op_str], left["constant"]
+                else:
+                    continue
+                try:
+                    cval = int(str(raw_const))
+                except (TypeError, ValueError):
+                    continue
+                success_branch = ""
+                if (norm_op == "<" and cval == 0) or (norm_op == "<=" and cval < 0) or (norm_op == "!=" and cval == 0):
+                    success_branch = "false"
+                elif (norm_op == ">=" and cval == 0) or (norm_op == ">" and cval == -1) or (norm_op == "==" and cval == 0):
+                    success_branch = "true"
+                if not success_branch:
+                    continue
+                cmp_loc = cmp.get("location")
+                for edge in edges:
+                    if edge.get("branch") != success_branch:
+                        continue
+                    cond_loc = edge.get("condition_location")
+                    if cond_loc is not None and cmp_loc is not None and cond_loc != cmp_loc:
+                        continue
+                    blocked.add((edge["from"], edge["to"]))
+            return blocked
+
         for first in assignments:
             value = first["value"]
             uid = first.get("target_usr")
@@ -1451,6 +1541,7 @@ class RegexProtocolOwnershipLogicRules:
                 continue
             definitions = [a for a in assignments if a.get("target_usr") == uid]
             consumed = [point(use) for use in memory["status_uses"] if use["usr"] == uid]
+            checked_success_edges = _inline_checked_success_edges(first)
             for replacement in definitions:
                 if replacement is first or replacement["value"].get("kind") != "CallExpr":
                     continue
@@ -1458,7 +1549,12 @@ class RegexProtocolOwnershipLogicRules:
                 if not overwrite:
                     continue
                 other_defs = [point(a) for a in definitions if a is not first and a is not replacement]
-                if not path(point(op, "end"), point(overwrite, "end"), consumed + other_defs):
+                if not path(
+                    point(op, "end"),
+                    point(overwrite, "end"),
+                    consumed + other_defs,
+                    blocked_edges=checked_success_edges,
+                ):
                     continue
                 for ret in memory["returns"]:
                     result = ret["value"]
@@ -3832,7 +3928,16 @@ class ClangProtocolOwnershipLogicRules:
             break
         if not arg:
             return
-        if closed_literal_forward(self.program_facts, line.number, api, operand.argument_index, arg):
+        if closed_literal_forward(
+            self.program_facts, line.number, api, operand.argument_index, arg
+        ) or variadic_format_forward(
+            self.program_facts,
+            line.number,
+            api,
+            operand.argument_index,
+            arg,
+            contracts=self.semantics.contracts,
+        ):
             return
         self._emit(
             issues,

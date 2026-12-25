@@ -19,6 +19,7 @@ from .models import (
     LockState,
     ResourceState,
 )
+from .source_events import enclosing_if_branch_header, is_lock_failure_guard
 
 from .models import DetectorStage
 
@@ -120,7 +121,42 @@ STAGES = (
 
 
 class RegexConcurrencySharedStateRules:
+    def _is_lock_acquisition_wrapper(
+        self, func_name: str, file_path: str, lines: Sequence[Any]
+    ) -> bool:
+        """True when this function's purpose is acquiring a caller's lock and returning it held."""
+        leaf = str(func_name or "").rsplit("::", 1)[-1].split("@", 1)[0]
+        contracts = getattr(getattr(self, "semantics", None), "contracts", None)
+        if contracts is not None and leaf:
+            if any(
+                getattr(c, "effects_trusted", False)
+                for c in contracts.find(leaf, "lock", file_path)
+            ):
+                return True
+        if leaf and re.search(
+            r"(?:^|_)(?:try_?)?(?:read_|write_|rd|wr|r|w)?lock(?:_acquire)?$|acquire_lock$",
+            leaf.lower(),
+        ):
+            unlock_re = getattr(self, "_unlock_re", None)
+            has_unlock = any(
+                (
+                    bool(self._bound_api_calls(item.text, {"unlock"}))
+                    if hasattr(self, "_bound_api_calls")
+                    else bool(unlock_re and unlock_re.search(item.text))
+                )
+                for item in lines
+            )
+            if not has_unlock:
+                return True
+        return False
+
     def _rule_lock_balance_and_callbacks(self, lines: List[CodeLine], emit) -> None:
+        if self._is_lock_acquisition_wrapper(
+            getattr(self, "_current_function_name", "") or getattr(self, "_function_name", ""),
+            getattr(self, "_current_file_path", ""),
+            lines,
+        ):
+            return
         held: List[Tuple[str, str, CodeLine]] = []
         uncertain: set[str] = set()
         for line in lines:
@@ -141,41 +177,61 @@ class RegexConcurrencySharedStateRules:
                         break
             callback_call = self._callback_like_call(line.text)
             if held and held[-1][1] not in uncertain and callback_call:
-                lock_line = held[-1][2]
-                emit(
-                    defect_class="held_lock_callback",
-                    rule="callback_while_lock_held",
-                    line=line,
-                    description="在持有锁的情况下发起了回调/函数指针风格的调用。",
-                    root_cause="外部回调代码可能重新进入同一子系统，或获取冲突的锁。",
-                    suggested_fix="在锁内复制所需状态，释放锁后再调用回调。",
-                    source=f"lock at line {lock_line.number}",
-                    sink=line.text.strip(),
-                    confidence=0.78,
-                    impact_level="high",
-                    positive=[
-                        f"line {lock_line.number}: lock acquired",
-                        f"line {line.number}: callback-like call `{callback_call}` before unlock",
-                    ],
-                )
+                lock_api, _lock_obj, lock_line = held[-1]
+                header_line, header_text, is_else = enclosing_if_branch_header(lines, line.index)
+                if not is_lock_failure_guard(
+                    lines,
+                    lock_line,
+                    lock_api,
+                    header_line or line,
+                    header_text=header_text or line.text,
+                    is_else=is_else,
+                    contracts=self.semantics.contracts,
+                ):
+                    emit(
+                        defect_class="held_lock_callback",
+                        rule="callback_while_lock_held",
+                        line=line,
+                        description="在持有锁的情况下发起了回调/函数指针风格的调用。",
+                        root_cause="外部回调代码可能重新进入同一子系统，或获取冲突的锁。",
+                        suggested_fix="在锁内复制所需状态，释放锁后再调用回调。",
+                        source=f"lock at line {lock_line.number}",
+                        sink=line.text.strip(),
+                        confidence=0.78,
+                        impact_level="high",
+                        positive=[
+                            f"line {lock_line.number}: lock acquired",
+                            f"line {line.number}: callback-like call `{callback_call}` before unlock",
+                        ],
+                    )
             if held and held[-1][1] not in uncertain and re.search(r"\breturn\b", line.text):
-                lock_line = held[-1][2]
-                emit(
-                    defect_class="missing_unlock",
-                    rule="return_while_lock_held",
-                    line=line,
-                    description="函数在互斥锁/读写锁看似仍被持有的时候返回。",
-                    root_cause="某条路径在匹配的解锁发生之前就退出了函数。",
-                    suggested_fix="在每个返回路径之前释放锁，或使用单一的清理标签。",
-                    source=f"lock at line {lock_line.number}",
-                    sink=line.text.strip(),
-                    confidence=0.8,
-                    impact_level="high",
-                    positive=[
-                        f"line {lock_line.number}: lock acquired",
-                        f"line {line.number}: return before matching unlock",
-                    ],
-                )
+                lock_api, _lock_obj, lock_line = held[-1]
+                header_line, header_text, is_else = enclosing_if_branch_header(lines, line.index)
+                if not is_lock_failure_guard(
+                    lines,
+                    lock_line,
+                    lock_api,
+                    header_line or line,
+                    header_text=header_text or line.text,
+                    is_else=is_else,
+                    contracts=self.semantics.contracts,
+                ):
+                    emit(
+                        defect_class="missing_unlock",
+                        rule="return_while_lock_held",
+                        line=line,
+                        description="函数在互斥锁/读写锁看似仍被持有的时候返回。",
+                        root_cause="某条路径在匹配的解锁发生之前就退出了函数。",
+                        suggested_fix="在每个返回路径之前释放锁，或使用单一的清理标签。",
+                        source=f"lock at line {lock_line.number}",
+                        sink=line.text.strip(),
+                        confidence=0.8,
+                        impact_level="high",
+                        positive=[
+                            f"line {lock_line.number}: lock acquired",
+                            f"line {line.number}: return before matching unlock",
+                        ],
+                    )
 
     def _callback_like_call(self, text: str) -> str:
         pointer_call = re.search(r"\(\s*\*\s*(?P<name>[A-Za-z_]\w*)\s*\)\s*\(", text)
@@ -1779,42 +1835,26 @@ class GraphConcurrencySharedStateRules:
 
 
 class ClangConcurrencySharedStateRules:
-    @staticmethod
     def _lock_success_excludes_guard(
+        self,
         lines: Sequence[ClangCfgLine],
         lock_state: LockState,
         header: ClangCfgLine,
-        assigned_status: Optional[re.Match[str]],
+        assigned_status: Optional[re.Match[str]] = None,
+        *,
+        header_text: str = "",
+        is_else: bool = False,
     ) -> bool:
-        from zscope.semantics.contract_compiler import closing, source_predicate
-        from zscope.semantics.contract_conditions import evaluate
-        from zscope.semantics.contracts import code_tokens
-
-        tokens = code_tokens(header.text)
-        if tokens[:1] == ["else"]:
-            tokens = tokens[1:]
-        if tokens[:2] != ["if", "("]:
-            return False
-        condition = tokens[2 : closing(tokens, 1)]
-        status = assigned_status[1] if assigned_status else ""
-        if header.index == lock_state.line.index and lock_state.api in condition:
-            start = condition.index(lock_state.api)
-            end = closing(condition, start + 1)
-            if status and condition[max(0, start - 2) : start] == [status, "="]:
-                start -= 2
-            status = status or "lock_result"
-            condition = condition[:start] + [status] + condition[end + 1 :]
-        elif not status or header.index <= lock_state.line.index or any(
-            re.search(rf"\b{re.escape(status)}\s*=(?!=)", step.text)
-            for step in lines[lock_state.line.index + 1 : header.index]
-        ):
-            return False
-        # EBUSY identifies an unsuccessful lock attempt independently of its numeric value.
-        if lock_state.api.startswith("pthread_") and condition in (
-            [status, "==", "EBUSY"], ["EBUSY", "==", status]
-        ):
-            return True
-        return evaluate(source_predicate(condition, [status], {}), ["0"]) == "does_not_apply"
+        del assigned_status
+        return is_lock_failure_guard(
+            lines,
+            lock_state.line,
+            lock_state.api,
+            header,
+            header_text=header_text or header.text,
+            is_else=is_else,
+            contracts=getattr(getattr(self, "semantics", None), "contracts", None),
+        )
 
     def _run_lock_state_machine(
         self,
@@ -1855,6 +1895,24 @@ class ClangConcurrencySharedStateRules:
                 )
                 if effect.effects_trusted and effect.object
             }
+        is_lock_wrapper = False
+        leaf_name = str(func_name or "").rsplit("::", 1)[-1].split("@", 1)[0]
+        if leaf_name and any(
+            c.effects_trusted
+            for c in self.semantics.contracts.find(leaf_name, "lock", file_path)
+        ):
+            is_lock_wrapper = True
+        elif leaf_name and re.search(
+            r"(?:^|_)(?:try_?)?(?:read_|write_|rd|wr|r|w)?lock(?:_acquire)?$|acquire_lock$",
+            leaf_name.lower(),
+        ):
+            if not any(
+                self._match_unlock(item.text)
+                or self._match_confirmed_project_possible_unlock(item.text)
+                for item in lines
+                if not item.text.lstrip().startswith("#")
+            ):
+                is_lock_wrapper = True
         held: List[LockState] = []
         uncertain_releases: set[str] = set()
         for line in lines:
@@ -1920,17 +1978,36 @@ class ClangConcurrencySharedStateRules:
                 if match_idx is not None:
                     terminal_branch = self._is_terminal_conditional_branch_line(lines, line)
                     branch_start = self._enclosing_branch_start(lines, line)
+                    unlock_header, unlock_header_text, unlock_is_else = enclosing_if_branch_header(
+                        lines, line.index
+                    )
                     acquired_inside_terminal_branch = bool(
                         terminal_branch
                         and branch_start is not None
                         and held[match_idx].line.index >= branch_start.index
                     )
+                    released_in_lock_success_branch = bool(
+                        terminal_branch
+                        and unlock_header is not None
+                        and not unlock_is_else
+                        and self._lock_success_excludes_guard(
+                            lines,
+                            held[match_idx],
+                            unlock_header,
+                            header_text=unlock_header_text or unlock_header.text,
+                            is_else=True,
+                        )
+                    )
                     # A release on a returning branch must not consume a lock
-                    # acquired before that branch on the fall-through path.
-                    # It does consume a lock acquired inside the same branch;
-                    # otherwise the linear state leaks a dead path into later
-                    # code and fabricates missing-unlock candidates.
-                    if not terminal_branch or acquired_inside_terminal_branch:
+                    # acquired before that branch on the fall-through path,
+                    # unless the branch itself is the lock-success guard (whose
+                    # else/fall-through proves acquisition failed) or the lock
+                    # was acquired inside the same branch.
+                    if (
+                        not terminal_branch
+                        or acquired_inside_terminal_branch
+                        or released_in_lock_success_branch
+                    ):
                         release_status = self.semantics.contracts.release_possibility_in_text(
                             held[match_idx].api, release_api, line.text, lock_id
                         )
@@ -1941,26 +2018,38 @@ class ClangConcurrencySharedStateRules:
                             uncertain_releases.add(lock_id)
             if not held or not self._is_return(line.text):
                 continue
+            if is_lock_wrapper:
+                continue
             lock_state = held[-1]
             if not lock_state.definite and lock_state.lock_id in uncertain_releases:
                 # Two unknown effects do not establish a missing-unlock defect.
                 # A definitely acquired lock retains its obligation instead.
                 continue
-            branch_return = self._is_terminal_conditional_branch_line(lines, line)
-            branch = self._enclosing_branch_start(lines, line) if branch_return else None
-            header = branch or line
-            assigned_status = re.search(
-                rf"\b([A-Za-z_]\w*)\s*=\s*{re.escape(lock_state.api)}\s*\(",
-                lock_state.line.text,
+            header_line, header_text, is_else = enclosing_if_branch_header(lines, line.index)
+            branch_return = (
+                header_line is not None
+                or self._is_terminal_conditional_branch_line(lines, line)
             )
-            if self._lock_success_excludes_guard(lines, lock_state, header, assigned_status):
+            branch = header_line or (
+                self._enclosing_branch_start(lines, line) if branch_return else None
+            )
+            header = branch or line
+            if self._lock_success_excludes_guard(
+                lines,
+                lock_state,
+                header,
+                header_text=header_text or header.text,
+                is_else=is_else,
+            ):
                 continue
             if branch_return:
                 # 终态分支内的 return：仅当分支体没有释放该锁、而
                 # fall-through 路径会释放（说明锁确实需要释放）时，
                 # 这才是"特定分支漏解锁"缺陷。其余情形维持原来的
                 # 保守豁免（线性状态机对分支解锁建模会产生误报）。
-                if not self._branch_return_misses_unlock(lines, line, lock_state.lock_id):
+                if not self._branch_return_misses_unlock(
+                    lines, line, lock_state.lock_id, branch_start=branch
+                ):
                     continue
             elif self._return_is_error_guard_for_lock(line.text, lock_state.lock_id):
                 continue
@@ -2778,6 +2867,21 @@ class ClangConcurrencySharedStateRules:
         if not callback_shape and not registrar_hit:
             return
         lock_line = held_locks[-1]
+        lock_match = self._match_lock(lock_line.text) or self._match_confirmed_project_possible_lock(
+            lock_line.text
+        )
+        if lock_match:
+            header_line, header_text, is_else = enclosing_if_branch_header(lines, line.index)
+            if is_lock_failure_guard(
+                lines,
+                lock_line,
+                lock_match[0],
+                header_line or line,
+                header_text=header_text or line.text,
+                is_else=is_else,
+                contracts=self.semantics.contracts,
+            ):
+                return
         self._emit(
             issues,
             func_name,
@@ -3271,6 +3375,8 @@ class ClangConcurrencySharedStateRules:
         lines: Sequence[ClangCfgLine],
         line: ClangCfgLine,
         lock_id: str,
+        *,
+        branch_start: Optional[ClangCfgLine] = None,
     ) -> bool:
         """分支早退漏解锁判定（确定性）。
 
@@ -3279,7 +3385,8 @@ class ClangConcurrencySharedStateRules:
         说明锁确实需要释放，但早退路径跳过了它（如分配失败的
         error-guard 早退）。两侧任一不成立则维持豁免。
         """
-        branch_start = self._enclosing_branch_start(lines, line)
+        if branch_start is None:
+            branch_start = self._enclosing_branch_start(lines, line)
         if branch_start is None:
             return False
         for item in lines[branch_start.index : line.index + 1]:

@@ -141,7 +141,11 @@ class ClangTypedResourceRules:
                     aliases[var] = line.index
                 elif value in aliases:
                     aliases[var] = aliases[value]
-                elif re.fullmatch(r"(?:NULL|nullptr|0)", value):
+                elif re.fullmatch(
+                    r"\(*\s*(?:\(\s*(?:(?:const|volatile)\s+)?[A-Za-z_]\w*(?:\s+\w+)*\s*\*+\s*\)\s*)*"
+                    r"(?:NULL|nullptr|0[uUlL]*|VOS_NULL_PTR|NULL_PTR)\s*\)*",
+                    value,
+                ):
                     aliases.pop(var, None)
 
             deleted = re.search(
@@ -198,23 +202,44 @@ class ClangTypedResourceRules:
                     if state["released"] or line.block_id in state.get(
                         "released_branches", set()
                     ):
-                        self._emit_typed_resource_issue(
-                            issues,
-                            func_name,
-                            file_path,
-                            lines,
-                            allowed,
-                            rule="clang_cfg_same_object_released_twice",
-                            category="double_free",
-                            state=state,
-                            line=line,
-                            reason="The same resource is released more than once.",
-                            release_events=(
-                                [state["last_delete"], delete_event]
-                                if state.get("last_delete") and delete_event
-                                else None
-                            ),
+                        prev_release = state.get("last_release_line")
+                        same_site = bool(
+                            prev_release is not None
+                            and (
+                                (prev_release.spelling_key and prev_release.spelling_key == line.spelling_key)
+                                or (
+                                    not prev_release.spelling_key
+                                    and not line.spelling_key
+                                    and not prev_release.ordered
+                                    and not line.ordered
+                                    and prev_release.offset_basis == "file_utf8"
+                                    and line.offset_basis == "file_utf8"
+                                    and prev_release.number == line.number
+                                    and prev_release.column == line.column
+                                    and prev_release.offset == line.offset
+                                    and prev_release.text == line.text
+                                )
+                            )
                         )
+                        if not same_site:
+                            self._emit_typed_resource_issue(
+                                issues,
+                                func_name,
+                                file_path,
+                                lines,
+                                allowed,
+                                rule="clang_cfg_same_object_released_twice",
+                                category="double_free",
+                                state=state,
+                                line=line,
+                                reason="The same resource is released more than once.",
+                                release_events=(
+                                    [state["last_delete"], delete_event]
+                                    if state.get("last_delete") and delete_event
+                                    else None
+                                ),
+                            )
+                    state["last_release_line"] = line
                     state["last_delete"] = delete_event
                     if self._is_terminal_conditional_branch_line(lines, line):
                         state.setdefault("released_branches", set()).add(line.block_id)

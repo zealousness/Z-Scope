@@ -4,12 +4,12 @@ Portable 包解压后就能用。每个包都带有 Python 3.13、Z-SCOPE 和对
 
 ## 1. 选对安装包
 
-在运行 Z-SCOPE 的机器上执行 `uname -m`。从 [v1.3.8 下载页](https://github.com/zealousness/Z-Scope/releases/tag/v1.3.8) 下载对应的压缩包和 `SHA256SUMS`，放在同一目录。
+在运行 Z-SCOPE 的机器上执行 `uname -m`。从 [v1.3.9 下载页](https://github.com/zealousness/Z-Scope/releases/tag/v1.3.9) 下载对应的压缩包和 `SHA256SUMS`，放在同一目录。
 
 | 机器架构 | C/C++ 免安装包 |
 |---|---|
-| x86_64 | `zscope-1.3.8-linux-x86_64-cpp-portable.tar.gz` |
-| aarch64（ARM64） | `zscope-1.3.8-linux-aarch64-cpp-portable.tar.gz` |
+| x86_64 | `zscope-1.3.9-linux-x86_64-cpp-portable.tar.gz` |
+| aarch64（ARM64） | `zscope-1.3.9-linux-aarch64-cpp-portable.tar.gz` |
 
 包内已有批量索引工具、clangd、LLVM/Clang 18、gllvm、SVF 3.2、GCC/G++、CMake、Make 和 Ninja。Java 工程请参照[安装指南](../../README.md#安装指南)从源码安装。
 
@@ -19,10 +19,10 @@ Portable 包解压后就能用。每个包都带有 Python 3.13、Z-SCOPE 和对
 
 下面以 x86_64 的 C/C++ 包为例。请把 `package` 改成实际下载的文件名。在同一终端中依次操作，任何一步失败都先停止，核对文件后再继续。
 
-v1.3.8 的 C/C++ 包未签名，直接用下面的命令校验压缩包即可。校验值可用于检查下载的文件是否完整。
+v1.3.9 的 C/C++ 包未签名，直接用下面的命令校验压缩包即可。校验值可用于检查下载的文件是否完整。
 
 ```bash
-package=zscope-1.3.8-linux-x86_64-cpp-portable.tar.gz
+package=zscope-1.3.9-linux-x86_64-cpp-portable.tar.gz
 awk -v name="$package" '$2 == name' SHA256SUMS | sha256sum -c -
 ```
 

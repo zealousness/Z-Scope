@@ -717,15 +717,18 @@ class DecisionFactGraphCache:
         size = 512
         for fact in getattr(graph, "facts", ()) or ():
             size += 256
-            size += len(str(getattr(fact, "summary", "") or ""))
-            size += len(str(getattr(fact, "code_snippet", "") or ""))
-            size += len(str(getattr(fact, "file", "") or ""))
-            size += len(str(getattr(fact, "function", "") or ""))
-            payload = getattr(fact, "payload", None)
-            if isinstance(payload, Mapping):
-                size += 128 + 96 * len(payload)
+            attrs = getattr(fact, "attributes", None)
+            if isinstance(attrs, Mapping):
+                size += 64 + 48 * len(attrs)
+                for value in attrs.values():
+                    if isinstance(value, str):
+                        size += len(value)
+                    elif isinstance(value, (list, tuple, set)):
+                        size += 64 + 32 * len(value)
+                    elif isinstance(value, Mapping):
+                        size += 96 + 48 * len(value)
         for edge in getattr(graph, "edges", ()) or ():
-            size += 192 + len(str(getattr(edge, "evidence", "") or ""))
+            size += 192
         return size
 
     def clear(self) -> None:

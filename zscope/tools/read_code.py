@@ -112,6 +112,7 @@ READ_CONTRACT = ToolContract(
                                 "revision": {"type": "string"},
                                 "build_context_id": {"type": "string"},
                                 "read_receipt": {"type": "string"},
+                                "same_tu_dependency": {"type": "boolean"},
                                 "absolute_path_hash": {"type": "string"},
                                 "definition_end_line": {
                                     "type": ["integer", "null"],
@@ -260,7 +261,14 @@ class ReadCodeTool(ContractTool):
             from ..retrieval.build_context import context_input_status, input_validation_pass
 
             with input_validation_pass():
-                context = getter(requested)
+                orig_context = getter(requested)
+                context = orig_context
+                in_same_tu = bool(
+                    orig_context
+                    and orig_context.get("build_context_id") == requested
+                    and absolute in orig_context.get("dependencies", {})
+                    and context_input_status(orig_context) == "current"
+                )
                 linked = self._linked_prefetch.get()
                 locator = (
                     requested,
@@ -277,20 +285,52 @@ class ReadCodeTool(ContractTool):
                 elif (
                     context
                     and context.get("build_context_id") == requested
-                    and absolute not in context.get("dependencies", {})
+                    and not in_same_tu
                     and context_input_status(context) == "current"
                 ):
                     base = getattr(self.code_index, "coverage_index", lambda: self.code_index)()
                     enumerate_contexts = getattr(base, "get_build_contexts", None)
+                    all_rows = (
+                        list(enumerate_contexts(absolute)) if callable(enumerate_contexts) else []
+                    )
                     alternatives = [
                         row
-                        for row in (
-                            enumerate_contexts(absolute) if callable(enumerate_contexts) else []
-                        )
+                        for row in all_rows
                         if (row.get("command") or {}).get("source", row.get("source")) == absolute
                         and row.get("dependencies", {}).get(absolute) == source["revision"]
                         and context_input_status(row) == "current"
                     ]
+                    if not alternatives and callable(enumerate_contexts):
+                        # Cross-TU headers (.h/.inc) never equal command.source; scan all
+                        # current build contexts whose dependency map contains this file.
+                        all_contexts = list(enumerate_contexts(""))
+                        alternatives = [
+                            row
+                            for row in all_contexts
+                            if row.get("dependencies", {}).get(absolute) == source["revision"]
+                            and context_input_status(row) == "current"
+                        ]
+                    if len(alternatives) > 1:
+                        # Narrow multi-variant builds to those linked into the same target
+                        # as the candidate build context when link receipts are available.
+                        base_root = getattr(self.code_index, "base_index", lambda: base)()
+                        links_factory = getattr(base_root, "linked_targets", None)
+                        links = links_factory() if callable(links_factory) else None
+                        if links is not None and getattr(links, "targets", None):
+                            linked_members = {
+                                member_build
+                                for target in links.targets
+                                if requested in (target.get("members") or {})
+                                for member_build in (target.get("members") or {})
+                            }
+                            if linked_members:
+                                narrowed = [
+                                    row
+                                    for row in alternatives
+                                    if row.get("build_context_id") in linked_members
+                                ]
+                                if narrowed:
+                                    alternatives = narrowed
                     context = alternatives[0] if len(alternatives) == 1 else None
                 if (
                     context
@@ -298,6 +338,8 @@ class ReadCodeTool(ContractTool):
                     and context_input_status(context) == "current"
                 ):
                     source["build_context_id"] = context["build_context_id"]
+                    if in_same_tu:
+                        source["same_tu_dependency"] = True
                     token = secrets.token_hex(24)
                     code = re.sub(r"(?m)^[ \t]*\d+[ \t]*\| ?", "", source["code"])
                     with _RECEIPT_LOCK:

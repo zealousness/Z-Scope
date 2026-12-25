@@ -131,10 +131,15 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
                 return
 
     def end_headers(self):
-        # Avoid stale dashboard cache causing old broken JS to persist in browser.
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-        self.send_header("Pragma", "no-cache")
-        self.send_header("Expires", "0")
+        # Version-locked vendor bundles can be cached by the browser; keep API
+        # responses and first-party dashboard scripts non-cached so edits apply immediately.
+        path = urlparse(getattr(self, "path", "") or "").path
+        if getattr(self, "command", "") in ("GET", "HEAD") and path.startswith("/vendor/"):
+            self.send_header("Cache-Control", "public, max-age=86400")
+        else:
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
         super().end_headers()
 
     def _knowledge_route(self, method):

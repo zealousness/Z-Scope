@@ -233,8 +233,14 @@ def test_helper_replay_default_rule_and_current_contract(helper_project):
         assess_protocol_candidate(altered, helper_project[0], helper_project[2])["state"]
         == "pending"
     )
+    from test_lifecycle_paths import RULE
+
     policy = EffectiveRuleSet.build(RuleCatalog.builtin(), language="c_cpp", backend="clang").policy
-    assert not candidates(helper_project, "nested_uaf", policy)
+    assert candidates(helper_project, "nested_uaf", policy)
+    disabled_policy = EffectiveRuleSet.build(
+        RuleCatalog.builtin(), language="c_cpp", backend="clang", disabled_ids=[RULE]
+    ).policy
+    assert not candidates(helper_project, "nested_uaf", disabled_policy)
     registry = default_local_pattern_semantics().contracts
     (contract,) = registry.find_for_call("pthread_mutex_unlock")
     registry.add(

@@ -103,6 +103,15 @@ public:
       parameters.push_back(std::move(identity));
     }
     if (cfg) {
+      llvm::DenseMap<const Stmt *, unsigned> cfgStmtBlocks;
+      for (const auto *block : *cfg) {
+        for (const auto &element : *block) {
+          if (auto statement = element.getAs<CFGStmt>()) {
+            if (const Stmt *cfgStmt = statement->getStmt())
+              cfgStmtBlocks.try_emplace(cfgStmt, block->getBlockID());
+          }
+        }
+      }
       for (const auto *block : *cfg) {
         unsigned ordinal = 0;
         for (const auto &element : *block) {
@@ -223,7 +232,10 @@ public:
             appendValues(uses, stmt);
           }
           unsigned nestedCalls = 0;
-          nestedCalls = appendNestedCallEvents(events, stmt, block->getBlockID(), ordinal, cleanup);
+          bool sameBlockNestedCfgCall = false;
+          nestedCalls = appendNestedCallEvents(
+            events, stmt, block->getBlockID(), ordinal, cleanup, cfgStmtBlocks,
+            sameBlockNestedCfgCall);
           bool directNestedCallTransfer = false;
           if (const auto *declaration = dyn_cast<DeclStmt>(stmt)) {
             const VarDecl *initialized = nullptr;
@@ -245,8 +257,9 @@ public:
           // A nested call already represents the value transfer into the
           // declaration/assignment target only when the call is the entire
           // RHS. A call embedded in a larger expression needs the outer event.
-          if (nestedCalls && (kind == "declaration_initializer" || kind == "assignment" ||
-                              kind == "compound_assignment") && directNestedCallTransfer)
+          if ((nestedCalls || sameBlockNestedCfgCall) &&
+              (kind == "declaration_initializer" || kind == "assignment" ||
+               kind == "compound_assignment") && directNestedCallTransfer)
             continue;
           std::string eventId = std::to_string(block->getBlockID()) + ":" + std::to_string(ordinal);
           const auto *constant = dyn_cast<Expr>(stmt);
@@ -262,7 +275,8 @@ public:
               sourceExpression = written.getRawIdentifier().str();
           }
           const bool waitConstantMacro = containsMacro(stmt) && waitConstantOnlyMacros(stmt);
-          events.push_back(Object{{"event_id", eventId}, {"event_kind", kind}, {"resource_family", family},
+          const bool isMacroStmt = stmt->getBeginLoc().isMacroID();
+          Object eventRow{{"event_id", eventId}, {"event_kind", kind}, {"resource_family", family},
             {"block", block->getBlockID()}, {"ordinal", ordinal++},
             {"location", begin.json()}, {"end", state.location(stmt->getEndLoc()).json()},
             {"ast_kind", stmt->getStmtClassName()}, {"expression", std::move(sourceExpression)},
@@ -272,12 +286,17 @@ public:
             {"assignment_value", assignmentValue},
             {"argument_objects", std::move(argumentObjects)}, {"argument_uses", std::move(argumentUses)},
             {"defs", std::move(defs)},
-            {"uses", std::move(uses)}, {"macro_expansion", stmt->getBeginLoc().isMacroID()},
+            {"uses", std::move(uses)}, {"macro_expansion", isMacroStmt},
             {"contains_macro", containsMacro(stmt)}, {"null_pointer_constant", nullConstant},
             {"pthread_timed_wait", timedWait(dyn_cast<CallExpr>(stmt))},
             {"pthread_wait_constant_macro", waitConstantMacro},
             {"pthread_wait_constant_expression", waitConstantMacro && isa<Expr>(stmt) ? expression(cast<Expr>(stmt)) : ""},
-            {"pthread_cleanup", cleanup.marker(stmt)}});
+            {"pthread_cleanup", cleanup.marker(stmt)}};
+          if (isMacroStmt) {
+            eventRow["spelling_location"] = state.location(stmt->getBeginLoc(), true).json();
+            eventRow["spelling_end"] = state.location(stmt->getEndLoc(), true).json();
+          }
+          events.push_back(std::move(eventRow));
         }
         unsigned successorIndex = 0;
         const auto *condition = dyn_cast_or_null<Expr>(block->getTerminatorCondition());
@@ -364,9 +383,28 @@ private:
     }
   };
   class CallCollector : public RecursiveASTVisitor<CallCollector> {
+    const Stmt *root = nullptr;
+    unsigned ownerBlock = 0;
+    const llvm::DenseMap<const Stmt *, unsigned> *cfgStmtBlocks = nullptr;
   public:
     std::vector<const CallExpr *> calls;
     std::vector<const AtomicExpr *> atomics;
+    bool skippedSameBlock = false;
+    CallCollector() = default;
+    CallCollector(const Stmt *rootStmt, unsigned blockId,
+                  const llvm::DenseMap<const Stmt *, unsigned> &blocks)
+        : root(rootStmt), ownerBlock(blockId), cfgStmtBlocks(&blocks) {}
+    bool TraverseStmt(Stmt *stmt) {
+      if (!stmt) return true;
+      if (cfgStmtBlocks && stmt != root) {
+        auto it = cfgStmtBlocks->find(stmt);
+        if (it != cfgStmtBlocks->end()) {
+          if (it->second == ownerBlock) skippedSameBlock = true;
+          return true;
+        }
+      }
+      return RecursiveASTVisitor<CallCollector>::TraverseStmt(stmt);
+    }
     bool VisitCallExpr(CallExpr *expr) {
       calls.push_back(expr);
       return true;
@@ -377,9 +415,12 @@ private:
     }
   };
   unsigned appendNestedCallEvents(Array &events, const Stmt *stmt,
-                                  unsigned blockId, unsigned &ordinal, const PthreadCleanup &cleanup) {
-    CallCollector collector;
+                                  unsigned blockId, unsigned &ordinal, const PthreadCleanup &cleanup,
+                                  const llvm::DenseMap<const Stmt *, unsigned> &cfgStmtBlocks,
+                                  bool &sameBlockNestedCfgCall) {
+    CallCollector collector(stmt, blockId, cfgStmtBlocks);
     collector.TraverseStmt(const_cast<Stmt *>(stmt));
+    sameBlockNestedCfgCall = collector.skippedSameBlock;
     unsigned emitted = 0;
     for (const auto *call : collector.calls) {
       if (call == stmt) continue;
@@ -409,7 +450,8 @@ private:
       auto result = acquisitionIdentity(call);
       if (!result.empty()) defs.push_back(std::move(result));
       std::string eventId = std::to_string(blockId) + ":" + std::to_string(ordinal);
-      events.push_back(Object{{"event_id", eventId}, {"event_kind", "call"},
+      const bool isMacroCall = call->getBeginLoc().isMacroID();
+      Object callRow{{"event_id", eventId}, {"event_kind", "call"},
         {"resource_family", ""}, {"block", blockId}, {"ordinal", ordinal++},
         {"location", state.location(call->getBeginLoc()).json()},
         {"end", state.location(call->getEndLoc()).json()}, {"ast_kind", call->getStmtClassName()},
@@ -419,9 +461,14 @@ private:
         {"return_value", ""}, {"assignment_target", ""}, {"assignment_value", ""},
         {"argument_objects", std::move(argumentObjects)},
         {"argument_uses", std::move(argumentUses)}, {"defs", std::move(defs)},
-        {"uses", std::move(uses)}, {"macro_expansion", call->getBeginLoc().isMacroID()},
+        {"uses", std::move(uses)}, {"macro_expansion", isMacroCall},
         {"pthread_cleanup", cleanup.marker(call)},
-        {"pthread_timed_wait", timedWait(call)}});
+        {"pthread_timed_wait", timedWait(call)}};
+      if (isMacroCall) {
+        callRow["spelling_location"] = state.location(call->getBeginLoc(), true).json();
+        callRow["spelling_end"] = state.location(call->getEndLoc(), true).json();
+      }
+      events.push_back(std::move(callRow));
       ++emitted;
     }
     // Clang represents __atomic_* and __sync_* builtins as AtomicExpr rather
@@ -452,7 +499,8 @@ private:
         {"canonical_signature", atomic->getType().getCanonicalType().getAsString()},
         {"external_linkage", true}, {"has_definition", false},
         {"is_system_header", false}, {"compiler_intrinsic", true}};
-      events.push_back(Object{{"event_id", eventId}, {"event_kind", "compiler_intrinsic"},
+      const bool isMacroAtomic = atomic->getBeginLoc().isMacroID();
+      Object atomicRow{{"event_id", eventId}, {"event_kind", "compiler_intrinsic"},
         {"resource_family", ""}, {"block", blockId}, {"ordinal", ordinal++},
         {"location", state.location(atomic->getBeginLoc()).json()},
         {"end", state.location(atomic->getEndLoc()).json()}, {"ast_kind", "AtomicExpr"},
@@ -462,8 +510,13 @@ private:
         {"assignment_target", ""}, {"assignment_value", ""},
         {"argument_objects", std::move(argumentObjects)},
         {"argument_uses", std::move(argumentUses)}, {"defs", std::move(defs)},
-        {"uses", std::move(uses)}, {"macro_expansion", atomic->getBeginLoc().isMacroID()},
-        {"pthread_cleanup", cleanup.marker(atomic)}, {"pthread_timed_wait", Object{}}});
+        {"uses", std::move(uses)}, {"macro_expansion", isMacroAtomic},
+        {"pthread_cleanup", cleanup.marker(atomic)}, {"pthread_timed_wait", Object{}}};
+      if (isMacroAtomic) {
+        atomicRow["spelling_location"] = state.location(atomic->getBeginLoc(), true).json();
+        atomicRow["spelling_end"] = state.location(atomic->getEndLoc(), true).json();
+      }
+      events.push_back(std::move(atomicRow));
       ++emitted;
     }
     return emitted;

@@ -64,7 +64,9 @@ def _summary(job: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def list_jobs(path: Path, args: dict[str, Any]) -> dict[str, Any]:
+def list_jobs(
+    path: Path, args: dict[str, Any], *, adapter: McpJobsAdapter | None = None
+) -> dict[str, Any]:
     """Page the shared adapter's project list without opening individual logs."""
     status = args.get("status")
     if "status" in args and status not in JOB_STATUSES:
@@ -74,15 +76,27 @@ def list_jobs(path: Path, args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("limit must be between 1 and 100")
     if offset < 0:
         raise ValueError("offset must be non-negative")
-    result = McpJobsAdapter(path).list_summaries()
+    jobs_adapter = adapter if adapter is not None else McpJobsAdapter(path)
+    result = jobs_adapter.list_summaries(status=status, limit=limit, offset=offset)
     if not result["success"]:
         return result
     data = result["data"]
-    # The store orders by (created_at, job_id) ascending. Keep latest_job_id
-    # and create capability project-wide even when an active job is filtered out.
+    end = offset + limit
+    if "total" in data and "filtered_total" in data:
+        filtered_total = int(data["filtered_total"])
+        data.update(
+            jobs=[_summary(job) for job in data["jobs"]],
+            total=int(data["total"]),
+            filtered_total=filtered_total,
+            offset=offset,
+            limit=limit,
+            has_more=end < filtered_total,
+            next_offset=end if end < filtered_total else None,
+        )
+        return result
+    # Fallback for mock adapters returning the unpaged list() shape.
     jobs = data["jobs"]
     matches = [job for job in reversed(jobs) if status is None or job["status"] == status]
-    end = offset + limit
     data.update(
         jobs=[_summary(job) for job in matches[offset:end]],
         total=len(jobs),

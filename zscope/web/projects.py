@@ -182,6 +182,7 @@ class ProjectLibrary:
         self._lock = threading.RLock()
         self._contexts: dict[str, tuple[str, ProjectContext]] = {}
         self._recent: OrderedDict[str, None] = OrderedDict()
+        self._registry_cache: tuple[tuple[int, int, int, int], list[dict[str, str]], dict[str, dict[str, str]]] | None = None
 
     @staticmethod
     def project_id(path: Path) -> str:
@@ -189,9 +190,16 @@ class ProjectLibrary:
 
         return project_id(path)
 
-    def _read(self) -> list[dict[str, str]]:
-        if not self.registry.exists():
-            return []
+    def _read_cached(self) -> tuple[list[dict[str, str]], dict[str, dict[str, str]]]:
+        try:
+            st = self.registry.stat()
+        except FileNotFoundError:
+            self._registry_cache = None
+            return [], {}
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        cached = self._registry_cache
+        if cached is not None and cached[0] == stamp:
+            return cached[1], cached[2]
         data = json.loads(self.registry.read_text(encoding="utf-8"))
         if (
             not isinstance(data, dict)
@@ -199,19 +207,27 @@ class ProjectLibrary:
             or not isinstance(data.get("projects"), list)
         ):
             raise ValueError("项目列表格式无效，请检查用户目录中的 projects.json")
-        rows = []
+        rows: list[dict[str, str]] = []
+        by_id: dict[str, dict[str, str]] = {}
         for row in data["projects"]:
             if isinstance(row, dict) and isinstance(row.get("config_path"), str):
                 path = Path(row["config_path"])
                 if path.is_absolute():
-                    rows.append(
-                        {
-                            "project_id": self.project_id(path),
-                            "config_path": str(path),
-                            "last_opened": str(row.get("last_opened", "")),
-                        }
-                    )
-        return rows[:100]
+                    entry = {
+                        "project_id": self.project_id(path),
+                        "config_path": str(path),
+                        "last_opened": str(row.get("last_opened", "")),
+                    }
+                    rows.append(entry)
+                    if len(rows) <= 100 and entry["project_id"] not in by_id:
+                        by_id[entry["project_id"]] = entry
+        rows = rows[:100]
+        self._registry_cache = (stamp, rows, by_id)
+        return rows, by_id
+
+    def _read(self) -> list[dict[str, str]]:
+        rows, _ = self._read_cached()
+        return list(rows)
 
     def _remember(self, path: Path) -> dict[str, str]:
         row = {
@@ -220,6 +236,7 @@ class ProjectLibrary:
             "last_opened": datetime.now(timezone.utc).isoformat(),
         }
         with self._lock, self._registry_lock():
+            self._registry_cache = None
             rows = [row] + [r for r in self._read() if r["project_id"] != row["project_id"]]
             self.registry.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.registry.with_name(
@@ -236,6 +253,7 @@ class ProjectLibrary:
                 )
                 temporary.chmod(0o600)
                 os.replace(temporary, self.registry)
+                self._registry_cache = None
             finally:
                 temporary.unlink(missing_ok=True)
         return row
@@ -366,7 +384,8 @@ class ProjectLibrary:
 
     def resolve_path(self, project_id: str) -> Path:
         with self._lock:
-            row = next((r for r in self._read() if r["project_id"] == project_id), None)
+            _, by_id = self._read_cached()
+            row = by_id.get(project_id)
             if row is None:
                 raise ValueError("请先选择项目；请求不会自动绑定另一工程")
             path = Path(row["config_path"])

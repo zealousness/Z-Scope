@@ -194,13 +194,14 @@ def test_target_table_rewrite_invalidates_receipt_and_old_path(linked_project):
     assert not result["complete"] and not result["observations"]  # Old native/contract snapshot.
 
 
-def test_current_linked_path_obeys_default_disabled_rule(linked_project):
+def test_current_linked_path_obeys_default_enabled_and_disabled_policy(linked_project):
     from test_lifecycle_paths import candidates, RULE
     from zscope.rules.catalog import EffectiveRuleSet, RuleCatalog
 
     index, root, registry, _, _ = linked_project
     for enabled, disabled, present in [
-        ([], [], False),
+        ([], [], True),
+        ([], [RULE], False),
         ([RULE], [], True),
         ([RULE], [RULE], False),
     ]:

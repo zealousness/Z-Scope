@@ -8,6 +8,9 @@ ordinary reader. The index is process-local and never writes to the project.
 from __future__ import annotations
 
 from binascii import unhexlify
+from collections import OrderedDict
+from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
 import json
@@ -15,10 +18,20 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, BinaryIO, Callable, Iterable, cast
 import weakref
 
-from .shared_objects import ObjectDecoder, SharedDict, SharedList, STORAGE_SCHEMA, node_digest
+from .shared_objects import (
+    _COMPACT,
+    ObjectDecoder,
+    ObjectEncoder,
+    SharedDict,
+    SharedList,
+    STORAGE_SCHEMA,
+    StreamingObjectEncoder,
+    node_digest,
+)
 
 _HEADER = re.compile(
     rb'{"storage_schema":"'
@@ -49,22 +62,40 @@ class IndexProgress:
         self.current: dict[str, int] | None = None
 
     def build(
-        self, stream: BinaryIO, *, validate_nodes: bool = False, hasher: Any = None
+        self,
+        stream: BinaryIO,
+        *,
+        validate_nodes: bool = False,
+        hasher: Any = None,
+        bounds: list[int] | None = None,
     ) -> dict[bytes, int]:
         try:
-            return _index(stream, validate_nodes=validate_nodes, progress=self, hasher=hasher)
+            if bounds is None:
+                return _index(stream, validate_nodes=validate_nodes, progress=self, hasher=hasher)
+            return _index(
+                stream,
+                validate_nodes=validate_nodes,
+                progress=self,
+                hasher=hasher,
+                bounds=bounds,
+            )
         finally:
             self.current = None
 
 
 def _index(
-    stream: BinaryIO, *, validate_nodes: bool = False, progress: IndexProgress | None = None,
+    stream: BinaryIO,
+    *,
+    validate_nodes: bool = False,
+    progress: IndexProgress | None = None,
     hasher: Any = None,
+    bounds: list[int] | None = None,
 ) -> dict[bytes, int]:
     """Check the content addresses, including orphans and forward references."""
     offsets: dict[bytes, int] = {}
     validator = _NodeValidator() if validate_nodes else None
     base = stream.tell()
+    table_start = base
     block = bytearray()
     total = os.fstat(stream.fileno()).st_size if progress else 0
     while True:
@@ -121,6 +152,8 @@ def _index(
             if marker < 0:
                 if 0 in offsets.values():
                     raise ValueError("missing shared JSON reference")
+                if bounds is not None:
+                    bounds[:] = [table_start, base + end]
                 return offsets
             pos = end + 1
         del block[:pos]
@@ -129,10 +162,24 @@ def _index(
 
 class _Nodes:
 
-    def __init__(self, stream: BinaryIO, offsets: dict[bytes, int], digest: str = "") -> None:
+    def __init__(
+        self,
+        stream: BinaryIO,
+        offsets: dict[bytes, int],
+        digest: str = "",
+        *,
+        table_start: int = 0,
+        table_end: int = 0,
+        patch_appends: int = 0,
+        patch_bytes: int = 0,
+    ) -> None:
         self.stream = stream
         self.offsets = offsets
         self.digest = digest
+        self.table_start = table_start
+        self.table_end = table_end
+        self.patch_appends = patch_appends
+        self.patch_bytes = patch_bytes
         weakref.finalize(self, stream.close)
 
     def _location(self, key: str) -> tuple[int, int]:
@@ -177,6 +224,11 @@ class _Body(list):
 def iter_report_rows(rows: list[Any]) -> Iterable[Any]:
     """Yield transient rows for read-only reductions without pinning the entire list."""
     if isinstance(rows, SharedList) and rows._cache is None:
+        if isinstance(rows, _IndexedList) and rows._loaded:
+            return (
+                rows._loaded[i] if i in rows._loaded else rows._decoder.decode(row)
+                for i, row in enumerate(rows._body)
+            )
         return (rows._decoder.decode(row) for row in rows._body)
     return rows
 
@@ -210,8 +262,10 @@ def same_report_content(left: Any, right: Any) -> bool:
 class _IndexedDict(SharedDict):
     """A single .get() must not expand every sibling, e.g. the analysis trace."""
 
-    def __init__(self, decoder: ObjectDecoder, body: list[Any]) -> None:
-        super().__init__(decoder, body)
+    def __init__(
+        self, decoder: ObjectDecoder, body: list[Any], *, ref_key: str | None = None
+    ) -> None:
+        super().__init__(decoder, body, ref_key=ref_key)
         self._fields = dict(body)
         self._loaded: dict[str, Any] = {}
 
@@ -223,20 +277,93 @@ class _IndexedDict(SharedDict):
             loaded[key] = self._decoded_child(self._fields[key])
         return loaded[key]
 
+    def __setitem__(self, key: str, value: Any) -> None:
+        if self._cache is None:
+            self._mark_changed()
+            self._loaded[key] = value
+            dict.__setitem__(self, key, None)
+            return
+        super().__setitem__(key, value)
+
     def get(self, key: str, default: Any = None) -> Any:
         return self[key] if key in self else default
 
     def _data(self) -> dict[str, Any]:
         if self._cache is None:
-            self._cache = {key: self[key] for key in self._fields}
+            self._cache = {key: self[key] for key in dict.keys(self)}
             self._loaded = self._cache
         return self._cache
 
     def __deepcopy__(self, memo):
         # A nested edit can mark us dirty before all siblings have been read.
         if self._dirty:
-            self._data()
-        return super().__deepcopy__(memo)
+            data = self._data()
+            result = _IndexedDict(self._decoder, [])
+            memo[id(self)] = result
+            result._dirty = True
+            result._cache = deepcopy(data, memo)
+            result._loaded = result._cache
+            dict.update(result, ((k, None) for k in result._cache))
+            return result
+        result = _IndexedDict(self._decoder, self._body, ref_key=self._ref_key)
+        memo[id(self)] = result
+        return result
+
+
+class _IndexedList(SharedList):
+    """A single [index] access must not decode every sibling row."""
+
+    def __init__(
+        self, decoder: ObjectDecoder, body: list[Any], *, ref_key: str | None = None
+    ) -> None:
+        super().__init__(decoder, body, ref_key=ref_key)
+        self._loaded: dict[int, Any] = {}
+
+    def __getitem__(self, key):
+        if self._cache is not None or not isinstance(key, int):
+            return super().__getitem__(key)
+        length = len(self._body)
+        idx = key + length if key < 0 else key
+        if not 0 <= idx < length:
+            raise IndexError("list index out of range")
+        loaded = self._loaded
+        if idx not in loaded:
+            loaded[idx] = self._decoded_child(self._body[idx])
+        return loaded[idx]
+
+    def __setitem__(self, key, value):
+        if self._cache is None and isinstance(key, int):
+            length = len(self._body)
+            idx = key + length if key < 0 else key
+            if not 0 <= idx < length:
+                raise IndexError("list assignment index out of range")
+            self._mark_changed()
+            self._loaded[idx] = value
+            return
+        super().__setitem__(key, value)
+
+    def _data(self) -> list[Any]:
+        if self._cache is None:
+            loaded = self._loaded
+            self._cache = [
+                loaded[i] if i in loaded else self._decoded_child(v)
+                for i, v in enumerate(self._body)
+            ]
+            self._loaded.clear()
+        return self._cache
+
+    def __deepcopy__(self, memo):
+        if self._dirty:
+            data = self._data()
+            result = _IndexedList(self._decoder, [])
+            memo[id(self)] = result
+            result._dirty = True
+            result._cache = deepcopy(data, memo)
+            list.__setitem__(result, slice(None), [None] * len(result._cache))
+            return result
+        result = _IndexedList(self._decoder, self._body, ref_key=self._ref_key)
+        memo[id(self)] = result
+        return result
 
 
 class _RowDecoder(ObjectDecoder):
@@ -321,14 +448,19 @@ class _IndexedDecoder(_NodeValidator):
             key = encoded[1]
             existing = self._maps.get(key)
             if existing is not None:
-                return _IndexedDict(self, existing)
+                return _IndexedDict(self, existing, ref_key=key)
             encoded = self.objects[key]
             self._validate(encoded)
             if encoded[0] == "map":
                 body = self._maps.setdefault(key, _Body(encoded[1]))
-                return _IndexedDict(self, body)
+                return _IndexedDict(self, body, ref_key=key)
+            if encoded[0] == "list":
+                return _IndexedList(self, encoded[1], ref_key=key)
+            return super().decode(encoded)
         if encoded[0] == "map":
             return _IndexedDict(self, encoded[1])
+        if encoded[0] == "list":
+            return _IndexedList(self, encoded[1])
         return super().decode(encoded)
 
 
@@ -343,10 +475,20 @@ def open_indexed_report(
             return None
         stream.seek(match.end())
         hasher = hashlib.sha256(match[0])
+        bounds: list[int] = []
         offsets = (progress or IndexProgress()).build(
-            stream, validate_nodes=validate_nodes, hasher=hasher
+            stream, validate_nodes=validate_nodes, hasher=hasher, bounds=bounds
         )
-        decoder = _IndexedDecoder(_Nodes(stream, offsets, hasher.hexdigest()))
+        table_start, table_end = bounds if len(bounds) == 2 else (0, 0)
+        decoder = _IndexedDecoder(
+            _Nodes(
+                stream,
+                offsets,
+                hasher.hexdigest(),
+                table_start=table_start,
+                table_end=table_end,
+            )
+        )
         return decoder.decode(["ref", match[1].decode()])
     except BaseException:
         stream.close()
@@ -367,7 +509,255 @@ def verified_edit_copy(path: Path, report: Any) -> dict[str, Any] | None:
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != nodes.digest:
             return None
-    return _IndexedDict(_IndexedDecoder(nodes), report._body)
+    return _IndexedDict(_IndexedDecoder(nodes), report._body, ref_key=report._ref_key)
+
+
+_PATCH_HEADER_LEN = (
+    len(StreamingObjectEncoder._prefix)
+    + len(StreamingObjectEncoder._placeholder)
+    + len(b',"objects":{')
+)
+_PATCH_MAX_APPENDS = 64
+_PATCH_MAX_NEW_OBJECTS = 8192
+
+
+@dataclass(frozen=True)
+class SharedWriteMeta:
+    offsets: dict[bytes, int]
+    digest: str
+    root_ref: str
+    table_start: int
+    table_end: int
+    patch_appends: int = 0
+    patch_bytes: int = 0
+
+
+def open_indexed_from_meta(stream: BinaryIO, meta: SharedWriteMeta, digest: str) -> Any:
+    """Attach an indexed view directly to a freshly written file without re-scanning it."""
+    nodes = _Nodes(
+        stream,
+        meta.offsets,
+        digest,
+        table_start=meta.table_start,
+        table_end=meta.table_end,
+        patch_appends=meta.patch_appends,
+        patch_bytes=meta.patch_bytes,
+    )
+    return _IndexedDecoder(nodes).decode(["ref", meta.root_ref])
+
+
+class _PatchAborted(Exception):
+    """Signal fallback to full StreamingObjectEncoder when an edit is too large to patch."""
+
+
+class _PatchEncoder(ObjectEncoder):
+    """Encode only dirty paths against a verified base object table."""
+
+    def __init__(self, base_nodes: _Nodes, *, max_new_bytes: int) -> None:
+        super().__init__()
+        self._base_nodes = base_nodes
+        self._base_offsets = base_nodes.offsets
+        self._new_seen: set[bytes] = set()
+        self.new_objects: list[tuple[bytes, str, bytes]] = []
+        self.new_bytes = 0
+        self._max_new_bytes = max_new_bytes
+        self.serialization_seconds = 0.0
+
+    def _has_emitted_ref(self, uid: str) -> bool:
+        digest = unhexlify(uid)
+        return digest in self._base_offsets or digest in self._new_seen
+
+    def _record_new(self, digest: bytes, uid: str, data: bytes) -> None:
+        if (
+            len(self.new_objects) >= _PATCH_MAX_NEW_OBJECTS
+            or self.new_bytes + len(data) + 68 > self._max_new_bytes
+        ):
+            raise _PatchAborted
+        if len(data) >= (1 << 32):
+            raise ValueError("shared JSON object exceeds 4 GiB")
+        self._new_seen.add(digest)
+        self.new_objects.append((digest, uid, data))
+        self.new_bytes += len(data) + 68
+
+    def intern(self, node: Any) -> list[Any]:
+        started = time.monotonic()
+        data = _COMPACT.encode(node).encode()
+        self.serialization_seconds += time.monotonic() - started
+        digest = hashlib.sha256(data).digest()
+        uid = digest.hex()
+        if digest not in self._base_offsets and digest not in self._new_seen:
+            self._record_new(digest, uid, data)
+        return ["ref", uid]
+
+    def encode(self, value: Any) -> list[Any]:
+        if isinstance(value, (SharedDict, SharedList)):
+            same_source = getattr(value._decoder, "objects", None) is self._base_nodes
+            if not value._dirty:
+                if same_source:
+                    if value._ref_key and unhexlify(value._ref_key) in self._base_offsets:
+                        return ["ref", value._ref_key]
+                    node = ["map" if isinstance(value, SharedDict) else "list", value._body]
+                    return self.intern(node)
+                if value._ref_key and self._has_emitted_ref(value._ref_key):
+                    return ["ref", value._ref_key]
+                node = ["map" if isinstance(value, SharedDict) else "list", value._body]
+                self._import_refs(node, value._decoder)
+                return self.intern(node)
+            if same_source and value._cache is None:
+                identity = id(value)
+                if identity in self._active:
+                    raise ValueError("cyclic JSON value")
+                self._active.add(identity)
+                try:
+                    if isinstance(value, _IndexedDict):
+                        loaded = value._loaded
+                        fields = value._fields
+                        node = [
+                            "map",
+                            [
+                                [
+                                    str(k),
+                                    self.encode(loaded[k]) if k in loaded else fields[k],
+                                ]
+                                for k in dict.keys(value)
+                            ],
+                        ]
+                        return self.intern(node)
+                    if isinstance(value, _IndexedList):
+                        loaded_rows = value._loaded
+                        node = [
+                            "list",
+                            [
+                                self.encode(loaded_rows[i]) if i in loaded_rows else encoded_item
+                                for i, encoded_item in enumerate(value._body)
+                            ],
+                        ]
+                        return self.intern(node)
+                finally:
+                    self._active.remove(identity)
+        return super().encode(value)
+
+    def _import_object(self, uid: str, decoder: Any) -> None:
+        digest = unhexlify(uid)
+        if digest in self._base_offsets or digest in self._new_seen:
+            return
+        original = decoder.objects[uid]
+        validate = getattr(decoder, "_validate", None)
+        if callable(validate):
+            validate(original)
+        started = time.monotonic()
+        data = _COMPACT.encode(original).encode()
+        self.serialization_seconds += time.monotonic() - started
+        if hashlib.sha256(data).digest() != digest:
+            raise ValueError("shared JSON integrity failure")
+        self._record_new(digest, uid, data)
+        self._import_refs(original, decoder)
+
+
+def write_patched_shared(
+    stream: BinaryIO, value: Any
+) -> tuple[dict[str, float], SharedWriteMeta] | None:
+    """Copy verified base objects verbatim and append only newly created nodes."""
+    if not hasattr(os, "pread") or not isinstance(value, _IndexedDict):
+        return None
+    source_nodes = getattr(value._decoder, "objects", None)
+    if (
+        not isinstance(source_nodes, _Nodes)
+        or source_nodes.stream.closed
+        or source_nodes.table_start != _PATCH_HEADER_LEN
+        or source_nodes.table_end <= source_nodes.table_start
+        or not source_nodes.offsets
+    ):
+        return None
+    base_table_bytes = source_nodes.table_end - source_nodes.table_start
+    if (
+        source_nodes.patch_appends >= _PATCH_MAX_APPENDS
+        or source_nodes.patch_bytes * 20 >= base_table_bytes
+    ):
+        return None
+
+    started = time.monotonic()
+    encoder = _PatchEncoder(
+        source_nodes, max_new_bytes=max(16 * 1024 * 1024, base_table_bytes // 10)
+    )
+    try:
+        root_node = encoder.encode(value)
+    except _PatchAborted:
+        return None
+    if (
+        not isinstance(root_node, list)
+        or len(root_node) != 2
+        or root_node[0] != "ref"
+        or not isinstance(root_node[1], str)
+    ):
+        return None
+    root_bytes = _COMPACT.encode(root_node).encode()
+    if len(root_bytes) != len(StreamingObjectEncoder._placeholder):
+        return None
+
+    header = StreamingObjectEncoder._prefix + root_bytes + b',"objects":{'
+    hasher = hashlib.sha256(header)
+    write_seconds = 0.0
+    t_write = time.monotonic()
+    stream.write(header)
+    write_seconds += time.monotonic() - t_write
+
+    src_fd = source_nodes.stream.fileno()
+    pos = source_nodes.table_start
+    table_end = source_nodes.table_end
+    while pos < table_end:
+        chunk = os.pread(src_fd, min(_BLOCK, table_end - pos), pos)
+        if not chunk:
+            raise ValueError("truncated source shared JSON")
+        hasher.update(chunk)
+        t_write = time.monotonic()
+        stream.write(chunk)
+        write_seconds += time.monotonic() - t_write
+        pos += len(chunk)
+
+    cursor = table_end
+    added_offsets: dict[bytes, int] = {}
+    tail = bytearray()
+    for digest, uid, data in encoder.new_objects:
+        entry_prefix = b',"' + uid.encode("ascii") + b'":'
+        tail.extend(entry_prefix)
+        data_offset = cursor + len(entry_prefix)
+        added_offsets[digest] = (data_offset << 32) | len(data)
+        tail.extend(data)
+        cursor = data_offset + len(data)
+        if len(tail) >= 256 * 1024:
+            hasher.update(tail)
+            t_write = time.monotonic()
+            stream.write(tail)
+            write_seconds += time.monotonic() - t_write
+            tail.clear()
+    new_table_end = cursor
+    tail.extend(b"}}\n")
+    hasher.update(tail)
+    t_write = time.monotonic()
+    stream.write(tail)
+    write_seconds += time.monotonic() - t_write
+
+    merged_offsets = source_nodes.offsets.copy()
+    merged_offsets.update(added_offsets)
+    total_elapsed = time.monotonic() - started
+    timings = {
+        "serialization_seconds": encoder.serialization_seconds,
+        "write_seconds": write_seconds,
+        "object_table_seconds": max(
+            0.0, total_elapsed - encoder.serialization_seconds - write_seconds
+        ),
+    }
+    meta = SharedWriteMeta(
+        offsets=merged_offsets,
+        digest=hasher.hexdigest(),
+        root_ref=root_node[1],
+        table_start=len(header),
+        table_end=new_table_end,
+        patch_appends=source_nodes.patch_appends + 1,
+        patch_bytes=source_nodes.patch_bytes + (new_table_end - table_end),
+    )
+    return timings, meta
 
 
 class SnapshotMismatch(ValueError):
@@ -392,35 +782,36 @@ class VerifiedReport(tuple[dict[str, Any], Path]):
 class SnapshotReader:
     """Share verified offsets, never mutable issues or an open file."""
 
+    _INDEX_CACHE_LIMIT = 8
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._index: tuple[str, dict[bytes, int]] | None = None
+        self._indexes: OrderedDict[str, dict[bytes, int]] = OrderedDict()
         self.progress = IndexProgress()
 
     def read(self, path: Path, expected: str | None) -> Any:
         return self.read_with_digest(path, expected)[0]
 
     def read_with_digest(self, path: Path, expected: str | None = None) -> tuple[Any, str]:
-        from .json_io import LARGE_REPORT_BYTES, read_json_streaming
+        from .json_io import INDEXED_REPORT_BYTES, LARGE_REPORT_BYTES, read_json_streaming
         from .shared_objects import decode_storage
 
         stream = path.open("rb")
         transferred = False
         try:
             before = os.fstat(stream.fileno())
-            if before.st_size < LARGE_REPORT_BYTES:
+            if before.st_size < min(LARGE_REPORT_BYTES, INDEXED_REPORT_BYTES):
                 raw = stream.read()
                 digest = hashlib.sha256(raw).hexdigest()
                 if expected and digest != expected:
                     raise SnapshotMismatch
                 return decode_storage(json.loads(raw)), digest
             match = _HEADER.match(stream.read(256))
-            if expected or match is None:
+            if match is None:
                 stream.seek(0)
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 if expected and digest != expected:
                     raise SnapshotMismatch
-            if match is None:
                 stream.seek(0)
                 from .json_io import require_streaming_json
 
@@ -432,19 +823,48 @@ class SnapshotReader:
                 if os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns:
                     raise SnapshotMismatch
                 return result, digest
-            with self._lock:
-                if expected and self._index is not None and self._index[0] == digest:
-                    offsets = self._index[1]
-                else:
-                    self._index = None
-                    stream.seek(match.end())
-                    hasher = None if expected else hashlib.sha256(match[0])
-                    offsets = self.progress.build(stream, validate_nodes=True, hasher=hasher)
-                    if hasher is not None:
-                        digest = hasher.hexdigest()
+            cached_offsets: dict[bytes, int] | None = None
+            if expected:
+                with self._lock:
+                    cached_offsets = self._indexes.get(expected)
+                    if cached_offsets is not None:
+                        self._indexes.move_to_end(expected)
+            if cached_offsets is not None:
+                stream.seek(0)
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if digest != expected:
+                    raise SnapshotMismatch
                 if os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns:
                     raise SnapshotMismatch
-                self._index = digest, offsets
+                offsets = cached_offsets
+            else:
+                with self._lock:
+                    if expected and expected in self._indexes:
+                        cached_offsets = self._indexes[expected]
+                        self._indexes.move_to_end(expected)
+                    else:
+                        stream.seek(match.end())
+                        hasher = hashlib.sha256(match[0])
+                        offsets = self.progress.build(
+                            stream, validate_nodes=True, hasher=hasher
+                        )
+                        digest = hasher.hexdigest()
+                        if expected and digest != expected:
+                            raise SnapshotMismatch
+                        if os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns:
+                            raise SnapshotMismatch
+                        self._indexes[digest] = offsets
+                        self._indexes.move_to_end(digest)
+                        while len(self._indexes) > self._INDEX_CACHE_LIMIT:
+                            self._indexes.popitem(last=False)
+                if cached_offsets is not None:
+                    stream.seek(0)
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                    if digest != expected:
+                        raise SnapshotMismatch
+                    if os.fstat(stream.fileno()).st_ctime_ns != before.st_ctime_ns:
+                        raise SnapshotMismatch
+                    offsets = cached_offsets
             nodes = _Nodes(stream, offsets, digest)
             result = _IndexedDecoder(nodes).decode(["ref", match[1].decode()])
             transferred = True  # The decoded graph owns the descriptor via _Nodes.

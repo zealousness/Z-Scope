@@ -1,16 +1,16 @@
-# Z-SCOPE v1.3.8
+# Z-SCOPE v1.3.9
 
 [安装指南](#安装指南) · [快速上手](#快速上手) · [查看报告](#查看报告) · [配置字段参考](#配置字段参考) · [文档导航](docs/README.md) · [发布记录](docs/releases/README.md)
 
 **Z-SCOPE** 是一款在本地运行的 AI 静态分析工具，主要面向 C/C++ 工程，也提供 Java 预览版。它先读取源码和编译信息，再结合项目文档和大语言模型核对问题。你可以在报告中查看相关代码和判断依据，记录自己的复核意见。
 
-### v1.3.8 重点更新
+### v1.3.9 重点更新
 
-- **大报告按需读取。** 看问题列表时，工具只读取当前需要的内容。点开某条问题，再查看详细证据。
-- **离线报告自动分册。** 导出时可以查看进度。大报告会按问题数量和文件大小分册，每册都能单独打开和复核。
-- **离线复核可搜索整册。** 每页显示 100 条问题。翻页或切换问题时会保留草稿，完成后可以只提交改过的条目。
+- **候选收敛与低级误报修复。** 合并跨引擎同点候选与伴随拷贝长度候选，修复构造函数/指针参数成员所有权转移、已建模可变参/`va_list` 格式化包装器、封闭调用集受限分配，以及宏守卫与状态覆写等常见误报。
+- **大报告增量复核与加速读取。** 512 KiB 以上紧凑共享报告支持按单键/单索引惰性读取，复核写回改为块拷贝增量追加并直交热缓存；快照同步与 Review Memory 改为 SQLite 键索引查询。
+- **长扫描稳定性与内存治理。** 补齐验证窗口内存遥测与资源回收，修复已完成验证会话退出时的 `ConversationRecorder` 生命周期异常，改进后台作业调度和 WebUI/MCP 大报告体验。
 
-从 v1.3.7 升级可以沿用现有配置。详见 [v1.3.8 发布说明](docs/releases/v1.3.8.md)。
+从 v1.3.8 升级可以沿用现有配置。详见 [v1.3.9 发布说明](docs/releases/v1.3.9.md)。
 
 ---
 
@@ -20,13 +20,13 @@
 
 ### 方式一｜Linux 免安装包（推荐）
 
-运行 `uname -m` 查看机器架构，到 [v1.3.8 下载页](https://github.com/zealousness/Z-Scope/releases/tag/v1.3.8) 选择对应的 C/C++ 免安装包，同时下载 `SHA256SUMS`。包内已有 Python 3.13 和分析工具，模型服务和工程自身的依赖需要另行准备。
+运行 `uname -m` 查看机器架构，到 [v1.3.9 下载页](https://github.com/zealousness/Z-Scope/releases/tag/v1.3.9) 选择对应的 C/C++ 免安装包，同时下载 `SHA256SUMS`。包内已有 Python 3.13 和分析工具，模型服务和工程自身的依赖需要另行准备。
 
 以 x86_64 的 C/C++ 包为例，在下载目录中先按[离线安装指南](docs/guides/offline-installation.md)校验文件，再执行以下命令。
 
 ```bash
-tar -xzf zscope-1.3.8-linux-x86_64-cpp-portable.tar.gz
-export PATH="$PWD/zscope-1.3.8-linux-x86_64-cpp-portable/bin:$PATH"
+tar -xzf zscope-1.3.9-linux-x86_64-cpp-portable.tar.gz
+export PATH="$PWD/zscope-1.3.9-linux-x86_64-cpp-portable/bin:$PATH"
 zscope --version
 zscope-doctor --json-output
 ```
