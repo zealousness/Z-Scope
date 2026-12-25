@@ -69,6 +69,49 @@ def java_jar(name: str) -> Optional[Path]:
     return resource("java_jars", name)
 
 
+def bundle_manifest_digest() -> str:
+    """Return a stable SHA-256 over the portable bundle manifest, or empty string."""
+    import hashlib
+
+    root = bundle_root()
+    if root is None:
+        return ""
+    try:
+        return hashlib.sha256((root / "bundle.json").read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def normalize_bundle_path(path: str | Path) -> str:
+    """Convert any path inside the portable bundle into ``bundle:<posix-rel>``."""
+    raw = str(path)
+    root = bundle_root()
+    if root is None or not raw:
+        return raw
+    try:
+        resolved = Path(raw).resolve()
+        rel = resolved.relative_to(root).as_posix()
+        return f"bundle:{rel}"
+    except (OSError, ValueError):
+        return raw
+
+
+def expand_bundle_path(value: str) -> str:
+    """Restore a ``bundle:<posix-rel>`` token against the active portable bundle."""
+    if not value.startswith("bundle:"):
+        return value
+    root = bundle_root()
+    if root is None:
+        return value
+    rel = value.removeprefix("bundle:")
+    candidate = (root / rel).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"Bundle token escapes release root: {value}") from exc
+    return str(candidate)
+
+
 def bundled_executable(command: str) -> Optional[Path]:
     """Inspect a selected launcher's payload without changing tool selection.
 

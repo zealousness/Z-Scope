@@ -83,11 +83,27 @@ def file_digest(path: Path | str) -> str:
 
 
 def environment_identity() -> Dict[str, str]:
-    return {key: os.environ[key] for key in CLANG_ENVIRONMENT_KEYS if key in os.environ}
+    from ..common.portable import normalize_bundle_path
+
+    result: Dict[str, str] = {}
+    for key in CLANG_ENVIRONMENT_KEYS:
+        if key in os.environ:
+            result[key] = os.pathsep.join(
+                normalize_bundle_path(part) for part in os.environ[key].split(os.pathsep) if part
+            )
+    return result
 
 
 def bitcode_environment(environment: Mapping[str, str]) -> Dict[str, str]:
-    return {key: environment[key] for key in BITCODE_ENVIRONMENT_KEYS if key in environment}
+    from ..common.portable import normalize_bundle_path
+
+    result: Dict[str, str] = {}
+    for key in BITCODE_ENVIRONMENT_KEYS:
+        if key in environment:
+            result[key] = os.pathsep.join(
+                normalize_bundle_path(part) for part in environment[key].split(os.pathsep) if part
+            )
+    return result
 
 
 def executable_identity(

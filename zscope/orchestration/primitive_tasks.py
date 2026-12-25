@@ -29,9 +29,11 @@ class PrimitiveTasks:
     def __init__(self, config_path: Path):
         self.config_path = Path(config_path).resolve()
         self.root = self.config_path.parent
-        self.directory = self.root / ".zscope_snapshots" / "semantics"
+        from ..common.layout import config_scope_id, semantics_dir
+
+        self.directory = semantics_dir(self.root)
         self.db = self.directory / (
-            "tasks-" + canonical_digest(str(self.config_path))[:16] + ".sqlite3"
+            "tasks-" + config_scope_id(self.config_path) + ".sqlite3"
         )
 
     @contextmanager

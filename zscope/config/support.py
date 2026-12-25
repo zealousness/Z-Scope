@@ -1137,9 +1137,9 @@ def _parse_project_options(raw: Any, *, language: str, config_path: Path) -> Pro
         mode=_string(wiki_data.get("mode", "off"), "project.wiki.mode"),
         auto_maintain=_boolean(wiki_data.get("auto_maintain", False), "project.wiki.auto_maintain"),
         state_dir=_string(
-            wiki_data.get("state_dir", ".zscope_knowledge/wiki"), "project.wiki.state_dir"
+            wiki_data.get("state_dir", ".zscope/knowledge/wiki"), "project.wiki.state_dir"
         ),
-        imports_dir=_string(wiki_data.get("imports_dir", ".zscope_knowledge/imports"), "project.wiki.imports_dir"),
+        imports_dir=_string(wiki_data.get("imports_dir", ".zscope/knowledge/imports"), "project.wiki.imports_dir"),
         project_brief_enabled=_boolean(wiki_data.get("project_brief_enabled", True), "project.wiki.project_brief_enabled"),
         vision_llm_ref=(_string(wiki_data["vision_llm_ref"], "project.wiki.vision_llm_ref") if wiki_data.get("vision_llm_ref") is not None else None),
         vision_max_pages_per_doc=_positive_int(wiki_data.get("vision_max_pages_per_doc", 50), "project.wiki.vision_max_pages_per_doc"),

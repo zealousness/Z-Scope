@@ -321,7 +321,7 @@ class WikiConfig:
 
     mode: str = "off"  # off | build_only | shadow | active
     auto_maintain: bool = False
-    state_dir: str = ".zscope_knowledge/wiki"
+    state_dir: str = ".zscope/knowledge/wiki"
     compiler_enabled: bool = True
     document_exclude: List[str] = field(default_factory=list)
     explanatory_overrides: List[str] = field(default_factory=list)
@@ -335,7 +335,7 @@ class WikiConfig:
     max_wall_seconds: Optional[int] = None
     max_constraints: Optional[int] = None
 
-    imports_dir: str = ".zscope_knowledge/imports"
+    imports_dir: str = ".zscope/knowledge/imports"
     project_brief_enabled: bool = True
     vision_llm_ref: Optional[str] = None
     vision_max_pages_per_doc: int = 50
@@ -344,7 +344,7 @@ class WikiConfig:
         self.mode = str(self.mode or "off").strip().lower().replace("-", "_")
         if self.mode not in {"off", "build_only", "shadow", "active"}:
             raise ValueError("project.wiki.mode must be off, build_only, shadow, or active")
-        self.state_dir = str(self.state_dir or ".zscope_knowledge/wiki").strip()
+        self.state_dir = str(self.state_dir or ".zscope/knowledge/wiki").strip()
         if (
             not self.state_dir
             or Path(self.state_dir).is_absolute()
@@ -534,7 +534,7 @@ class IndexingConfig:
     clangd_path: str = "clangd"
     clang_frontend: str = "auto"
     clang_indexer_path: str = "zscope-clang-indexer"
-    knowledge_db_path: str = ".zscope_knowledge/code_knowledge.db"
+    knowledge_db_path: str = ".zscope/knowledge/code_knowledge.db"
     batch_size: int = 50
     max_clangd_threads: int = 8
     shared_cache_max_bytes: int = 512 * 1024 * 1024
@@ -618,7 +618,7 @@ class AnalysisConfig:
     max_recursion_depth: int = 3
     max_function_lines: int = 500
     max_tool_iterations: int = 50
-    snapshot_dir: str = ".zscope_snapshots"
+    snapshot_dir: str = ".zscope/snapshots"
     enable_snapshot_cache: bool = True
     validation_cache_entries: int = 4096
     user_config_db: str = (
@@ -1022,6 +1022,54 @@ class ConfigLoader:
             # Cached MCP does not execute providers, apply rollout control, or
             # create usage state. Public Config v3 parsing remains strict.
             return config
+        from ..common.layout import (
+            ensure_project_state_dir,
+            normalize_legacy_relpath,
+            read_project_meta,
+            record_project_origin,
+        )
+        from ..common.layout_migrate import migrate_legacy_layout
+
+        project_root = Path(config.project.project_root)
+        if project_root.is_dir():
+            raw_cc_init = getattr(config.project, "compile_commands_path", None)
+            raw_sem_init = getattr(config.project, "semantics_file", None)
+            migrate_legacy_layout(
+                project_root,
+                config_path=config.config_path,
+                compile_commands_path=Path(raw_cc_init) if raw_cc_init else None,
+                semantics_yaml=Path(raw_sem_init) if raw_sem_init else None,
+            )
+            prior_meta = read_project_meta(project_root)
+            origin_root_raw = str(prior_meta.get("origin_root") or "").strip()
+            raw_cc = getattr(config.project, "compile_commands_path", None)
+            if raw_cc and Path(raw_cc).is_file():
+                from ..retrieval.portable_identity import relocate_compile_commands
+
+                effective_db, reloc_report = relocate_compile_commands(
+                    Path(raw_cc),
+                    project_root,
+                    origin_root=Path(origin_root_raw) if origin_root_raw else None,
+                )
+                if reloc_report.get("relocated"):
+                    config.project.compile_commands_path = effective_db
+                    config.adaptive_spec["relocation_report"] = reloc_report
+                    logging.getLogger(__name__).info(
+                        "检测到项目路径变化（%s -> %s），已自动生成重定位编译数据库副本（适配 %d 条，跳过不可移植 %d 条）。",
+                        reloc_report.get("origin_root"),
+                        project_root,
+                        reloc_report.get("relocated_entries", 0),
+                        reloc_report.get("non_portable_entries", 0),
+                    )
+            wiki_cfg = getattr(config.project, "wiki", None)
+            if wiki_cfg is not None:
+                for attr in ("state_dir", "imports_dir"):
+                    val = str(getattr(wiki_cfg, attr, "") or "")
+                    mapped = normalize_legacy_relpath(val)
+                    if mapped != val and not (project_root / val).exists():
+                        setattr(wiki_cfg, attr, mapped)
+            ensure_project_state_dir(project_root)
+            record_project_origin(project_root)
         apply_persisted_rollout_policy(config)
         usage_event_path = Path(config.analysis.snapshot_dir) / (
             f"llm_usage_events_{uuid.uuid4().hex}.jsonl"

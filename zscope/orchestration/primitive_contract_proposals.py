@@ -2092,7 +2092,9 @@ def propose_contracts(
                 return finish(type(exc).__name__)
         raise AssertionError("bounded proposal loop did not exit")
 
-    cache_dir = root / ".zscope_snapshots" / "semantics" / "proposal-cache"
+    from ..common.layout import semantics_dir
+
+    cache_dir = semantics_dir(root) / "proposal-cache"
     source_digest = cache(file_sha256)
     model_digest = canonical_digest(
         {

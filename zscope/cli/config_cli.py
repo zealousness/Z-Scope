@@ -7,7 +7,7 @@ from copy import deepcopy
 import json
 import os
 import tempfile
-from typing import Any, Dict, List, Mapping, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import click
 import yaml
@@ -653,6 +653,85 @@ def migrate_semantics_command(
     click.echo(
         "Run --discover-primitives to resolve current native identities, then review every pending row."
     )
+
+
+@main.command("pack")
+@click.option(
+    "--config",
+    "config_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=Path("zscope.yaml"),
+    show_default=True,
+    help="Path to zscope.yaml.",
+)
+@click.option(
+    "--output",
+    "output_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Destination archive path (.zscope.tar.gz).",
+)
+@click.option(
+    "--include-secrets/--no-secrets",
+    default=True,
+    show_default=True,
+    help="Include .zscope/env credentials in the archive (default: include for direct copy).",
+)
+@click.option(
+    "--include-cache",
+    is_flag=True,
+    default=False,
+    help="Also include rebuildable bc/svf/joern/stat caches.",
+)
+def pack_command(
+    config_path: Path,
+    output_path: Optional[Path],
+    include_secrets: bool,
+    include_cache: bool,
+) -> None:
+    """Export project config and reusable .zscope/ state for another host."""
+    from ..common.bundle_pack import pack_project
+
+    try:
+        result = pack_project(
+            config_path,
+            output_path,
+            include_secrets=include_secrets,
+            include_cache=include_cache,
+        )
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    size_mb = result["size_bytes"] / (1024 * 1024)
+    click.echo(f"已导出项目包：{result['archive']}（{result['file_count']} 个文件，{size_mb:.2f} MiB）")
+    if result["has_secrets"]:
+        click.echo("提醒：该包已包含 .zscope/env 模型密钥，请仅在可信主机间传输。")
+    else:
+        click.echo("提醒：该包不含 API 密钥，导入到新主机后请在 Web 设置页填入或设置环境变量。")
+
+
+@main.command("unpack")
+@click.argument(
+    "archive_path",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
+@click.option(
+    "--into",
+    "destination",
+    type=click.Path(file_okay=False, path_type=Path),
+    required=True,
+    help="Target project directory.",
+)
+def unpack_command(archive_path: Path, destination: Path) -> None:
+    """Import a project pack into DESTINATION and verify file integrity."""
+    from ..common.bundle_pack import unpack_project
+
+    try:
+        result = unpack_project(archive_path, destination)
+    except Exception as exc:
+        raise click.ClickException(str(exc)) from exc
+    for message in result["messages"]:
+        click.echo(message)
+    click.echo(f"下一步：在该目录运行 zscope -c {result['config_path']}，或在 WebUI 打开该目录。")
 
 
 if __name__ == "__main__":

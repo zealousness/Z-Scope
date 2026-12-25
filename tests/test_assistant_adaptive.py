@@ -131,7 +131,7 @@ def test_probe_authenticates_every_slot_and_redacts_provider_echo(tmp_path, monk
     assert {row["slot"] for row in report["probes"]} == {1, 2, 3}
     assert all(row["endpoint"] == url for row in report["probes"])
     assert len({row["quota_fingerprint"] for row in report["probes"]}) == 3
-    marker = next((tmp_path / ".zscope_jobs").rglob("llm_probe.json"))
+    marker = next((tmp_path / ".zscope" / "jobs").rglob("llm_probe.json"))
     recorded = marker.read_text(encoding="utf-8") + json.dumps(report) + caplog.text
     assert not any(key in recorded for key in keys)
     cfg = ConfigLoader.load(str(path), read_only=True)

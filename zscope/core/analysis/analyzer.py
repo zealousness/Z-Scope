@@ -884,7 +884,7 @@ class Analyzer:
         try:
             state_dir = resolve_project_state_root(
                 root,
-                str(getattr(wiki, "state_dir", ".zscope_knowledge/wiki")),
+                str(getattr(wiki, "state_dir", ".zscope/knowledge/wiki")),
             )
         except ValueError as exc:
             logger.warning("Wiki state directory rejected: %s", exc)
@@ -901,7 +901,7 @@ class Analyzer:
             }
             manifest = build_source_manifest(
                 root,
-                imports_dir=getattr(wiki, "imports_dir", ".zscope_knowledge/imports"),
+                imports_dir=getattr(wiki, "imports_dir", ".zscope/knowledge/imports"),
                 project_id=str(getattr(config.project, "project_id", "") or root.name),
                 overrides=overrides,
                 max_file_bytes=int(getattr(wiki, "max_file_bytes", 10 * 1024 * 1024)),

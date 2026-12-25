@@ -282,13 +282,16 @@ def input_manifest(root: Path) -> Dict[str, str]:
 
 def _preserve_preparation(root: Path) -> str:
     """Keep the owned A-side preflight state and give B a fresh preflight cache."""
-    from .compile_commands_prepare import MANAGED_DIRECTORY
+    from .compile_commands_prepare import managed_dir_for
 
-    source = root / MANAGED_DIRECTORY
+    source = managed_dir_for(root / "compile_commands.json", root)
     destination = root.parent / "incremental-preparation"
+    source_resolved = source.resolve()
+    root_resolved = root.resolve()
     if (
         source.is_symlink()
-        or source.resolve().parent != root.resolve()
+        or source_resolved == root_resolved
+        or not source_resolved.is_relative_to(root_resolved)
         or destination.is_symlink()
         or destination.resolve().parent != root.parent.resolve()
         or destination.exists()

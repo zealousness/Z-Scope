@@ -176,7 +176,9 @@ class ProjectLibrary:
     """Remember paths only; credentials and report authority stay in each project."""
 
     def __init__(self, registry: Path | None = None, *, scan_depth: str | None = None):
-        self.registry = registry or Path.home() / ".zscope" / "web" / "projects.json"
+        from ..common.layout import state_home
+
+        self.registry = registry or state_home() / "web" / "projects.json"
         self.scan_depth = scan_depth
         self.initial_project_id = ""
         self._lock = threading.RLock()

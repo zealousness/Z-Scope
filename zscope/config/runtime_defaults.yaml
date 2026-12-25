@@ -96,6 +96,6 @@ reporting:
     max_cluster_size: 8
 
 paths:
-  knowledge_db: .zscope_knowledge/code_knowledge.db
-  snapshots: .zscope_snapshots
-  user_config_file: .zscope_snapshots/user_config.xlsx
+  knowledge_db: .zscope/knowledge/code_knowledge.db
+  snapshots: .zscope/snapshots
+  user_config_file: .zscope/snapshots/user_config.xlsx

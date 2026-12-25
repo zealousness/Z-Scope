@@ -89,4 +89,32 @@ window.ZScopeProjects = {
     } catch (error) { this.projectFailure = error.message; }
     finally { this.projectBusy = false; }
   },
+  async packCurrentProject(includeSecrets = true) {
+    if (!this.currentProject?.config_path) return;
+    this.projectBusy = true; this.projectFailure = '';
+    try {
+      const data = await this.projectFetch('/api/projects/pack', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({config_path: this.currentProject.config_path, include_secrets: includeSecrets}),
+      });
+      window.alert(`已导出项目包：${data.archive}（${data.file_count} 个文件）`);
+    } catch (error) { this.projectFailure = error.message; }
+    finally { this.projectBusy = false; }
+  },
+  async unpackProjectArchive() {
+    const archive = window.prompt('请输入项目包路径（.zscope.tar.gz）：');
+    if (!archive) return;
+    const dest = window.prompt('请输入导入目标目录（项目源码目录）：', this.projectDirectory || '');
+    if (!dest) return;
+    this.projectBusy = true; this.projectFailure = '';
+    try {
+      const data = await this.projectFetch('/api/projects/unpack', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({archive_path: archive, destination: dest}),
+      });
+      window.alert((data.messages || []).join('\n'));
+      await this.openProjectPath(data.config_path);
+    } catch (error) { this.projectFailure = error.message; }
+    finally { this.projectBusy = false; }
+  },
 };

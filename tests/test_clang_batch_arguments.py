@@ -221,8 +221,10 @@ def test_adjusted_tu_cache_and_failed_retry_keep_old_published_facts(
     )
     backend = ClangBackend(frontend="batch", clang_indexer_path=native_indexer, max_threads=1)
     try:
+        from zscope.common.layout import clang_batch_cache_dir
+
         assert backend.initialize(str(tmp_path), compile_commands_path=str(cdb))
-        cache = Path(backend.db._db_path).parent / "clang_batch_cache"
+        cache = clang_batch_cache_dir(tmp_path)
         report = json.loads((cache / "latest_run.json").read_text())
         assert report["argument_retries"] == 0 and report["compiled_tus"] == 1
         package = next(

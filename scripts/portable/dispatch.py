@@ -97,10 +97,15 @@ if name in {"mvn", "mvnDebug"}:
             explicit_cache = property_arg.split("=", 1)[1]
     if explicit_cache == "":
         raise SystemExit("maven.repo.local must name a repository directory")
+    default_maven = (
+        str(Path(os.environ["Z_SCOPE_STATE_HOME"]).expanduser() / "maven")
+        if os.environ.get("Z_SCOPE_STATE_HOME", "").strip()
+        else str(Path.home() / ".cache/zscope/maven")
+    )
     cache = Path(
         explicit_cache
         if explicit_cache is not None
-        else os.environ.get("Z_SCOPE_MAVEN_REPO", str(Path.home() / ".cache/zscope/maven"))
+        else os.environ.get("Z_SCOPE_MAVEN_REPO", default_maven)
     )
     cache.mkdir(parents=True, exist_ok=True)
     inventory = json.loads((root / "share/maven-repository.sha256.json").read_text())

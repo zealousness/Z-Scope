@@ -416,7 +416,7 @@ def test_deep_preflight_entry_discovery_is_readonly(project, monkeypatch, restri
     (root / "server.c").write_text("int server_entry(void) { return read(0, 0, 0); }\n")
     config.write_text(yaml.safe_dump(doc))
 
-    kb_path = root / ".zscope_knowledge" / "code_knowledge.db"
+    kb_path = root / ".zscope" / "knowledge" / "code_knowledge.db"
     kb = KnowledgeDB(str(kb_path))
     try:
         kb.set_metadata("callback_registrations", '{"edges":["previous"]}')

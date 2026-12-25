@@ -390,10 +390,10 @@ def _schema(name: str) -> dict[str, Any]:
     elif name == "llm.configure":
         props["profiles"]["description"] = (
             "Map of profile name (e.g. 'default') to base_urls, models, and either api_key or api_keys. "
-            "Credentials are stored in ~/.zscope/envs/<project_id>.env and referenced as ${VAR} in zscope.yaml."
+            "Credentials are stored in .zscope/env and referenced as ${VAR} in zscope.yaml."
         )
         props["env"]["description"] = (
-            "Optional .env text or {VAR: value} map saved to ~/.zscope/envs/<project_id>.env."
+            "Optional .env text or {VAR: value} map saved to .zscope/env."
         )
     if name == "wiki.import_files":
         props["paths"]["minItems"] = 1
@@ -486,7 +486,9 @@ def _read_job_log_tail(
 ) -> tuple[str, int] | None:
     if max_bytes <= 0:
         return None
-    jobs_root = (root / ".zscope_jobs").resolve()
+    from ..common.layout import resolve_existing_or_new
+
+    jobs_root = resolve_existing_or_new(root, ".zscope/jobs", ".zscope_jobs").resolve()
     for artifact in job.get("artifacts") or ():
         if not isinstance(artifact, dict) or artifact.get("kind") != "scanner_log":
             continue
@@ -640,11 +642,11 @@ def _probe(
 
     with ThreadPoolExecutor(max_workers=local_workers(4, len(pairs), 16)) as pool:
         measured = list(pool.map(probe, pairs))
-    from ..config.project_env import project_id
+    from ..common.layout import preflight_dir
     from ..retrieval.compile_commands_prepare import _lock
     from ..retrieval.indexing_identity import atomic_json
 
-    directory = path.parent / ".zscope_jobs" / "preflight" / project_id(path)
+    directory = preflight_dir(path.parent, path)
     with _lock(directory):
         marker = directory / "llm_probe.json"
         if file_digest(path) != config_digest:

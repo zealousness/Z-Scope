@@ -153,6 +153,11 @@ def __getattr__(name):
 )
 @click.option("--mcp-endpoint", default="/mcp", show_default=True, help="HTTP path for --mcp-http.")
 @click.option(
+    "--mcp-auth-token",
+    default="",
+    help="Explicit bearer token / WebUI password for --serve (mutually exclusive with --mcp-auth-token-env).",
+)
+@click.option(
     "--mcp-auth-token-env",
     default="",
     help="Environment variable containing the bearer token for --mcp-http.",
@@ -213,6 +218,7 @@ def main(
     mcp_host: str,
     mcp_port: int,
     mcp_endpoint: str,
+    mcp_auth_token: str,
     mcp_auth_token_env: str,
     mcp_client_allowlist: tuple[str, ...],
     export_sarif: Optional[Path],
@@ -227,8 +233,17 @@ def main(
         if mcp_http or mcp_stdio or dashboard or mcp_profile != "default":
             raise click.UsageError("--serve requires a single server mode")
         from .serve import run
-        run(mcp_host, mcp_port, mcp_endpoint, mcp_auth_token_env, mcp_client_allowlist)
+        run(
+            mcp_host,
+            mcp_port,
+            mcp_endpoint,
+            mcp_auth_token_env,
+            mcp_client_allowlist,
+            auth_token=mcp_auth_token,
+        )
         return
+    if mcp_auth_token:
+        raise click.UsageError("--mcp-auth-token is only supported with --serve / zscope-serve")
     from ..common.utils import setup_logging
     from ..framework.conversation_recorder import enable_conversation_recording
     from ..framework.llm_usage import (
@@ -322,7 +337,7 @@ def main(
             click.echo(f"Task ID: {task_id}")
         if verbose:
             recorder = enable_conversation_recording(
-                zscope_config.project.project_root / ".zscope_conversations",
+                zscope_config.project.project_root / ".zscope" / "conversations",
                 metadata={
                     "config_path": str(config),
                     "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest(),

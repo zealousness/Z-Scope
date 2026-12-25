@@ -4787,6 +4787,52 @@ class KnowledgeDB:
             result[table] = row["cnt"]
         return result
 
+    def relocate_project_paths(self, old_root: Path, new_root: Path) -> int:
+        """Rewrite strictly in-project absolute paths across fact tables after moving a project."""
+        old_prefix = str(Path(old_root).resolve()).rstrip("/") + "/"
+        new_prefix = str(Path(new_root).resolve()).rstrip("/") + "/"
+        if old_prefix == new_prefix or len(old_prefix) <= 1:
+            return 0
+        updated = 0
+        targets = (
+            ("translation_units", "file_path"),
+            ("functions", "file_path"),
+            ("type_definitions", "file_path"),
+            ("macro_definitions", "file_path"),
+            ("ir_statements", "file_path"),
+            ("compilation_instances", "source"),
+            ("compilation_facts", "file_path"),
+        )
+        conn = self._conn
+        try:
+            existing = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            conn.execute("BEGIN")
+            for table, column in targets:
+                if table not in existing:
+                    continue
+                cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+                if column not in cols:
+                    continue
+                cur = conn.execute(
+                    f"UPDATE {table} SET {column} = ? || substr({column}, ?) "
+                    f"WHERE {column} LIKE ? || '%'",
+                    (new_prefix, len(old_prefix) + 1, old_prefix),
+                )
+                updated += max(0, cur.rowcount or 0)
+            conn.commit()
+        except sqlite3.Error:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        return updated
+
     def close(self):
         current = threading.current_thread()
         with self._connections_lock:

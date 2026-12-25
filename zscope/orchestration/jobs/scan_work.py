@@ -227,7 +227,12 @@ def _business_answers_digest(config: Any) -> Optional[str]:
     if path.suffix.lower() in {".yaml", ".yml"}:
         # Match UserConfigStore's YAML facade; never interpret semantic YAML
         # as SQLite or fall back to a legacy workbook's unrelated answers.
-        path = path.parent / ".zscope_snapshots" / "user_config.state.db"
+        from ...common.layout import resolve_existing_or_new
+
+        path = (
+            resolve_existing_or_new(path.parent, ".zscope/snapshots", ".zscope_snapshots")
+            / "user_config.state.db"
+        )
     elif path.suffix.lower() == ".xlsx":
         path = path.with_suffix(".state.db")
     elif path.is_dir() or not path.suffix:
@@ -1309,7 +1314,20 @@ class InstanceWorkHandlers:
             self.job_id, self.run_id, self.owner_token, self.input_revision,
         )):
             return None
+        from .fingerprint import validation_input_sha256
+
         store = JobStore(self.store_path)
+        validation_input = ""
+        try:
+            job = store.get_job(self.job_id)
+            components = job.get("input_components_json") if isinstance(job, dict) else None
+            if isinstance(components, dict) and components:
+                validation_input = validation_input_sha256(
+                    components,
+                    config=getattr(getattr(self, "analyzer", None), "base_config", None),
+                )
+        except Exception:
+            validation_input = ""
         report = getattr(self.hook, "note_validation_progress", None)
         return ValidationRun(
             store.db_path.parent,
@@ -1321,6 +1339,7 @@ class InstanceWorkHandlers:
                 expected_input_revision=self.input_revision,
             ),
             report_progress=report if callable(report) else lambda _progress: None,
+            validation_input_sha256=validation_input,
         )
 
     def handle_checkpoint(self, work: ClaimedWork) -> HandlerOutcome:

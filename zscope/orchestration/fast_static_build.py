@@ -62,7 +62,7 @@ _UNLINKED_NULL_FIELD_GUARD = re.compile(
     r"\bif\s*\(\s*[A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*\s*==\s*(?:NULL|nullptr|0)\s*\)"
 )
 _FAST_STATIC_CACHE_SCHEMA = "zscope.fast-static-cache.v15"
-_FAST_STATIC_CACHE_DIRECTORY = (".zscope_knowledge", "fast-static", "v15")
+_FAST_STATIC_CACHE_DIRECTORY = (".zscope", "knowledge", "fast-static", "v15")
 _FAST_STATIC_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _FAST_STATIC_BUILD_CACHE_MAX_COMPRESSED_BYTES = 16 * 1024 * 1024
 _FAST_STATIC_BUILD_CACHE_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024

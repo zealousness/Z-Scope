@@ -17,8 +17,10 @@ class ModelWindow:
     OVERLOAD_COALESCE_SECONDS = 5.0
 
     def __init__(self, endpoint: str, model: str, quota: str, ceiling: int):
+        from ..common.layout import state_home
+
         identifier = hashlib.sha256(json.dumps([endpoint, model, quota]).encode()).hexdigest()
-        self.path = Path.home() / ".zscope" / "capacity" / (identifier + ".json")
+        self.path = state_home() / "capacity" / (identifier + ".json")
         self.limit = min(ceiling, 2)
         try:
             saved = json.loads(self.path.read_bytes())

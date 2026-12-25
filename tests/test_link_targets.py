@@ -273,7 +273,7 @@ def test_cli_records_sanitized_cmake_link_file(tmp_path):
     )
 
     assert run.returncode == 0 and "Recorded" in run.stdout, run.stderr
-    assert list((tmp_path / ".zscope-link-targets").glob("*.json"))
+    assert list((tmp_path / ".zscope" / "link-targets").glob("*.json"))
 
 
 @pytest.mark.parametrize("packed", [False, True])

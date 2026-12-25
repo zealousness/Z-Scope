@@ -675,7 +675,7 @@ def test_effective_semantics_path_and_business_answer_store(project):
     empty_digest = _business_answers_digest(config)
     assert empty_digest is not None
     store = UserConfigStore(project.location())
-    assert store.db_path == project.root / ".zscope_snapshots/user_config.state.db"
+    assert store.db_path == project.root / ".zscope/snapshots/user_config.state.db"
     assert _business_answers_digest(config) == empty_digest
     assert project.location().read_bytes() == before
 
@@ -2036,7 +2036,7 @@ def test_interrupted_evidence_write_never_publishes_partial_archive(tmp_path, mo
         _write_discovery_evidence(
             tmp_path, receipt={}, interfaces=[], dispatchers=[], pointer_bindings=[]
         )
-    assert not list((tmp_path / ".zscope_snapshots" / "semantics").iterdir())
+    assert not list((tmp_path / ".zscope" / "semantics").iterdir())
 
 
 def test_evidence_payload_omits_fact_summaries_in_compact_cache_while_verifying_digest(tmp_path: Path) -> None:

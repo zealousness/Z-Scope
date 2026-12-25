@@ -1158,9 +1158,9 @@ def public_json_schema() -> Dict[str, Any]:
         ("wiki", WIKI_KEYS, {
             "mode": _enum_schema(("off", "shadow", "active"), "Project Wiki mode"),
             "auto_maintain": {"type": "boolean", "default": False},
-            "state_dir": {"type": "string", "default": ".zscope_knowledge/wiki"},
+            "state_dir": {"type": "string", "default": ".zscope/knowledge/wiki"},
             "compiler_enabled": {"type": "boolean", "default": False},
-            "imports_dir": {"type": "string", "default": ".zscope_knowledge/imports"},
+            "imports_dir": {"type": "string", "default": ".zscope/knowledge/imports"},
             "project_brief_enabled": {"type": "boolean", "default": True},
             "vision_llm_ref": {"type": ["string", "null"], "minLength": 1, "default": None},
             "vision_max_pages_per_doc": {"type": "integer", "minimum": 1, "default": 50},

@@ -414,7 +414,11 @@ C/C++ 的 `concurrency.fast_static_workers` 设置未链接单 TU 静态规则�
 
 ## 工程环境和显式跳过原语发现
 
-工程配置路径决定用户级 env 文件的身份。模型配置先验证完整 v3 文档，再发布变量引用和 Linux 用户私有的 env 文件。CLI、后台 owner 和预约执行器通过同一配置加载器解析变量。进程变量优先，`ZSCOPE_DISABLE_PROJECT_ENV=1` 可隔离项目凭据。
+项目级状态统一收拢到 `<project_root>/.zscope/`（权威路径见 `zscope/common/layout.py`）：`snapshots/`、`semantics/`、`knowledge/`、`jobs/`、`acceptance/`、`conversations/`、`interface-scans/`、`compile-commands/<db_id>/`、`link-targets/`、`cache/{bc,svf,joern,clang-batch,stat}/`、`review-memory/`、`meta.json` 与 `env`（`0600`）。首次创建 `.zscope/` 时生成默认 `.gitignore`，忽略密钥、锁文件与可重建缓存，仅保留 `agents/`、`skills/`、`workflows/`。可写打开旧项目时，`layout_migrate.py` 在无活动锁冲突下自动幂等迁移历史 `.zscope_*`/`.zscope-*` 目录和用户级 env 文件；跨项目机器级状态（Web 最近项目、并发窗口、Java Maven 缓存）写入 `Z_SCOPE_STATE_HOME`（默认 `~/.zscope`），保证 portable 包严格只读。
+
+模型凭据默认保存为 `.zscope/env`（兼容回退旧 `~/.zscope/envs/<project_id>.env`），随项目可选复制；进程环境变量优先，`ZSCOPE_DISABLE_PROJECT_ENV=1` 可隔离项目凭据。
+
+跨目录/跨主机复用使用双身份：运行时继续保留精确 `build_context_id` 作为本地证明权威；`retrieval/portable_identity.py` 额外计算工程内 `<PROJECT_ROOT>/...` 与 `bundle:<rel>` 归一化的 `portable_build_context_id`，并对移动目录后的 `compile_commands.json` 生成只读重定位副本（绝不重写 `-D/-U` 宏值或越界符号链接）。作业 `input_revision` 改为相对路径加纯内容 SHA-256（经本机 `content_sha.sqlite3` 加速），`zscope-config pack/unpack` 与 Web `/api/projects/{pack,unpack}` 提供一键导出/导入。
 
 新建 C/C++ 语义文件从 `undeclared` 起步。只有用户明确拒绝发现时才调用 `semantics.skip`，保存 `builtin_only_skipped`。共享工作流允许按内置目录与自动推导运行，保留项目契约草稿以便恢复审阅。
 

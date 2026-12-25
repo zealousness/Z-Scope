@@ -218,7 +218,7 @@ def test_wiki_cli_rollback_holds_writer_lock(
     original = WikiStore.rollback
 
     def checked(store, requested_revision_id):
-        lock_path = root / ".zscope_knowledge" / "wiki" / "locks" / "compiler.lock"
+        lock_path = root / ".zscope" / "knowledge" / "wiki" / "locks" / "compiler.lock"
         owner = json.loads(lock_path.read_text(encoding="utf-8"))
         assert owner["schema_version"] == "zscope.wiki-writer-lock.v1"
         return original(store, requested_revision_id)

@@ -147,12 +147,14 @@ class ScanScheduleService:
         assistant_preflight: bool = False,
         clock: Any = time.time,
     ):
+        from ...common.layout import config_scope_id, jobs_dir
+
         self.config_path = Path(config_path).resolve()
         self.engine = engine or ScanJobService(self.config_path)
-        # A saved YAML is the scope: no project switch can retarget old plans.
-        self.root = self.config_path.parent / ".zscope_jobs"
+        # A saved YAML is the scope: keyed by filename so moving the project keeps plans intact.
+        self.root = jobs_dir(self.config_path.parent)
         self.root.mkdir(parents=True, exist_ok=True)
-        suffix = hashlib.sha256(str(self.config_path).encode()).hexdigest()[:16]
+        suffix = config_scope_id(self.config_path)
         self.db_path = self.root / f"schedules-{suffix}.db"
         self.spawn_daemon = spawn_daemon
         self.assistant_preflight = assistant_preflight

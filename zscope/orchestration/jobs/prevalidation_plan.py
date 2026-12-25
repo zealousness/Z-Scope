@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -635,7 +636,16 @@ def _encode_prevalidation_plan(
     if len(raw) > _MAX_RAW_BYTES:
         raise _PlanSizeExceeded("prevalidation_plan_raw_bytes_exceeded", len(raw), _MAX_RAW_BYTES)
     content_sha256 = _sha256_hex(raw)
-    compressed = gzip.compress(raw, compresslevel=1, mtime=0)
+    buf = io.BytesIO()
+    with gzip.GzipFile(
+        filename="",
+        mode="wb",
+        fileobj=buf,
+        compresslevel=1,
+        mtime=0,
+    ) as gz:
+        gz.write(raw)
+    compressed = buf.getvalue()
     if len(compressed) > _MAX_COMPRESSED_BYTES:
         raise _PlanSizeExceeded("prevalidation_plan_compressed_bytes_exceeded", len(compressed), _MAX_COMPRESSED_BYTES)
     compressed_sha256 = _sha256_hex(compressed)

@@ -188,7 +188,9 @@ def explain(cards: list[Row], client: Any, root: Path, progress: Any = None) -> 
     stats["available"] = True
     context = getattr(client, "context_window", None)
     limit = min(24000, max(512, (context - 1400) * 2)) if isinstance(context, int) else 24000
-    cache = root / ".zscope_snapshots" / "semantics" / "directory-cache"
+    from ..common.layout import semantics_dir
+
+    cache = semantics_dir(root) / "directory-cache"
     if not cache.resolve().is_relative_to(root.resolve()):
         raise ValueError("目录说明缓存必须在工程内。")
     profile = canonical_digest(

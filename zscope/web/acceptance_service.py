@@ -49,7 +49,9 @@ class AcceptanceReviewService:
             project_root = config.project.project_root
             with self._lock:
                 self._root_cache = (stamp, project_root)
-        path = project_root / ".zscope_acceptance" / "dispositions.sqlite3"
+        from ..common.layout import acceptance_dir
+
+        path = acceptance_dir(project_root) / "dispositions.sqlite3"
         with self._lock:
             if path not in self._stores:
                 self._stores[path] = AcceptanceFeedbackStore(path)

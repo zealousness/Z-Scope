@@ -17,7 +17,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, List, Optional
+from typing import AbstractSet, Any, Dict, List, Mapping, Optional
 
 from .models import JobError
 
@@ -33,21 +33,13 @@ _GENERATED_REPORTS = frozenset(
 _GENERATED_TASK_REPORT = re.compile(
     r"(report|zscope_batch_report)_([A-Za-z0-9][A-Za-z0-9._-]{0,119})"
 )
-_SKIPPED_DIRS = frozenset(
+from ...common.layout import IGNORED_PROJECT_DIRS
+
+_SKIPPED_DIRS = IGNORED_PROJECT_DIRS | frozenset(
     {
         ".git",
         ".hg",
         ".svn",
-        ".zscope",
-        ".zscope_jobs",
-        ".zscope_knowledge",
-        ".zscope_snapshots",
-        ".zscope_bc",
-        ".zscope_svf_cache",
-        ".zscope_acceptance",
-        ".zscope_conversations",
-        ".zscope-compile-commands",
-        ".zscope-link-targets",
         "__pycache__",
         ".mypy_cache",
         ".pytest_cache",
@@ -66,41 +58,67 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _file_component(path: Optional[Path]) -> Optional[Dict[str, Any]]:
+def _portable_path(path: Path, project_root: Path) -> str:
+    from ...common.portable import normalize_bundle_path
+
+    bundled = normalize_bundle_path(path)
+    if bundled.startswith("bundle:"):
+        return bundled
+    try:
+        return path.resolve().relative_to(project_root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return str(path).replace("\\", "/")
+
+
+def _file_component(
+    path: Optional[Path], *, project_root: Optional[Path] = None
+) -> Optional[Dict[str, Any]]:
     if path is None:
         return None
+    label = _portable_path(path, project_root) if project_root is not None else str(path)
     try:
-        stat = path.stat()
+        if not path.exists():
+            return {"path": label, "exists": False}
     except OSError:
-        return {"path": str(path), "exists": False}
+        return {"path": label, "exists": False}
     component: Dict[str, Any] = {
-        "path": str(path),
+        "path": label,
         "exists": True,
-        "size": stat.st_size,
-        "mtime_ns": stat.st_mtime_ns,
     }
     if path.is_file():
         try:
+            component["size"] = path.stat().st_size
             component["sha256"] = _sha256_file(path)
         except OSError:
             component["sha256"] = None
     return component
 
 
-def _database_component(path: Optional[Path]) -> Optional[Dict[str, Any]]:
-    component = _file_component(path)
+def _database_component(
+    path: Optional[Path], *, project_root: Optional[Path] = None
+) -> Optional[Dict[str, Any]]:
+    component = _file_component(path, project_root=project_root)
     if path is None or not component or not component.get("sha256"):
         return component
-    from ...retrieval.compile_commands_prepare import MANAGED_DIRECTORY
+    from ...retrieval.compile_commands_prepare import (
+        LEGACY_MANAGED_DIRECTORY,
+        managed_dir_for,
+    )
 
-    managed = path.resolve().parent / MANAGED_DIRECTORY
+    managed = managed_dir_for(path, project_root)
     marker = managed / "effective" / (component["sha256"] + ".json")
+    if not marker.is_file():
+        legacy = path.resolve().parent / LEGACY_MANAGED_DIRECTORY
+        legacy_marker = legacy / "effective" / (component["sha256"] + ".json")
+        if legacy_marker.is_file():
+            managed, marker = legacy, legacy_marker
     if marker.is_file():
         record = json.loads(marker.read_bytes())
         original = record["original_digest"]
         backup = managed / "original" / (original + ".json")
-        if record.get("original_stat") and _sha256_file(backup) == original:
-            return {**component, **record["original_stat"], "sha256": original}
+        if backup.is_file() and _sha256_file(backup) == original:
+            orig_size = (record.get("original_stat") or {}).get("size", component.get("size"))
+            return {**component, "size": orig_size, "sha256": original}
     return component
 
 
@@ -193,39 +211,46 @@ def _source_manifest(
     *,
     skip_root_files: AbstractSet[str] = frozenset(),
 ) -> Dict[str, Any]:
+    from ...retrieval.portable_identity import LocalContentHashCache
+
     digest = hashlib.sha256()
     entries = 0
     errors: List[str] = []
     verified_task_reports: Dict[Path, bool] = {}
+    db_rel = str(database.get("path") or "") if database else ""
     try:
-        for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
-            dirnames[:] = sorted(d for d in dirnames if d not in _SKIPPED_DIRS)
-            directory = Path(dirpath)
-            for name in sorted(filenames):
-                full = directory / name
-                if directory == source_root and (
-                    name in _GENERATED_REPORTS
-                    or (name in skip_root_files and not full.is_symlink())
-                    or _generated_task_report(full, verified_task_reports)
-                ):
-                    continue
-                try:
-                    stat = full.stat()
-                except OSError:
-                    continue
-                try:
-                    rel = full.relative_to(source_root).as_posix()
-                except ValueError:
-                    rel = str(full)
-                size, mtime = stat.st_size, stat.st_mtime_ns
-                if database and str(full) == database.get("path"):
-                    size, mtime = database["size"], database["mtime_ns"]
-                digest.update(f"{rel}\0{size}\0{mtime}\n".encode("utf-8", "replace"))
-                entries += 1
+        with LocalContentHashCache(source_root) as sha_cache:
+            for dirpath, dirnames, filenames in os.walk(source_root, followlinks=False):
+                dirnames[:] = sorted(d for d in dirnames if d not in _SKIPPED_DIRS)
+                directory = Path(dirpath)
+                for name in sorted(filenames):
+                    full = directory / name
+                    if directory == source_root and (
+                        name in _GENERATED_REPORTS
+                        or (name in skip_root_files and not full.is_symlink())
+                        or _generated_task_report(full, verified_task_reports)
+                    ):
+                        continue
+                    try:
+                        stat = full.stat()
+                    except OSError:
+                        continue
+                    try:
+                        rel = full.relative_to(source_root).as_posix()
+                    except ValueError:
+                        rel = str(full)
+                    if db_rel and rel == db_rel and database and database.get("sha256"):
+                        size = database.get("size", stat.st_size)
+                        file_sha = str(database["sha256"])
+                    else:
+                        size = stat.st_size
+                        file_sha = sha_cache.digest(full, rel, stat) or "unreadable"
+                    digest.update(f"{rel}\0{size}\0{file_sha}\n".encode("utf-8", "replace"))
+                    entries += 1
     except OSError as exc:  # pragma: no cover - defensive
         errors.append(str(exc))
     return {
-        "root": str(source_root),
+        "root": ".",
         "entries": entries,
         # Preserve input revisions for projects whose previous manifest was complete.
         "capped": False,
@@ -235,19 +260,27 @@ def _source_manifest(
 
 
 def _tool_components(tool_paths: List[Path]) -> Dict[str, Any]:
+    from ...common.portable import normalize_bundle_path
+
     tools: Dict[str, Any] = {}
     for path in tool_paths:
+        key = normalize_bundle_path(path)
         try:
             stat = path.stat()
         except OSError:
-            tools[str(path)] = {"exists": False}
+            tools[key] = {"exists": False}
             continue
-        tools[str(path)] = {
+        entry: Dict[str, Any] = {
             "exists": True,
-            "size": stat.st_size,
-            "mtime_ns": stat.st_mtime_ns,
             "is_dir": path.is_dir(),
         }
+        if path.is_file():
+            entry["size"] = stat.st_size
+            try:
+                entry["sha256"] = _sha256_file(path)
+            except OSError:
+                entry["sha256"] = None
+        tools[key] = entry
     return tools
 
 
@@ -315,29 +348,40 @@ def compute_input_fingerprint(
     entry_discovery_enabled = bool(
         getattr(getattr(project, "entry_discovery", None), "enabled", False)
     )
-    skip_root_files: AbstractSet[str] = (
-        frozenset({_DISCOVERED_ENTRY_FUNCTIONS_FILENAME})
-        if entry_list_path is None and entry_discovery_enabled
-        else frozenset()
+    skip_root: set[str] = set()
+    if entry_list_path is None and entry_discovery_enabled:
+        skip_root.add(_DISCOVERED_ENTRY_FUNCTIONS_FILENAME)
+    resolved_config = config_file.resolve()
+    if resolved_config.parent == source_root.resolve():
+        # ``config_file.sha256`` already tracks the saved config bytes in
+        # ``input_revision``; excluding it from ``source_manifest`` prevents
+        # config-only edits (such as ``rules.disabled_ids`` or comments) from
+        # masquerading as source changes inside ``validation_input_sha256``.
+        skip_root.add(resolved_config.name)
+    skip_root_files: AbstractSet[str] = frozenset(skip_root)
+    database = _database_component(
+        Path(compile_commands) if compile_commands else None, project_root=project_root
     )
-    database = _database_component(Path(compile_commands) if compile_commands else None)
     components: Dict[str, Any] = {
         "config_file": {
-            "path": str(config_file.resolve()),
+            "path": _portable_path(config_file, project_root),
             "sha256": config_sha,
         },
         "scan_depth": scan_depth or config.scan.depth,
         "project": {
-            "root": str(project_root),
+            "root": ".",
             "project_id": getattr(project, "project_id", None) or project_root.name,
             "language": getattr(project, "language", None),
-            "source_root": str(source_root),
+            "source_root": ".",
         },
         "compile_commands": database,
-        "entry_functions_list": _file_component(entry_list_path),
-        "project_semantics": _file_component(getattr(project, "semantics_file", None)),
+        "entry_functions_list": _file_component(entry_list_path, project_root=project_root),
+        "project_semantics": _file_component(
+            getattr(project, "semantics_file", None), project_root=project_root
+        ),
         "user_config_file": _file_component(
-            Path(user_config_file) if isinstance(user_config_file, (str, Path)) else None
+            Path(user_config_file) if isinstance(user_config_file, (str, Path)) else None,
+            project_root=project_root,
         ),
         "tools": _tool_components(tool_paths),
         "source_manifest": _source_manifest(
@@ -353,6 +397,55 @@ def compute_input_fingerprint(
         "project_id": components["project"]["project_id"],
         "config_sha256": config_sha,
     }
+
+
+def validation_input_sha256(
+    components: Mapping[str, Any], *, config: Any = None
+) -> str:
+    """Digest program/build inputs that invalidate Validator verdicts, ignoring raw config bytes.
+
+    Pure rule selection (``rules.enabled_ids``/``rules.disabled_ids``), scheduling
+    windows, comments and formatting mutate ``config_file.sha256`` (and therefore
+    ``input_revision``) without altering unaffected obligations. Source files,
+    compilation databases, tools, semantics, scan depth and semantic indexing
+    options remain bound here.
+    """
+
+    payload: Dict[str, Any] = {
+        key: value for key, value in components.items() if key != "config_file"
+    }
+    if config is not None:
+        indexing = getattr(config, "indexing", None)
+        if indexing is not None:
+            payload["indexing_semantic"] = {
+                name: getattr(indexing, name, None)
+                for name in (
+                    "backend",
+                    "compile_flags",
+                    "svf_scope",
+                    "svf_fallback",
+                    "svf_entry_depth",
+                    "svf_max_selected_tus",
+                    "svf_always_include",
+                    "svf_symbol_closure",
+                    "svf_groups_config",
+                    "java_structure_frontend",
+                    "java_signal_backends",
+                    "lazy_bitcode",
+                )
+            }
+        project = getattr(config, "project", None)
+        if project is not None:
+            payload["project_filters"] = {
+                "include_paths": sorted(
+                    str(value) for value in (getattr(project, "include_paths", None) or [])
+                ),
+                "exclude_paths": sorted(
+                    str(value) for value in (getattr(project, "exclude_paths", None) or [])
+                ),
+            }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def diff_components(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:

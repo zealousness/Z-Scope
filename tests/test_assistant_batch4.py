@@ -323,6 +323,19 @@ def test_lan_serve_prints_working_connection_settings(monkeypatch, capsys):
         serve.run("0.0.0.0", 0, "/mcp", "UNSET_TEST_TOKEN", ())
     serve.run("0.0.0.0", 0, "/mcp", "", ("127.0.0.1",))
     assert not received["auth_token"] and received["client_allowlist"] == ("127.0.0.1",)
+    capsys.readouterr()
+    # Explicit static token works for both LAN and loopback without echoing the secret.
+    serve.run("0.0.0.0", 0, "/mcp", "", (), auth_token="fixed-secret-123")
+    explicit_out = capsys.readouterr().out
+    assert received["auth_token"] == "fixed-secret-123"
+    assert "fixed-secret-123" not in explicit_out
+    assert "Temporary WebUI password" not in explicit_out
+    explicit_settings = json.loads(explicit_out[explicit_out.index("{") :])["mcpServers"]["zscope"]
+    assert explicit_settings["headers"]["Authorization"] == "Bearer <configured-token>"
+    with pytest.raises(click.UsageError):
+        serve.run("0.0.0.0", 0, "/mcp", "SOME_ENV", (), auth_token="fixed-secret-123")
+    with pytest.raises(click.UsageError):
+        serve.run("127.0.0.1", 0, "/mcp", "", (), auth_token="   ")
 
 
 def test_indexing_phase_progress_and_scan_status_log_tail(assistant, tmp_path, monkeypatch):
@@ -339,7 +352,7 @@ def test_indexing_phase_progress_and_scan_status_log_tail(assistant, tmp_path, m
     assert started["success"], started
     job = started["data"]["job"]
     store = engine._locate_store()
-    run_dir = tmp_path / ".zscope_jobs" / job["job_id"] / job["run_id"]
+    run_dir = tmp_path / ".zscope" / "jobs" / job["job_id"] / job["run_id"]
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / "scanner.log"
     log_path.write_text("line-0000\n" + ("x" * 200 + "\n") * 30 + "final-index-line\n", encoding="utf-8")

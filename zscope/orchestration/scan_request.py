@@ -72,7 +72,9 @@ class ScanRequestService:
             if any(run["status"] == "running" for run in self._runs.values()):
                 raise ScanRequestError("a scan is already running for this interface")
             scan_id = uuid.uuid4().hex
-            artifact_dir = effective.project.project_root / ".zscope_interface_scans"
+            from ..common.layout import interface_scans_dir
+
+            artifact_dir = interface_scans_dir(effective.project.project_root)
             artifact_dir.mkdir(parents=True, exist_ok=True)
             log_path = artifact_dir / f"{scan_id}.log"
             log_handle = log_path.open("wb")

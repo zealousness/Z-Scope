@@ -120,7 +120,9 @@ zscope-serve --host 127.0.0.1 --port 8765
 
 首次配置可使用内置引导 `zscope.guided_setup_and_scan` 或随包的 [副驾驶使用说明](zscope/mcp/skills/zscope-assistant/SKILL.md)。模型连接需要另行测试。C/C++ 工程可以逐项确认项目自定义接口，也可以明确跳过，报告会注明这次选择。任务运行期间可以查看已保存的结果，正式报告生成后再提交复核意见。
 
-通过副驾驶的 `zscope.llm.configure` 保存模型密钥时，密钥存放在运行服务的用户目录 `~/.zscope/envs/<project_id>.env` 中，工程配置只保留环境变量名。
+通过副驾驶的 `zscope.llm.configure` 保存模型密钥时，密钥默认存放在项目目录 `.zscope/env`（权限 `0600`，`.zscope/.gitignore` 默认忽略），工程配置只保留环境变量名；兼容读取旧版 `~/.zscope/envs/<project_id>.env`。
+
+`zscope-serve` 与 `zscope --serve` 支持可选参数 `--mcp-auth-token <token>`（与 `--mcp-auth-token-env` 互斥），避免每次重启随机生成密码而需要重新配置 MCP。
 
 如果只需要在本机编辑器里查看已有工程的代码和缓存，可以用 `zscope -c zscope.yaml --mcp-stdio --mcp-profile read_only`。权限和客户端示例见[只读 MCP 与 Codex 接入](docs/guides/mcp-read-only.md)。
 
@@ -372,7 +374,7 @@ scan:
 | `entry_discovery.max_entries` | `2000` | 最多选择多少个入口 |
 | `entry_discovery.max_functions` | `10000` | 查找入口时最多考察多少个函数 |
 
-**换机器时**，工程内的相对路径可以随工程一起移动。含绝对路径的 `compile_commands.json`、链接记录和本地索引需要在新机器上重新生成。请在新机器上单独配置模型环境变量。
+**换机器时**，所有项目运行状态统一存放在 `zscope.yaml` 同级的 `.zscope/` 目录中（旧版 `.zscope_*` 目录会在打开项目时自动迁移）。直接复制整个项目目录，或使用 `zscope-config pack` / `zscope-config unpack`（以及 WebUI 的「导出项目包 / 导入项目包」）即可迁移到另一台主机任意目录。首次运行时会自动适配编译数据库并按内容复用仍然有效的索引、原语审阅、建模与验证结果；`.zscope/env` 密钥默认随项目保留（也可通过 `--no-secrets` 不打包）。跨项目机器级状态默认位于 `Z_SCOPE_STATE_HOME`（未设置时为 `~/.zscope`），保持 Portable 包只读。
 
 <details>
 <summary>项目知识库（project.wiki）</summary>

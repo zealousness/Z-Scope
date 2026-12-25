@@ -348,7 +348,7 @@ class CodeIndex:
                 frontend=getattr(cfg, "clang_frontend", "auto"),
                 clang_indexer_path=getattr(cfg, "clang_indexer_path", "zscope-clang-indexer"),
                 clangd_path=cfg.clangd_path if cfg else "clangd",
-                db_path=cfg.knowledge_db_path if cfg else ".zscope_knowledge/code_knowledge.db",
+                db_path=cfg.knowledge_db_path if cfg else ".zscope/knowledge/code_knowledge.db",
                 batch_size=cfg.batch_size if cfg else 50,
                 max_threads=cfg.max_clangd_threads if cfg else 4,
             )
@@ -374,7 +374,7 @@ class CodeIndex:
                 clang_frontend=getattr(cfg, "clang_frontend", "auto"),
                 clang_indexer_path=getattr(cfg, "clang_indexer_path", "zscope-clang-indexer"),
                 clangd_path=cfg.clangd_path if cfg else "clangd",
-                db_path=cfg.knowledge_db_path if cfg else ".zscope_knowledge/code_knowledge.db",
+                db_path=cfg.knowledge_db_path if cfg else ".zscope/knowledge/code_knowledge.db",
                 batch_size=cfg.batch_size if cfg else 50,
                 max_threads=cfg.max_clangd_threads if cfg else 4,
                 svf_bin_dir=cfg.svf_bin_dir if cfg else "",
@@ -426,7 +426,7 @@ class CodeIndex:
             if not path.is_absolute():
                 path = self.project_root / path
             return str(path.resolve().with_name("java_structure.db"))
-        return str((self.project_root / ".zscope_knowledge" / "java_structure.db").resolve())
+        return str((self.project_root / ".zscope" / "knowledge" / "java_structure.db").resolve())
 
     def ensure_index_ready(self, timeout: Optional[int] = None) -> bool:
         """Wait for backend and build index. For non-blocking mode."""
@@ -5323,9 +5323,9 @@ class _JobRuntimeOutputs:
             self._declare(path)
         self._declare(self._run_dir / "instance-results", directory=True)
         self._declare(self._run_dir / "prevalidation-plan", directory=True)
-        backup_root = index.project_root / ".zscope_knowledge" / "backups"
+        backup_root = index.project_root / ".zscope" / "knowledge" / "backups"
         self._declare(backup_root, directory=True)
-        semantics_cache_root = index.project_root / ".zscope_knowledge" / "semantics_cache"
+        semantics_cache_root = index.project_root / ".zscope" / "knowledge" / "semantics_cache"
         self._declare(semantics_cache_root, directory=True)
         # This is a conservative collision veto, never a subtree allowance.
         # Reject collisions before any codec opens a temporary. Long encodes
@@ -5770,7 +5770,7 @@ class _JobRuntimeOutputs:
         if (
             not self._active
             or threading.get_ident() not in self._writer_frames
-            or path.parent != self._index.project_root / ".zscope_knowledge" / "backups"
+            or path.parent != self._index.project_root / ".zscope" / "knowledge" / "backups"
             or re.fullmatch(r"zscope_batch_report_[0-9]{8}_[0-9]{6}\.json", path.name) is None
         ):
             raise ValueError("job_runtime_output_live_backup_writer_required")
@@ -5883,7 +5883,7 @@ class _JobRuntimeOutputs:
     def write_semantics_cache(self, target: Path, raw: bytes) -> bool:
         """Atomically persist a verifiable semantics bundle inside the runtime fence."""
         self._issued()
-        cache_root = (self._index.project_root / ".zscope_knowledge" / "semantics_cache").resolve()
+        cache_root = (self._index.project_root / ".zscope" / "knowledge" / "semantics_cache").resolve()
         resolved_target = target.resolve()
         if (
             not self._active

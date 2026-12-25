@@ -61,7 +61,7 @@ def _bounded_text(value: Any, max_length: int = 300) -> Optional[str]:
     return str(value)[:max_length]
 
 
-def wiki_status(project_root: Union[Path, str], *, state_dir: str = ".zscope_knowledge/wiki") -> Dict[str, Any]:
+def wiki_status(project_root: Union[Path, str], *, state_dir: str = ".zscope/knowledge/wiki") -> Dict[str, Any]:
     root = Path(project_root).resolve()
     state = _state_root(root, state_dir)
     payload = _status_base(state_dir)
@@ -167,9 +167,9 @@ def wiki_query(
     candidate_file: str = "",
     max_tokens: Optional[int] = None,
     project_id: Optional[str] = None,
-    state_dir: str = ".zscope_knowledge/wiki",
+    state_dir: str = ".zscope/knowledge/wiki",
     project_brief_enabled: bool = True,
-    imports_dir: str = ".zscope_knowledge/imports",
+    imports_dir: str = ".zscope/knowledge/imports",
     overrides: Optional[Mapping[str, Any]] = None,
     max_file_bytes: int = 10 * 1024 * 1024,
     max_files: int = 10_000,
@@ -263,8 +263,8 @@ def open_knowledge_service(
     project_root,
     *,
     project_id=None,
-    state_dir=".zscope_knowledge/wiki",
-    imports_dir=".zscope_knowledge/imports",
+    state_dir=".zscope/knowledge/wiki",
+    imports_dir=".zscope/knowledge/imports",
     overrides=None,
     max_file_bytes=10 * 1024 * 1024,
     max_files=10_000,

@@ -304,7 +304,7 @@ def apply_persisted_rollout_policy(
         Path(
             state_path
             if state_path is not None
-            else Path(str(getattr(analysis, "snapshot_dir", ".zscope_snapshots")))
+            else Path(str(getattr(analysis, "snapshot_dir", ".zscope/snapshots")))
             / ROLLOUT_STATE_FILENAME
         )
         .expanduser()

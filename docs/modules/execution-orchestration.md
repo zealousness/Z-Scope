@@ -323,7 +323,7 @@ owner 按当前 job/run 的 `session_scheduler_started` SQL 事件选择实际�
 
 流式验证的两轮任务共用已提交但未收回的额度，大组按余量分批入队。单工作线程同时接收 1 组、最多提交 4 项。内存压力只会降低或维持上限，已准备的组内条目和实际模型请求另行计数。无需异步工作的组也会触发保存检查。中断后未提交的尾批可能重算。Web 作业详情与 MCP `zscope.scan.status` 在 `validation_progress.streaming_limits` 中提供最近一次更新时的上限和提交间隔，CLI 日志与报告 `global_validation_queue.streaming_limits` 也记录这些信息。
 
-作业与预约的输入清单按相对路径、大小和修改时间累计摘要，遍历全部未排除的文件。文件内容变化但大小和修改时间都未变化时，单靠此清单无法发现。旧版已截断清单与当前完整清单的摘要不同，需要重新核对输入。
+作业与预约的输入清单按相对路径、大小和修改时间累计摘要，遍历全部未排除的文件（位于工程根的当前配置文件本身仅由 `config_file.sha256` 追踪，不重复计入 `source_manifest`，避免纯配置改动被误判为源码变化）。文件内容变化但大小和修改时间都未变化时，单靠此清单无法发现。旧版已截断清单与当前完整清单的摘要不同，需要重新核对输入。
 
 验证前快速恢复计划按流式编码累计字节。原始 JSON 上限 4 GiB，gzip 上限 1 GiB。超限停止发布，写入本轮 `prevalidation_plan_skipped` 事件。Web 作业详情和 MCP `zscope.scan.status` 返回 `prevalidation_plan`，包含原因、已观察到的字节数、对应上限和常规恢复提示。流式中止时的字节数只表示到达的大小。语义缓存遇到损坏或事实不匹配时重建并原子替换同名缓存，重新读取仍须通过原有校验。
 
@@ -332,7 +332,7 @@ owner 按当前 job/run 的 `session_scheduler_started` SQL 事件选择实际�
 - 冻结语义阶段通过 `instance_semantics.py` 内的可验证重签发协议 `reissue_instance_semantics_snapshot`（核对当前进程实时 `_InstanceInputAdmission`、原生上下文/事实摘要、工作簿、内置契约与磁盘系统头文件摘要）重新登记 `_ISSUED_SNAPSHOTS`，绝不绕过进程内签发注册表；
 - `fast`/`balanced` 模式在全部计划实例结算完成、进入集中验证前，以零 `deepcopy` 只读视图配合流式 JSON→SHA-256→gzip 编码（不将数 GB 原始 JSON 缓存在内存）把严格中性的开台账记录、入口结果与 `InstanceScope` 路由原子发布为 `<run_dir>/prevalidation-plan/plan.<sha256>.json.gz` 并写入 `JobStore` 绑定事件 `prevalidation_plan_persisted`；同 `RecoveryIdentity` 续跑核验绑定收据、字节摘要、中性不变量与零确认权限后直接恢复进入集中验证并 100% 复用 `validation-state.sqlite3`，任一输入、配置、语义、规则注册表或产物变化立即 fail-closed 回退完整执行。
 
-继续作业会创建新的 `run_id`，先依照本轮冻结输入重建候选台账。在发出新的 Validator 请求前，按义务、精确编译构建、证据及判定证据摘要、上下文、冻结语义、输入版本和生效模型与协议核对历史结果。同一验证 scope 中可能共享证据或预算的成员一起核对。全部匹配时恢复裁决和 Validator 统计。其余候选按窗口继续验证。实际模型请求用量仍按本轮发生的请求统计。
+继续作业会创建新的 `run_id`，先依照本轮冻结输入重建候选台账。对已有 `clang_fact_frontend=batch` 知识库（或显式 `frontend=batch`）且未切换至 `lsp` 的工程，`resume` 在生成新 attempt 前先通过 `probe_indexer` 校验批量索引工具，缺失或不兼容直接以 `batch_indexer_unavailable`（409）拒绝。在发出新的 Validator 请求前，按义务、精确编译构建、证据及判定证据摘要、上下文、冻结语义和生效模型与协议核对历史结果；跨 `input_revision` 仅在双方 `diagnostics_json.validation_input_sha256`（绑定源码清单、编译数据库、语义、工具、扫描深度与语义性索引参数，不含原始配置字节）完全一致时允许复用并写入当前 `input_revision` 新行，旧行原样保留，`resume_summary.cross_revision_matched` 单列计数。纯 `rules.enabled_ids`/`rules.disabled_ids` 启停选择仍改变 `input_revision` 与 `plan_fingerprint`，不进入 `effective_policy_sha256`。同一验证 scope 中可能共享证据或预算的成员一起核对。全部匹配时恢复裁决和 Validator 统计。其余候选按窗口继续验证。实际模型请求用量仍按本轮发生的请求统计。
 
 恢复结果保留生产 run 的原始 duration/context/token 指标与绑定收据，另列历史成本来源；本轮报告总计只包含本轮实际执行结果和本轮集中验证、建模及去重成本。全部实例恢复仍执行当前集中验证，其实际成本照常计入。响应 token 三元组来自同一份当前成功响应统计，合法的零值不回落到旧累计量；同一共享客户端只计一次。历史结果对象被当前新结果替换后，旧恢复成本标记不随结果键继承。
 

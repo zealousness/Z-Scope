@@ -63,7 +63,7 @@ from .store import JobStore
 
 logger = logging.getLogger(__name__)
 
-STORE_DIR_NAME = ".zscope_jobs"
+STORE_DIR_NAME = ".zscope/jobs"
 STORE_DB_NAME = "jobs.db"
 _REPORT_CANDIDATE_NAMES = ("zscope_batch_report.json", "report.json")
 
@@ -1176,6 +1176,56 @@ class ScanJobService:
                 details={"scanner_pid": job.get("scanner_pid")},
             )
 
+    def _check_resume_batch_indexer(self, *, scan_depth: Optional[str]) -> None:
+        """Reject resume before re-arming when a batch-indexed DB cannot probe its indexer."""
+        import sqlite3
+        from contextlib import closing
+        from ...config.config import ConfigLoader
+        from ...retrieval.clang_batch import probe_indexer
+
+        config = ConfigLoader.load(str(self.config_path), scan_depth=scan_depth, read_only=True)
+        if config.project.language == "java":
+            return
+        indexing = config.indexing
+        if indexing.backend not in {"clang", "unified"} or indexing.clang_frontend == "lsp":
+            return
+        db_frontend = ""
+        db_path = Path(config.project.project_root) / indexing.knowledge_db_path
+        if db_path.is_file():
+            try:
+                uri = db_path.absolute().as_uri() + "?mode=ro"
+                with closing(sqlite3.connect(uri, uri=True, timeout=2)) as connection:
+                    row = connection.execute(
+                        "SELECT value FROM metadata WHERE key = 'clang_fact_frontend'"
+                    ).fetchone()
+                    if row and row[0]:
+                        db_frontend = str(row[0])
+            except (sqlite3.Error, OSError, ValueError):
+                db_frontend = ""
+        if db_frontend != "batch" and indexing.clang_frontend != "batch":
+            return
+        indexer_path = str(getattr(indexing, "clang_indexer_path", "zscope-clang-indexer"))
+        native, reason = probe_indexer(indexer_path)
+        if native is not None:
+            return
+        bundle_root_set = bool(os.environ.get("Z_SCOPE_BUNDLE_ROOT"))
+        raise JobError(
+            "batch_indexer_unavailable",
+            "refusing to resume because a compatible batch indexer is unavailable "
+            f"(indexer={indexer_path!r}, reason={reason}, db_frontend={db_frontend or 'none'}, "
+            f"Z_SCOPE_BUNDLE_ROOT_set={bundle_root_set}); for portable releases run via "
+            "<bundle>/bin/zscope or export both Z_SCOPE_BUNDLE_ROOT and PATH=<bundle>/bin:$PATH, "
+            "or set indexing.clang.frontend: lsp explicitly",
+            status_code=409,
+            details={
+                "indexer": indexer_path,
+                "reason": reason,
+                "db_frontend": db_frontend or None,
+                "configured_frontend": indexing.clang_frontend,
+                "bundle_root_set": bundle_root_set,
+            },
+        )
+
     @_envelope_errors
     def resume(
         self,
@@ -1217,6 +1267,7 @@ class ScanJobService:
         depth = job.get("scan_depth") or None
         self.require_semantics()
         fingerprint = self._fingerprint(scan_depth=depth)
+        self._check_resume_batch_indexer(scan_depth=depth)
         if expected_input_revision is not None and fingerprint["sha256"] != expected_input_revision:
             raise JobError(
                 "schedule_input_changed",

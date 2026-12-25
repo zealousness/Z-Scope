@@ -56,7 +56,13 @@ class SummaryReuseView:
         locators: set[tuple[str, str, str]] = set()
         for uid, unit in functions.items():
             receipt = unit.get("facts", {}).get("build_context", {})
-            command = str(unit.get("command_id") or receipt.get("command_id") or "")
+            command = str(
+                unit.get("portable_command_id")
+                or receipt.get("portable_command_id")
+                or unit.get("command_id")
+                or receipt.get("command_id")
+                or ""
+            )
             locator = (str(unit["file"]), command, str(unit["usr"]))
             if not command:
                 self.reason = "command_identity_unavailable"

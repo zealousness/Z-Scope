@@ -351,12 +351,12 @@ def test_runtime_paths_are_anchored_to_project_root(tmp_path: Path) -> None:
 
     assert (
         Path(config.indexing.knowledge_db_path)
-        == (tmp_path / ".zscope_knowledge" / "code_knowledge.db").resolve()
+        == (tmp_path / ".zscope" / "knowledge" / "code_knowledge.db").resolve()
     )
-    assert Path(config.analysis.snapshot_dir) == (tmp_path / ".zscope_snapshots").resolve()
+    assert Path(config.analysis.snapshot_dir) == (tmp_path / ".zscope" / "snapshots").resolve()
     assert (
         config.project.user_config_file
-        == (tmp_path / ".zscope_snapshots" / "user_config.xlsx").resolve()
+        == (tmp_path / ".zscope" / "snapshots" / "user_config.xlsx").resolve()
     )
 
 

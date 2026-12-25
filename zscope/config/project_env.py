@@ -16,8 +16,17 @@ def project_id(path: Path) -> str:
     return hashlib.sha256(os.path.normcase(str(path.resolve())).encode()).hexdigest()[:24]
 
 
+def legacy_env_path(path: Path) -> Path:
+    from ..common.layout import state_home
+
+    return state_home() / "envs" / (project_id(path) + ".env")
+
+
 def env_path(path: Path) -> Path:
-    return Path.home() / ".zscope" / "envs" / (project_id(path) + ".env")
+    """Project-local credentials file so copying the project carries it optionally."""
+    from ..common.layout import env_file
+
+    return env_file(path.resolve().parent)
 
 
 def _read(path: Path) -> dict[str, str]:
@@ -37,16 +46,25 @@ def _read(path: Path) -> dict[str, str]:
 def project_environment(path: Path) -> Mapping[str, str]:
     if os.getenv("ZSCOPE_DISABLE_PROJECT_ENV") == "1":
         return os.environ
-    return {**_read(env_path(path)), **os.environ}
+    current = _read(env_path(path))
+    if not current:
+        current = _read(legacy_env_path(path))
+    return {**current, **os.environ}
 
 
 def _publish(path: Path, values: dict[str, str]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    from ..common.layout import ensure_project_state_dir
+
+    if path.name == "env" and path.parent.name == ".zscope":
+        ensure_project_state_dir(path.parent.parent)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.NamedTemporaryFile(
         dir=path.parent, delete=False, mode="w", encoding="utf-8"
     ) as out:
         candidate = Path(out.name)
         try:
+            os.fchmod(out.fileno(), 0o600)
             for key, value in values.items():
                 out.write(f"{key}={json.dumps(value)}\n")
             out.flush()
@@ -99,7 +117,7 @@ def configure(
     with project_activity(path.parent, wait_seconds=0.5):
         document = load_yaml_unique(path)
         location = env_path(path)
-        previous = _read(location)
+        previous = _read(location) or _read(legacy_env_path(path))
         values = {**previous, **uploaded}
         updates = document["llms"] if profiles is None else profiles
         environment = {**os.environ, **previous, **uploaded}

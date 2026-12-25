@@ -1019,10 +1019,16 @@ class IncrementalSemanticModeling:
             inputs["observation_schema"] = digest(self.schema)
         cached = self.records.get(key) or {}
         cached_snapshot = cached.get("cached_snapshot")
+        cached_portable = str(cached.get("portable_build_context_id") or "")
+        current_portable = str(context.get("portable_build_context_id") or "")
+        same_contract_build = (
+            cached.get("build_context_id", "") == context.get("build_context_id", "")
+            or (bool(cached_portable) and cached_portable == current_portable)
+        )
         changed_contract_receipt = bool(
             cached_snapshot
             and cached_snapshot.get("interface_contracts")
-            and cached.get("build_context_id", "") != context.get("build_context_id", "")
+            and not same_contract_build
         )
         if (
             cached_snapshot is not None

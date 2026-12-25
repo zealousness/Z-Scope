@@ -5976,7 +5976,7 @@ class ValidationRunner:
                     or root / "compile_commands.json"
                 )
                 directory = (
-                    Path(getattr(self.config.analysis, "snapshot_dir", ".zscope_snapshots"))
+                    Path(getattr(self.config.analysis, "snapshot_dir", ".zscope/snapshots"))
                     / "review_experiment"
                 )
                 registry = self.get_contract_registry() if self.get_contract_registry else None

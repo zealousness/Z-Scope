@@ -65,7 +65,9 @@ def project_activity(root: Path, *, wait_seconds: float = 0) -> Iterator[None]:
     if not lock.acquire(timeout=max(0, wait_seconds)):
         raise ProjectActivityBusy("工程正在执行扫描或原语任务，请完成或停止该任务后再发布修改。")
     try:
-        directory = Path(root) / ".zscope_snapshots" / "semantics"
+        from ..common.layout import resolve_existing_or_new
+
+        directory = resolve_existing_or_new(root, ".zscope/semantics", ".zscope_snapshots/semantics")
         if not directory.resolve().is_relative_to(Path(root).resolve()):
             raise SemanticsConflict("工程状态目录不能通过符号链接指向工程外。")
         directory.mkdir(parents=True, exist_ok=True)
@@ -189,7 +191,11 @@ def project_inputs(root: Path, config_path: Path | None = None) -> dict[str, Any
         for target in (raw.get("project") or {}).get("targets", []):
             if target.get("compile_commands"):
                 database = (root / target["compile_commands"]).resolve()
-                files[str(database)] = revision(database)
+                try:
+                    db_key = database.relative_to(root.resolve()).as_posix()
+                except ValueError:
+                    db_key = str(database)
+                files[db_key] = revision(database)
     return {
         "files": files,
         "configuration": config,
@@ -215,13 +221,21 @@ def discovery_snapshot(config: Any, index: Any, document: Mapping[str, Any]) -> 
     tool = getattr(config.indexing, "clang_indexer_path", "")
     from ..common.portable import default_tool
 
+    from ..common.portable import normalize_bundle_path
+    from ..retrieval.portable_identity import portable_build_context_id
+
     executable = shutil.which(str(tool or default_tool("zscope-clang-indexer")))
     path_state_cache: dict[Path, Any] = {}
     lookup_path_caches: dict[str, dict[Any, Any]] = {}
+    portable_contexts = {
+        str(context.get("build_context_id")): portable_build_context_id(context, root)
+        for context in contexts
+    }
     return {
         "schema": WORKFLOW_SCHEMA,
         "inputs": project_inputs(root, path),
         "contexts": contexts,
+        "portable_contexts": {k: v for k, v in portable_contexts.items() if v},
         "lookup_inputs": {
             str(context.get("build_context_id")): _lookup_inputs_digest(
                 context, path_state_cache=path_state_cache, path_caches=lookup_path_caches
@@ -230,7 +244,7 @@ def discovery_snapshot(config: Any, index: Any, document: Mapping[str, Any]) -> 
         },
         "roots_digest": roots_digest(document),
         "native_tool": {
-            "path": executable,
+            "path": normalize_bundle_path(executable) if executable else None,
             "sha256": revision(Path(executable)) if executable else None,
         },
     }
@@ -462,8 +476,17 @@ def evidence_payload_with_digest(
     progress: EvidenceProgress | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     name = reference.split("#", 1)[0]
-    path = (root / name).resolve()
-    directory = (root / ".zscope_snapshots" / "semantics").resolve()
+    from ..common.layout import normalize_legacy_relpath, resolve_existing_or_new
+
+    normalized_name = normalize_legacy_relpath(name)
+    path = (root / normalized_name).resolve()
+    directory = (root / ".zscope" / "semantics").resolve()
+    if not path.is_file() and normalized_name != name:
+        legacy_path = (root / name).resolve()
+        legacy_dir = (root / ".zscope_snapshots" / "semantics").resolve()
+        if legacy_dir.is_relative_to(root.resolve()) and legacy_path.is_relative_to(legacy_dir):
+            path = legacy_path
+            directory = legacy_dir
     if (
         not directory.is_relative_to(root.resolve())
         or not name
@@ -580,8 +603,12 @@ def discovery_current(
                 ):
                     return False, "native 依赖或编译实例已失效，请重新发现。"
         tool = snapshot.get("native_tool") or {}
-        if tool.get("path") and revision(Path(tool["path"])) != tool.get("sha256"):
-            return False, "native 工具已变化，请重新发现。"
+        if tool.get("path"):
+            from ..common.portable import expand_bundle_path
+
+            resolved_tool = expand_bundle_path(str(tool["path"]))
+            if revision(Path(resolved_tool)) != tool.get("sha256"):
+                return False, "native 工具已变化，请重新发现。"
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return False, f"发现证据不可核验：{exc}"
     # Read-only consumers can use the exact archive just verified. Reopening

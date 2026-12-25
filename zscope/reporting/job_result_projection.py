@@ -132,9 +132,10 @@ def project_live_validation_result(
     from ..web.review_reports import report_identity, report_issue_identity
     from ..web.services import ReportFeedbackService
 
+    from ..common.layout import jobs_dir
+
     scope = str(
-        Path(getattr(service, "config_path", ".")).parent
-        / ".zscope_jobs"
+        jobs_dir(Path(getattr(service, "config_path", ".")).parent)
         / binding["job_id"]
         / "validation-state.sqlite3"
     )

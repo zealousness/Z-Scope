@@ -225,7 +225,7 @@ def test_scan_run_returns_real_persistent_job_binding(job_env) -> None:
     assert re.fullmatch(r"[0-9a-f]{64}", str(job["input_revision"]))
     assert job["status"] in {"queued", "running"}
     # The durable store really exists where the saved config locates it.
-    assert (project / ".zscope_jobs" / "jobs.db").is_file()
+    assert (project / ".zscope" / "jobs" / "jobs.db").is_file()
 
     final = wait_terminal(provider, job["job_id"])
     assert final["status"] == "completed"

@@ -119,12 +119,23 @@ class AssistantServer(ZScopeStreamableHttpServer):
         return cast(AssistantProvider, self.provider).library
 
 
-def run(host: str, port: int, endpoint: str, token_env: str, allowlist: tuple[str, ...]) -> None:
-    token = os.getenv(token_env, "") if token_env else ""
+def run(
+    host: str,
+    port: int,
+    endpoint: str,
+    token_env: str,
+    allowlist: tuple[str, ...],
+    auth_token: str = "",
+) -> None:
+    if token_env and auth_token:
+        raise click.UsageError("Specify either --mcp-auth-token or --mcp-auth-token-env, not both")
+    if auth_token and not auth_token.strip():
+        raise click.UsageError("--mcp-auth-token must not be whitespace-only")
+    token = auth_token if auth_token else (os.getenv(token_env, "") if token_env else "")
     if token_env and not token:
         raise click.UsageError("Configured token environment variable is empty")
     allowlist = tuple(item.strip() for item in allowlist if item.strip())
-    generated = not is_loopback_bind_host(host) and not token_env and not allowlist
+    generated = not is_loopback_bind_host(host) and not token and not allowlist
     if generated:
         import secrets
 
@@ -151,6 +162,8 @@ def run(host: str, port: int, endpoint: str, token_env: str, allowlist: tuple[st
         settings: dict[str, Any] = {"type": "http", "url": base + endpoint}
         if token_env:
             settings["headers"] = {"Authorization": "Bearer ${" + token_env + "}"}
+        elif auth_token:
+            settings["headers"] = {"Authorization": "Bearer <configured-token>"}
         if generated:
             settings["headers"] = {"Authorization": "Bearer " + token}
             click.echo("Temporary WebUI password: " + token)
@@ -168,16 +181,22 @@ def run(host: str, port: int, endpoint: str, token_env: str, allowlist: tuple[st
 @click.option("--host", default="127.0.0.1", show_default=True)
 @click.option("--port", default=8765, type=click.IntRange(0, 65535), show_default=True)
 @click.option("--mcp-endpoint", default="/mcp", show_default=True)
+@click.option(
+    "--mcp-auth-token",
+    default="",
+    help="Explicit bearer token / WebUI password for zscope-serve (avoids regenerating on restart). Mutually exclusive with --mcp-auth-token-env.",
+)
 @click.option("--mcp-auth-token-env", default="")
 @click.option("--mcp-client-allowlist", multiple=True)
 def main(
     host: str,
     port: int,
     mcp_endpoint: str,
+    mcp_auth_token: str,
     mcp_auth_token_env: str,
     mcp_client_allowlist: tuple[str, ...],
 ) -> None:
-    run(host, port, mcp_endpoint, mcp_auth_token_env, mcp_client_allowlist)
+    run(host, port, mcp_endpoint, mcp_auth_token_env, mcp_client_allowlist, auth_token=mcp_auth_token)
 
 
 if __name__ == "__main__":

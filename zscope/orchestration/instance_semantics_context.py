@@ -335,8 +335,7 @@ def current_dependencies(config: Any) -> SemanticsDependencies:
                 "analysis": _policy_json(config.analysis),
                 "scan": _policy_json(config.scan),
                 "agents": _policy_json(config.project.agents),
-                "rule_config": _policy_json(config.rules),
-                "rules": _policy_json(serialize_effective_rules(effective)),
+                **_rule_policy_semantics(config.rules, serialize_effective_rules(effective)),
                 "extension_inputs": extension_inputs,
                 "rule_sources": {
                     name: hashlib.sha256(
@@ -347,6 +346,55 @@ def current_dependencies(config: Any) -> SemanticsDependencies:
             }
         ),
     )
+
+
+def _rule_policy_semantics(
+    config_rules: Any, serialized_rules: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Keep rule definitions and provenance while excluding pure enabled/disabled lists.
+
+    Changing ``rules.enabled_ids`` or ``rules.disabled_ids`` already mutates
+    ``input_revision`` and ``plan_fingerprint`` (revoking old reports and
+    regenerating candidates). Excluding pure selection state here lets
+    unaffected validation obligations reuse their completed verdicts.
+    """
+
+    rule_config = _policy_json(config_rules)
+    if isinstance(rule_config, dict):
+        rule_config = {
+            key: value
+            for key, value in rule_config.items()
+            if key not in {"enabled_ids", "disabled_ids"}
+        }
+    rules_payload = _policy_json(serialized_rules)
+    if isinstance(rules_payload, dict):
+        excluded_top = {"effective_sha256", "summary", "enabled_ids", "disabled", "unavailable"}
+        cleaned: dict[str, Any] = {
+            key: value for key, value in rules_payload.items() if key not in excluded_top
+        }
+        raw_warnings = cleaned.get("warnings")
+        if isinstance(raw_warnings, list):
+            cleaned["warnings"] = [
+                warning
+                for warning in raw_warnings
+                if not str(warning).startswith(("rules.disabled_ids:", "rules.enabled_ids:"))
+            ]
+        raw_rows = cleaned.get("rules")
+        if isinstance(raw_rows, list):
+            cleaned["rules"] = [
+                (
+                    {
+                        k: v
+                        for k, v in row.items()
+                        if k not in {"effective_status", "effective_reason"}
+                    }
+                    if isinstance(row, dict)
+                    else row
+                )
+                for row in raw_rows
+            ]
+        rules_payload = cleaned
+    return {"rule_config": rule_config, "rules": rules_payload}
 
 
 def _native_inputs_current(context: Mapping[str, Any]) -> bool:
@@ -1155,7 +1203,9 @@ def _semantics_cache_path(code_index: Any, cache_key: str) -> Path | None:
     project_root = Path(root)
     if not project_root.is_dir():
         return None
-    return project_root / ".zscope_knowledge" / "semantics_cache" / f"bundle_{cache_key[:24]}.json.gz"
+    from ..common.layout import knowledge_dir
+
+    return knowledge_dir(project_root) / "semantics_cache" / f"bundle_{cache_key[:24]}.json.gz"
 
 
 def _collect_linked_inputs_from_context(

@@ -1422,7 +1422,9 @@ def _write_discovery_evidence(
     pointer_bindings: Sequence[dict[str, Any]],
     llm_audit: Mapping[str, Any] | None = None,
 ) -> str:
-    directory = root / ".zscope_snapshots" / "semantics"
+    from ..common.layout import semantics_dir
+
+    directory = semantics_dir(root)
     directory.mkdir(parents=True, exist_ok=True)
     payload = {
         "schema": "zscope.primitive-discovery-evidence.v1",

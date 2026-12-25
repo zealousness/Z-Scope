@@ -6,6 +6,7 @@ Provides precise C/C++ code structure extraction without Joern dependency.
 from contextlib import ExitStack
 from ..common.scan_profile import bind_profile, current_profile, measure, timed
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -74,7 +75,7 @@ class ClangBackend(CodeBackend):
     def __init__(
         self,
         clangd_path: str = "clangd",
-        db_path: str = ".zscope_knowledge/code_knowledge.db",
+        db_path: str = ".zscope/knowledge/code_knowledge.db",
         batch_size: int = 50,
         max_threads: int = 4,
         frontend: str = "auto",
@@ -293,16 +294,17 @@ class ClangBackend(CodeBackend):
                         ),
                         workers=self._max_threads,
                         compile_flags=self._compile_flags,
+                        project_root=Path(self._source_path) if self._source_path else None,
                     )
                 else:
                     self._compile_preparation.validate()
             if self._frontend != "lsp":
-                from .clang_batch import BatchIndexer, find_indexer
+                from .clang_batch import BatchIndexer, probe_indexer
 
-                native = find_indexer(self._clang_indexer_path)
+                native, probe_reason = probe_indexer(self._clang_indexer_path)
                 if not native and self._clang_indexer_path != "zscope-clang-indexer":
                     raise RuntimeError(
-                        "Selected batch indexer is missing or incompatible: "
+                        f"Selected batch indexer is {probe_reason or 'unavailable'}: "
                         + self._clang_indexer_path
                     )
                 if native and self._compile_commands_path and self._db is not None:
@@ -318,10 +320,40 @@ class ClangBackend(CodeBackend):
                     return complete
                 if self._frontend == "batch":
                     raise RuntimeError(
-                        "batch frontend requires a compatible zscope-clang-indexer and compile_commands.json"
+                        "batch frontend requires a compatible zscope-clang-indexer and "
+                        f"compile_commands.json (indexer={self._clang_indexer_path!r}, "
+                        f"reason={probe_reason or 'compile_commands_missing'})"
                     )
-                logger.info(
-                    "[clang-frontend] batch tool or compilation database unavailable; using LSP"
+                bundle_root_set = bool(os.environ.get("Z_SCOPE_BUNDLE_ROOT"))
+                existing_frontend = (
+                    self._metadata_value(self._db, "clang_fact_frontend")
+                    if self._db is not None
+                    else ""
+                )
+                reason = (
+                    probe_reason
+                    if not native
+                    else (
+                        "compile_commands_missing"
+                        if not self._compile_commands_path
+                        else "knowledge_db_unavailable"
+                    )
+                )
+                if existing_frontend == "batch":
+                    raise RuntimeError(
+                        "Refusing to silently downgrade an existing batch-indexed knowledge DB "
+                        f"to LSP (indexer={self._clang_indexer_path!r}, reason={reason}, "
+                        f"Z_SCOPE_BUNDLE_ROOT_set={bundle_root_set}); switching would clear "
+                        "compilation_instances. For portable releases, run via <bundle>/bin/zscope "
+                        "or export both Z_SCOPE_BUNDLE_ROOT and PATH=<bundle>/bin:$PATH. "
+                        "To switch intentionally, set indexing.clang.frontend: lsp."
+                    )
+                logger.warning(
+                    "[clang-frontend] batch tool or compilation database unavailable; "
+                    "using LSP (indexer=%s reason=%s Z_SCOPE_BUNDLE_ROOT_set=%s)",
+                    self._clang_indexer_path,
+                    reason,
+                    bundle_root_set,
                 )
             file_list = self._collect_source_files()
             from .clang_extractor import ClangExtractor

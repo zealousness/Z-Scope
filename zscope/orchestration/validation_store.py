@@ -13,7 +13,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any, Callable, Iterator, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
 from ..reporting.issue_markdown import issue_identity, parse_location
 from ..reporting.schema import REPORT_SCHEMA_VERSION
@@ -103,6 +103,16 @@ FROM validation_progress WHERE job_id = ? AND run_id = ? AND input_revision = ?
 """
 
 
+def _valid_sha256(value: Any) -> str:
+    return (
+        value
+        if isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+        else ""
+    )
+
+
 def _diagnostic_hashes(value: Any) -> dict[str, str]:
     """Keep optional SHA-256 components separate from reusable result identity."""
     if isinstance(value, str):
@@ -115,11 +125,7 @@ def _diagnostic_hashes(value: Any) -> dict[str, str]:
     return {
         name: digest
         for name, digest in value.items()
-        if isinstance(name, str)
-        and name.endswith("_sha256")
-        and isinstance(digest, str)
-        and len(digest) == 64
-        and all(character in "0123456789abcdef" for character in digest)
+        if isinstance(name, str) and name.endswith("_sha256") and _valid_sha256(digest)
     }
 
 
@@ -136,6 +142,14 @@ def _upgrade_schema(connection: sqlite3.Connection) -> None:
     if "diagnostics_json" not in columns:
         connection.execute(
             "ALTER TABLE validation_results ADD COLUMN diagnostics_json TEXT NOT NULL DEFAULT '{}'"
+        )
+    if "portable_build_context_id" not in columns:
+        connection.execute(
+            "ALTER TABLE validation_results ADD COLUMN portable_build_context_id TEXT NOT NULL DEFAULT ''"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS validation_portable "
+            "ON validation_results(obligation_uid, portable_build_context_id)"
         )
     columns = {row[1] for row in connection.execute("PRAGMA table_info(validation_progress)")}
     if "deduplicated_alias_count" not in columns:
@@ -183,6 +197,30 @@ class ValidationKey(NamedTuple):
     @property
     def reusable(self) -> bool:
         return all(self)
+
+    def content_key(self) -> tuple[str, str, str, str, str, str, str]:
+        """Return the seven content fields excluding ``input_revision``."""
+        return (
+            self.obligation_uid,
+            self.build_context_id,
+            self.evidence_hash,
+            self.decision_evidence_hash,
+            self.context_signature,
+            self.semantics_digest,
+            self.model_identity,
+        )
+
+    def portable_content_key(self, portable_build_id: str) -> tuple[str, str, str, str, str, str, str]:
+        """Return content fields keyed by ``portable_build_id`` instead of local build ID."""
+        return (
+            self.obligation_uid,
+            portable_build_id,
+            self.evidence_hash,
+            self.decision_evidence_hash,
+            self.context_signature,
+            self.semantics_digest,
+            self.model_identity,
+        )
 
 
 @dataclass
@@ -424,11 +462,13 @@ class ValidationRun:
         input_revision: str,
         fence: Callable[[], AbstractContextManager[Any]],
         report_progress: Callable[[dict[str, Any]], None],
+        validation_input_sha256: str = "",
     ) -> None:
         self.path = validation_path(root, job_id)
         self.job_id = job_id
         self.run_id = run_id
         self.input_revision = input_revision
+        self.validation_input_sha256 = _valid_sha256(validation_input_sha256)
         self._fence = fence
         self._report_progress = report_progress
         self._started = time.monotonic()
@@ -436,9 +476,67 @@ class ValidationRun:
         self.streaming_limits: dict[str, Any] | None = None
         self._recent_payloads: OrderedDict[bytes, None] = OrderedDict()
 
-    def previous_results(self) -> dict[str, list[ValidationResult]]:
+    def _row_to_result(
+        self, row: sqlite3.Row, reader: PayloadReader, *, diagnostics: dict[str, str]
+    ) -> ValidationResult | None:
+        key = ValidationKey(*(row[name] for name in ValidationKey._fields))
+        if not key.reusable:
+            return None
+        try:
+            raw, parts = reader.resolve(row["resolved_issue_json"])
+            if raw is None:
+                return None
+            issue = reader.restore(_unpack_json(raw), parts)
+            stats = _unpack_json(row["stats_json"])
+        except (TypeError, ValueError):
+            return None
+        if (
+            not isinstance(issue, dict)
+            or not isinstance(stats, dict)
+            or issue.get("obligation_uid") != key.obligation_uid
+            or not row["disposition"]
+            or row["disposition"] == "interrupted"
+        ):
+            return None
+        return ValidationResult(key, issue, stats, row["report_bucket"], diagnostics)
+
+    def _query_rows(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        revision_clause: str,
+        order_clause: str,
+        uids: list[str] | None,
+    ) -> Iterator[sqlite3.Row]:
+        if uids is None:
+            yield from connection.execute(
+                f"SELECT * FROM validation_results WHERE {revision_clause}{order_clause}",
+                (self.input_revision,),
+            )
+            return
+        # Stay well below SQLite's default 999 bound-parameter limit.
+        for start in range(0, len(uids), 900):
+            chunk = uids[start : start + 900]
+            marks = ",".join("?" for _ in chunk)
+            yield from connection.execute(
+                f"SELECT * FROM validation_results WHERE {revision_clause} "
+                f"AND obligation_uid IN ({marks}){order_clause}",
+                (self.input_revision, *chunk),
+            )
+
+    def previous_results(
+        self,
+        *,
+        obligation_uids: Iterable[str] | None = None,
+        portable_build_context_ids: Iterable[str] | None = None,
+    ) -> dict[str, list[ValidationResult]]:
         if not self.path.is_file():
             return {}
+        uids: list[str] | None = None
+        if obligation_uids is not None:
+            uids = sorted({str(uid) for uid in obligation_uids if uid})
+            if not uids:
+                return {}
         results: dict[str, list[ValidationResult]] = {}
         with closing(_read_connection(self.path)) as connection:
             connection.execute("BEGIN")
@@ -451,41 +549,80 @@ class ValidationRun:
             ):
                 # A killed new attempt may leave an SQLite file before schema creation.
                 return {}
-            for row in connection.execute(
-                "SELECT * FROM validation_results WHERE input_revision = ?", (self.input_revision,)
+            has_diagnostics = "diagnostics_json" in {
+                row[1] for row in connection.execute("PRAGMA table_info(validation_results)")
+            }
+            for row in self._query_rows(
+                connection,
+                revision_clause="input_revision = ?",
+                order_clause="",
+                uids=uids,
             ):
-                key = ValidationKey(*(row[name] for name in ValidationKey._fields))
-                if not key.reusable:
-                    continue
-                try:
-                    raw, parts = reader.resolve(row["resolved_issue_json"])
-                    if raw is None:
-                        continue
-                    issue = reader.restore(_unpack_json(raw), parts)
-                    stats = _unpack_json(row["stats_json"])
-                except (TypeError, ValueError):
-                    continue
-                if (
-                    not isinstance(issue, dict)
-                    or not isinstance(stats, dict)
-                    or issue.get("obligation_uid") != key.obligation_uid
-                    or not row["disposition"]
-                    or row["disposition"] == "interrupted"
-                ):
-                    continue
-                results.setdefault(key.obligation_uid, []).append(
-                    ValidationResult(
-                        key,
-                        issue,
-                        stats,
-                        row["report_bucket"],
-                        (
-                            _diagnostic_hashes(row["diagnostics_json"])
-                            if "diagnostics_json" in row.keys()
-                            else {}
-                        ),
-                    )
+                diagnostics = (
+                    _diagnostic_hashes(row["diagnostics_json"]) if has_diagnostics else {}
                 )
+                item = self._row_to_result(row, reader, diagnostics=diagnostics)
+                if item is not None:
+                    results.setdefault(item.key.obligation_uid, []).append(item)
+            if self.validation_input_sha256 and has_diagnostics:
+                portable_set = {
+                    digest for digest in (portable_build_context_ids or ()) if _valid_sha256(digest)
+                }
+                for row in self._query_rows(
+                    connection,
+                    revision_clause="input_revision != ?",
+                    order_clause=" ORDER BY updated_at DESC, rowid DESC",
+                    uids=uids,
+                ):
+                    diagnostics = _diagnostic_hashes(row["diagnostics_json"])
+                    if diagnostics.get("validation_input_sha256") != self.validation_input_sha256:
+                        continue
+                    if portable_set:
+                        row_portable = diagnostics.get("portable_build_context_sha256", "")
+                        if row_portable and row_portable not in portable_set:
+                            continue
+                    item = self._row_to_result(row, reader, diagnostics=diagnostics)
+                    if item is not None:
+                        results.setdefault(item.key.obligation_uid, []).append(item)
+            if portable_build_context_ids and "portable_build_context_id" in {
+                row[1] for row in connection.execute("PRAGMA table_info(validation_results)")
+            }:
+                portable_list = sorted(
+                    {d for d in portable_build_context_ids if _valid_sha256(d)}
+                )
+                for start in range(0, len(portable_list), 450):
+                    p_chunk = portable_list[start : start + 450]
+                    p_marks = ",".join("?" for _ in p_chunk)
+                    if uids is not None:
+                        for u_start in range(0, len(uids), 450):
+                            u_chunk = uids[u_start : u_start + 450]
+                            u_marks = ",".join("?" for _ in u_chunk)
+                            for row in connection.execute(
+                                f"SELECT * FROM validation_results "
+                                f"WHERE portable_build_context_id IN ({p_marks}) "
+                                f"AND obligation_uid IN ({u_marks}) "
+                                f"ORDER BY updated_at DESC, rowid DESC",
+                                (*p_chunk, *u_chunk),
+                            ):
+                                diagnostics = (
+                                    _diagnostic_hashes(row["diagnostics_json"]) if has_diagnostics else {}
+                                )
+                                item = self._row_to_result(row, reader, diagnostics=diagnostics)
+                                if item is not None:
+                                    results.setdefault(item.key.obligation_uid, []).append(item)
+                    else:
+                        for row in connection.execute(
+                            f"SELECT * FROM validation_results "
+                            f"WHERE portable_build_context_id IN ({p_marks}) "
+                            f"ORDER BY updated_at DESC, rowid DESC",
+                            tuple(p_chunk),
+                        ):
+                            diagnostics = (
+                                _diagnostic_hashes(row["diagnostics_json"]) if has_diagnostics else {}
+                            )
+                            item = self._row_to_result(row, reader, diagnostics=diagnostics)
+                            if item is not None:
+                                results.setdefault(item.key.obligation_uid, []).append(item)
         return results
 
     @contextmanager
@@ -567,7 +704,20 @@ class ValidationRun:
                 "stats_json": _pack_json(result.stats),
                 "report_bucket": result.bucket,
                 "resumed_run_id": self.run_id if initialize else "",
-                "diagnostics_json": json.dumps(_diagnostic_hashes(result.diagnostics), sort_keys=True),
+                "portable_build_context_id": _valid_sha256(
+                    _diagnostic_hashes(result.diagnostics).get("portable_build_context_sha256", "")
+                ),
+                "diagnostics_json": json.dumps(
+                    {
+                        **_diagnostic_hashes(result.diagnostics),
+                        **(
+                            {"validation_input_sha256": self.validation_input_sha256}
+                            if self.validation_input_sha256
+                            else {}
+                        ),
+                    },
+                    sort_keys=True,
+                ),
                 "initialize": initialize,
             }
             for result, keys in zip(results, field_keys)
@@ -595,7 +745,9 @@ class ValidationRun:
                            stats_json=:stats_json, report_bucket=:report_bucket,
                            resumed_run_id=CASE WHEN visible_run_id=:run_id
                                THEN resumed_run_id ELSE :resumed_run_id END,
-                           diagnostics_json=:diagnostics_json, visible_run_id=:run_id
+                           diagnostics_json=:diagnostics_json,
+                           portable_build_context_id=:portable_build_context_id,
+                           visible_run_id=:run_id
                        WHERE obligation_uid=:obligation_uid AND build_context_id=:build_context_id
                          AND evidence_hash=:evidence_hash AND decision_evidence_hash=:decision_evidence_hash
                          AND context_signature=:context_signature AND semantics_digest=:semantics_digest
@@ -610,14 +762,14 @@ class ValidationRun:
                                issue_id, validation_status, disposition, acceptance_state, severity,
                                file, line, function, category, suppressed, producer_run_id, updated_at,
                                resolved_issue_json, stats_json, report_bucket, visible_run_id,
-                               resumed_run_id, diagnostics_json
+                               resumed_run_id, diagnostics_json, portable_build_context_id
                            ) VALUES (
                                :obligation_uid, :build_context_id, :evidence_hash, :decision_evidence_hash,
                                :context_signature, :semantics_digest, :input_revision, :model_identity,
                                :issue_id, :validation_status, :disposition, :acceptance_state, :severity,
                                :file, :line, :function, :category, :suppressed, :run_id, :updated_at,
                                :resolved_issue_json, :stats_json, :report_bucket, :run_id,
-                               :resumed_run_id, :diagnostics_json
+                               :resumed_run_id, :diagnostics_json, :portable_build_context_id
                            )""",
                         row,
                     )

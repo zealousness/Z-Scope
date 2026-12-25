@@ -74,7 +74,9 @@ class BitcodeBuilder:
         self.compile_commands_path = Path(compile_commands_path).resolve()
         # 在 WSL 中，/mnt/ 路径上的 NTFS 文件系统与 gclang 的 objcopy 不兼容
         # 自动重定向到 Linux 原生临时目录
-        default_out = self.source_root / ".zscope_bc"
+        from ..common.layout import bc_cache_dir
+
+        default_out = bc_cache_dir(self.source_root)
         if output_dir is None and str(self.source_root).startswith("/mnt/"):
             import tempfile
 
@@ -935,7 +937,13 @@ class BitcodeBuilder:
             # used to generate the real ELF. Bind the original row by receipt ordinal.
             prep = self._compile_preparation
             if prep is not None:
-                backup = Path(prep.real_path).parent / ".zscope-compile-commands" / "original" / (prep.original_digest + ".json")
+                from .compile_commands_prepare import managed_dir_for
+
+                backup = managed_dir_for(Path(prep.real_path), root) / "original" / (prep.original_digest + ".json")
+                if not backup.is_file():
+                    backup = managed_dir_for(Path(prep.real_path), self.source_root) / "original" / (prep.original_digest + ".json")
+                if not backup.is_file():
+                    backup = Path(prep.real_path).parent / ".zscope-compile-commands" / "original" / (prep.original_digest + ".json")
                 original = json.loads(backup.read_bytes())
                 effective = json.loads(Path(prep.real_path).read_bytes())
                 for old, new in zip(original, effective, strict=True):
@@ -2105,6 +2113,7 @@ class BitcodeBuilder:
                 discover_tools(llvm_link=self.llvm_link, gclang=self.gclang),
                 compile_flags=self.compile_flags,
                 workers=self.max_compile_workers or 4,
+                project_root=self.source_root,
             )
         elif self._compile_preparation is not None:
             self._compile_preparation.validate()

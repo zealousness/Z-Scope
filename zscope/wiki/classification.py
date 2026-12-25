@@ -130,7 +130,7 @@ def _mandatory(relative: str) -> Optional[Tuple[str, str]]:
         return "runtime_instruction", "mandatory_runtime_instruction"
     if name in TRUTH_NAMES or "ground_truth" in {part.lower() for part in path.parts} or "truth" in parts or any(token in name for token in ("benchmark-answer", "ablation-truth")):
         return "benchmark_truth", "mandatory_benchmark_truth"
-    if ".zscope_knowledge" in parts or ".zscope_snapshots" in parts:
+    if parts & {".zscope", ".zscope_knowledge", ".zscope_snapshots", ".zscope_jobs"}:
         return "generated_artifact", "mandatory_generated_state"
     lower = relative.lower()
     if any(token in lower for token in ("/model_trace", "/model-trace", "/conversation", "/scan-report", "/batch-report", "/sarif-report")):

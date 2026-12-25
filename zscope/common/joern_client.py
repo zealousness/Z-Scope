@@ -333,6 +333,7 @@ class JoernClient:
         candidates = [
             source / "cpg.bin",
             root / "cpg.bin",
+            root / ".zscope" / "cache" / "joern" / "cpg.bin",
             root / ".zscope_joern" / "cpg.bin",
         ]
         for candidate in candidates:
@@ -344,7 +345,7 @@ class JoernClient:
                     self._cpg_build_error = None
                 return True
 
-        out_dir = root / ".zscope_joern"
+        out_dir = root / ".zscope" / "cache" / "joern"
         out_dir.mkdir(parents=True, exist_ok=True)
         cpg_path = out_dir / "cpg.bin"
         parse_cmd = [

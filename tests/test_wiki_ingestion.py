@@ -195,7 +195,7 @@ def test_public_exclusion_content_does_not_change_manifest_digest(tmp_path: Path
         "# Contract\n\nThe API must return zero.\n",
         encoding="utf-8",
     )
-    conversations = tmp_path / ".zscope_conversations" / "run_1"
+    conversations = tmp_path / "scratch_notes" / "run_1"
     conversations.mkdir(parents=True)
     transcript = conversations / "validator.md"
     transcript.write_text("# First transcript\n", encoding="utf-8")
@@ -203,7 +203,7 @@ def test_public_exclusion_content_does_not_change_manifest_digest(tmp_path: Path
     trace.write_text('{"event":"first"}\n', encoding="utf-8")
     invalid = conversations / "invalid.md"
     invalid.write_bytes(b"\xff")
-    overrides = {"exclude": [".zscope_conversations/**"]}
+    overrides = {"exclude": ["scratch_notes/**"]}
 
     first = build_source_manifest(
         tmp_path,

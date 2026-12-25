@@ -430,7 +430,7 @@ def test_resume_committed_window_and_serve_partial_results(project_job, monkeypa
                 release.set()
             assert isinstance(future.result(timeout=15)[0], WorkDefer)
         assert len(calls) == 32
-        path = project / ".zscope_jobs" / job_id / FILENAME
+        path = project / ".zscope" / "jobs" / job_id / FILENAME
         with sqlite3.connect(path) as connection:
             assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
             assert connection.execute(
@@ -726,7 +726,7 @@ def test_web_browser_shows_live_findings_then_switches_to_report(project_job, mo
 
 def test_empty_validation_file_from_killed_attempt_is_initialized(project_job, monkeypatch):
     project, service, store, job_id, _mcp = project_job
-    path = project / ".zscope_jobs" / job_id / FILENAME
+    path = project / ".zscope" / "jobs" / job_id / FILENAME
     path.touch()
     run, _ = _run_windows(monkeypatch, store, _running(store, job_id), Counter(), count=1)
     assert isinstance(run()[0], WorkComplete)
@@ -892,3 +892,111 @@ def test_resume_matches_when_occurrence_and_member_arrival_order_varies(project_
     assert calls == {"issue-0": 2, "issue-1": 2}
     assert _last_event(caplog, "resume_summary")["skip_reasons"] == {"changed_members": 2}
     assert service.detail(job_id).payload["validation_progress"]["resumed"] == 0
+
+
+def test_resume_refuses_batch_db_when_indexer_unavailable(project_job, monkeypatch):
+    project, service, store, job_id, _mcp = project_job
+    config_path = project / "zscope.yaml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8").replace("backend: regex", "backend: clang", 1),
+        encoding="utf-8",
+    )
+    db_path = project / ".zscope" / "knowledge" / "code_knowledge.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+        connection.execute(
+            "INSERT INTO metadata (key, value) VALUES ('clang_fact_frontend', 'batch')"
+        )
+    first = _running(store, job_id)
+    stopped = _update(store, job_id, status="failed")
+    monkeypatch.setattr(
+        "zscope.retrieval.clang_batch.probe_indexer",
+        lambda _cmd: (None, "missing"),
+    )
+    response = service.resume(
+        job_id, base_revision=stopped["revision"], request_id="missing-indexer-resume"
+    )
+    assert response.status_code == 409
+    assert response.payload["code"] == "batch_indexer_unavailable"
+    assert store.get_job(job_id)["run_id"] == first["run_id"]
+
+
+def test_resume_reuses_completed_validations_across_config_only_input_revision_change(
+    project_job, monkeypatch, caplog
+):
+    caplog.set_level("INFO", logger="zscope.orchestration.parallel_analyzer")
+    project, service, store, job_id, _mcp = project_job
+    first = _running(store, job_id)
+    calls = Counter()
+    run1, _ = _run_windows(monkeypatch, store, first, calls, count=3)
+    assert isinstance(run1()[0], WorkComplete)
+    assert calls == {"issue-0": 1, "issue-1": 1, "issue-2": 1}
+    stopped = _update(store, job_id, status="cancelled")
+
+    config_path = project / "zscope.yaml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + "\n# config-only change\n",
+        encoding="utf-8",
+    )
+    resumed = service.resume(
+        job_id, base_revision=stopped["revision"], request_id="config-only-resume"
+    )
+    assert resumed.status_code == 202
+    second = _running(store, job_id)
+    assert second["input_revision"] != first["input_revision"]
+    events, _ = store.list_events(job_id, after_seq=0, limit=50)
+    assert any(event["kind"] == "input_revoked" for event in events)
+
+    run2, _ = _run_windows(monkeypatch, store, second, calls, count=3)
+    assert isinstance(run2()[0], WorkComplete)
+    assert calls == {"issue-0": 1, "issue-1": 1, "issue-2": 1}
+    summary = _last_event(caplog, "resume_summary")
+    assert summary["previous_results"] == 3
+    assert summary["matched_results"] == 3
+    assert summary["cross_revision_matched"] == 3
+    assert service.detail(job_id).payload["validation_progress"]["resumed"] == 3
+
+    path = project / ".zscope" / "jobs" / job_id / FILENAME
+    with sqlite3.connect(path) as connection:
+        counts = dict(
+            connection.execute(
+                "SELECT input_revision, COUNT(*) FROM validation_results GROUP BY input_revision"
+            ).fetchall()
+        )
+    assert counts == {first["input_revision"]: 3, second["input_revision"]: 3}
+
+
+def test_gap_report_annotates_lsp_frontend_when_compile_commands_present(tmp_path):
+    from zscope.orchestration.entry_instances import EntryInstancePlan
+    from zscope.orchestration.scan_session import ScanSessionRunner
+    from zscope.reporting.schema import exit_code_for_report
+
+    db_path = tmp_path / ".zscope_knowledge" / "code_knowledge.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as connection:
+        connection.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+        connection.execute(
+            "INSERT INTO metadata (key, value) VALUES ('clang_fact_frontend', 'lsp')"
+        )
+    runner = object.__new__(ScanSessionRunner)
+    runner.config = SimpleNamespace(
+        indexing=SimpleNamespace(knowledge_db_path=".zscope_knowledge/code_knowledge.db"),
+        project=SimpleNamespace(
+            project_root=tmp_path,
+            compile_commands_path=tmp_path / "compile_commands.json",
+        ),
+    )
+    runner.task_id = None
+    runner.task_slug = None
+    plan = EntryInstancePlan(status="unavailable", reasons=["compilation_instances_unavailable"])
+    report = runner._write_instance_gap_report({"entry_instance_plan": plan})
+    assert report["completeness"] == "incomplete"
+    assert exit_code_for_report(report) == 2
+    execution = report["metadata"]["instance_execution"]
+    assert execution["clang_fact_frontend"] == "lsp"
+    assert execution["compile_commands_configured"] is True
+    assert "LSP frontend" in execution["hint"]
+    markdown = runner._instance_gap_markdown(report)
+    assert "clang_fact_frontend: lsp" in markdown
+    assert "LSP frontend" in markdown

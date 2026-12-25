@@ -50,6 +50,7 @@
                     <p class="wb-muted" x-show="projectBrowse.truncated">当前目录仅显示前 300 项，可直接输入完整路径定位。</p>
                     <p class="wb-notice" x-show="!projectBrowse.has_yaml">这个目录还没有 YAML 配置，可以按下面的向导创建。</p>
                     <button class="wb-button wb-button-primary" @click="startProjectWizard()" :disabled="projectBusy">在此目录创建项目配置</button>
+                    <button class="wb-button" @click="unpackProjectArchive()" :disabled="projectBusy">导入项目包</button>
                 </div></template>
             </section>
         </div>
@@ -94,7 +95,7 @@
     </aside>
     <header class="ui-topbar" x-cloak x-show="projectReady">
         <div class="ui-topbar-title"><button class="ui-menu" @click="mobileNavigationOpen=!mobileNavigationOpen" :aria-expanded="mobileNavigationOpen" aria-label="展开导航">☰</button><span x-text="pageTitle()">项目概览</span><span class="ui-divider" x-show="pageSubtitle()">/</span><span class="ui-page-sub" x-show="pageSubtitle()" x-text="pageSubtitle()"></span><span class="ui-project-name" :title="'当前工程：' + projectName()" x-text="projectName()">当前工程</span></div>
-        <div class="ui-topbar-actions"><button class="wb-button" x-show="projectPickerEnabled" @click="leaveProject()">切换项目</button><span class="ui-connection ui-tag" :class="statusClass" x-text="statusText">正在连接</span><button class="wb-button" @click="navigate('prepare')">新建扫描</button></div>
+        <div class="ui-topbar-actions"><button class="wb-button" x-show="projectPickerEnabled" @click="leaveProject()">切换项目</button><button class="wb-button" x-show="currentProject?.config_path" @click="packCurrentProject()" :disabled="projectBusy">导出项目包</button><span class="ui-connection ui-tag" :class="statusClass" x-text="statusText">正在连接</span><button class="wb-button" @click="navigate('prepare')">新建扫描</button></div>
     </header>
 
     <div
@@ -1451,7 +1452,7 @@
 
             <p class="ui-state ui-state-error" role="alert" x-show="configError" x-text="diagnosticText(configError)"></p>
             <p class="wb-notice wb-notice-warning" role="status" x-show="configExecutionError" x-text="'配置可以继续编辑；执行前需处理：' + diagnosticText(configExecutionError)"></p>
-            <section class="wb-card setup-guide"><div class="wb-card-head"><h3>项目配置指引</h3><button class="wb-button" x-show="projectPickerEnabled" @click="leaveProject()">打开或创建其他项目</button></div><ol class="setup-steps"><li>1 确认 YAML 所在工程</li><li>2 填写构建目标</li><li>3 设置模型连接</li><li>4 保存并检查</li></ol><p class="wb-muted">工程根由 YAML 所在目录自动确定，无需另填 root 或 source_root。迁移工程时保持内部相对路径；本机工具和模型凭据在目标机器重新配置。</p><div class="wb-actions"><button class="wb-button" @click="loadPreparation()" :disabled="configDirty || configSaving || preparationLoading">检查已保存配置</button><button class="wb-button" @click="navigate((v3Form?.project?.language==='c_cpp' || setupSemantics()?.applicable) ? 'semantics' : 'prepare')" :disabled="configDirty">下一步：原语引导 / 扫描</button></div></section>
+            <section class="wb-card setup-guide"><div class="wb-card-head"><h3>项目配置指引</h3><button class="wb-button" x-show="projectPickerEnabled" @click="leaveProject()">打开或创建其他项目</button></div><ol class="setup-steps"><li>1 确认 YAML 所在工程</li><li>2 填写构建目标</li><li>3 设置模型连接</li><li>4 保存并检查</li></ol><p class="wb-muted">工程根由 YAML 所在目录自动确定，所有运行状态统一在 .zscope/ 下。跨主机搬迁可直接复制整个项目目录或使用「导出/导入项目包」；.zscope/env 密钥默认随项目保留（也可按需不拷），首次运行会自动适配目录并复用未变更内容。</p><div class="wb-actions"><button class="wb-button" @click="loadPreparation()" :disabled="configDirty || configSaving || preparationLoading">检查已保存配置</button><button class="wb-button" @click="navigate((v3Form?.project?.language==='c_cpp' || setupSemantics()?.applicable) ? 'semantics' : 'prepare')" :disabled="configDirty">下一步：原语引导 / 扫描</button></div></section>
             <details id="wb-config-preparation" class="wb-card space-y-3"><summary>已保存配置检查与路径详情</summary>
                 <div class="wb-config-heading">
                     <h3 class="font-semibold text-slate-950">扫描准备</h3>

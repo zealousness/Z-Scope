@@ -45,8 +45,12 @@ class UserConfigStore:
         if raw_path.suffix.lower() in {".yaml", ".yml"}:
             if raw_path.exists() and not raw_path.is_file():
                 raise ValueError("project semantics path must be a YAML file")
+            from ..common.layout import resolve_existing_or_new
+
             self.project_semantics = ProjectSemanticsStore(raw_path)
-            self.db_dir = self._project_path(raw_path.parent / ".zscope_snapshots")
+            self.db_dir = self._project_path(
+                resolve_existing_or_new(raw_path.parent, ".zscope/snapshots", ".zscope_snapshots")
+            )
             self.workbook = SimpleNamespace(path=raw_path)
             self.db_dir.mkdir(parents=True, exist_ok=True)
             self.db_path = self.db_dir / "user_config.state.db"

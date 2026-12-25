@@ -144,6 +144,7 @@ class SvfAnalyzer:
                     discover_tools(llvm_link=self._llvm_link, gclang=self._gclang),
                     workers=self.compile_workers or self._parallel_workers,
                     compile_flags=self.compile_flags,
+                    project_root=self._project_root,
                 )
             else:
                 self._compile_preparation.validate()
@@ -854,7 +855,7 @@ class SvfAnalyzer:
             tool, fingerprint = key
             if tool == "saber" and callable(getattr(runner, "run_saber_checker", None)):
                 try:
-                    modes[key] = runner.saber_modes(project_root / ".zscope_svf_cache" / fingerprint)
+                    modes[key] = runner.saber_modes(project_root / ".zscope" / "cache" / "svf" / "saber" / fingerprint)
                 except (OSError, subprocess.TimeoutExpired):
                     modes[key] = [""]
             else:
@@ -876,7 +877,7 @@ class SvfAnalyzer:
         def execute(key: tuple[str, str], mode: str) -> SvfResult:
             tool, fingerprint = key
             _, path = pending[key][0]
-            output = project_root / ".zscope_svf_cache" / fingerprint
+            output = project_root / ".zscope" / "cache" / "svf" / "saber" / fingerprint
             if tool == "ander":
                 return cast(SvfResult, runner.run_ander(path, output))
             if mode:
@@ -893,7 +894,7 @@ class SvfAnalyzer:
             if result.success and not result.timed_out:
                 if tool == "saber":
                     artifact_path = self._write_saber_artifact(
-                        project_root / ".zscope_svf_cache" / fingerprint, result.bugs
+                        project_root / ".zscope" / "cache" / "svf" / "saber" / fingerprint, result.bugs
                     )
                 elif result.output_file and Path(result.output_file).is_file():
                     artifact_path = Path(result.output_file)
@@ -947,7 +948,7 @@ class SvfAnalyzer:
                             ordered_parts = {name: parts[name] for name in modes[key]}
                             del collected[key]
                             result = SvfRunner.assemble_saber(
-                                ordered_parts, project_root / ".zscope_svf_cache" / key[1]
+                                ordered_parts, project_root / ".zscope" / "cache" / "svf" / "saber" / key[1]
                             )
                         publish(key, result)
                         completed = sum(stage["completed"] for stage in stats.values())
@@ -974,7 +975,7 @@ class SvfAnalyzer:
     def _content_artifact_status(project_root: Path, fingerprint: str) -> Dict[str, Any]:
         try:
             value = json.loads(
-                (project_root / ".zscope_svf_cache" / fingerprint / "complete.json").read_text(
+                (project_root / ".zscope" / "cache" / "svf" / "saber" / fingerprint / "complete.json").read_text(
                     encoding="utf-8"
                 )
             )
@@ -987,7 +988,7 @@ class SvfAnalyzer:
         project_root: Path, fingerprint: str, path: str, digest: str, result: SvfResult
     ) -> None:
         atomic_json(
-            project_root / ".zscope_svf_cache" / fingerprint / "complete.json",
+            project_root / ".zscope" / "cache" / "svf" / "saber" / fingerprint / "complete.json",
             {
                 "artifact_fingerprint": fingerprint,
                 "status": "success",
@@ -1296,8 +1297,8 @@ class SvfAnalyzer:
         ).as_posix()
 
     def _ander_artifact_path(self, project_root: Path, group_name: str) -> Path:
-        group_suffix = f"_{group_name}" if group_name != "default" else ""
-        return project_root / f".zscope_svf{group_suffix}" / "callgraph_final.dot"
+        group_suffix = f"group_{group_name}" if group_name != "default" else "default"
+        return project_root / ".zscope" / "cache" / "svf" / group_suffix / "callgraph_final.dot"
 
     def _write_saber_artifact(
         self,
@@ -1366,8 +1367,8 @@ class SvfAnalyzer:
         project_root: Path,
     ) -> SvfResult:
         logger.info("Running WPA analysis for group '%s' using %s", group_name, bc_path)
-        group_suffix = f"_{group_name}" if group_name != "default" else ""
-        output_dir = project_root / f".zscope_svf{group_suffix}"
+        group_suffix = f"group_{group_name}" if group_name != "default" else "default"
+        output_dir = project_root / ".zscope" / "cache" / "svf" / group_suffix
         return cast(SvfResult, runner.run_ander(bc_path, output_dir))
 
     @staticmethod

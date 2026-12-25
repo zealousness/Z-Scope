@@ -450,9 +450,9 @@ def test_auto_falls_back_only_for_failed_tu(project, monkeypatch, caplog, pch_re
             return {"errors": []}
 
     def ensure(self):
-        report = json.loads(
-            (Path(self.db._db_path).parent / "clang_batch_cache" / "latest_run.json").read_text()
-        )
+        from zscope.common.layout import clang_batch_cache_dir
+
+        report = json.loads((clang_batch_cache_dir(root) / "latest_run.json").read_text())
         assert report["failed_tus"][0]["reason"] == (
             "module_or_pch_context_requires_lsp" if pch_restricted else "injected native TU failure"
         )
@@ -592,11 +592,12 @@ def test_compiler_binding_shadow_macro_redefinition_and_utf_columns(project):
         )
     )
     assert [tuple(row) for row in refs] == [(8, "read_write", "a.c")]
+    from zscope.common.layout import clang_batch_cache_dir
     from zscope.retrieval.clang_batch import records
 
     uses = [
         row
-        for path in (Path(db._db_path).parent / "clang_batch_cache").glob("*.jsonl.gz")
+        for path in clang_batch_cache_dir(root).glob("*.jsonl.gz")
         for row in records(path)
         if row.get("kind") == "symbol_reference" and row["owner"]["name"] == "utf"
     ]
@@ -628,6 +629,112 @@ def test_many_homonyms_use_compiler_identity(project, count):
 
 def test_missing_tool_handshake():
     assert find_indexer("zscope-indexer-does-not-exist-48323") is None
+
+
+def test_probe_indexer_distinguishes_missing_and_incompatible(monkeypatch):
+    import subprocess
+    from zscope.retrieval import clang_batch
+
+    monkeypatch.setattr(clang_batch.shutil, "which", lambda _cmd: None)
+    assert clang_batch.probe_indexer("zscope-clang-indexer") == (None, "missing")
+
+    monkeypatch.setattr(clang_batch.shutil, "which", lambda _cmd: "/usr/bin/fake-indexer")
+    monkeypatch.setattr(
+        clang_batch.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args[0], 0, stdout=json.dumps({"protocol": "wrong"}), stderr=""
+        ),
+    )
+    assert clang_batch.probe_indexer("zscope-clang-indexer") == (None, "incompatible")
+
+    def boom(*args, **kwargs):
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(clang_batch.subprocess, "run", boom)
+    assert clang_batch.probe_indexer("zscope-clang-indexer") == (None, "probe_failed")
+
+
+def _make_batch_db(tmp_path):
+    from zscope.retrieval.knowledge_db import KnowledgeDB
+
+    (tmp_path / "a.c").write_text("int f(void) { return 0; }\n", encoding="utf-8")
+    cdb = tmp_path / "compile_commands.json"
+    cdb.write_text(
+        json.dumps([{"directory": str(tmp_path), "file": str(tmp_path / "a.c"), "arguments": ["clang", "-c", "a.c"]}]),
+        encoding="utf-8",
+    )
+    db_rel = ".zscope_knowledge/code_knowledge.db"
+    db = KnowledgeDB(str(tmp_path / db_rel))
+    db.set_metadata("clang_fact_frontend", "batch")
+    db._conn.execute(
+        "INSERT INTO compilation_instances (context_id, command_id, source, manifest) VALUES (?, ?, ?, ?)",
+        ("ctx-1", "cmd-1", str(tmp_path / "a.c"), "{}"),
+    )
+    db.commit()
+    db.close()
+    return cdb, db_rel
+
+
+def test_auto_frontend_refuses_silent_downgrade_of_batch_db(tmp_path, monkeypatch, caplog):
+    from zscope.retrieval import clang_batch
+    from zscope.retrieval.knowledge_db import KnowledgeDB
+
+    cdb, db_rel = _make_batch_db(tmp_path)
+    monkeypatch.setattr(clang_batch, "probe_indexer", lambda _cmd: (None, "missing"))
+    backend = ClangBackend(frontend="auto", clang_indexer_path="zscope-clang-indexer", db_path=db_rel)
+    called = []
+    monkeypatch.setattr(backend, "_transition_to_lsp", lambda _db: called.append(True) or True)
+    with caplog.at_level("ERROR", logger="zscope.retrieval.clang_backend"):
+        ok = backend.initialize(str(tmp_path), compile_commands_path=str(cdb))
+    assert not ok
+    assert not called
+    assert "Refusing to silently downgrade" in caplog.text
+    assert backend._status == "error"
+    db = KnowledgeDB(str(tmp_path / db_rel))
+    try:
+        assert db.get_metadata("clang_fact_frontend") == "batch"
+        assert db._conn.execute("SELECT COUNT(*) FROM compilation_instances").fetchone()[0] == 1
+    finally:
+        db.close()
+        backend.close()
+
+
+def test_auto_frontend_warns_when_falling_back_on_fresh_db(tmp_path, monkeypatch, caplog):
+    from zscope.retrieval import clang_batch
+
+    (tmp_path / "a.c").write_text("int f(void) { return 0; }\n", encoding="utf-8")
+    cdb = tmp_path / "compile_commands.json"
+    cdb.write_text(
+        json.dumps([{"directory": str(tmp_path), "file": str(tmp_path / "a.c"), "arguments": ["clang", "-c", "a.c"]}]),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(clang_batch, "probe_indexer", lambda _cmd: (None, "missing"))
+    monkeypatch.delenv("Z_SCOPE_BUNDLE_ROOT", raising=False)
+    backend = ClangBackend(
+        frontend="auto",
+        clang_indexer_path="zscope-clang-indexer",
+        db_path=".zscope_knowledge/code_knowledge.db",
+    )
+    monkeypatch.setattr(backend, "_ensure_extractor", lambda: False)
+    with caplog.at_level("WARNING", logger="zscope.retrieval.clang_backend"):
+        ok = backend.initialize(str(tmp_path), compile_commands_path=str(cdb))
+    assert not ok
+    assert "reason=missing" in caplog.text
+    assert "Z_SCOPE_BUNDLE_ROOT_set=False" in caplog.text
+    backend.close()
+
+
+def test_explicit_lsp_frontend_still_transitions_batch_db(tmp_path, monkeypatch):
+    cdb, db_rel = _make_batch_db(tmp_path)
+    backend = ClangBackend(frontend="lsp", clang_indexer_path="zscope-clang-indexer", db_path=db_rel)
+    called = []
+    monkeypatch.setattr(backend, "_transition_to_lsp", lambda _db: called.append(True) or True)
+    try:
+        assert backend.initialize(str(tmp_path), compile_commands_path=str(cdb))
+        assert called == [True]
+    finally:
+        backend.close()
 
 
 def test_system_declarations_are_covered_without_source_modeling(project):

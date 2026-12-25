@@ -49,7 +49,7 @@ def _llm_client(config: Any) -> LLMClient:
 def main(ctx: click.Context, config_path: Path) -> None:
     config, store = _config_and_store(config_path)
     enable_conversation_recording(
-        config.project.project_root / ".zscope_conversations",
+        config.project.project_root / ".zscope" / "conversations",
         metadata={
             "config_path": str(config_path),
             "zscope_version": "review_memory",

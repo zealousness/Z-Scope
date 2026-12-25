@@ -85,6 +85,11 @@ class BuildContext:
     def semantic_context_id(self) -> str:
         return semantic_build_context_id(self.to_dict())
 
+    def portable_context_id(self, project_root: Path) -> str:
+        from .portable_identity import portable_build_context_id
+
+        return portable_build_context_id(self.to_dict(), project_root)
+
 
 def semantic_build_context_id(context: Mapping[str, Any]) -> str:
     """Return a content-bound semantic equivalence digest across output-only flags.

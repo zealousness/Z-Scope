@@ -337,7 +337,7 @@ class SemanticContextTool(ContractTool):
             )
         source_access = ProjectSourceAccess.for_index(self.code_index)
         store = ReadonlySnapshotStore(
-            Path(getattr(self.snapshot_store, "snapshot_dir", ".zscope_snapshots")),
+            Path(getattr(self.snapshot_store, "snapshot_dir", ".zscope/snapshots")),
             project_root=source_access.root if source_access is not None else None,
         )
         cached = store.inspect(

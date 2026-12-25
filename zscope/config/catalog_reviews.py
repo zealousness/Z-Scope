@@ -1408,8 +1408,12 @@ class CatalogReviews:
     ):
         self.root = config_path.parent
         self.receipt = receipt
+        from ..common.layout import resolve_existing_or_new
+
         name = "catalog-reviews-" + canonical_digest(config_path.name)[:20] + ".json"
-        self.path = self.root / ".zscope_snapshots" / "semantics" / name
+        self.path = resolve_existing_or_new(
+            self.root, f".zscope/semantics/{name}", f".zscope_snapshots/semantics/{name}"
+        )
         if self.path.is_symlink() or not self.path.resolve().is_relative_to(self.root):
             raise SemanticsConflict("目录登记文件必须位于当前工程内。")
         self.events: list[Row] = []

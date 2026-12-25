@@ -4301,13 +4301,60 @@ class ParallelAnalyzer:
             )
             for issue in issues
         }
-        return keys, checkpoint_hashes(snapshot, validator, ValidationRunner._stable_hash(members))
+        hashes = checkpoint_hashes(snapshot, validator, ValidationRunner._stable_hash(members))
+        build_id = getattr(getattr(snapshot, "scope", None), "build_context_id", "")
+        if build_id:
+            try:
+                from ..retrieval.portable_identity import portable_build_context_id
+
+                getter = getattr(getattr(analyzer, "code_index", None), "get_build_context", None)
+                ctx = getter(build_id) if callable(getter) else None
+                root = getattr(getattr(analyzer, "config", None), "project", None)
+                proj_root = getattr(root, "project_root", None)
+                if isinstance(ctx, dict) and proj_root:
+                    pid = portable_build_context_id(ctx, Path(proj_root))
+                    if pid:
+                        hashes["portable_build_context_sha256"] = pid
+            except Exception:
+                pass
+        return keys, hashes
 
     def _restore_validation_windows(
         self, state: dict[str, Any], groups: list[tuple[InstanceScope, list[dict[str, Any]]]],
         run: ValidationRun,
     ) -> tuple[set[str], list[ValidationResult]]:
-        previous = run.previous_results()
+        planned_uids = {
+            str(issue["obligation_uid"])
+            for _scope, issues in groups
+            for issue in issues
+            if issue.get("obligation_uid")
+        }
+        portable_by_build: dict[str, str] = {}
+        try:
+            from ..retrieval.portable_identity import portable_build_context_id
+
+            code_index = state.get("code_index")
+            proj_root = getattr(getattr(self.base_config, "project", None), "project_root", None)
+            getter = getattr(code_index, "get_build_context", None)
+            if callable(getter) and proj_root:
+                for scope, _issues in groups:
+                    b_id = getattr(scope, "build_context_id", "")
+                    if b_id and b_id not in portable_by_build:
+                        ctx = getter(b_id)
+                        if isinstance(ctx, dict):
+                            pid = portable_build_context_id(ctx, Path(proj_root))
+                            if pid:
+                                portable_by_build[b_id] = pid
+        except Exception:
+            portable_by_build = {}
+        previous = (
+            run.previous_results(
+                obligation_uids=planned_uids,
+                portable_build_context_ids=portable_by_build.values() if portable_by_build else None,
+            )
+            if isinstance(run, ValidationRun)
+            else run.previous_results()
+        )
         restored: set[str] = set()
         resumed: list[ValidationResult] = []
         summary = ResumeSummary(previous)
@@ -4324,8 +4371,27 @@ class ParallelAnalyzer:
                 snapshot = analyzer._instance_semantics_snapshot
                 assert snapshot is not None
                 keys, hashes = self._validation_keys(run, analyzer, snapshot, issues)
+                def _matches_result(result: ValidationResult, wanted: ValidationKey) -> bool:
+                    if result.key.content_key() == wanted.content_key():
+                        return True
+                    want_portable = hashes.get("portable_build_context_sha256", "")
+                    got_portable = result.diagnostics.get("portable_build_context_sha256", "")
+                    return bool(
+                        want_portable
+                        and got_portable == want_portable
+                        and result.key.portable_content_key(got_portable)
+                        == wanted.portable_content_key(want_portable)
+                    )
+
                 matches = [
-                    next((result for result in previous[issue["obligation_uid"]] if result.key == keys[id(issue)]), None)
+                    next(
+                        (
+                            result
+                            for result in previous[issue["obligation_uid"]]
+                            if _matches_result(result, keys[id(issue)])
+                        ),
+                        None,
+                    )
                     for issue in issues
                 ]
                 # Keep the original short-circuit order. A sibling skipped because its
@@ -4339,6 +4405,16 @@ class ParallelAnalyzer:
                     analyzer._require_instance_semantics_current()
                     for issue, result in zip(issues, matches):
                         assert result is not None
+                        current_key = keys[id(issue)]
+                        if result.key != current_key:
+                            summary.cross_revision_matched += 1
+                            result = ValidationResult(
+                                current_key,
+                                result.issue,
+                                result.stats,
+                                result.bucket,
+                                dict(result.diagnostics),
+                            )
                         issue.clear()
                         issue.update(result.issue)
                         if result.bucket:
@@ -4360,7 +4436,9 @@ class ParallelAnalyzer:
                             reason = "changed_feedback" if index == failed else "scope_member_mismatch"
                         summary.reasons[reason] += 1
             finally:
-                analyzer.validation_runner.close()
+                close_runner = getattr(analyzer.validation_runner, "close", None)
+                if callable(close_runner):
+                    close_runner()
                 close_helper = getattr(analyzer, "close", None)
                 if callable(close_helper):
                     close_helper()

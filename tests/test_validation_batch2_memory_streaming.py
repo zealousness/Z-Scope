@@ -120,15 +120,11 @@ def test_validation_runner_close_breaks_analyzer_cycle_and_preserves_shared_cach
 def test_decision_fact_graph_cache_enforces_byte_budget(monkeypatch):
     @dataclass(frozen=True)
     class FakeFact:
-        summary: str
-        code_snippet: str = ""
-        file: str = "a.c"
-        function: str = "f"
-        payload: dict | None = None
+        attributes: dict[str, str]
 
     def make_graph(issue):
         return SimpleNamespace(
-            facts=(FakeFact(summary="x" * 1500),),
+            facts=(FakeFact(attributes={"summary": "x" * 1500}),),
             edges=(),
         )
 

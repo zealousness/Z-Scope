@@ -127,7 +127,7 @@ def test_response_backup_recovery_and_noop(tmp_path, monkeypatch):
     before = search_directories_snapshot([tmp_path])
     receipt = prep.prepare_compile_commands(path, [], host_arch="x86_64")
     assert path.stat().st_mode & 0o777 == 0o640
-    backup = tmp_path / prep.MANAGED_DIRECTORY / "original" / (receipt.original_digest + ".json")
+    backup = prep.managed_dir_for(path) / "original" / (receipt.original_digest + ".json")
     assert backup.read_bytes() == original
     rows = json.loads(path.read_text())
     assert len(rows) == 2 and rows[1]["custom"] == {"variant": 1} and rows[1]["output"] == "tu1.o"
@@ -191,7 +191,7 @@ def test_symlink_and_concurrent_initializers(tmp_path):
     assert alias.is_symlink() and os.readlink(alias) == real.name
     assert len({r.original_digest for r in receipts}) == 1
     backup = (
-        tmp_path / prep.MANAGED_DIRECTORY / "original" / (receipts[0].original_digest + ".json")
+        prep.managed_dir_for(real) / "original" / (receipts[0].original_digest + ".json")
     )
     assert backup.read_bytes() == original
 
@@ -637,7 +637,7 @@ def test_prepare_cleans_unexpanded_make_file_macro(tmp_path, real_checker):
     report = json.loads(Path(receipt.report_path).read_text())
     assert report["stats"]["unverified"] == 0
     assert report["stats"]["sanitized"] == 1
-    backup = tmp_path / prep.MANAGED_DIRECTORY / "original" / (receipt.original_digest + ".json")
+    backup = prep.managed_dir_for(path) / "original" / (receipt.original_digest + ".json")
     assert backup.read_bytes() == original
 
 

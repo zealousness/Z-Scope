@@ -195,10 +195,12 @@ def test_replay_fails_closed_without_native_tool(tmp_path, monkeypatch):
 
 
 def test_clean_branch_gets_fresh_preparation_without_deleting_evidence(tmp_path):
+    from zscope.retrieval.compile_commands_prepare import managed_dir_for
+
     root = tmp_path / "source"
     root.mkdir()
-    prepared = root / ".zscope-compile-commands"
-    prepared.mkdir()
+    prepared = managed_dir_for(root / "compile_commands.json", root)
+    prepared.mkdir(parents=True)
     (prepared / "evidence.json").write_text("retained")
     archived = Path(_preserve_preparation(root))
     assert not prepared.exists()
@@ -206,11 +208,15 @@ def test_clean_branch_gets_fresh_preparation_without_deleting_evidence(tmp_path)
 
 
 def test_preparation_archive_rejects_symlink(tmp_path):
+    from zscope.retrieval.compile_commands_prepare import managed_dir_for
+
     root = tmp_path / "source"
     root.mkdir()
     other = tmp_path / "outside"
     other.mkdir()
-    (root / ".zscope-compile-commands").symlink_to(other, target_is_directory=True)
+    prepared = managed_dir_for(root / "compile_commands.json", root)
+    prepared.parent.mkdir(parents=True, exist_ok=True)
+    prepared.symlink_to(other, target_is_directory=True)
     with pytest.raises(ValueError, match="unsafe replay"):
         _preserve_preparation(root)
     assert other.is_dir()

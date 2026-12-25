@@ -18,7 +18,7 @@ from typing import Any, Iterator, TextIO
 from ..config.config import ConfigLoader
 from ..config.project_env import project_id
 from ..retrieval.compile_commands_prepare import (
-    MANAGED_DIRECTORY,
+    managed_dir_for,
     _lock,
     _write,
     apply_compile_flags,
@@ -204,9 +204,11 @@ def _database_stamp(path: Path) -> tuple[int, int, int, int] | None:
 
 class BuildPreflightService:
     def __init__(self, config_path: Path):
+        from ..common.layout import preflight_dir
+
         self.path = Path(config_path).resolve()
         self.root = self.path.parent
-        self.state = self.root / ".zscope_jobs" / "preflight" / project_id(self.path)
+        self.state = preflight_dir(self.root, self.path)
 
     def quick(self) -> dict[str, Any]:
         config = ConfigLoader.load(str(self.path), read_only=True)
@@ -658,7 +660,7 @@ class BuildPreflightService:
         dest = configured.resolve()
         # Some build tools and project scripts write directly to the configured
         # database. Serialize the capture as well as the read/merge/publication.
-        with _lock(dest.parent / MANAGED_DIRECTORY):
+        with _lock(managed_dir_for(dest, self.root)):
             previous = _database_stamp(dest)
             existing_rows: list[dict[str, Any]] = []
             backup: bytes | None = None

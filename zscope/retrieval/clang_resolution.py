@@ -370,24 +370,30 @@ def build_identity(ex: Any, db: Any) -> tuple[str, bool, str]:
         components["config:" + str(config)] = "present" if present else "absent"
         if present:
             inventory.add(config)
-    user_config = (
-        Path(os.environ.get("LOCALAPPDATA", "")) / "clangd/config.yaml"
-        if os.name == "nt"
-        else Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
-        / "clangd/config.yaml"
-    )
-    present = user_config.is_file()
-    if present:
-        inventory.add(user_config)
-    observed[user_config] = input_stamp(user_config)
-    components["config:" + str(user_config)] = "present" if present else "absent"
+    from ..common.portable import bundle_root, normalize_bundle_path
+
+    if bundle_root() is not None:
+        # Isolate portable runs from host-specific user clangd config files.
+        components["config:user_clangd"] = "isolated_portable"
+    else:
+        user_config = (
+            Path(os.environ.get("LOCALAPPDATA", "")) / "clangd/config.yaml"
+            if os.name == "nt"
+            else Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config")))
+            / "clangd/config.yaml"
+        )
+        present = user_config.is_file()
+        if present:
+            inventory.add(user_config)
+        observed[user_config] = input_stamp(user_config)
+        components["config:" + str(user_config)] = "present" if present else "absent"
     tool = Path(ex.clangd_path)
     observed[tool] = input_stamp(tool)
     if tool.is_file():
         inventory.add(tool)
     for path in sorted(inventory):
         _prepare_checkpoint(ex)
-        key = "file:" + str(path)
+        key = "file:" + normalize_bundle_path(path)
         try:
             observed[path] = input_stamp(path)
             file_digest = hashlib.sha256()

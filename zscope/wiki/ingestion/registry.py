@@ -21,7 +21,7 @@ from ..identity import stable_id
 from ..models import DiscoveredFile
 from .converters import SensitiveDocument, convert
 
-DEFAULT_IMPORTS_DIR = ".zscope_knowledge/imports"
+DEFAULT_IMPORTS_DIR = ".zscope/knowledge/imports"
 DOC_KINDS = (
     "architecture",
     "api_manual",

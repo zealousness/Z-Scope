@@ -22,7 +22,7 @@ class UnifiedBackend(CodeBackend):
     def __init__(
         self,
         clangd_path: str = "clangd",
-        db_path: str = ".zscope_knowledge/code_knowledge.db",
+        db_path: str = ".zscope/knowledge/code_knowledge.db",
         batch_size: int = 50,
         max_threads: int = 4,
         svf_bin_dir: str = "",

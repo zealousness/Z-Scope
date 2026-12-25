@@ -455,8 +455,8 @@ def test_same_project_paths_resolve_to_same_sql_authority(tmp_path: Path) -> Non
     project, _, row, env = _bound_authority(tmp_path)
     alias = tmp_path / "project-alias"
     alias.symlink_to(project, target_is_directory=True)
-    env[JOB_ENV_STORE] = str(alias / ".zscope_jobs" / "jobs.db")
-    env[JOB_ENV_RUN_DIR] = str(alias / ".zscope_jobs" / row["job_id"] / row["run_id"])
+    env[JOB_ENV_STORE] = str(alias / ".zscope" / "jobs" / "jobs.db")
+    env[JOB_ENV_RUN_DIR] = str(alias / ".zscope" / "jobs" / row["job_id"] / row["run_id"])
     authority = session_stop_window_authority(project / "zscope.yaml", environ=env)
     assert authority is not None and authority.stop_at_epoch == row["stop_at_epoch"]
 

@@ -750,7 +750,7 @@ def ensure_scan_token_usage_ledger(config: Any) -> ScanTokenUsageLedger:
         scan = getattr(config, "scan", None)
         depth = getattr(scan, "depth", "fast")
         analysis = getattr(config, "analysis", None)
-        snapshot_dir = Path(getattr(analysis, "snapshot_dir", ".zscope_snapshots"))
+        snapshot_dir = Path(getattr(analysis, "snapshot_dir", ".zscope/snapshots"))
         event_sink_path = snapshot_dir / f"llm_usage_events_{uuid.uuid4().hex}.jsonl"
         ledger = ScanTokenUsageLedger(depth=depth, event_sink_path=event_sink_path)
         setattr(config, "scan_token_usage_ledger", ledger)

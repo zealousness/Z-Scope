@@ -24,6 +24,7 @@ def test_wiki_status_is_readonly_when_state_is_absent(tmp_path: Path) -> None:
     assert status["schema_version"] == "zscope.wiki-status.v1"
     assert "project_root" not in status
     assert "state_root" not in status
+    assert not (project / ".zscope").exists()
     assert not (project / ".zscope_knowledge").exists()
 
 
@@ -81,7 +82,7 @@ def test_wiki_status_returns_bounded_projection_without_absolute_paths(
 ) -> None:
     project = tmp_path / "project"
     shutil.copytree(FIXTURE, project)
-    state = project / ".zscope_knowledge" / "wiki"
+    state = project / ".zscope" / "knowledge" / "wiki"
     manifest = build_source_manifest(project, project_id="fixture")
     with WikiStore(state) as store:
         built = store.build_skeleton(project, manifest)
@@ -100,7 +101,7 @@ def test_wiki_status_rejects_traversal_pointer_without_reading_outside_revision(
     tmp_path: Path,
 ) -> None:
     project = tmp_path / "project"
-    state = project / ".zscope_knowledge" / "wiki"
+    state = project / ".zscope" / "knowledge" / "wiki"
     state.mkdir(parents=True, exist_ok=True)
     outside = project / "secret" / "revision.json"
     outside.parent.mkdir()
@@ -129,7 +130,7 @@ def test_wiki_query_falls_back_to_source_when_active_pointer_is_invalid(
 ) -> None:
     project = tmp_path / "project"
     shutil.copytree(FIXTURE, project)
-    state = project / ".zscope_knowledge" / "wiki"
+    state = project / ".zscope" / "knowledge" / "wiki"
     state.mkdir(parents=True, exist_ok=True)
     (state / "active.json").write_text("{" + "x" * 100, encoding="utf-8")
 
@@ -172,8 +173,8 @@ def test_wiki_query_rejects_unsafe_input_before_manifest_discovery(
 def test_wiki_control_rejects_symlinked_state_directory(tmp_path: Path) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    state_parent = project / ".zscope_knowledge"
-    state_parent.mkdir()
+    state_parent = project / ".zscope" / "knowledge"
+    state_parent.mkdir(parents=True)
     outside = tmp_path / "outside-state"
     outside.mkdir()
     try:
@@ -191,7 +192,7 @@ def test_wiki_query_discards_tampered_revision_projection_and_uses_source(
 ) -> None:
     project = tmp_path / "project"
     shutil.copytree(FIXTURE, project)
-    state = project / ".zscope_knowledge" / "wiki"
+    state = project / ".zscope" / "knowledge" / "wiki"
     manifest = build_source_manifest(project, project_id="fixture")
     with WikiStore(state) as store:
         result = store.build_skeleton(project, manifest)
@@ -218,7 +219,7 @@ def test_wiki_query_discards_projection_that_exceeds_runtime_lint_limits(
 ) -> None:
     project = tmp_path / "project"
     shutil.copytree(FIXTURE, project)
-    state = project / ".zscope_knowledge" / "wiki"
+    state = project / ".zscope" / "knowledge" / "wiki"
     manifest = build_source_manifest(project, project_id="fixture")
     with WikiStore(state) as store:
         store.build_skeleton(project, manifest)

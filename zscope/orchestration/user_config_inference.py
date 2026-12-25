@@ -1943,7 +1943,10 @@ def _skip_path(code_index: Any, path: Path) -> bool:
         ".venv",
         ".mypy_cache",
         ".pytest_cache",
+        ".zscope",
         ".zscope_snapshots",
+        ".zscope_knowledge",
+        ".zscope_jobs",
         "build",
         "tmp",
     }

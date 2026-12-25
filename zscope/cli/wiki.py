@@ -48,7 +48,7 @@ def _settings(ctx: click.Context) -> Dict[str, Any]:
         "wiki": wiki,
         "imports_dir": getattr(wiki, "imports_dir", DEFAULT_IMPORTS_DIR),
         "project_id": str(getattr(getattr(config, "project", None), "project_id", "") or root.name),
-        "state_dir": str(getattr(wiki, "state_dir", ".zscope_knowledge/wiki")),
+        "state_dir": str(getattr(wiki, "state_dir", ".zscope/knowledge/wiki")),
         "overrides": {
             "exclude": list(getattr(wiki, "document_exclude", []) or []),
             "explanatory": list(getattr(wiki, "explanatory_overrides", []) or []),

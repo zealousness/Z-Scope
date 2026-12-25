@@ -98,10 +98,11 @@ class BatchExtractionError(RuntimeError):
         self.metrics = dict(metrics or {})
 
 
-def find_indexer(command: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+def probe_indexer(command: str) -> Tuple[Optional[Tuple[str, Dict[str, Any]]], str]:
+    """Probe a clang batch indexer and return ``((executable, capability), '')`` or ``(None, reason)``."""
     executable = shutil.which(command)
     if not executable:
-        return None
+        return None, "missing"
     try:
         response = subprocess.run(
             [executable, "--version"], capture_output=True, text=True, timeout=10, check=False
@@ -120,7 +121,7 @@ def find_indexer(command: str) -> Optional[Tuple[str, Dict[str, Any]]]:
                 PROTOCOL,
                 executable,
             )
-            return None
+            return None, "incompatible"
         if (
             value.get("argument_policy_version") != ARGUMENT_POLICY_VERSION
             or value.get("argument_policy_digest") != POLICY_DIGEST
@@ -130,10 +131,14 @@ def find_indexer(command: str) -> Optional[Tuple[str, Dict[str, Any]]]:
                 ARGUMENT_POLICY_VERSION,
                 executable,
             )
-            return None
-        return executable, value
+            return None, "incompatible"
+        return (executable, value), ""
     except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+        return None, "probe_failed"
+
+
+def find_indexer(command: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    return probe_indexer(command)[0]
 
 
 def _file(row: Dict[str, Any]) -> str:
@@ -157,15 +162,26 @@ class BatchIndexer:
         self.db = backend._db
         self.executable = executable
         self.tool = {"binary": executable_identity(executable), "capability": capability}
-        self.cache = Path(self.db._db_path).resolve().parent / "clang_batch_cache"
+        owner = Path(self.db._db_path).resolve()
+        from ..common.layout import clang_batch_cache_dir, project_state_dir
+
+        self.legacy_cache = owner.parent / "clang_batch_cache"
+        try:
+            owner.relative_to(project_state_dir(self.root).resolve())
+            self.cache = clang_batch_cache_dir(self.root)
+        except ValueError:
+            # Explicit isolated DB paths (e.g. incremental replay A/B branches)
+            # keep branch-local caches so independent runs never share state.
+            self.cache = self.legacy_cache
         legacy_memory = os.environ.get("Z_SCOPE_CLANG_BATCH_MEMORY_MB")
         self.process_memory_limit_mb = max(256, int(legacy_memory or "8192"))
         self.worker_reservation_mb = max(
             256, int(os.environ.get("Z_SCOPE_CLANG_BATCH_RESERVATION_MB", legacy_memory or "2048"))
         )
         self.cache.mkdir(parents=True, exist_ok=True)
-        owner = Path(self.db._db_path).resolve()
         self.validation_excludes = [self.cache]
+        if self.legacy_cache != self.cache:
+            self.validation_excludes.append(self.legacy_cache)
         for database in (
             owner,
             owner.parent / "clang_derived_cache.sqlite3",
@@ -221,6 +237,22 @@ class BatchIndexer:
         rows = load_commands(path)
         if allowed_sources is None:
             allowed_sources = {str(p.resolve()) for p in self.backend._collect_source_files()}
+        from .portable_identity import (
+            portable_command_identity,
+            portable_executable_identity,
+            portable_path_token,
+        )
+
+        portable_tool = (
+            {
+                "binary": portable_executable_identity(self.tool["binary"]),
+                "capability": self.tool.get("capability"),
+            }
+            if isinstance(self.tool, dict) and self.tool.get("binary")
+            else None
+        )
+        portable_includes = [portable_path_token(p, self.root) for p in self.backend._include_paths]
+        portable_excludes = [portable_path_token(p, self.root) for p in self.backend._exclude_paths]
         for ordinal, row in enumerate(rows):
             identity = command_identity(row, path.parent)
             source = Path(identity["source"])
@@ -243,11 +275,29 @@ class BatchIndexer:
                     "excludes": [str(p) for p in self.backend._exclude_paths],
                 }
             )
+            portable_cmd, portable_reason = portable_command_identity(identity, self.root)
+            portable_key = (
+                digest_json(
+                    {
+                        "producer": PRODUCER,
+                        "argument_policy_version": ARGUMENT_POLICY_VERSION,
+                        "argument_policy_digest": POLICY_DIGEST,
+                        "command": portable_cmd,
+                        "tool": portable_tool,
+                        "root": "<PROJECT_ROOT>",
+                        "includes": portable_includes,
+                        "excludes": portable_excludes,
+                    }
+                )
+                if portable_tool is not None and portable_cmd is not None and not portable_reason
+                else ""
+            )
             selected[context] = {
                 **identity,
                 "context": context,
                 "command_identity": identity,
                 "key": key,
+                "portable_key": portable_key,
                 "ordinal": ordinal,
                 "root": str(self.root),
                 "includes": [str(p.resolve()) for p in self.backend._include_paths],
@@ -264,27 +314,134 @@ class BatchIndexer:
             raise RuntimeError("compilation database changed while planning native extraction")
         return list(selected.values())
 
+    @staticmethod
+    def _portableize_value(value: Any, root: Path) -> Any:
+        from .portable_identity import PROJECT_ROOT_TOKEN
+
+        root_str = str(root.resolve()).rstrip("/")
+        prefix = root_str + "/"
+
+        def _convert(item: Any) -> Any:
+            if isinstance(item, str):
+                if item == root_str:
+                    return PROJECT_ROOT_TOKEN
+                if item.startswith(prefix):
+                    return PROJECT_ROOT_TOKEN + item[len(root_str) :]
+                return item
+            if isinstance(item, list):
+                return [_convert(v) for v in item]
+            if isinstance(item, dict):
+                return {
+                    (_convert(k) if isinstance(k, str) else k): _convert(v)
+                    for k, v in item.items()
+                }
+            return item
+
+        return _convert(value)
+
+    @staticmethod
+    def _relocate_portable_value(value: Any, root: Path) -> Any:
+        from .portable_identity import PROJECT_ROOT_TOKEN
+
+        root_resolved = root.resolve()
+        prefix = PROJECT_ROOT_TOKEN + "/"
+
+        def _convert(item: Any) -> Any:
+            if isinstance(item, str):
+                if item == PROJECT_ROOT_TOKEN:
+                    return str(root_resolved)
+                if item.startswith(prefix):
+                    rel = item[len(prefix) :]
+                    resolved = (root_resolved / rel).resolve()
+                    resolved.relative_to(root_resolved)
+                    return str(resolved)
+                return item
+            if isinstance(item, list):
+                return [_convert(v) for v in item]
+            if isinstance(item, dict):
+                return {
+                    (_convert(k) if isinstance(k, str) else k): _convert(v)
+                    for k, v in item.items()
+                }
+            return item
+
+        return _convert(value)
+
     def _cached(self, job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        try:
-            manifest = json.loads((self.cache / (job["key"] + ".json")).read_text(encoding="utf-8"))
-            artifact = self.cache / (job["key"] + ".jsonl.gz")
-            if (
-                manifest.get("key") == job["key"]
-                and manifest.get("dependencies_complete")
-                and self.validator.dependencies(manifest.get("dependencies"))
-                and self.validator.searches(manifest.get("search_directories"))
-                and _include_lookups_hydrated(manifest.get("include_lookups"))
-                and include_probes_current(
-                    manifest.get("include_probes"), manifest.get("include_lookups")
+        exact_manifest_found = False
+        for cache_dir in (self.cache, self.legacy_cache):
+            if cache_dir != self.cache and not cache_dir.is_dir():
+                continue
+            manifest_path = cache_dir / (job["key"] + ".json")
+            if manifest_path.exists():
+                exact_manifest_found = True
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                artifact = cache_dir / (job["key"] + ".jsonl.gz")
+                if (
+                    manifest.get("key") == job["key"]
+                    and manifest.get("dependencies_complete")
+                    and self.validator.dependencies(manifest.get("dependencies"))
+                    and self.validator.searches(manifest.get("search_directories"))
+                    and _include_lookups_hydrated(manifest.get("include_lookups"))
+                    and include_probes_current(
+                        manifest.get("include_probes"), manifest.get("include_lookups")
+                    )
+                    and (
+                        _artifact_version(artifact) == manifest.get("artifact_version")
+                        or file_digest(artifact) == manifest.get("artifact_sha256")
+                    )
+                ):
+                    return {**manifest, "artifact": str(artifact), "reused": True}
+            except (OSError, ValueError):
+                pass
+        portable_key = str(job.get("portable_key") or "")
+        if portable_key and not exact_manifest_found:
+            try:
+                manifest = json.loads(
+                    (self.cache / f"p_{portable_key}.json").read_text(encoding="utf-8")
                 )
-                and (
-                    _artifact_version(artifact) == manifest.get("artifact_version")
-                    or file_digest(artifact) == manifest.get("artifact_sha256")
-                )
-            ):
-                return {**manifest, "artifact": str(artifact), "reused": True}
-        except (OSError, ValueError):
-            pass
+                artifact_name = str(manifest.get("artifact_name") or "")
+                if (
+                    manifest.get("portable_key") == portable_key
+                    and manifest.get("dependencies_complete")
+                    and artifact_name
+                    and Path(artifact_name).name == artifact_name
+                ):
+                    artifact = self.cache / artifact_name
+                    relocated_deps = self._relocate_portable_value(
+                        manifest.get("dependencies") or {}, self.root
+                    )
+                    relocated_searches = self._relocate_portable_value(
+                        manifest.get("search_directories"), self.root
+                    )
+                    relocated_probes = self._relocate_portable_value(
+                        manifest.get("include_probes"), self.root
+                    )
+                    relocated_lookups = self._relocate_portable_value(
+                        manifest.get("include_lookups"), self.root
+                    )
+                    if (
+                        self.validator.dependencies(relocated_deps)
+                        and self.validator.searches(relocated_searches)
+                        and _include_lookups_hydrated(relocated_lookups)
+                        and include_probes_current(relocated_probes, relocated_lookups)
+                        and file_digest(artifact) == manifest.get("artifact_sha256")
+                    ):
+                        return {
+                            **manifest,
+                            "key": job["key"],
+                            "context": job["context"],
+                            "source": job["source"],
+                            "artifact": str(artifact),
+                            "dependencies": relocated_deps,
+                            "search_directories": relocated_searches,
+                            "include_probes": relocated_probes,
+                            "include_lookups": relocated_lookups,
+                            "reused": True,
+                        }
+            except (OSError, ValueError):
+                pass
         return None
 
     def _extract(self, job: Dict[str, Any]) -> Dict[str, Any]:
@@ -700,6 +857,34 @@ class BatchIndexer:
                             packages[job["key"]] = package
                             if not package["reused"]:
                                 atomic_json(self.cache / (job["key"] + ".json"), package)
+                                if job.get("portable_key") and package.get("dependencies_complete"):
+                                    from .portable_identity import portable_path_token
+
+                                    portable_manifest = {
+                                        "portable_key": job["portable_key"],
+                                        "artifact_name": Path(package["artifact"]).name,
+                                        "artifact_sha256": package["artifact_sha256"],
+                                        "dependencies_complete": True,
+                                        "dependencies": {
+                                            portable_path_token(p, self.root): sha
+                                            for p, sha in package["dependencies"].items()
+                                        },
+                                        "search_directories": self._portableize_value(
+                                            package.get("search_directories") or {}, self.root
+                                        ),
+                                        "target_values": package.get("target_values"),
+                                        "include_probes": self._portableize_value(
+                                            package.get("include_probes"), self.root
+                                        ),
+                                        "include_lookups": self._portableize_value(
+                                            package.get("include_lookups"), self.root
+                                        ),
+                                        "argument_adjustments": package.get("argument_adjustments"),
+                                    }
+                                    atomic_json(
+                                        self.cache / f"p_{job['portable_key']}.json",
+                                        portable_manifest,
+                                    )
                                 self._trim_package_cache(job["key"])
                                 self.stats["argument_retries"] += max(
                                     0,
@@ -793,6 +978,7 @@ class BatchIndexer:
                 "compilation_database": self.command_file_hash,
                 "jobs": [j["key"] for j in jobs],
                 "packages": {key: p["artifact_sha256"] for key, p in packages.items()},
+                "search_directories": {key: p["search_directories"] for key, p in packages.items()},
                 "producer": PRODUCER,
                 "fallback": sorted(fallback),
                 "validation_excludes": [str(p) for p in self.validation_excludes],

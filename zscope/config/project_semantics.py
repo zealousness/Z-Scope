@@ -336,7 +336,7 @@ def _validate_variants(value: Any, context: str) -> list[Mapping[str, Any]]:
         previous = seen.setdefault(build, usr)
         if previous != usr:
             raise ProjectSemanticsError(f"{context} has conflicting identities for {build}")
-        for key in ("source_sha256", "evidence_sha256", "native_input_hash"):
+        for key in ("source_sha256", "evidence_sha256", "native_input_hash", "portable_build_context_id"):
             digest = str(variant.get(key) or "")
             if digest and not _SHA256_RE.fullmatch(digest):
                 raise ProjectSemanticsError(f"{context}[{index}].{key} must be SHA-256")

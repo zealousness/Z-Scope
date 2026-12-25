@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from itertools import batched, chain
 from typing import AbstractSet, Callable, Iterator
 
-_IGNORED = frozenset({".git", ".zscope_bc", "clang_batch_cache", "__pycache__"})
+from ..common.layout import IGNORED_PROJECT_DIRS
+
+_IGNORED = frozenset({".git", "clang_batch_cache", "__pycache__", *IGNORED_PROJECT_DIRS})
 _VISIBLE: frozenset[str] = frozenset()
 _Row = tuple[str, str]
 

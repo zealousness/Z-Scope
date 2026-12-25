@@ -31,7 +31,7 @@ from .indexing_identity import (
 )
 
 SCHEMA = "zscope.observed-link.v1"
-DIRECTORY = ".zscope-link-targets"
+DIRECTORY = ".zscope/link-targets"
 
 
 def absolute(value: str, directory: Path) -> Path:
@@ -262,7 +262,10 @@ class LinkedTargets:
         self._cache_lock = threading.RLock()
         self._usr_def_builds_cache: dict[str, frozenset[str]] = {}
         self._usr_def_db_stamp: Any = None
-        paths = sorted((Path(index.project_root) / DIRECTORY).glob("*.json"))
+        from ..common.layout import resolve_existing_or_new
+
+        link_dir = resolve_existing_or_new(Path(index.project_root), DIRECTORY, ".zscope-link-targets")
+        paths = sorted(link_dir.glob("*.json"))
         self._receipt_files: dict[Path, tuple[int, ...]] = {}
         runtime = getattr(index, "_job_runtime_outputs", None)
         if (

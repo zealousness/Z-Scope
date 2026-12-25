@@ -85,6 +85,7 @@ class ResumeSummary:
     def __init__(self, previous: dict[str, list[ValidationResult]]) -> None:
         self.previous_results = sum(map(len, previous.values()))
         self.previous_uids = len(previous)
+        self.cross_revision_matched = 0
         self.reasons: Counter[str] = Counter()
 
     def payload(self, matched: int) -> dict[str, Any]:
@@ -93,6 +94,7 @@ class ResumeSummary:
             "previous_uids": self.previous_uids,
             "planned_members": matched + self.reasons.total(),
             "matched_results": matched,
+            "cross_revision_matched": self.cross_revision_matched,
             "missing_members": self.reasons["missing_members"],
             "skip_reasons": dict(self.reasons),
         }

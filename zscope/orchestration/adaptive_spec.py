@@ -69,13 +69,9 @@ class AdaptiveSpecPlanner:
                 pass
         probes = []
         if config.config_path:
-            marker = (
-                project.project_root
-                / ".zscope_jobs"
-                / "preflight"
-                / project_id(config.config_path)
-                / "llm_probe.json"
-            )
+            from ..common.layout import preflight_dir
+
+            marker = preflight_dir(project.project_root, config.config_path) / "llm_probe.json"
             try:
                 saved = json.loads(marker.read_bytes())
                 if saved["config_digest"] == file_digest(config.config_path):

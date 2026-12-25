@@ -713,11 +713,63 @@ class ScanSessionRunner:
     def _instance_analysis_required(self, state: Dict[str, Any]) -> bool:
         return str(state.get("instance_execution_mode") or "legacy") == "instances"
 
+    def _knowledge_db_frontend(self, state: Dict[str, Any]) -> str:
+        import sqlite3
+        from contextlib import closing
+
+        code_index = state.get("code_index")
+        backend = getattr(code_index, "backend", None) or getattr(code_index, "_backend", None)
+        db = getattr(backend, "db", None)
+        getter = getattr(db, "get_metadata", None)
+        if callable(getter):
+            try:
+                return str(getter("clang_fact_frontend") or "")
+            except Exception:
+                pass
+        db_rel = getattr(getattr(self.config, "indexing", None), "knowledge_db_path", "")
+        project_root = getattr(getattr(self.config, "project", None), "project_root", None)
+        if not db_rel or not project_root:
+            return ""
+        db_path = Path(project_root) / db_rel
+        if not db_path.is_file():
+            return ""
+        try:
+            with closing(
+                sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)
+            ) as conn:
+                row = conn.execute(
+                    "SELECT value FROM metadata WHERE key = 'clang_fact_frontend'"
+                ).fetchone()
+                return str(row[0] or "") if row else ""
+        except (sqlite3.Error, OSError, ValueError):
+            return ""
+
     def _write_instance_gap_report(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """A report that states the uncovered instance gap without analysis."""
 
         plan = state.get("entry_instance_plan")
         plan_payload = plan.to_payload() if isinstance(plan, EntryInstancePlan) else {}
+        reasons = list(plan_payload.get("reasons") or [])
+        instance_execution: Dict[str, Any] = {
+            "mode": "gap",
+            "planned_instances": len(getattr(plan, "instances", []) or []),
+            "analyzed_instances": 0,
+            "reason": "no_verifiable_compilation_instance",
+        }
+        if "compilation_instances_unavailable" in reasons:
+            frontend = self._knowledge_db_frontend(state)
+            has_compile_commands = bool(
+                getattr(getattr(self.config, "project", None), "compile_commands_path", None)
+            )
+            instance_execution["compile_commands_configured"] = has_compile_commands
+            if frontend:
+                instance_execution["clang_fact_frontend"] = frontend
+            if frontend == "lsp" and has_compile_commands:
+                instance_execution["hint"] = (
+                    "Knowledge DB uses the LSP frontend, which does not populate "
+                    "compilation_instances; verify zscope-clang-indexer availability "
+                    "and indexing.clang.frontend."
+                )
         report: Dict[str, Any] = {
             "overall_verdict": "unknown",
             "issues": [],
@@ -728,12 +780,7 @@ class ScanSessionRunner:
             },
             "metadata": {
                 "entry_instances": plan_payload,
-                "instance_execution": {
-                    "mode": "gap",
-                    "planned_instances": len(getattr(plan, "instances", []) or []),
-                    "analyzed_instances": 0,
-                    "reason": "no_verifiable_compilation_instance",
-                },
+                "instance_execution": instance_execution,
             },
             "completeness": "incomplete",
             "finding_status": "unknown",
@@ -1885,7 +1932,9 @@ class ScanSessionRunner:
 
     @staticmethod
     def _instance_gap_markdown(report: Dict[str, Any]) -> str:
-        plan = (report.get("metadata") or {}).get("entry_instances") or {}
+        metadata = report.get("metadata") or {}
+        plan = metadata.get("entry_instances") or {}
+        execution = metadata.get("instance_execution") or {}
         lines = [
             "# Z-SCOPE report",
             "",
@@ -1896,6 +1945,10 @@ class ScanSessionRunner:
             f"- reasons: {', '.join(plan.get('reasons') or [])}",
             f"- planned_instances: {plan.get('planned_instances')}",
         ]
+        if execution.get("clang_fact_frontend"):
+            lines.append(f"- clang_fact_frontend: {execution['clang_fact_frontend']}")
+        if execution.get("hint"):
+            lines.append(f"- hint: {execution['hint']}")
         for gap in (plan.get("gaps") or [])[:50]:
             lines.append(
                 f"- gap {gap.get('reason')}: {gap.get('function_name')} "
@@ -2021,7 +2074,7 @@ class ScanSessionRunner:
         if not json_report_path.exists():
             return
         if runtime_outputs is not None:
-            backup_dir = self.config.project.project_root / ".zscope_knowledge" / "backups"
+            backup_dir = self.config.project.project_root / ".zscope" / "knowledge" / "backups"
             timestamp = time.strftime("%Y%m%d_%H%M%S")
             backup_path = backup_dir / f"zscope_batch_report_{timestamp}.json"
             # A live job's precise target is checked by the original factory
@@ -2030,7 +2083,7 @@ class ScanSessionRunner:
             logger.info("Created failsafe backup of previous batch report at %s", backup_path)
             return
         try:
-            backup_dir = self.config.project.project_root / ".zscope_knowledge" / "backups"
+            backup_dir = self.config.project.project_root / ".zscope" / "knowledge" / "backups"
             backup_dir.mkdir(parents=True, exist_ok=True)
             timestamp = time.strftime("%Y%m%d_%H%M%S")
             backup_path = backup_dir / f"zscope_batch_report_{timestamp}.json"

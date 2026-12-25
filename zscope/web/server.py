@@ -488,6 +488,27 @@ class ZScopeHandler(http.server.SimpleHTTPRequestHandler):
                     result = self.project_library.open(payload.get("path", ""))
                 elif self.path == "/api/projects/create":
                     result = self.project_library.create(payload)
+                elif self.path == "/api/projects/pack":
+                    from ..common.bundle_pack import pack_project
+
+                    raw_cfg = str(payload.get("config_path") or "").strip()
+                    if not raw_cfg:
+                        raise ValueError("请指定要导出的 zscope.yaml 路径")
+                    raw_out = str(payload.get("output_path") or "").strip()
+                    result = pack_project(
+                        Path(raw_cfg),
+                        Path(raw_out) if raw_out else None,
+                        include_secrets=bool(payload.get("include_secrets", True)),
+                        include_cache=bool(payload.get("include_cache", False)),
+                    )
+                elif self.path == "/api/projects/unpack":
+                    from ..common.bundle_pack import unpack_project
+
+                    raw_arc = str(payload.get("archive_path") or "").strip()
+                    raw_dest = str(payload.get("destination") or "").strip()
+                    if not raw_arc or not raw_dest:
+                        raise ValueError("请指定项目包路径和目标目录")
+                    result = unpack_project(Path(raw_arc), Path(raw_dest))
                 else:
                     self.send_error(404)
                     return

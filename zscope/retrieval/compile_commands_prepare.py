@@ -45,7 +45,26 @@ PREPARATION_VERSION = 1
 PREPARATION_DIGEST = hashlib.sha256(
     Path(__file__).read_bytes() + Path(__file__).with_name("compile_preflight.py").read_bytes()
 ).hexdigest()
-MANAGED_DIRECTORY = ".zscope-compile-commands"
+MANAGED_DIRECTORY = ".zscope/compile-commands"
+LEGACY_MANAGED_DIRECTORY = ".zscope-compile-commands"
+
+
+def _discover_project_root(database_path: Path) -> Path | None:
+    resolved = database_path.resolve()
+    for parent in resolved.parents:
+        if (parent / "zscope.yaml").is_file() or (parent / ".zscope" / "meta.json").is_file():
+            return parent
+    return None
+
+
+def managed_dir_for(path: Path, project_root: Path | None = None) -> Path:
+    from ..common.layout import compile_commands_dir
+
+    real = path.resolve()
+    if real.parent.name == "relocated" and real.parent.parent.parent.name == "compile-commands":
+        return real.parent.parent
+    root = project_root.resolve() if project_root is not None else _discover_project_root(real)
+    return compile_commands_dir(real, root)
 
 
 def _bytes_digest(data: bytes) -> str:
@@ -215,12 +234,18 @@ def _expand(
     return expand(arguments, frozenset()), used
 
 
-def original_database(path: Path) -> Path:
+def original_database(path: Path, *, project_root: Path | None = None) -> Path:
     real = path.resolve(strict=True)
-    managed = real.parent / MANAGED_DIRECTORY
-    marker = managed / "effective" / (file_digest(real) + ".json")
+    digest_now = file_digest(real)
+    managed = managed_dir_for(real, project_root)
+    marker = managed / "effective" / (digest_now + ".json")
     if not marker.is_file():
-        return real
+        legacy_managed = real.parent / LEGACY_MANAGED_DIRECTORY
+        legacy_marker = legacy_managed / "effective" / (digest_now + ".json")
+        if legacy_marker.is_file():
+            managed, marker = legacy_managed, legacy_marker
+        else:
+            return real
     digest = str(json.loads(marker.read_bytes())["original_digest"])
     backup = managed / "original" / (digest + ".json")
     if file_digest(backup) != digest:
@@ -435,11 +460,11 @@ def apply_compile_flags(arguments: list[str], rules: dict[str, Any]) -> list[str
 
 def prepare_compile_commands(
     path: Path, tools: list[CheckTool], *, workers: int = 4, host_arch: str | None = None,
-    compile_flags: dict[str, Any] | None = None
+    compile_flags: dict[str, Any] | None = None, project_root: Path | None = None,
 ) -> PreparationReceipt:
     path = Path(os.path.abspath(path))
     real = path.resolve(strict=True)
-    managed = real.parent / MANAGED_DIRECTORY
+    managed = managed_dir_for(real, project_root)
     started = time.monotonic()
     stats = dict(
         entries=0,
