@@ -196,10 +196,8 @@ def compile_commands_dir(
 ) -> Path:
     """Per-database managed directory under ``<project>/.zscope/compile-commands/<id>``."""
     resolved = Path(database_path).resolve()
-    if project_root is not None:
-        root = Path(project_root).resolve()
-        return project_state_dir(root) / "compile-commands" / compile_db_id(resolved, root)
-    return resolved.parent / PROJECT_STATE_DIR / "compile-commands" / compile_db_id(resolved)
+    root = Path(project_root).resolve() if project_root is not None else resolved.parent
+    return project_state_dir(root) / "compile-commands" / compile_db_id(resolved, root)
 
 
 def normalize_legacy_relpath(raw: str) -> str:

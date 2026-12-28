@@ -121,3 +121,20 @@ def test_project_env_and_scope_ids_are_relocatable(monkeypatch, tmp_path: Path) 
     assert project_env.env_path(cfg_a) == proj_a / ".zscope" / "env"
     project_env._publish(project_env.env_path(cfg_a), {"MY_KEY": "val"})
     assert project_env.project_environment(cfg_a)["MY_KEY"] == "val"
+
+
+def test_compile_commands_dir_matches_with_or_without_project_root_at_db_parent(
+    tmp_path: Path,
+) -> None:
+    proj = tmp_path / "batch project"
+    proj.mkdir()
+    cdb = proj / "compile_commands.json"
+    cdb.write_text("[]\n", encoding="utf-8")
+    assert compile_commands_dir(cdb, None) == compile_commands_dir(cdb, proj)
+    # Moving the directory keeps the DB ID stable even without zscope.yaml.
+    other = tmp_path / "moved project"
+    other.mkdir()
+    cdb_other = other / "compile_commands.json"
+    cdb_other.write_text("[]\n", encoding="utf-8")
+    assert compile_commands_dir(cdb, None).name == compile_commands_dir(cdb_other, None).name
+

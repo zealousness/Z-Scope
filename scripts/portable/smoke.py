@@ -269,7 +269,11 @@ def clang_batch(arguments):
                 assert all("-m64" in row["arguments"] and "-m32" not in row["arguments"] for row in prepared)
             stamp = cdb.stat().st_mtime_ns
             with patch("zscope.retrieval.compile_commands_prepare.preflight", side_effect=AssertionError("Hot preparation probed compiler")):
-                prepare_compile_commands(cdb, discover_tools(indexer=executable, clangd=backend._clangd_path))
+                prepare_compile_commands(
+                    cdb,
+                    discover_tools(indexer=executable, clangd=backend._clangd_path),
+                    project_root=project,
+                )
             assert cdb.stat().st_mtime_ns == stamp
             from zscope.retrieval.compile_preflight import CheckTool, preflight as preflight_check, probe_arguments
             probe_args, _ = probe_arguments(prepared[0]["arguments"], str(project / "a.cpp"), project)
