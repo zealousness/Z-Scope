@@ -96,13 +96,22 @@ def test_400_logs_wire_shape_diagnostics(monkeypatch, caplog) -> None:
     assert summary["tool_schema_flags"]["additionalProperties_false"] >= 1
     assert "provider_error" in caplog.text
     assert "max_tokens rejected" in caplog.text
-    assert "max_tokens must be positive" not in caplog.text
+    assert summary["thinking"] is None
+    assert summary["reasoning_effort"] is None
+    assert summary["prompt_chars"] == len("sys") + len("hello") + len("{}")
+    detail_line = next(line for line in diag_lines if "provider_error_detail:" in line)
+    detail = json.loads(detail_line.split("provider_error_detail:", 1)[1])
+    assert detail["type"] == "invalid_request_error"
+    assert "max_tokens must be positive" in detail["message"]
 
 
 def test_http_error_never_persists_provider_echoed_secrets(monkeypatch, caplog) -> None:
     client = _client()
     response = _RejectedResponse()
-    response.text = '{"error":"invalid schema; Authorization: Bearer SECRET_KEY; PRIVATE_SOURCE"}'
+    response.text = (
+        '{"error":"invalid schema; Authorization: Bearer SECRET_KEY; '
+        'sk-abcdefghijklmnop1234; PRIVATE_SOURCE_FUNC_BODY"}'
+    )
     monkeypatch.setattr(
         client,
         "_session_for_thread",
@@ -110,10 +119,16 @@ def test_http_error_never_persists_provider_echoed_secrets(monkeypatch, caplog) 
     )
     with caplog.at_level("WARNING", logger="zscope.framework.llm_client"):
         with pytest.raises(Exception, match="HTTP 400: tool schema rejected") as failure:
-            client.chat_completion([{"role": "user", "content": "hello"}])
+            client.chat_completion(
+                [{"role": "user", "content": "PRIVATE_SOURCE_FUNC_BODY"}]
+            )
     for text in (caplog.text, str(failure.value)):
         assert "SECRET_KEY" not in text
-        assert "PRIVATE_SOURCE" not in text
+        assert "sk-abcdefghijklmnop1234" not in text
+        assert "PRIVATE_SOURCE_FUNC_BODY" not in text
+    assert "invalid schema" not in str(failure.value)
+    assert "[redacted]" in caplog.text
+    assert "[prompt-redacted]" in caplog.text
 
 
 def test_400_diag_reports_json_schema_response_format(monkeypatch, caplog) -> None:
@@ -310,5 +325,74 @@ def test_400_falls_back_with_original_limit_and_records_each_attempt(
         assert snapshot["http_error_breakdown"] == {"400_max_tokens_exceeded": len(failures)}
         assert snapshot["total_backoff_sleep_ms"] == 0 and snapshot["conservation_passed"]
         assert [entry["model"] for entry in snapshot["events"]] == [model for model, _ in wire]
+    finally:
+        client.close()
+
+
+def test_400_optional_thinking_param_fallback_and_learning(monkeypatch, caplog) -> None:
+    from types import SimpleNamespace
+    from test_llm_client_base_url_balancing import _FakeResponse
+
+    client = _client()
+    seen_payloads = []
+
+    def post(url, *, json, **kwargs):
+        seen_payloads.append(dict(json))
+        if "thinking" in json:
+            return _FakeResponse(
+                400,
+                text='{"error":{"message":"Extra inputs are not permitted: thinking","type":"invalid_request_error","param":"thinking"}}',
+            )
+        return _FakeResponse()
+
+    monkeypatch.setattr(client, "_session_for_thread", lambda: SimpleNamespace(post=post))
+    try:
+        with caplog.at_level("WARNING", logger="zscope.framework.llm_client"):
+            first = client.chat_completion(
+                [{"role": "user", "content": "hi"}],
+                thinking={"type": "disabled"},
+            )
+            second = client.chat_completion(
+                [{"role": "user", "content": "hi again"}],
+                thinking={"type": "disabled"},
+            )
+        assert first["choices"][0]["message"]["content"] == "ok"
+        assert second["choices"][0]["message"]["content"] == "ok"
+        assert len(seen_payloads) == 3
+        assert "thinking" in seen_payloads[0]
+        assert "thinking" not in seen_payloads[1]
+        assert "thinking" not in seen_payloads[2]
+        assert "thinking/reasoning parameter rejected" in caplog.text
+        assert "Extra inputs are not permitted: thinking" in caplog.text
+    finally:
+        client.close()
+
+
+def test_400_optional_stream_options_fallback_and_learning(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from test_llm_client_base_url_balancing import _FakeResponse
+
+    client = _client()
+    seen_payloads = []
+
+    def post(url, *, json, **kwargs):
+        seen_payloads.append(dict(json))
+        if "stream_options" in json:
+            return _FakeResponse(
+                400,
+                text='{"error":{"message":"Unsupported parameter: stream_options"}}',
+            )
+        return _FakeResponse()
+
+    monkeypatch.setattr(client, "_session_for_thread", lambda: SimpleNamespace(post=post))
+    try:
+        first = client.chat_completion([{"role": "user", "content": "hi"}])
+        second = client.chat_completion([{"role": "user", "content": "hi again"}])
+        assert first["choices"][0]["message"]["content"] == "ok"
+        assert second["choices"][0]["message"]["content"] == "ok"
+        assert len(seen_payloads) == 3
+        assert "stream_options" in seen_payloads[0]
+        assert "stream_options" not in seen_payloads[1]
+        assert "stream_options" not in seen_payloads[2]
     finally:
         client.close()

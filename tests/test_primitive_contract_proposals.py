@@ -1449,21 +1449,35 @@ def test_proposal_checkpoint_survives_interruption_and_retries_failures(tmp_path
     with pytest.raises(PreparationCancelled):
         run(cancel)
     model.fail = True
-    audit = run(lambda stage, counts: events.append(counts))
+    failed_events = []
+
+    def collect_event(stage, counts):
+        if stage == "model_contract_proposals":
+            events.append(counts)
+        elif stage == "model_proposals_failed":
+            failed_events.append(counts)
+
+    audit = run(collect_event)
     assert audit["cache_hits"] == audit["reviewed"] == len(audit["errors"]) == 1
+    assert audit["all_model_calls_failed"] is True
+    assert "RuntimeError: unavailable" in audit["errors"][0]["error"]
     assert events[0]["remaining"] == 2
     assert events[-1] == {
         "eligible": 2,
         "completed": 2,
+        "succeeded": 1,
         "cache_hits": 1,
         "failed": 1,
         "remaining": 0,
     }
+    assert len(failed_events) == 1
+    assert failed_events[0]["failed"] == 1
+    assert "RuntimeError: unavailable" in failed_events[0]["error"]
     model.fail = False
     audit = run()
     assert audit["cache_hits"] == 1 and audit["reviewed"] == 2
     assert not audit["errors"]
-    cache_dir = tmp_path / ".zscope_snapshots" / "semantics" / "proposal-cache"
+    cache_dir = tmp_path / ".zscope" / "semantics" / "proposal-cache"
     next(cache_dir.glob("*.json")).write_text("{")
     assert run()["cache_hits"] == 1
 
@@ -1484,8 +1498,8 @@ def test_fast_proposal_is_saved_while_first_request_is_in_flight(tmp_path):
             return {"choices": [{"message": {"content": '{"contracts":[]}'}}]}
 
     def progress(stage, counts):
-        if counts["completed"] == 1:
-            cache_dir = tmp_path / ".zscope_snapshots" / "semantics" / "proposal-cache"
+        if stage == "model_contract_proposals" and counts["completed"] == 1:
+            cache_dir = tmp_path / ".zscope" / "semantics" / "proposal-cache"
             assert len(list(cache_dir.glob("*.json"))) == 1
             release.set()
 
@@ -1684,3 +1698,51 @@ def test_receive_requires_real_root_not_input_buffer_name(tmp_path):
         }
     )
     assert _proposal_rows([value], packet, tmp_path)[0]["effects"][0]["role"] == "recv_source"
+
+
+def test_deterministic_400_trips_circuit_breaker_and_emits_alert(tmp_path, caplog):
+    work = [
+        function(tmp_path, f"item_{i}", "a", {"name": "heap_root", "usr": "root:heap"})
+        for i in range(12)
+    ]
+    calls = 0
+
+    class Broken400Model:
+        effective_max_concurrent_requests = 1
+
+        def chat_completion(self, messages, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError(
+                "All models failed. Last error: HTTP 400: thinking/reasoning parameter rejected"
+            )
+
+    stage_events = []
+    with caplog.at_level("ERROR", logger="zscope.orchestration.primitive_contract_proposals"):
+        _, audit = propose_contracts(
+            Broken400Model(),
+            work={"a": work},
+            roots={"a": [Root()]},
+            link_groups=[],
+            existing=[],
+            root=tmp_path,
+            progress=lambda stage, details: stage_events.append((stage, details)),
+        )
+
+    assert calls == 5
+    assert audit["circuit_breaker_triggered"] is True
+    assert audit["all_model_calls_failed"] is True
+    assert audit["skipped_after_circuit_open"] == 7
+    assert "HTTP 400: thinking/reasoning parameter rejected" in audit["model_failure_summary"]
+    assert all("HTTP 400" in e["error"] for e in audit["errors"])
+    proposal_events = [d for s, d in stage_events if s == "model_contract_proposals"]
+    alert_events = [d for s, d in stage_events if s == "model_proposals_failed"]
+    assert proposal_events[-1]["completed"] == 12
+    assert proposal_events[-1]["failed"] == 12
+    assert proposal_events[-1]["succeeded"] == 0
+    assert proposal_events[-1]["remaining"] == 0
+    assert proposal_events[-1]["circuit_open"] is True
+    assert len(alert_events) == 1
+    assert alert_events[0]["circuit_open"] is True
+    assert "circuit breaker tripped" in caplog.text
+    assert "failed 100%" in caplog.text

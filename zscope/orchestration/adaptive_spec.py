@@ -156,23 +156,46 @@ class AdaptiveSpecPlanner:
         max_workers = config.user_config_v3.execution.max_workers if config.user_config_v3 else None
         llm = config.concurrency.llm_max_inflight
         if "concurrency.llm_max_inflight" not in explicit and not max_workers:
-            validation_ref = config.scan.llm_profiles.validation
-            profile = config.llms[validation_ref]
-            measured = {
-                (p.get("slot"), p.get("endpoint"), p.get("quota_fingerprint"))
-                for p in probes
-                if p.get("profile", "default") == validation_ref
-                and p.get("reachable") and p.get("model") in profile.models
-            }
-            healthy = sum(
-                (slot, url, llm_credential_fingerprint(key)) in measured
-                or (
-                    (None, url, None) in measured
-                    and sum(other == url for other, _key in profile.endpoint_slots) == 1
+            from ..config.config import resolve_llm_profile_ref
+
+            active_refs = list(
+                dict.fromkeys(
+                    ref
+                    for ref in (
+                        resolve_llm_profile_ref(config, "validation"),
+                        resolve_llm_profile_ref(config, "modeling"),
+                        resolve_llm_profile_ref(config, "analysis"),
+                        resolve_llm_profile_ref(config, "wiki_compiler"),
+                        resolve_llm_profile_ref(config, "review_memory"),
+                    )
+                    if ref and ref in config.llms
                 )
-                for slot, (url, key) in enumerate(profile.endpoint_slots, start=1)
-            )
-            llm = min(64, 16 * (healthy or len(profile.endpoint_slots)))
+            ) or ["default"]
+            capacities: list[int] = []
+            for ref in active_refs:
+                profile = config.llms[ref]
+                valid_pairs = (
+                    {(spec.base_url, spec.model) for spec in profile.route_specs}
+                    if getattr(profile, "route_specs", None)
+                    else {(url, model) for url in profile.base_urls for model in profile.models}
+                )
+                measured = {
+                    (p.get("slot"), p.get("endpoint"), p.get("quota_fingerprint"))
+                    for p in probes
+                    if p.get("profile", "default") == ref
+                    and p.get("reachable")
+                    and (p.get("endpoint"), p.get("model")) in valid_pairs
+                }
+                healthy = sum(
+                    (slot, url, llm_credential_fingerprint(key)) in measured
+                    or (
+                        (None, url, None) in measured
+                        and sum(other == url for other, _key in profile.endpoint_slots) == 1
+                    )
+                    for slot, (url, key) in enumerate(profile.endpoint_slots, start=1)
+                )
+                capacities.append(min(64, 16 * (healthy or len(profile.endpoint_slots))))
+            llm = max(capacities) if capacities else llm
         for field, reservation in reservations.items():
             declared = getattr(config.concurrency, field)
             io_worker = field in {"validator_workers", "investigator_workers"}
@@ -214,13 +237,17 @@ class AdaptiveSpecPlanner:
         for name, profile in config.llms.items():
             if f"llms.{name}.supports_structured_output" in explicit:
                 continue
+            valid_pairs = (
+                {(spec.base_url, spec.model) for spec in profile.route_specs}
+                if getattr(profile, "route_specs", None)
+                else {(url, model) for url in profile.base_urls for model in profile.models}
+            )
             reachable = [
                 p
                 for p in probes
                 if p.get("profile", "default") == name
                 and p.get("reachable")
-                and p.get("endpoint") in profile.base_urls
-                and p.get("model") in profile.models
+                and (p.get("endpoint"), p.get("model")) in valid_pairs
             ]
             if reachable and all(p.get("supports_structured_output") is True for p in reachable):
                 learned_profiles.append(name)
@@ -249,7 +276,22 @@ class AdaptiveSpecPlanner:
         if spec.state != "ready":
             raise RuntimeError("Insufficient memory for the selected worker reservations")
         for name in spec.structured_output_profiles:
-            config.llms[name].supports_structured_output = True
+            llm_cfg = config.llms[name]
+            llm_cfg.supports_structured_output = True
+            if getattr(llm_cfg, "route_specs", None):
+                from dataclasses import replace as _replace_dc
+
+                provider_overrides = {
+                    p.base_url: p.supports_structured_output for p in getattr(llm_cfg, "providers", [])
+                }
+                llm_cfg.route_specs = [
+                    (
+                        _replace_dc(route, supports_structured_output=True)
+                        if provider_overrides.get(route.base_url) is None
+                        else route
+                    )
+                    for route in llm_cfg.route_specs
+                ]
         config.indexing.backend = spec.backend
         config.indexing.clang_frontend = spec.clang_frontend
         config.indexing.svf_scope = spec.svf_scope

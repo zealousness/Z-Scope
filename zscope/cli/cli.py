@@ -412,10 +412,20 @@ def main(
 
             def show_progress(stage, details):
                 if stage == "model_contract_proposals":
+                    succeeded = details.get(
+                        "succeeded", max(0, int(details["completed"]) - int(details["failed"]))
+                    )
+                    circuit_note = " · 已熔断中止剩余请求" if details.get("circuit_open") else ""
                     click.echo(
                         f"LLM 契约提取  已处理 {details['completed']}/{details['eligible']}"
-                        f" · 缓存命中 {details['cache_hits']} · 失败 {details['failed']}"
-                        f" · 剩余 {details['remaining']}"
+                        f" · 成功 {succeeded} · 缓存命中 {details['cache_hits']}"
+                        f" · 失败 {details['failed']} · 剩余 {details['remaining']}{circuit_note}"
+                    )
+                elif stage == "model_proposals_failed":
+                    click.echo(
+                        f"Warning: LLM 契约提取全部失败（{details.get('failed', 0)}/{details.get('eligible', 0)} 失败，0 成功），"
+                        f"已保留确定性 native 候选；主错误：{details.get('error', '')}",
+                        err=True,
                     )
                 else:
                     click.echo(f"{stage}: {details}")
@@ -591,35 +601,10 @@ def main(
                 click.echo("No alerts to verify.")
                 sys.exit(0)
 
-            val_agent_cfg = next(
-                (a for a in zscope_config.project.agents if a.name == "validator_agent"), None
-            )
-            val_llm_ref = (
-                val_agent_cfg.llm_ref if val_agent_cfg and val_agent_cfg.llm_ref else "default"
-            )
-            llm_cfg = zscope_config.llms.get(val_llm_ref, zscope_config.llms["default"])
-            token_usage_ledger = ensure_scan_token_usage_ledger(zscope_config)
+            from ..config.config import resolve_llm_profile_ref
 
-            llm_client = LLMClient(
-                endpoint_slots=llm_cfg.endpoint_slots,
-                models=llm_cfg.models,
-                timeout=llm_cfg.timeout,
-                max_retries=llm_cfg.max_retries,
-                retry_until_available=getattr(llm_cfg, "retry_until_available", False),
-                max_tokens=llm_cfg.max_tokens,
-                context_window=llm_cfg.context_window,
-                model_context_windows=llm_cfg.model_context_windows,
-                base_url_rate_limit_per_minute=getattr(
-                    llm_cfg, "base_url_rate_limit_per_minute", 0
-                ),
-                base_url_max_concurrent_requests=getattr(
-                    llm_cfg, "base_url_max_concurrent_requests", 0
-                ),
-                global_max_concurrent_requests=zscope_config.concurrency.llm_max_inflight,
-                supports_structured_output=getattr(llm_cfg, "supports_structured_output", False),
-                token_usage_ledger=token_usage_ledger,
-                llm_ref=val_llm_ref,
-            )
+            val_llm_ref = resolve_llm_profile_ref(zscope_config, "validation")
+            llm_client = LLMClient.from_profile(zscope_config, val_llm_ref)
             db_dir = (
                 Path(zscope_config.analysis.user_config_db)
                 if zscope_config.analysis.user_config_db
@@ -633,10 +618,15 @@ def main(
                 llm_client=llm_client,
                 user_config=ucs,
             )
-            alert_workers = max(
-                1,
-                min(len(alerts), zscope_config.concurrency.validator_workers),
+            v3_explicit = (
+                zscope_config.user_config_v3.explicit_fields
+                if zscope_config.user_config_v3
+                else frozenset()
             )
+            requested_workers = zscope_config.concurrency.validator_workers
+            if "concurrency.validator_workers" not in v3_explicit:
+                requested_workers = max(requested_workers, llm_client.total_endpoint_capacity())
+            alert_workers = max(1, min(len(alerts), requested_workers, 64))
             alert_scheduler = (
                 ScanScheduler(
                     entry_workers=1,

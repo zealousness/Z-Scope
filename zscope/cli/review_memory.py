@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 
 import click
 
-from ..config.config import ConfigLoader
+from ..config.config import ConfigLoader, resolve_llm_profile_ref
 from ..reporting.json_io import read_report
 from ..review_memory.extractor import extract_with_llm, proposal_from_record
 from ..review_memory.lifecycle import qualify_and_activate
@@ -40,7 +40,8 @@ def _filter_extraction_records(records: list[Dict[str, Any]], *, retry_failed: b
 
 
 def _llm_client(config: Any) -> LLMClient:
-    return LLMClient.from_profile(config, "default")
+    profile = resolve_llm_profile_ref(config, "review_memory")
+    return LLMClient.from_profile(config, profile)
 
 
 @click.group()
@@ -104,13 +105,47 @@ def extract(ctx: click.Context, review_id: Optional[str], retry_failed: bool, re
     try:
         if getattr(config.project.review_memory, "llm_enabled", True):
             client = _llm_client(config)
-        for record in records:
-            if record["status"] in {"local_only", "superseded"}:
-                continue
+        eligible = [
+            record for record in records if record["status"] not in {"local_only", "superseded"}
+        ]
+        llm_targets = [
+            record for record in eligible if client is not None and record.get("user_rebuttal")
+        ]
+        prefetched: Dict[str, tuple[Optional[Dict[str, Any]], Optional[Exception]]] = {}
+        if client is not None and len(llm_targets) > 1:
+            total_cap_fn = getattr(client, "total_endpoint_capacity", None)
+            capacity = int(total_cap_fn() if callable(total_cap_fn) else 1)
+            workers = min(len(llm_targets), max(1, capacity), 16)
+            if workers > 1:
+                from concurrent.futures import ThreadPoolExecutor
+
+                def _extract_one(rec: Dict[str, Any]) -> tuple[str, Optional[Dict[str, Any]], Optional[Exception]]:
+                    rid = str(rec.get("review_id") or "")
+                    try:
+                        return rid, extract_with_llm(rec, client), None
+                    except Exception as exc:
+                        return rid, None, exc
+
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for rid, prop, err in pool.map(_extract_one, llm_targets):
+                        prefetched[rid] = (prop, err)
+        for record in eligible:
             try:
                 if client is None and record.get("rebuttal_quality") == "pending_audit":
                     raise ValueError("LLM quality audit unavailable")
-                proposal = extract_with_llm(record, client) if client is not None and record.get("user_rebuttal") else proposal_from_record(record)
+                rid = str(record.get("review_id") or "")
+                if rid in prefetched:
+                    prefetched_prop, prefetched_err = prefetched[rid]
+                    if prefetched_err is not None:
+                        raise prefetched_err
+                    assert prefetched_prop is not None
+                    proposal = prefetched_prop
+                else:
+                    proposal = (
+                        extract_with_llm(record, client)
+                        if client is not None and record.get("user_rebuttal")
+                        else proposal_from_record(record)
+                    )
                 if proposal.get("status") == "proposed":
                     try:
                         proposal = qualify_and_activate(proposal)

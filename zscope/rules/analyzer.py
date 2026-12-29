@@ -63,28 +63,11 @@ class RuleDrivenAnalyzer:
         self.snapshot_store = SnapshotStore.from_config(config)
         self.validation_pipeline = ValidationPipeline(self.user_config)
         self.llm_clients: Dict[str, LLMClient] = {}
-        token_usage_ledger = ensure_scan_token_usage_ledger(config)
-        for name, llm_cfg in config.llms.items():
-            self.llm_clients[name] = LLMClient(
-                endpoint_slots=llm_cfg.endpoint_slots,
-                models=llm_cfg.models,
-                timeout=llm_cfg.timeout,
-                max_retries=llm_cfg.max_retries,
-                retry_until_available=getattr(llm_cfg, "retry_until_available", False),
-                max_tokens=llm_cfg.max_tokens,
-                context_window=llm_cfg.context_window,
-                model_context_windows=llm_cfg.model_context_windows,
-                base_url_rate_limit_per_minute=getattr(
-                    llm_cfg, "base_url_rate_limit_per_minute", 0
-                ),
-                base_url_max_concurrent_requests=getattr(
-                    llm_cfg, "base_url_max_concurrent_requests", 0
-                ),
+        for name in config.llms:
+            self.llm_clients[name] = LLMClient.from_profile(
+                config,
+                name,
                 global_max_concurrent_requests=config.concurrency.llm_max_inflight,
-                adaptive_start=bool(getattr(config, "adaptive_spec", None)),
-                supports_structured_output=getattr(llm_cfg, "supports_structured_output", False),
-                token_usage_ledger=token_usage_ledger,
-                llm_ref=name,
             )
         self.report_generator = ReportGenerator(config.project.project_root)
         self._last_validation_state: Dict[str, Any] = {}

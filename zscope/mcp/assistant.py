@@ -26,7 +26,7 @@ ARGUMENTS = {
     "projects.create": "directory language ?filename ?target_id ?compile_commands ?preset",
     "workspace.read_files": "paths",
     "onboard.inspect": "",
-    "llm.configure": "?profiles ?env",
+    "llm.configure": "?profiles ?env ?llm_profiles ?vision_llm_ref",
     "config.get": "?include_schema ?include_reference",
     "config.probe_llm": "?profile ?timeout_seconds",
     "config.apply": "?config ?patch",
@@ -92,6 +92,7 @@ TYPES = {
     "config": "object",
     "patch": "object",
     "profiles": "object",
+    "llm_profiles": "object",
     "include_schema": "boolean",
     "include_reference": "boolean",
     "preview": "boolean",
@@ -388,9 +389,25 @@ def _schema(name: str) -> dict[str, Any]:
             description="Pass 'user_declined_discovery' only after the user explicitly declines primitive discovery.",
         )
     elif name == "llm.configure":
-        props["profiles"]["description"] = (
-            "Map of profile name (e.g. 'default') to base_urls, models, and either api_key or api_keys. "
-            "Credentials are stored in .zscope/env and referenced as ${VAR} in zscope.yaml."
+        from ..config.v3 import public_json_schema
+
+        v3_schema = public_json_schema()
+        props["profiles"].update(
+            additionalProperties=v3_schema["properties"]["llms"]["additionalProperties"],
+            description=(
+                "Map of profile name (e.g. 'default', 'modeling', 'validator_pool', 'wiki_compiler', 'review_memory', 'vision') "
+                "to a profile object. Prefer 'providers' (list of unique base_url entries, each with api_key or api_keys and models "
+                "where each model is a string or {id, rate_limit_per_minute, max_concurrent_requests, context_window}, plus optional "
+                "rate_limit_per_minute/max_concurrent_requests/supports_structured_output). Flat base_urls/models/api_key(s) + "
+                "model_rate_limits_per_minute is also supported. Credentials and base_urls are stored in .zscope/env as ${VAR}."
+            ),
+        )
+        props["llm_profiles"].update(
+            **v3_schema["properties"]["scan"]["properties"]["llm_profiles"],
+        )
+        props["vision_llm_ref"]["description"] = (
+            "Optional profile name (must declare supports_vision: true) bound to project.wiki.vision_llm_ref; "
+            "pass empty string to clear."
         )
         props["env"]["description"] = (
             "Optional .env text or {VAR: value} map saved to .zscope/env."
@@ -453,6 +470,9 @@ def _schema(name: str) -> dict[str, Any]:
             description="Tail bytes to include from scanner.log (0 disables log_tail; default 4096).",
         )
     elif name == "config.probe_llm":
+        props["profile"]["description"] = (
+            "Profile name to probe (defaults to 'default'). Pass 'all' to probe every declared profile in llms."
+        )
         props["timeout_seconds"].update(
             minimum=MIN_PROBE_TIMEOUT_SECONDS,
             maximum=MAX_PROBE_TIMEOUT_SECONDS,
@@ -531,12 +551,29 @@ def _probe(
     from ..config.config import llm_credential_fingerprint
 
     config_digest = file_digest(path)
-    llm = ConfigLoader.load(str(path), read_only=True).llms[profile]
+    loaded = ConfigLoader.load(str(path), read_only=True)
+    if profile in {"all", "*"}:
+        target_profiles = list(loaded.llms.keys())
+    else:
+        if profile not in loaded.llms:
+            raise ValueError(
+                f"Unknown LLM profile {profile!r}; declared profiles: {', '.join(sorted(loaded.llms))}"
+            )
+        target_profiles = [profile]
 
-    credentials = sorted({key for _url, key in llm.endpoint_slots if key}, key=len, reverse=True)
+    credentials = sorted(
+        {
+            key
+            for prof_name in target_profiles
+            for _url, key in loaded.llms[prof_name].endpoint_slots
+            if key
+        },
+        key=len,
+        reverse=True,
+    )
 
-    def probe(pair: tuple[int, str, str, str]) -> dict[str, Any]:
-        slot, url, key, model = pair
+    def probe(pair: tuple[str, int, str, str, str]) -> dict[str, Any]:
+        prof_name, slot, url, key, model = pair
         started = time.monotonic()
         endpoint = url.rstrip("/")
         if not endpoint.endswith("/chat/completions"):
@@ -545,7 +582,7 @@ def _probe(
             "endpoint": url,
             "slot": slot,
             "quota_fingerprint": llm_credential_fingerprint(key),
-            "profile": profile,
+            "profile": prof_name,
             "model": model,
             "reachable": False,
             "supports_structured_output": False,
@@ -633,11 +670,16 @@ def _probe(
         row["latency_ms"] = round((time.monotonic() - started) * 1000)
         return row
 
-    pairs = [
-        (slot, url, key, model)
-        for slot, (url, key) in enumerate(llm.endpoint_slots, start=1)
-        for model in llm.models
-    ]
+    pairs: list[tuple[str, int, str, str, str]] = []
+    for prof_name in target_profiles:
+        llm = loaded.llms[prof_name]
+        if getattr(llm, "route_specs", None):
+            for spec in llm.route_specs:
+                pairs.append((prof_name, spec.slot_index, spec.base_url, spec.api_key, spec.model))
+        else:
+            for slot, (url, key) in enumerate(llm.endpoint_slots, start=1):
+                for model in llm.models:
+                    pairs.append((prof_name, slot, url, key, model))
     from ..retrieval.indexing_runtime import local_workers
 
     with ThreadPoolExecutor(max_workers=local_workers(4, len(pairs), 16)) as pool:
@@ -647,13 +689,14 @@ def _probe(
     from ..retrieval.indexing_identity import atomic_json
 
     directory = preflight_dir(path.parent, path)
+    probed_set = set(target_profiles)
     with _lock(directory):
         marker = directory / "llm_probe.json"
         if file_digest(path) != config_digest:
             raise ValueError("Configuration changed during model probe")
         prior = json.loads(marker.read_bytes()) if marker.is_file() else {}
         previous = prior.get("probes", []) if prior.get("config_digest") == config_digest else []
-        combined = [row for row in previous if row.get("profile", "default") != profile]
+        combined = [row for row in previous if row.get("profile", "default") not in probed_set]
         atomic_json(marker, {"config_digest": config_digest, "probes": combined + measured})
     return {"probes": measured}
 
@@ -665,6 +708,11 @@ class AssistantProvider:
         "for an absolute directory on the execution host. Use zscope.projects.open for an "
         "existing config or zscope.projects.create to create one. Reuse its project_id. "
         "For setup, call zscope.onboard.inspect and group unresolved questions. "
+        "Configure multi-role LLMs with zscope.llm.configure: pass named profiles (preferring "
+        "'providers' indexed by unique base_url with api_key/api_keys and per-model "
+        "rate_limit_per_minute/max_concurrent_requests/context_window) plus 'llm_profiles' "
+        "(modeling/analysis/validation/wiki_compiler/review_memory) and optional 'vision_llm_ref'; "
+        "then probe with zscope.config.probe_llm(profile='all'). "
         "To continue previous work, call zscope.jobs.list, then zscope.scan.status using "
         "the selected job_id. Check report_available, partial and coverage before interpreting "
         "an empty findings list. Follow next_offset when has_more is true for results "
@@ -785,9 +833,9 @@ class AssistantProvider:
             "projects.create": "Write a new v3 config in the selected host directory. Use projects.overview first to check language and existing files.",
             "workspace.read_files": "Read project text files, up to 128000 characters each. Check per-path exists, error and truncated fields.",
             "onboard.inspect": "First setup check after opening a project. Read readiness, missing settings, suggested questions, next_actions and checks not yet run.",
-            "llm.configure": "Save named LLM profiles in the Linux user environment. Pass base_urls, models and api_key or api_keys for each profile, or paste env text for the configured variables.",
+            "llm.configure": "Save named LLM profiles and role bindings in the project config with secrets isolated in .zscope/env. Prefer providers (indexed by unique base_url, each with api_key/api_keys and models with optional per-model rate_limit_per_minute/max_concurrent_requests/context_window), plus optional llm_profiles (modeling/analysis/validation/wiki_compiler/review_memory) and vision_llm_ref.",
             "config.get": "Read saved v3 settings with ${VAR} references intact. Request include_schema or include_reference for field definitions or examples.",
-            "config.probe_llm": "Send a test request to the chosen profile (defaults to 'default'). Check reachability, timing and structured responses.",
+            "config.probe_llm": "Send a test request to every (base_url, api_key, model) route in the chosen profile (defaults to 'default'; pass profile='all' to probe every profile). Check reachability, timing and structured responses.",
             "config.apply": "Save a deep-merged patch or replace the entire config. Use config.get with include_schema=true before editing unknown fields.",
             "config.prepare": "Check saved configuration and start capability without running a build, model probe or job.",
             "entries.preview_patterns": "Check interface file patterns against the selected project and its path filters. Returns counts and example paths.",
@@ -1170,9 +1218,20 @@ class AssistantProvider:
         if name == "llm.configure":
             from ..config.project_env import configure
 
-            if "profiles" not in args and "env" not in args:
-                raise ValueError("Pass profiles and/or env to configure project LLMs")
-            return configure(path, args.get("profiles"), args.get("env"))
+            if not any(
+                key in args for key in ("profiles", "env", "llm_profiles", "vision_llm_ref")
+            ):
+                raise ValueError(
+                    "Pass profiles, llm_profiles, vision_llm_ref, and/or env to configure project LLMs"
+                )
+            return configure(
+                path,
+                args.get("profiles"),
+                args.get("env"),
+                llm_profiles=args.get("llm_profiles"),
+                vision_llm_ref=args.get("vision_llm_ref"),
+                set_vision_llm_ref="vision_llm_ref" in args,
+            )
         if name == "config.get":
             from ..config.editor import read_structured_document
             from ..config.v3 import public_json_schema, reference_config_yaml

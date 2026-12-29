@@ -205,3 +205,107 @@ def test_portable_build_context_id_matches_across_roots(monkeypatch, tmp_path: P
         "dependencies": {str(proj_b / "src" / "a.c"): "s1", "/usr/include/stdio.h": "h2"},
     }
     assert portable_build_context_id(ctx_hdr, proj_b) != pid_a
+
+
+def test_portable_path_pass_caches_resolutions_and_ignores_non_path_keys(
+    monkeypatch, tmp_path: Path
+) -> None:
+    from zscope.retrieval.portable_identity import portable_path_pass
+
+    bundle = tmp_path / "bundle"
+    (bundle / "bin").mkdir(parents=True)
+    proj_a = tmp_path / "proj_a"
+    proj_b = tmp_path / "proj_b"
+    for p in (proj_a, proj_b):
+        (p / "src").mkdir(parents=True)
+        (p / "inc").mkdir(parents=True)
+        (p / "src" / "a.c").write_text("int a;\n", encoding="utf-8")
+        (p / "inc" / "h.h").write_text("extern int a;\n", encoding="utf-8")
+
+    monkeypatch.setenv("Z_SCOPE_BUNDLE_ROOT", str(bundle))
+
+    def make_ctx(proj: Path, idx: int) -> dict:
+        src = str(proj / "src" / "a.c")
+        hdr = str(proj / "inc" / "h.h")
+        return {
+            "dependencies_complete": True,
+            "command": {
+                "directory": str(proj),
+                "source": src,
+                "arguments": ["clang", f"-I{proj}/inc", "-isystem", "/usr/include", "-c", src],
+                "response_files": {},
+                "environment": {},
+            },
+            "tool": {"path": str(bundle / "bin" / "clang"), "sha256": "t1"},
+            "dependencies": {
+                src: "s1",
+                hdr: "h1",
+                "/usr/include/stdio.h": "sys1",
+                "/usr/include/stdlib.h": "sys2",
+            },
+            "target": {"target.triple": "x86_64-linux-gnu"},
+            "link_target": None,
+            "include_probes": {
+                "version": "zscope.include-probes.v1",
+                "search_directories": [str(proj / "inc"), "/usr/include"],
+                "queries": [
+                    {
+                        "name": "stdio.h",
+                        "angled": True,
+                        "found": True,
+                        "including_file": src,
+                        "target_file": "/usr/include/stdio.h",
+                    }
+                ],
+            },
+            "include_lookups": {
+                "version": "zscope.include-lookups.v1",
+                "complete": True,
+                "resource_directory": "/usr/lib/clang/18",
+                "queries": [
+                    {
+                        "directive": "include",
+                        "name": f"h{idx}.h",
+                        "angled": False,
+                        "found": True,
+                        "including_file": src,
+                        "target_file": hdr,
+                        "target_lexical": hdr,
+                        "search_path": str(proj / "inc"),
+                        "location": {"file": src, "line": 1, "offset": 0},
+                    }
+                ],
+            },
+        }
+
+    # Must be invariant to process cwd (non-path dict keys like "line" must not resolve against cwd).
+    ctx_a = make_ctx(proj_a, 0)
+    monkeypatch.chdir(proj_a)
+    pid_cwd_proj = portable_build_context_id(ctx_a, proj_a)
+    monkeypatch.chdir(tmp_path)
+    pid_cwd_other = portable_build_context_id(ctx_a, proj_a)
+    assert pid_cwd_proj == pid_cwd_other
+
+    # Must match across relocated project roots even with include_probes/include_lookups populated.
+    ctx_b = make_ctx(proj_b, 0)
+    assert portable_build_context_id(ctx_b, proj_b) == pid_cwd_proj
+
+    # Within portable_path_pass(), repeated paths across many contexts resolve at most once,
+    # and ordinary dict keys never invoke Path.resolve().
+    orig_resolve = Path.resolve
+    resolved_calls: list[str] = []
+
+    def counting_resolve(self, *args, **kwargs):
+        resolved_calls.append(str(self))
+        return orig_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+    contexts = [make_ctx(proj_a, i) for i in range(40)]
+    with portable_path_pass():
+        ids = [portable_build_context_id(ctx, proj_a) for ctx in contexts]
+    assert len(ids) == 40 and all(len(pid) == 64 for pid in ids)
+    assert "line" not in resolved_calls
+    assert "directive" not in resolved_calls
+    assert "queries" not in resolved_calls
+    assert resolved_calls.count("/usr/include/stdio.h") == 1
+    assert resolved_calls.count(str(proj_a / "src" / "a.c")) <= 1

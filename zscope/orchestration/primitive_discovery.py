@@ -1488,6 +1488,13 @@ def _human_discovery_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
             if key in proposal_audit
         }
         projected["contract_proposals"]["errors"] = len(proposal_audit.get("errors", []))
+        for warn_key in (
+            "all_model_calls_failed",
+            "circuit_breaker_triggered",
+            "model_failure_summary",
+        ):
+            if proposal_audit.get(warn_key):
+                projected["contract_proposals"][warn_key] = deepcopy(proposal_audit[warn_key])
     workflow = receipt.get("workflow")
     if workflow is not None:
         projected["workflow_digest"] = streaming_canonical_digest(workflow)
@@ -1993,11 +2000,14 @@ def _review_discovery_candidates(
         for key in ("prompt_tokens", "completion_tokens", "total_tokens", "cached_prompt_tokens"):
             audit[key] = audit.get(key, 0) + int(usage.get(key) or 0)
 
-    llm_limit = getattr(llm_client, "effective_max_concurrent_requests", None)
+    total_fn = getattr(llm_client, "total_endpoint_capacity", None)
+    llm_limit = total_fn() if callable(total_fn) else None
     if not isinstance(llm_limit, int) or llm_limit <= 0:
         llm_limit = getattr(llm_client, "global_max_concurrent_requests", None)
+    if not isinstance(llm_limit, int) or llm_limit <= 0:
+        llm_limit = getattr(llm_client, "effective_max_concurrent_requests", None)
     review_workers = (
-        max(1, min(max(4, int(llm_limit)), 16, max(1, len(initial_batches))))
+        max(1, min(max(4, int(llm_limit)), 64, max(1, len(initial_batches))))
         if isinstance(llm_limit, int) and llm_limit > 0
         else local_workers(4, max(1, len(initial_batches)))
     )
@@ -2149,7 +2159,7 @@ def _review_discovery_candidates(
                 )
 
         completion_workers = (
-            max(1, min(max(4, int(llm_limit)), 16, max(1, len(completion_batches))))
+            max(1, min(max(4, int(llm_limit)), 64, max(1, len(completion_batches))))
             if isinstance(llm_limit, int) and llm_limit > 0
             else local_workers(4, max(1, len(completion_batches)))
         )
@@ -3448,6 +3458,25 @@ def _current_model_decisions(
     return retained
 
 
+def _load_latest_inventory_snapshot(root: Path, config_path: Path) -> Mapping[str, Any] | None:
+    """Best-effort load of the latest completed inventory snapshot for reuse."""
+    try:
+        from ..config.semantics_workflow import evidence_payload
+        from .primitive_tasks import PrimitiveTasks
+
+        task = PrimitiveTasks(config_path).latest_completed_inventory()
+        if not isinstance(task, Mapping):
+            return None
+        result_ref = str(task.get("result_ref") or "").strip()
+        if not result_ref:
+            return None
+        payload = evidence_payload(root, result_ref, copy=False, cache=False)
+        snapshot = payload.get("snapshot") if isinstance(payload, Mapping) else None
+        return snapshot if isinstance(snapshot, Mapping) else None
+    except Exception:
+        return None
+
+
 def discover_project_primitives(
     config: Any, code_index: Any, *, llm_client: Any = None, progress: Any = None
 ) -> dict[str, Any]:
@@ -3515,7 +3544,14 @@ def _discover_locked(
             "primitive discovery refused to update YAML because no complete native function instances were available: "
             + ", ".join(sorted(set(gaps))[:24])
         )
-    snapshot = discovery_snapshot(config, code_index, document)
+    reuse_snapshot: Mapping[str, Any] | None = None
+    configured_path = getattr(config, "config_path", None)
+    if configured_path:
+        reuse_snapshot = _load_latest_inventory_snapshot(root, Path(configured_path))
+    snapshot = discovery_snapshot(
+        config, code_index, document, reuse_snapshot=reuse_snapshot
+    )
+    reuse_snapshot = None
     skipped_count = max(0, len(scopes) - analyzed_count)
 
     emit("binding_primitives", functions=analyzed_count, skipped=skipped_count)
@@ -3976,8 +4012,11 @@ def _discover_locked(
         (unit["build_context_id"], unit["usr"]) for unit in proposal_audit.get("units", [])
         if unit.get("selection_reason") and unit["selection_reason"] != "resource_group"
     }
+    downstream_llm_client = (
+        None if proposal_audit.get("circuit_breaker_triggered") else llm_client
+    )
     llm_audit = _review_discovery_candidates(
-        llm_client,
+        downstream_llm_client,
         [row for row in interfaces if instance_keys(row) & (selected_keys - automatic_keys)],
         document=document,
         work=work,
@@ -4004,7 +4043,7 @@ def _discover_locked(
         if ctx.get("build_context_id") and ctx.get("status") == "indexed"
     }
     directory = build_directory(
-        root, code_index, directory_builds, summaries, resources, client=llm_client,
+        root, code_index, directory_builds, summaries, resources, client=downstream_llm_client,
         progress=progress,
     )
     resources["api_directory"] = directory
@@ -4115,6 +4154,21 @@ def _discover_locked(
             "max_prompt_chars": int(llm_audit.get("max_prompt_chars") or 0),
             "invalid_fact_requests": len(llm_audit.get("invalid_fact_requests") or []),
             "errors": len(llm_audit.get("errors") or []),
+            "proposal_errors": len(proposal_audit.get("errors") or []),
+            **(
+                {
+                    "proposal_all_failed": True,
+                    "proposal_circuit_breaker": bool(
+                        proposal_audit.get("circuit_breaker_triggered")
+                    ),
+                    "proposal_failure_summary": str(
+                        proposal_audit.get("model_failure_summary") or ""
+                    ),
+                }
+                if proposal_audit.get("all_model_calls_failed")
+                or proposal_audit.get("circuit_breaker_triggered")
+                else {}
+            ),
         },
         "coverage_gaps": sorted(set(gaps)),
         # Unclosed pointer calls remain machine coverage gaps.  Only exact,
@@ -4122,7 +4176,7 @@ def _discover_locked(
         "blocking_coverage_gaps": sorted(set(root_gaps + macro_gaps)),
     }
     emit("merging", candidates=len(interfaces), model_errors=len(llm_audit.get("errors") or []))
-    from ..common.portable import default_tool
+    from ..config.semantics_workflow import _inputs_match, native_tool_snapshot
     from ..retrieval.build_context import context_input_status, input_validation_pass
     from .instance_semantics_context import _native_inputs_current
 
@@ -4133,16 +4187,22 @@ def _discover_locked(
             for ctx in current_contexts
         ):
             raise ProjectSemanticsError("native 编译实例尚未完整或已失效，请重新准备接口目录。")
-    tool_cfg = getattr(config.indexing, "clang_indexer_path", "")
-    tool_exec = shutil.which(str(tool_cfg or default_tool("zscope-clang-indexer")))
-    current_native_tool = {
-        "path": tool_exec,
-        "sha256": revision(Path(tool_exec)) if tool_exec else None,
-    }
-    if (revision(store.path) != base_revision
-        or snapshot["inputs"] != project_inputs(root, getattr(config, "config_path", None))
-        or current_native_tool != snapshot["native_tool"]):
-        raise SemanticsConflict("发现期间输入或语义文档发生变化，未发布结果；请检查后重新执行。")
+    current_native_tool = native_tool_snapshot(config)
+    conflict_reasons: list[str] = []
+    if revision(store.path) != base_revision:
+        conflict_reasons.append("语义文档已变化")
+    if not _inputs_match(
+        snapshot["inputs"], project_inputs(root, getattr(config, "config_path", None))
+    ):
+        conflict_reasons.append("项目源码或构建配置已变化")
+    if current_native_tool != snapshot["native_tool"]:
+        conflict_reasons.append("native 工具已变化")
+    if conflict_reasons:
+        raise SemanticsConflict(
+            "发现期间输入或语义文档发生变化（"
+            + "、".join(conflict_reasons)
+            + "），未发布结果；请检查后重新执行。"
+        )
     evidence_ref = _write_discovery_evidence(
         root,
         receipt=receipt,

@@ -2,8 +2,9 @@
 window.ZScopeConfigEditor = {
   configRequest: 0, configEditRevision: 0, configLoading: false, configSaving: false, savedConfigPath: '',
   configError: '', configExecutionError: '', v3Form: null, v3InitialForm: null, cppPreset: 'fast',
-  modelNumberFields: ['max_tokens', 'timeout', 'max_retries', 'base_url_rate_limit_per_minute', 'base_url_max_concurrent_requests'],
+  modelNumberFields: ['max_tokens', 'context_window', 'timeout', 'max_retries', 'base_url_rate_limit_per_minute', 'base_url_max_concurrent_requests'],
   modelBooleanFields: ['retry_until_available', 'supports_structured_output', 'supports_vision'],
+  llmProfileRoles: ['modeling', 'analysis', 'validation', 'wiki_compiler', 'review_memory'],
   cloneConfig(value) { return JSON.parse(JSON.stringify(value)); },
   configLines(value) { return Array.isArray(value) ? value.join('\n') : String(value ?? ''); },
   parseConfigLines(value) { return String(value).split(/\r?\n/).map(item => item.trim()).filter(Boolean); },
@@ -95,10 +96,38 @@ window.ZScopeConfigEditor = {
       review_memory: {mode: project.review_memory?.mode ?? 'off',
         auto_fold_verified_matches: String(project.review_memory?.auto_fold_verified_matches ?? true)},
       targets: (project.targets || []).map(target => ({...target, _key: this.workbenchId()})),
-      scan: {preset: scan.preset ?? 'fast', focus: this.configLines(scan.focus ?? ['memory', 'resources', 'async_lifecycle']), reproduction: scan.reproduction ?? 'off'},
+      scan: {
+        preset: scan.preset ?? 'fast',
+        focus: this.configLines(scan.focus ?? ['memory', 'resources', 'async_lifecycle']),
+        reproduction: scan.reproduction ?? 'off',
+        llm_profiles: {
+          modeling: scan.llm_profiles?.modeling ?? '',
+          analysis: scan.llm_profiles?.analysis ?? '',
+          validation: scan.llm_profiles?.validation ?? '',
+          wiki_compiler: scan.llm_profiles?.wiki_compiler ?? '',
+          review_memory: scan.llm_profiles?.review_memory ?? '',
+        },
+      },
       execution: {timezone: execution.timezone ?? '', stop_at: execution.stop_at ?? '', max_workers: String(execution.max_workers ?? '')},
       profiles: Object.entries(cfg.llms || {}).map(([name, profile]) => {
-        const row = {name, base_urls: this.configLines(profile.base_urls), models: this.configLines(profile.models), api_key: ''};
+        const uses_providers = Array.isArray(profile.providers);
+        const providers_summary = uses_providers
+          ? profile.providers.map(item => ({
+              base_url: item.base_url || '',
+              key_count: Array.isArray(item.api_keys) ? item.api_keys.length : (item.api_key ? 1 : 0),
+              models: (item.models || []).map(m => typeof m === 'string' ? m : (m.id + (m.rate_limit_per_minute ? ` (${m.rate_limit_per_minute}/m)` : ''))).join(', '),
+              rate_limit_per_minute: item.rate_limit_per_minute ?? null,
+              max_concurrent_requests: item.max_concurrent_requests ?? null,
+            }))
+          : [];
+        const row = {
+          name,
+          uses_providers,
+          providers_summary,
+          base_urls: this.configLines(profile.base_urls),
+          models: this.configLines(profile.models),
+          api_key: '',
+        };
         for (const field of [...this.modelNumberFields, ...this.modelBooleanFields]) row[field] = profile[field] == null ? '' : String(profile[field]);
         return row;
       }),
@@ -161,16 +190,28 @@ window.ZScopeConfigEditor = {
     });
     for (const name of ['preset', 'reproduction']) patch('scan', name, form.scan[name], initial.scan[name]);
     patch('scan', 'focus', form.scan.focus, initial.scan.focus, this.parseConfigLines);
+    for (const role of this.llmProfileRoles) {
+      const value = form.scan.llm_profiles?.[role] ?? '';
+      const before = initial.scan.llm_profiles?.[role] ?? '';
+      if (value === before) continue;
+      if (!cfg.scan) cfg.scan = {};
+      if (!cfg.scan.llm_profiles) cfg.scan.llm_profiles = {};
+      if (value === '') delete cfg.scan.llm_profiles[role];
+      else cfg.scan.llm_profiles[role] = value;
+      if (!Object.keys(cfg.scan.llm_profiles).length) delete cfg.scan.llm_profiles;
+    }
     for (const name of ['timezone', 'stop_at']) patch('execution', name, form.execution[name], initial.execution[name], undefined, true);
     patch('execution', 'max_workers', form.execution.max_workers, initial.execution.max_workers, value => this.configNumber(value), true);
     for (const profile of form.profiles) {
       const before = initial.profiles.find(item => item.name === profile.name);
       const output = cfg.llms[profile.name];
-      for (const name of ['base_urls', 'models']) if (profile[name] !== before[name]) output[name] = this.parseConfigLines(profile[name]);
-      // Blank passwords always mean keep the saved secret/reference.
-      if (profile.api_key.trim()) {
-        output.api_key = profile.api_key;
-        delete output.api_keys;
+      if (!profile.uses_providers) {
+        for (const name of ['base_urls', 'models']) if (profile[name] !== before[name]) output[name] = this.parseConfigLines(profile[name]);
+        // Blank passwords always mean keep the saved secret/reference.
+        if (profile.api_key.trim()) {
+          output.api_key = profile.api_key;
+          delete output.api_keys;
+        }
       }
       for (const name of this.modelNumberFields) if (profile[name] !== before[name]) {
         if (profile[name] === '') delete output[name]; else output[name] = this.configNumber(profile[name]);

@@ -281,7 +281,9 @@ class PrimitiveTasks:
             now = time.monotonic()
             payload = details or {}
             subphase = str(payload.get("phase") or "")
-            final_counts = stage == "model_contract_proposals" and payload.get("remaining") == 0
+            final_counts = stage in {"model_contract_proposals", "model_proposals_failed"} and (
+                stage == "model_proposals_failed" or payload.get("remaining") == 0
+            )
             if (
                 not final_counts
                 and stage == last[0]
@@ -302,6 +304,8 @@ class PrimitiveTasks:
                 )
                 if stage == "model_contract_proposals":
                     task["proposal_progress"] = payload
+                elif stage == "model_proposals_failed":
+                    task["proposal_warning"] = payload
                 self._put(con, task)
                 last[:] = [stage, now]
                 event_interval = 15.0 if stage == "preparing_index" else 1.0

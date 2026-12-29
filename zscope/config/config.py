@@ -11,7 +11,7 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
-from typing import Optional, Dict, Any, List, Sequence, TYPE_CHECKING
+from typing import Optional, Dict, Any, List, Sequence, Tuple, TYPE_CHECKING
 import logging
 
 from ..framework.context_window import (
@@ -246,6 +246,83 @@ def _normalize_budget_exhaustion_policy(value: Any) -> str:
         ) from exc
 
 
+@dataclass(frozen=True)
+class LLMModelSpec:
+    """Per-model configuration under one LLM provider."""
+
+    id: str
+    rate_limit_per_minute: Optional[int] = None
+    max_concurrent_requests: Optional[int] = None
+    context_window: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        cleaned = str(self.id or "").strip()
+        if not cleaned:
+            raise ValueError("LLM model id must not be empty")
+        object.__setattr__(self, "id", cleaned)
+        for field_name in ("rate_limit_per_minute", "max_concurrent_requests", "context_window"):
+            raw = getattr(self, field_name)
+            if raw is not None:
+                if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+                    raise ValueError(f"LLM model {field_name} must be a positive integer")
+
+
+@dataclass(frozen=True)
+class LLMProviderConfig:
+    """One base_url-indexed provider holding multiple API keys and models."""
+
+    base_url: str
+    api_keys: Tuple[str, ...] = field(repr=False)
+    models: Tuple[LLMModelSpec, ...]
+    rate_limit_per_minute: Optional[int] = None
+    max_concurrent_requests: Optional[int] = None
+    supports_structured_output: Optional[bool] = None
+
+    def __post_init__(self) -> None:
+        cleaned_url = str(self.base_url or "").strip().rstrip("/")
+        if not cleaned_url:
+            raise ValueError("LLM provider base_url must not be empty")
+        object.__setattr__(self, "base_url", cleaned_url)
+        keys = tuple(dict.fromkeys(str(k) for k in self.api_keys))
+        if not keys:
+            raise ValueError("LLM provider requires at least one API key")
+        object.__setattr__(self, "api_keys", keys)
+        normalized_models: List[LLMModelSpec] = []
+        seen_models: set[str] = set()
+        for item in self.models:
+            spec = item if isinstance(item, LLMModelSpec) else LLMModelSpec(id=str(item))
+            if spec.id in seen_models:
+                raise ValueError(
+                    f"Duplicate model id {spec.id!r} under provider base_url {cleaned_url!r}"
+                )
+            seen_models.add(spec.id)
+            normalized_models.append(spec)
+        if not normalized_models:
+            raise ValueError("LLM provider requires at least one model")
+        object.__setattr__(self, "models", tuple(normalized_models))
+        for field_name in ("rate_limit_per_minute", "max_concurrent_requests"):
+            raw = getattr(self, field_name)
+            if raw is not None:
+                if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+                    raise ValueError(f"LLM provider {field_name} must be a positive integer")
+
+
+@dataclass(frozen=True)
+class LLMRouteSpec:
+    """One concrete dispatchable route: (base_url, api_key, model)."""
+
+    base_url: str
+    api_key: str = field(repr=False)
+    model: str
+    slot_index: int = 1
+    provider_rate_limit_per_minute: Optional[int] = None
+    provider_max_concurrent_requests: Optional[int] = None
+    model_rate_limit_per_minute: Optional[int] = None
+    model_max_concurrent_requests: Optional[int] = None
+    context_window: Optional[int] = None
+    supports_structured_output: Optional[bool] = None
+
+
 @dataclass
 class LLMConfig:
     """Configuration for LLM client."""
@@ -256,6 +333,8 @@ class LLMConfig:
     base_url_rate_limit_per_minute: Optional[int] = None
     base_url_max_concurrent_requests: Optional[int] = None
     models: List[str] = field(default_factory=list)
+    model_rate_limits_per_minute: Dict[str, int] = field(default_factory=dict)
+    providers: List[LLMProviderConfig] = field(default_factory=list)
     max_tokens: int = DEFAULT_MAX_TOKENS
     timeout: Optional[float] = 120.0
     max_retries: int = 2
@@ -266,18 +345,22 @@ class LLMConfig:
     supports_vision: bool = False
     api_keys: List[str] = field(default_factory=list, repr=False)
     endpoint_slots: List[tuple[str, str]] = field(init=False, repr=False)
+    route_specs: List[LLMRouteSpec] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.model_context_windows = validate_context_windows(
             self.context_window, self.model_context_windows
         )
-        if self.api_key and self.api_keys:
-            raise ValueError("Specify either api_key or api_keys")
-        urls = _normalize_llm_base_urls(self.base_urls or self.base_url)
-        self.endpoint_slots = pair_llm_endpoints(urls, self.api_keys or [self.api_key])
-        # Keep positional duplicates for dataclass copies of multi-key profiles.
-        self.base_urls = urls if len(self.api_keys) > 1 else list(dict.fromkeys(urls))
-        self.base_url = self.base_urls[0]
+        normalized_model_rpm: Dict[str, int] = {}
+        for model_name, rpm in (self.model_rate_limits_per_minute or {}).items():
+            if not isinstance(model_name, str) or not model_name.strip():
+                raise ValueError("model_rate_limits_per_minute requires non-empty model names")
+            if isinstance(rpm, bool) or not isinstance(rpm, int) or rpm <= 0:
+                raise ValueError(
+                    f"model_rate_limits_per_minute.{model_name} must be a positive integer"
+                )
+            normalized_model_rpm[model_name.strip()] = int(rpm)
+        self.model_rate_limits_per_minute = normalized_model_rpm
         self.base_url_rate_limit_per_minute = _optional_positive_int(
             self.base_url_rate_limit_per_minute,
             None,
@@ -287,6 +370,145 @@ class LLMConfig:
             None,
         )
         self.timeout = _optional_positive_seconds(self.timeout, 120.0)
+
+        if self.providers:
+            seen_urls: set[str] = set()
+            normalized_providers: List[LLMProviderConfig] = []
+            slots: List[tuple[str, str]] = []
+            seen_slots: set[tuple[str, str]] = set()
+            all_models: List[str] = []
+            for provider in self.providers:
+                if provider.base_url in seen_urls:
+                    raise ValueError(
+                        f"Duplicate provider base_url {provider.base_url!r}; "
+                        "group multiple api_keys and models under one provider entry"
+                    )
+                seen_urls.add(provider.base_url)
+                normalized_providers.append(provider)
+                for key in provider.api_keys:
+                    slot = (provider.base_url, key)
+                    if slot not in seen_slots:
+                        seen_slots.add(slot)
+                        slots.append(slot)
+                for spec in provider.models:
+                    if spec.id not in all_models:
+                        all_models.append(spec.id)
+            self.providers = normalized_providers
+            self.endpoint_slots = slots
+            self.base_urls = [p.base_url for p in normalized_providers]
+            self.base_url = self.base_urls[0]
+            self.models = all_models
+            self.api_key = slots[0][1]
+            self.api_keys = []
+            slot_to_index = {slot: idx for idx, slot in enumerate(slots, start=1)}
+            routes: List[LLMRouteSpec] = []
+            seen_routes: set[tuple[str, str, str]] = set()
+            for provider in normalized_providers:
+                prov_rpm = (
+                    provider.rate_limit_per_minute
+                    if provider.rate_limit_per_minute is not None
+                    else self.base_url_rate_limit_per_minute
+                )
+                prov_conc = (
+                    provider.max_concurrent_requests
+                    if provider.max_concurrent_requests is not None
+                    else self.base_url_max_concurrent_requests
+                )
+                prov_struct = (
+                    provider.supports_structured_output
+                    if provider.supports_structured_output is not None
+                    else self.supports_structured_output
+                )
+                for model_spec in provider.models:
+                    model_rpm = (
+                        model_spec.rate_limit_per_minute
+                        if model_spec.rate_limit_per_minute is not None
+                        else self.model_rate_limits_per_minute.get(model_spec.id)
+                    )
+                    model_ctx = (
+                        model_spec.context_window
+                        if model_spec.context_window is not None
+                        else self.model_context_windows.get(model_spec.id)
+                    )
+                    for key in provider.api_keys:
+                        rkey = (provider.base_url, key, model_spec.id)
+                        if rkey in seen_routes:
+                            continue
+                        seen_routes.add(rkey)
+                        routes.append(
+                            LLMRouteSpec(
+                                base_url=provider.base_url,
+                                api_key=key,
+                                model=model_spec.id,
+                                slot_index=slot_to_index[(provider.base_url, key)],
+                                provider_rate_limit_per_minute=prov_rpm,
+                                provider_max_concurrent_requests=prov_conc,
+                                model_rate_limit_per_minute=model_rpm,
+                                model_max_concurrent_requests=model_spec.max_concurrent_requests,
+                                context_window=model_ctx,
+                                supports_structured_output=prov_struct,
+                            )
+                        )
+            self.route_specs = routes
+            return
+
+        if self.api_key and self.api_keys:
+            raise ValueError("Specify either api_key or api_keys")
+        urls = _normalize_llm_base_urls(self.base_urls or self.base_url)
+        self.endpoint_slots = pair_llm_endpoints(urls, self.api_keys or [self.api_key])
+        # Keep positional duplicates for dataclass copies of multi-key profiles.
+        self.base_urls = urls if len(self.api_keys) > 1 else list(dict.fromkeys(urls))
+        self.base_url = self.base_urls[0]
+        slot_to_index = {slot: idx for idx, slot in enumerate(self.endpoint_slots, start=1)}
+        routes = []
+        for model_name in self.models:
+            model_rpm = self.model_rate_limits_per_minute.get(model_name)
+            model_ctx = self.model_context_windows.get(model_name)
+            for url, key in self.endpoint_slots:
+                routes.append(
+                    LLMRouteSpec(
+                        base_url=url,
+                        api_key=key,
+                        model=model_name,
+                        slot_index=slot_to_index[(url, key)],
+                        provider_rate_limit_per_minute=self.base_url_rate_limit_per_minute,
+                        provider_max_concurrent_requests=self.base_url_max_concurrent_requests,
+                        model_rate_limit_per_minute=model_rpm,
+                        model_max_concurrent_requests=None,
+                        context_window=model_ctx,
+                        supports_structured_output=self.supports_structured_output,
+                    )
+                )
+        self.route_specs = routes
+
+    def explicit_slot_capacity(self) -> Optional[int]:
+        """Sum per-slot concurrency caps when every slot declares an explicit limit."""
+        if self.providers:
+            total = 0
+            for provider in self.providers:
+                cap = provider.max_concurrent_requests or self.base_url_max_concurrent_requests
+                if not cap:
+                    return None
+                total += cap * len(provider.api_keys)
+            return total if total > 0 else None
+        if self.base_url_max_concurrent_requests:
+            return self.base_url_max_concurrent_requests * max(1, len(self.endpoint_slots))
+        return None
+
+    def total_slot_capacity(self, default_per_slot: int = 16) -> int:
+        """Aggregate concurrency across every (base_url, api_key) slot in this profile."""
+        if self.providers:
+            total = 0
+            for provider in self.providers:
+                cap = (
+                    provider.max_concurrent_requests
+                    or self.base_url_max_concurrent_requests
+                    or default_per_slot
+                )
+                total += cap * len(provider.api_keys)
+            return max(1, total)
+        per_slot = self.base_url_max_concurrent_requests or default_per_slot
+        return max(1, per_slot * max(1, len(self.endpoint_slots)))
 
 
 @dataclass
@@ -413,6 +635,50 @@ class ScanLLMProfiles:
     modeling: str = "default"
     analysis: str = "default"
     validation: str = "default"
+    wiki_compiler: Optional[str] = None
+    review_memory: Optional[str] = None
+
+
+def resolve_llm_profile_ref(config: Any, role: str) -> str:
+    """Resolve the declared llms profile name for a runtime role.
+
+    Supports ``modeling``, ``analysis``, ``validation``, ``wiki_compiler``,
+    ``review_memory``, and ``vision`` while keeping backward-compatible
+    fallbacks to named profiles or ``default``.
+    """
+
+    llms = getattr(config, "llms", None) or {}
+    if role == "vision":
+        wiki = getattr(getattr(config, "project", None), "wiki", None)
+        ref = str(getattr(wiki, "vision_llm_ref", "") or "")
+        return ref if ref and (not llms or ref in llms) else ""
+
+    profiles = getattr(getattr(config, "scan", None), "llm_profiles", None)
+    configured = str(getattr(profiles, role, "") or "")
+    if configured:
+        if not llms or configured in llms:
+            return configured
+
+    if role in {"wiki_compiler", "review_memory"}:
+        if role in llms:
+            return role
+        return "default"
+
+    legacy_agent_names = {
+        "modeling": ("semantic_modeler",),
+        "analysis": ("active_discovery", "vulnerability_analyzer"),
+        "validation": ("validator_agent",),
+    }.get(role, ())
+    agents = getattr(getattr(config, "project", None), "agents", None) or ()
+    for item in agents:
+        if (
+            str(getattr(item, "name", "") or "") in legacy_agent_names
+            and bool(getattr(item, "enabled", True))
+        ):
+            ref = str(getattr(item, "llm_ref", "") or "")
+            if ref and (not llms or ref in llms):
+                return ref
+    return "default"
 
 
 @dataclass

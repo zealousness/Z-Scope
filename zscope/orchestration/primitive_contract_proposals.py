@@ -12,6 +12,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from functools import cache
 import json
+import logging
 from pathlib import Path
 import re
 from typing import Any, Mapping, Sequence
@@ -24,13 +25,17 @@ from ..config.project_semantics import (
     stable_interface_id,
     validate_project_semantics,
 )
+from ..framework.llm_client import format_llm_error_label, is_deterministic_llm_error
 from ..retrieval.indexing_identity import atomic_json
 from ..retrieval.indexing_runtime import local_workers
 from ..semantics.contract_conditions import predicate_errors, predicates_overlap, negate
 from .primitive_catalog import CatalogPlan, build_catalog, RESOURCE_ROLES
 from .primitive_catalog_model import CATALOG_SYSTEM, check_reply
 
+logger = logging.getLogger(__name__)
 PROPOSAL_VERSION = "zscope.interface-proposals.v34"
+_DETERMINISTIC_FAILURE_CIRCUIT_THRESHOLD = 5
+_MID_RUN_DETERMINISTIC_FAILURE_CIRCUIT_THRESHOLD = 10
 
 _LOCAL_READ_STANDARD_OPERATIONS = frozenset(
     {
@@ -1602,11 +1607,14 @@ def _identity_review_hints(states: Mapping[str, Any]) -> str:
 
 
 def _proposal_llm_workers(llm_client: Any, batch_count: int) -> int:
-    configured = getattr(llm_client, "effective_max_concurrent_requests", None)
+    total_fn = getattr(llm_client, "total_endpoint_capacity", None)
+    configured = total_fn() if callable(total_fn) else None
     if not isinstance(configured, int) or configured <= 0:
         configured = getattr(llm_client, "global_max_concurrent_requests", None)
+    if not isinstance(configured, int) or configured <= 0:
+        configured = getattr(llm_client, "effective_max_concurrent_requests", None)
     if isinstance(configured, int) and configured > 0:
-        return min(configured, 16, max(1, batch_count))
+        return min(configured, 64, max(1, batch_count))
     return local_workers(4, max(1, batch_count))
 
 
@@ -1621,6 +1629,8 @@ class _ProposalResult:
     error: str | None
     compact_result: dict[str, Any] | None
     cache_hit: bool
+    deterministic_llm_failure: bool = False
+    skipped_by_circuit_breaker: bool = False
 
     @property
     def failures(self) -> int:
@@ -1777,7 +1787,11 @@ def propose_contracts(
         last_result: dict[str, Any] | None = None
         repair_indices: set[int] | None = None
 
-        def finish(error: str | None = None) -> _ProposalResult:
+        def finish(
+            error: str | None = None,
+            *,
+            deterministic_llm_failure: bool = False,
+        ) -> _ProposalResult:
             return _ProposalResult(
                 public=public,
                 batch_id=batch_id,
@@ -1790,6 +1804,7 @@ def propose_contracts(
                     map_proposal_refs(last_result, short_refs) if last_result is not None else None
                 ),
                 cache_hit=replay is not None,
+                deterministic_llm_failure=deterministic_llm_failure,
             )
 
         for turn in range(3):
@@ -2089,7 +2104,10 @@ def propose_contracts(
                 else:
                     messages = messages[:2] + [{"role": "user", "content": diagnostic}]
             except Exception as exc:
-                return finish(type(exc).__name__)
+                return finish(
+                    format_llm_error_label(exc),
+                    deterministic_llm_failure=is_deterministic_llm_error(exc),
+                )
         raise AssertionError("bounded proposal loop did not exit")
 
     from ..common.layout import semantics_dir
@@ -2160,7 +2178,8 @@ def propose_contracts(
                     }
                 )
             except Exception as exc:
-                result.error = type(exc).__name__
+                result.error = format_llm_error_label(exc)
+                result.deterministic_llm_failure = is_deterministic_llm_error(exc)
                 break
         return result
 
@@ -2240,19 +2259,61 @@ def propose_contracts(
         return result
 
     completed = failed = 0
+    live_successes = 0
+    consecutive_deterministic_failures = 0
+    first_deterministic_error: str | None = None
+    circuit_open_reason: str | None = None
+    skipped_after_circuit_open = 0
+
+    def _skipped_circuit_result(
+        key: str, group: list[dict[str, Any]], reason: str
+    ) -> _ProposalResult:
+        err = f"model_circuit_open: {reason}"
+        if key.startswith("group-"):
+            task = group[0]
+            return _ProposalResult(
+                public=task["public"],
+                batch_id=task["id"],
+                states={task["id"]: ([], "", [])},
+                replies=[],
+                input_chars=0,
+                review_modes=[],
+                error=err,
+                compact_result=None,
+                cache_hit=False,
+                deterministic_llm_failure=True,
+                skipped_by_circuit_breaker=True,
+            )
+        public = _public_batch([group[0]])
+        batch_id = canonical_digest([group[0]["id"]])[:20]
+        return _ProposalResult(
+            public=public,
+            batch_id=batch_id,
+            states={packet["id"]: ([], "", []) for packet in group},
+            replies=[],
+            input_chars=0,
+            review_modes=[],
+            error=err,
+            compact_result=None,
+            cache_hit=False,
+            deterministic_llm_failure=True,
+            skipped_by_circuit_breaker=True,
+        )
 
     def report_progress() -> None:
         if progress:
-            progress(
-                "model_contract_proposals",
-                {
-                    "eligible": eligible,
-                    "completed": completed,
-                    "cache_hits": audit["cache_hits"],
-                    "failed": failed,
-                    "remaining": eligible - completed,
-                },
-            )
+            payload: dict[str, Any] = {
+                "eligible": eligible,
+                "completed": completed,
+                "succeeded": max(0, completed - failed),
+                "cache_hits": audit["cache_hits"],
+                "failed": failed,
+                "remaining": eligible - completed,
+            }
+            if circuit_open_reason:
+                payload["circuit_open"] = True
+                payload["error"] = circuit_open_reason
+            progress("model_contract_proposals", payload)
 
     # Keep only a worker-sized window in flight. Checkpoint in the worker so a
     # slow earlier request or a cancelled coordinator cannot hide a finished one.
@@ -2263,8 +2324,25 @@ def propose_contracts(
     with ThreadPoolExecutor(max_workers=workers) as executor:
         pending: dict[Future[_ProposalResult], str] = {}
         while len(results) < len(groups):
-            while len(pending) < workers and (next_key := next(queue, None)) is not None:
+            if circuit_open_reason and not pending:
+                while (rem_key := next(queue, None)) is not None:
+                    skipped_result = _skipped_circuit_result(
+                        rem_key, groups[rem_key], circuit_open_reason
+                    )
+                    results[rem_key] = skipped_result
+                    completed += len(groups[rem_key])
+                    failed += skipped_result.failures
+                    skipped_after_circuit_open += len(groups[rem_key])
+                report_progress()
+                break
+            while (
+                not circuit_open_reason
+                and len(pending) < workers
+                and (next_key := next(queue, None)) is not None
+            ):
                 pending[executor.submit(process_group, next_key, groups[next_key])] = next_key
+            if not pending:
+                break
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for future in done:
                 key = pending.pop(future)
@@ -2274,7 +2352,87 @@ def propose_contracts(
                 failed += result.failures
                 if result.cache_hit:
                     audit["cache_hits"] += len(groups[key])
+                elif result.deterministic_llm_failure:
+                    consecutive_deterministic_failures += 1
+                    if first_deterministic_error is None and result.error:
+                        first_deterministic_error = result.error
+                elif not result.error:
+                    live_successes += 1
+                    consecutive_deterministic_failures = 0
+                threshold = (
+                    _DETERMINISTIC_FAILURE_CIRCUIT_THRESHOLD
+                    if live_successes == 0
+                    else _MID_RUN_DETERMINISTIC_FAILURE_CIRCUIT_THRESHOLD
+                )
+                if (
+                    circuit_open_reason is None
+                    and consecutive_deterministic_failures >= threshold
+                    and first_deterministic_error
+                ):
+                    circuit_open_reason = first_deterministic_error
+                    for inflight in list(pending):
+                        if inflight.cancel():
+                            cancelled_key = pending.pop(inflight)
+                            skipped_result = _skipped_circuit_result(
+                                cancelled_key, groups[cancelled_key], circuit_open_reason
+                            )
+                            results[cancelled_key] = skipped_result
+                            completed += len(groups[cancelled_key])
+                            failed += skipped_result.failures
+                            skipped_after_circuit_open += len(groups[cancelled_key])
+                    logger.error(
+                        "Model contract proposals circuit breaker tripped after %d consecutive "
+                        "deterministic LLM failures (%d succeeded, %d/%d failed): %s",
+                        consecutive_deterministic_failures,
+                        live_successes,
+                        failed,
+                        eligible,
+                        circuit_open_reason,
+                    )
                 report_progress()
+
+    non_cache_total = max(0, eligible - audit["cache_hits"])
+    all_model_calls_failed = bool(
+        eligible > 0 and non_cache_total > 0 and live_successes == 0 and failed >= non_cache_total
+    )
+    if circuit_open_reason:
+        audit["circuit_breaker_triggered"] = True
+        audit["circuit_breaker_reason"] = circuit_open_reason
+        audit["skipped_after_circuit_open"] = skipped_after_circuit_open
+    if all_model_calls_failed:
+        primary_error = (
+            circuit_open_reason
+            or first_deterministic_error
+            or next((res.error for res in results.values() if res.error), "unknown")
+        )
+        audit["all_model_calls_failed"] = True
+        audit["model_failure_summary"] = primary_error
+        logger.error(
+            "Model contract proposals failed 100%% (%d/%d live proposals failed, 0 succeeded%s): %s",
+            failed,
+            non_cache_total,
+            (
+                f", circuit breaker skipped {skipped_after_circuit_open}"
+                if skipped_after_circuit_open
+                else ""
+            ),
+            primary_error,
+        )
+        if progress:
+            progress(
+                "model_proposals_failed",
+                {
+                    "eligible": eligible,
+                    "completed": completed,
+                    "succeeded": max(0, completed - failed),
+                    "cache_hits": audit["cache_hits"],
+                    "failed": failed,
+                    "remaining": 0,
+                    "circuit_open": bool(circuit_open_reason),
+                    "skipped_after_circuit_open": skipped_after_circuit_open,
+                    "error": primary_error,
+                },
+            )
 
     # Merge in planning order, independent of model latency and cache hits.
     replacements: set[tuple[str, str, str]] = set()

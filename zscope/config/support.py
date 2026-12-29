@@ -28,6 +28,8 @@ from .config import (
     _optional_positive_int,
     IndexingConfig,
     LLMConfig,
+    LLMModelSpec,
+    LLMProviderConfig,
     ProjectConfig,
     ReportingConfig,
     RuntimeAgentConfig,
@@ -85,11 +87,28 @@ ENV_PATTERN = re.compile(r"\$\{([^}]+)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 SCAN_DEPTHS = frozenset({"fast", "balanced", "deep"})
 # Shared LLM profile field table: consumed by _parse_llms and reused by the
 # v3 formal model as the single source for its generated JSON schema.
+LLM_MODEL_SPEC_KEYS = (
+    "id",
+    "rate_limit_per_minute",
+    "max_concurrent_requests",
+    "context_window",
+)
+LLM_PROVIDER_KEYS = (
+    "base_url",
+    "api_key",
+    "api_keys",
+    "models",
+    "rate_limit_per_minute",
+    "max_concurrent_requests",
+    "supports_structured_output",
+)
 LLM_PROFILE_KEYS = (
+    "providers",
     "base_urls",
     "models",
     "api_key",
     "api_keys",
+    "model_rate_limits_per_minute",
     "base_url_rate_limit_per_minute",
     "base_url_max_concurrent_requests",
     "max_tokens",
@@ -100,6 +119,13 @@ LLM_PROFILE_KEYS = (
     "retry_until_available",
     "supports_vision",
     "supports_structured_output",
+)
+SCAN_LLM_PROFILE_ROLES = (
+    "modeling",
+    "analysis",
+    "validation",
+    "wiki_compiler",
+    "review_memory",
 )
 SCAN_DEPTHS_BY_LANGUAGE = {
     "c_cpp": SCAN_DEPTHS,
@@ -612,6 +638,102 @@ def load_runtime_spec() -> RuntimeSpec:
     )
 
 
+def _parse_provider_models(raw: Any, path: str) -> Tuple[LLMModelSpec, ...]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{path} must be a non-empty list of model IDs or model objects")
+    specs: List[LLMModelSpec] = []
+    seen_ids: set[str] = set()
+    allowed = set(LLM_MODEL_SPEC_KEYS)
+    for index, item in enumerate(raw):
+        item_path = f"{path}[{index}]"
+        if isinstance(item, str):
+            model_id = _string(item, item_path)
+            if model_id in seen_ids:
+                raise ValueError(f"{path} contains duplicate model id {model_id!r}")
+            seen_ids.add(model_id)
+            specs.append(LLMModelSpec(id=model_id))
+            continue
+        entry = _mapping(item, item_path, required=True)
+        _check_keys(entry, allowed, item_path)
+        model_id = _string(entry.get("id"), f"{item_path}.id")
+        if model_id in seen_ids:
+            raise ValueError(f"{path} contains duplicate model id {model_id!r}")
+        seen_ids.add(model_id)
+        rpm = entry.get("rate_limit_per_minute")
+        if rpm is not None:
+            rpm = _positive_int(rpm, f"{item_path}.rate_limit_per_minute")
+        conc = entry.get("max_concurrent_requests")
+        if conc is not None:
+            conc = _positive_int(conc, f"{item_path}.max_concurrent_requests")
+        ctx = entry.get("context_window")
+        if ctx is not None:
+            ctx = _positive_int(ctx, f"{item_path}.context_window")
+        specs.append(
+            LLMModelSpec(
+                id=model_id,
+                rate_limit_per_minute=rpm,
+                max_concurrent_requests=conc,
+                context_window=ctx,
+            )
+        )
+    return tuple(specs)
+
+
+def _parse_providers(raw: Any, path: str) -> List[LLMProviderConfig]:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"{path} must be a non-empty list of provider objects")
+    providers: List[LLMProviderConfig] = []
+    seen_urls: set[str] = set()
+    allowed = set(LLM_PROVIDER_KEYS)
+    for index, item in enumerate(raw):
+        item_path = f"{path}[{index}]"
+        entry = _mapping(item, item_path, required=True)
+        _check_keys(entry, allowed, item_path)
+        base_url = _string(entry.get("base_url"), f"{item_path}.base_url").rstrip("/")
+        if not base_url:
+            raise ValueError(f"{item_path}.base_url must not be empty")
+        if base_url in seen_urls:
+            raise ValueError(
+                f"{path} contains duplicate base_url {base_url!r}; "
+                "combine multiple api_keys and models under one provider entry"
+            )
+        seen_urls.add(base_url)
+        if ("api_key" in entry) == ("api_keys" in entry):
+            raise ValueError(f"{item_path} must specify exactly one of api_key or api_keys")
+        if "api_key" in entry:
+            keys: Tuple[str, ...] = (_string(entry["api_key"], f"{item_path}.api_key"),)
+        else:
+            keys = tuple(
+                _string_list(
+                    entry["api_keys"],
+                    f"{item_path}.api_keys",
+                    allow_empty=False,
+                    deduplicate=True,
+                )
+            )
+        models = _parse_provider_models(entry.get("models"), f"{item_path}.models")
+        rpm = entry.get("rate_limit_per_minute")
+        if rpm is not None:
+            rpm = _positive_int(rpm, f"{item_path}.rate_limit_per_minute")
+        conc = entry.get("max_concurrent_requests")
+        if conc is not None:
+            conc = _positive_int(conc, f"{item_path}.max_concurrent_requests")
+        struct = entry.get("supports_structured_output")
+        if struct is not None:
+            struct = _boolean(struct, f"{item_path}.supports_structured_output")
+        providers.append(
+            LLMProviderConfig(
+                base_url=base_url,
+                api_keys=keys,
+                models=models,
+                rate_limit_per_minute=rpm,
+                max_concurrent_requests=conc,
+                supports_structured_output=struct,
+            )
+        )
+    return providers
+
+
 def _parse_llms(raw: Any) -> Dict[str, LLMConfig]:
     data = _mapping(raw, "llms", required=True)
     if "default" not in data:
@@ -624,19 +746,13 @@ def _parse_llms(raw: Any) -> Dict[str, LLMConfig]:
         profile_path = f"llms.{name}"
         profile = _mapping(value, profile_path, required=True)
         _check_keys(profile, allowed, profile_path)
-        base_urls = _string_list(
-            profile.get("base_urls"), f"{profile_path}.base_urls", allow_empty=False, deduplicate=False
-        )
-        models = _string_list(profile.get("models"), f"{profile_path}.models", allow_empty=False)
-        if ("api_key" in profile) == ("api_keys" in profile):
-            raise ValueError(f"{profile_path} must specify exactly one of api_key or api_keys")
-        api_key = _string(profile["api_key"], f"{profile_path}.api_key") if "api_key" in profile else ""
-        api_keys = (
-            _string_list(profile["api_keys"], f"{profile_path}.api_keys", allow_empty=False, deduplicate=False)
-            if "api_keys" in profile else []
-        )
-        if api_keys and len(base_urls) != len(api_keys) and min(len(base_urls), len(api_keys)) != 1:
-            raise ValueError(f"{profile_path}.base_urls and api_keys must have equal lengths or one list must have one item")
+
+        has_providers = "providers" in profile
+        flat_fields = [k for k in ("base_urls", "models", "api_key", "api_keys") if k in profile]
+        if has_providers and flat_fields:
+            raise ValueError(
+                f"{profile_path} cannot mix 'providers' with flat field(s): {', '.join(flat_fields)}"
+            )
 
         rate_limit = profile.get("base_url_rate_limit_per_minute")
         if rate_limit is not None:
@@ -646,8 +762,9 @@ def _parse_llms(raw: Any) -> Dict[str, LLMConfig]:
             endpoint_limit = _positive_int(
                 endpoint_limit, f"{profile_path}.base_url_max_concurrent_requests"
             )
-        max_retries = profile.get("max_retries", 2)
-        max_retries = _non_negative_int(max_retries, f"{profile_path}.max_retries")
+        max_retries = _non_negative_int(
+            profile.get("max_retries", 2), f"{profile_path}.max_retries"
+        )
         context_window = _positive_int(
             profile.get("context_window", LLMConfig().context_window),
             f"{profile_path}.context_window",
@@ -666,33 +783,73 @@ def _parse_llms(raw: Any) -> Dict[str, LLMConfig]:
             model_context_windows[model_name] = _positive_int(
                 window, f"{profile_path}.model_context_windows.{model_name}"
             )
+        raw_model_rpms = _mapping(
+            profile.get("model_rate_limits_per_minute", {}),
+            f"{profile_path}.model_rate_limits_per_minute",
+            required=True,
+        )
+        model_rate_limits: Dict[str, int] = {}
+        for model_name, rpm_val in raw_model_rpms.items():
+            if not isinstance(model_name, str) or not model_name.strip():
+                raise ValueError(
+                    f"{profile_path}.model_rate_limits_per_minute requires non-empty model names"
+                )
+            model_rate_limits[model_name.strip()] = _positive_int(
+                rpm_val, f"{profile_path}.model_rate_limits_per_minute.{model_name}"
+            )
+
+        common_kwargs: Dict[str, Any] = {
+            "base_url_rate_limit_per_minute": rate_limit,
+            "base_url_max_concurrent_requests": endpoint_limit,
+            "model_rate_limits_per_minute": model_rate_limits,
+            "max_tokens": _positive_int(
+                profile.get("max_tokens", LLMConfig().max_tokens), f"{profile_path}.max_tokens"
+            ),
+            "context_window": context_window,
+            "model_context_windows": model_context_windows,
+            "timeout": _positive_number_or_none(
+                profile.get("timeout", 120), f"{profile_path}.timeout"
+            ),
+            "max_retries": max_retries,
+            "retry_until_available": _boolean(
+                profile.get("retry_until_available", False),
+                f"{profile_path}.retry_until_available",
+            ),
+            "supports_vision": _boolean(
+                profile.get("supports_vision", False), f"{profile_path}.supports_vision"
+            ),
+            "supports_structured_output": _boolean(
+                profile.get("supports_structured_output", False),
+                f"{profile_path}.supports_structured_output",
+            ),
+        }
+
+        if has_providers:
+            providers = _parse_providers(profile.get("providers"), f"{profile_path}.providers")
+            result[name] = LLMConfig(providers=providers, **common_kwargs)
+            continue
+
+        base_urls = _string_list(
+            profile.get("base_urls"), f"{profile_path}.base_urls", allow_empty=False, deduplicate=False
+        )
+        models = _string_list(profile.get("models"), f"{profile_path}.models", allow_empty=False)
+        if ("api_key" in profile) == ("api_keys" in profile):
+            raise ValueError(f"{profile_path} must specify exactly one of api_key or api_keys")
+        api_key = _string(profile["api_key"], f"{profile_path}.api_key") if "api_key" in profile else ""
+        api_keys = (
+            _string_list(profile["api_keys"], f"{profile_path}.api_keys", allow_empty=False, deduplicate=False)
+            if "api_keys" in profile else []
+        )
+        if api_keys and len(base_urls) != len(api_keys) and min(len(base_urls), len(api_keys)) != 1:
+            raise ValueError(f"{profile_path}.base_urls and api_keys must have equal lengths or one list must have one item")
 
         result[name] = LLMConfig(
             api_key=api_key,
             api_keys=api_keys,
             base_url=base_urls[0],
             base_urls=base_urls,
-            base_url_rate_limit_per_minute=rate_limit,
-            base_url_max_concurrent_requests=endpoint_limit,
             models=models,
-            max_tokens=_positive_int(
-                profile.get("max_tokens", LLMConfig().max_tokens), f"{profile_path}.max_tokens"
-            ),
-            context_window=context_window,
-            model_context_windows=model_context_windows,
-            timeout=_positive_number_or_none(
-                profile.get("timeout", 120), f"{profile_path}.timeout"
-            ),
-            max_retries=max_retries,
-            retry_until_available=_boolean(
-                profile.get("retry_until_available", False),
-                f"{profile_path}.retry_until_available",
-            ),
-            supports_vision=_boolean(profile.get("supports_vision", False), f"{profile_path}.supports_vision"),
-            supports_structured_output=_boolean(
-                profile.get("supports_structured_output", False),
-                f"{profile_path}.supports_structured_output",
-            ),
+            **common_kwargs,
         )
     return result
 
@@ -1254,16 +1411,28 @@ def _parse_scan_options(raw: Any, llms: Mapping[str, LLMConfig], *, language: st
     data = _mapping(raw, "scan")
     _check_keys(data, {"task", "llm_profiles", "preset"}, "scan")
     profiles_data = _mapping(data.get("llm_profiles"), "scan.llm_profiles")
-    _check_keys(profiles_data, {"modeling", "analysis", "validation"}, "scan.llm_profiles")
+    _check_keys(profiles_data, SCAN_LLM_PROFILE_ROLES, "scan.llm_profiles")
+    wiki_compiler_raw = profiles_data.get("wiki_compiler")
+    review_memory_raw = profiles_data.get("review_memory")
     profiles = ScanLLMProfiles(
         modeling=_string(profiles_data.get("modeling", "default"), "scan.llm_profiles.modeling"),
         analysis=_string(profiles_data.get("analysis", "default"), "scan.llm_profiles.analysis"),
         validation=_string(
             profiles_data.get("validation", "default"), "scan.llm_profiles.validation"
         ),
+        wiki_compiler=(
+            _string(wiki_compiler_raw, "scan.llm_profiles.wiki_compiler")
+            if wiki_compiler_raw is not None
+            else None
+        ),
+        review_memory=(
+            _string(review_memory_raw, "scan.llm_profiles.review_memory")
+            if review_memory_raw is not None
+            else None
+        ),
     )
     for role, ref in vars(profiles).items():
-        if ref not in llms:
+        if ref is not None and ref not in llms:
             raise ValueError(f"scan.llm_profiles.{role} references unknown llms profile {ref!r}")
     depth_source = "config" if "preset" in data else "default"
     depth = _validated_scan_depth(

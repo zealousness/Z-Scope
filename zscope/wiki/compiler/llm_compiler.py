@@ -194,14 +194,17 @@ class LLMWikiCompilerProvider:
             ),
         }
 
-    def _compiler_metadata(self) -> Dict[str, Any]:
+    def _compiler_metadata(self, provider_model: Optional[str] = None) -> Dict[str, Any]:
+        resolved_model = (
+            str(provider_model)
+            if provider_model
+            else (str(self.llm_client.models[0]) if getattr(self.llm_client, "models", None) else None)
+        )
         return {
             "kind": "llm",
             "identity": "zscope.wiki.openai-compatible.v1",
             "prompt_version": PROMPT_VERSION,
-            "model": (
-                str(self.llm_client.models[0]) if getattr(self.llm_client, "models", None) else None
-            ),
+            "model": resolved_model,
         }
 
     @staticmethod
@@ -263,7 +266,7 @@ class LLMWikiCompilerProvider:
                 raise CompilerChunkBudgetExceeded(message)
             raise ValueError(message)
         value = dict(value)
-        value["compiler"] = self._compiler_metadata()
+        value["compiler"] = self._compiler_metadata(result.get("provider_model"))
         return validate_changeset(value, workset)
 
 

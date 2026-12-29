@@ -499,7 +499,9 @@ class WikiService(WikiControlService):
                 and self.wiki.compiler_enabled
                 and (delta.added_source_ids or delta.changed_source_ids)
             ):
-                profile = "wiki_compiler" if "wiki_compiler" in self.config.llms else "default"
+                from ..config.config import resolve_llm_profile_ref
+
+                profile = resolve_llm_profile_ref(self.config, "wiki_compiler")
                 client = LLMClient.from_profile(self.config, profile)
                 stack.callback(client.close)
                 provider = LLMWikiCompilerProvider(client, max_tokens=self.wiki.compiler_max_tokens)

@@ -32,7 +32,11 @@ from typing import (
 if TYPE_CHECKING:
     from ...semantics.instance_semantics import InstanceSemanticsSnapshot
 
-from ...config.config import ZScopeConfig, minimum_optional_positive_seconds
+from ...config.config import (
+    ZScopeConfig,
+    minimum_optional_positive_seconds,
+    resolve_llm_profile_ref,
+)
 from ...config.function_entry import FunctionEntry, entry_root_context
 from ...config.user_config_store import UserConfigStore
 from ...common.utils import normalize_path
@@ -429,37 +433,12 @@ class Analyzer:
             self.llm_clients = llm_clients
         else:
             self.llm_clients = {}
-            token_usage_ledger = ensure_scan_token_usage_ledger(config)
-            for name, llm_cfg in config.llms.items():
-                self.llm_clients[name] = LLMClient(
-                    endpoint_slots=llm_cfg.endpoint_slots,
-                    models=llm_cfg.models,
-                    timeout=minimum_optional_positive_seconds(
-                        llm_cfg.timeout,
-                        getattr(
-                            config.analysis,
-                            "request_deadline_seconds",
-                            None,
-                        ),
-                    ),
-                    max_retries=llm_cfg.max_retries,
-                    retry_until_available=getattr(llm_cfg, "retry_until_available", False),
-                    max_tokens=llm_cfg.max_tokens,
-                    context_window=llm_cfg.context_window,
-                    model_context_windows=llm_cfg.model_context_windows,
-                    base_url_rate_limit_per_minute=getattr(
-                        llm_cfg, "base_url_rate_limit_per_minute", 0
-                    ),
-                    base_url_max_concurrent_requests=getattr(
-                        llm_cfg, "base_url_max_concurrent_requests", 0
-                    ),
+            for name in config.llms:
+                self.llm_clients[name] = LLMClient.from_profile(
+                    config,
+                    name,
+                    use_request_deadline=True,
                     global_max_concurrent_requests=config.concurrency.llm_max_inflight,
-                    adaptive_start=bool(getattr(config, "adaptive_spec", None)),
-                    supports_structured_output=getattr(
-                        llm_cfg, "supports_structured_output", False
-                    ),
-                    token_usage_ledger=token_usage_ledger,
-                    llm_ref=name,
                 )
         if project_knowledge_service is _PROJECT_KNOWLEDGE_UNSET:
             self.project_knowledge_service = self._build_project_knowledge_service()
@@ -970,7 +949,12 @@ class Analyzer:
                     pins_only = not maintenance_requested
                     maintenance_requested = True
             if maintenance_requested and active:
-                compiler_client = llm_clients.get("wiki_compiler") or llm_clients.get("default")
+                wiki_ref = resolve_llm_profile_ref(config, "wiki_compiler")
+                compiler_client = (
+                    llm_clients.get(wiki_ref)
+                    or llm_clients.get("wiki_compiler")
+                    or llm_clients.get("default")
+                )
                 wiki_store.brief_client = compiler_client if callable(getattr(compiler_client, "chat_completion", None)) else None
                 wiki_store.brief_max_tokens = getattr(wiki, "compiler_max_tokens", None)
                 previous_manifest = wiki_store.revision_manifest(str(active.get("revision_id")))
@@ -7872,9 +7856,10 @@ class Analyzer:
             {"role": "user", "content": prompt},
         ]
 
-        # Use a separate simpler call (no tools)
+        # Use a separate simpler call (no tools) on the modeling role profile.
         try:
-            response = self._default_llm_client().chat_completion(
+            refresh_client = self._scan_role_llm_client("modeling") or self._default_llm_client()
+            response = refresh_client.chat_completion(
                 messages,
                 max_tokens=500,
                 trace_agent="snapshot_refresh_decision",

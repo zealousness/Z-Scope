@@ -15,7 +15,10 @@ category: assistant
 ## 新工程与配置检查
 
 1. 用 `zscope.projects.browse` 定位执行机上的目录，`zscope.projects.open` 打开已有 YAML，确需新配置才用 `zscope.projects.create`。后续每次工程调用都带返回的 `project_id`。密钥只传给模型配置接口。
-2. 用 `zscope.onboard.inspect` 读取 `readiness` 和 `checks`，先核对缺项、目标提示和仍需用户决定的事项。合并已有信息，只集中追问无法自行判断的问题。`not_run` 说明体检没有实测哪些步骤。按需用 `zscope.llm.configure` 配置模型。用 `zscope.config.probe_llm` 向实际端点发请求，并记录首个 token 延迟和结构化输出能力。仅支持整包 JSON 响应的端点只记录总耗时。
+2. 用 `zscope.onboard.inspect` 读取 `readiness` 和 `checks`，先核对缺项、目标提示和仍需用户决定的事项。合并已有信息，只集中追问无法自行判断的问题。`not_run` 说明体检没有实测哪些步骤。按需用 `zscope.llm.configure` 配置模型与角色绑定：
+   - 可在 `profiles` 中定义多个命名 profile（`default` 必填），并通过 `llm_profiles` 分别绑定 `modeling`（语义建模与原语发现）、`analysis`（分层发现与接口推理）、`validation`（验证与结论解释）、`wiki_compiler`（知识库编译）、`review_memory`（误报记忆抽取与整理），以及可选 `vision_llm_ref`（扫描版 PDF 视觉转写，需 `supports_vision: true`）。
+   - 多提供商、多密钥或多模型时优先使用 `providers` 列表：每项以唯一的 `base_url` 为索引，配置 `api_key` 或 `api_keys`、`models`（字符串或 `{id, rate_limit_per_minute, max_concurrent_requests, context_window}`）、可选 `rate_limit_per_minute` / `max_concurrent_requests` / `supports_structured_output`；可同时设置 `retry_until_available: true`、`context_window`、`max_tokens`、`max_retries`。运行时会在同一 profile 下的全部 `(base_url, api_key, model)` 路由间分流并执行逐模型 RPM 限流，撞 429 或瞬态异常时主动冷却该模型路由并立即切换同池可用模型/密钥/提供商，仅当某 `base_url` 下全部模型/密钥均不可用时触发整个 `base_url` 退避。所有密钥与 `base_url` 会自动安全写入 `.zscope/env` 并以 `${VAR}` 引用。
+   - 配置完成后用 `zscope.config.probe_llm(profile="all")`（或逐个指定 `profile`）向全部 `(base_url, api_key, model)` 实际端点发请求，记录首个 token 延迟和结构化输出能力；仅支持整包 JSON 响应的端点只记录总耗时。
 3. 用 `zscope.entries.preview_patterns` 核对 POSIX 路径规律，给用户看命中数和样例。修改配置前用 `zscope.config.get` 读取当前配置，需要核对字段名时传 `include_schema=true`，需要模板时传 `include_reference=true`。优先用 `zscope.config.apply(patch=...)` 深合并，保留未改的模型引用、知识库、复核记忆和目标。仅全量替换时传 `config`。按返回的 `readiness` 继续。
 4. 缺编译库时，用 `zscope.build.run_compile_db` 执行用户提供的构建命令，每个参数单列，按需提供工程内工作目录。通过 `zscope.build.diagnostics` 查看日志。运行 `zscope.build.preflight(level="quick")`，分别检查参数与代表源文件的头文件。修复后复查。
 5. Java 直接进入下一步。C/C++ 先读 `zscope.semantics.status`。文件缺失时用 `semantics.initialize`。尚未完成发现时，向用户解释用途并询问是否执行。用户提供已知函数时运行 inventory，按构建身份核对；确认没有额外种子后才用 declare_none。用 discovery 准备目录，跟踪 task_status，查看 status 的 resource_summary。只有用户明确拒绝发现时才调用 skip，理由填 `user_declined_discovery`。同意发现、继续任务、自动就绪均不授权代选任何语义。按下文「项目原语的用户确认」处理决定。

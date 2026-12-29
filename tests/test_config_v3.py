@@ -790,8 +790,12 @@ def test_json_schema_is_generated_from_the_parsing_model() -> None:
 
     profile = schema["properties"]["llms"]["additionalProperties"]
     assert set(profile["properties"]) == set(LLM_PROFILE_KEYS)
-    assert set(profile["required"]) == {"base_urls", "models"}
-    assert profile["allOf"] == [{"oneOf": [{"required": ["api_key"]}, {"required": ["api_keys"]}]}]
+    assert "required" not in profile
+    branches = profile["allOf"][0]["oneOf"]
+    assert len(branches) == 2
+    assert branches[0]["required"] == ["providers"]
+    assert set(branches[1]["required"]) == {"base_urls", "models"}
+    assert branches[1]["oneOf"] == [{"required": ["api_key"]}, {"required": ["api_keys"]}]
 
     # The emitted document must stay valid, serializable JSON.
     json.dumps(schema)

@@ -273,30 +273,14 @@ def run_preparation(
                     "coverage_gaps": skipped_gaps,
                     "skipped_symbol_count": len(skipped_gaps),
                 }
+            from ..config.config import resolve_llm_profile_ref
             from ..framework.llm_client import LLMClient
-            from ..framework.llm_usage import ensure_scan_token_usage_ledger
 
-            ref = config.scan.llm_profiles.modeling
-            profile = config.llms[ref]
+            ref = resolve_llm_profile_ref(config, "modeling")
             # A broken model connection must not discard deterministic native
             # candidates. The core records client_unavailable and keeps pending.
             try:
-                client = LLMClient(
-                    endpoint_slots=profile.endpoint_slots,
-                    models=profile.models,
-                    timeout=profile.timeout,
-                    max_retries=profile.max_retries,
-                    retry_until_available=False,
-                    max_tokens=profile.max_tokens,
-                    context_window=profile.context_window,
-                    model_context_windows=profile.model_context_windows,
-                    base_url_rate_limit_per_minute=profile.base_url_rate_limit_per_minute,
-                    base_url_max_concurrent_requests=profile.base_url_max_concurrent_requests,
-                    global_max_concurrent_requests=config.concurrency.llm_max_inflight,
-                    supports_structured_output=profile.supports_structured_output,
-                    token_usage_ledger=ensure_scan_token_usage_ledger(config),
-                    llm_ref=ref,
-                )
+                client = LLMClient.from_profile(config, ref)
             except (ValueError, OSError) as exc:
                 emit("model_unavailable", error=str(exc))
             return discover_project_primitives(config, index, llm_client=client, progress=progress)

@@ -38,6 +38,7 @@ from typing import (
     Optional,
     Sequence,
     Set,
+    Tuple,
     Union,
     cast,
 )
@@ -45,7 +46,12 @@ from typing import (
 import requests
 
 from ..common.cancellation import CancellationError, current_cancellation_token
-from ..config.config import llm_credential_fingerprint, pair_llm_endpoints
+from ..config.config import (
+    LLMRouteSpec,
+    llm_credential_fingerprint,
+    minimum_optional_positive_seconds,
+    pair_llm_endpoints,
+)
 from .conversation_recorder import (
     ConversationSession,
     complete_session_lifecycle,
@@ -106,6 +112,53 @@ class _BaseUrlState:
 
 
 @dataclass
+class _ModelRouteCapacityState:
+    route_key: tuple[str, str, str]
+    cooldown_until: float = 0.0
+    hard_max_concurrent_requests: int = 0
+    in_flight: int = 0
+    rate_limit_per_minute: int = 0
+    requests_started: Deque[float] = field(default_factory=deque)
+    total_requests: int = 0
+    overload_events: int = 0
+    consecutive_failures: int = 0
+    owners: Any = field(default_factory=WeakKeyDictionary)
+
+
+@dataclass
+class _BaseUrlHealthState:
+    url: str
+    cooldown_until: float = 0.0
+    consecutive_all_down_events: int = 0
+
+
+@dataclass
+class _RouteState:
+    route_key: tuple[str, str, str]
+    slot_state: _BaseUrlState
+    model: str
+    priority: int
+    context_window: Optional[int] = None
+    supports_structured_output: Optional[bool] = None
+    provider_rate_limit_per_minute: int = 0
+    provider_max_concurrent_requests: int = 0
+    model_rate_limit_per_minute: int = 0
+    model_max_concurrent_requests: int = 0
+
+    @property
+    def url(self) -> str:
+        return self.slot_state.url
+
+    @property
+    def api_key(self) -> str:
+        return self.slot_state.api_key
+
+    @property
+    def slot_key(self) -> tuple[str, str]:
+        return self.slot_state.slot_key
+
+
+@dataclass
 class _EndpointCapacityState:
     slot_key: tuple[str, str]
     cooldown_until: float = 0.0
@@ -119,6 +172,7 @@ class _EndpointCapacityState:
     overload_events: int = 0
     adaptive_limit: int = 0
     model_windows: Dict[tuple[str, str], ModelWindow] = field(default_factory=dict)
+    model_routes: Dict[str, _ModelRouteCapacityState] = field(default_factory=dict)
     owners: Any = field(default_factory=WeakKeyDictionary)
 
 
@@ -142,6 +196,7 @@ class _UsageTelemetryState:
 
 _ENDPOINT_CAPACITY_CONDITION = threading.Condition()
 _ENDPOINT_CAPACITY_STATES: Dict[tuple[str, str], _EndpointCapacityState] = {}
+_BASE_URL_HEALTH_STATES: Dict[str, _BaseUrlHealthState] = {}
 _GLOBAL_CAPACITY_STATE = _GlobalCapacityState()
 
 
@@ -164,8 +219,9 @@ class ProviderParameterError(RuntimeError):
     def __init__(self, summary: str, body: str, status_code: int = 400):
         super().__init__(summary)
         self.status_code = status_code
+        self.raw_body_lower = str(body or "").lower()
         self.schema_rejected = any(
-            word in body.lower() for word in ("schema", "strict", "response_format")
+            word in self.raw_body_lower for word in ("schema", "strict", "response_format")
         )
         self.category = (
             "400_max_tokens_exceeded"
@@ -187,6 +243,26 @@ class ProviderParameterError(RuntimeError):
                 re.I,
             )
         self.limit = int(match[1]) if match and self.category == "400_max_tokens_exceeded" else 0
+
+
+def is_deterministic_llm_error(exc: BaseException) -> bool:
+    """Return True for non-transient client/auth HTTP 4xx errors unlikely to self-heal."""
+    if isinstance(exc, ProviderParameterError):
+        return True
+    text = str(exc or "")
+    return any(
+        marker in text
+        for marker in ("HTTP 400:", "HTTP 401:", "HTTP 403:", "HTTP 404:", "HTTP 422:")
+    )
+
+
+def format_llm_error_label(exc: BaseException, max_chars: int = 300) -> str:
+    """Return a concise, bounded error label preserving redacted exception summaries."""
+    detail = str(exc or "").strip()
+    label = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    if len(label) > max_chars:
+        return label[:max_chars] + "..."
+    return label
 
 
 class LLMClient:
@@ -224,6 +300,8 @@ class LLMClient:
         *,
         api_keys: Sequence[str] | None = None,
         endpoint_slots: Sequence[tuple[str, str]] | None = None,
+        route_specs: Sequence[LLMRouteSpec] | None = None,
+        model_rate_limits_per_minute: Optional[Mapping[str, int]] = None,
     ):
         """
         Initialize LLM client.
@@ -233,7 +311,7 @@ class LLMClient:
             base_url: API base URL or ordered list of API base URLs
             models: List of model names in order of priority
             timeout: Request timeout in seconds
-            max_retries: Retries per model
+            max_retries: Retries per route
             retry_until_available: Keep retrying transient transport/provider
                 failures after ``max_retries`` until the request succeeds or
                 the scan is cancelled.
@@ -241,28 +319,51 @@ class LLMClient:
         self.model_context_windows = validate_context_windows(
             context_window, {} if model_context_windows is None else model_context_windows
         )
+        self.model_rate_limits_per_minute: Dict[str, int] = {
+            str(name).strip(): int(limit)
+            for name, limit in (model_rate_limits_per_minute or {}).items()
+            if str(name).strip() and int(limit or 0) > 0
+        }
         self.context_window = context_window
         self._closed = False
         self._owned_in_flight = 0
         self._request_threads: Dict[int, int] = {}
-        if api_keys is not None and (api_key or endpoint_slots is not None):
-            raise ValueError("Specify only one of api_key, api_keys or endpoint_slots")
-        if endpoint_slots is not None and api_key:
-            raise ValueError("Specify either api_key or endpoint_slots")
-        if endpoint_slots is None:
-            urls = [base_url] if isinstance(base_url, str) else list(base_url)
-            slots = pair_llm_endpoints(urls, [api_key] if api_keys is None else api_keys)
+        self._explicit_route_specs: Optional[Tuple[LLMRouteSpec, ...]] = (
+            tuple(route_specs) if route_specs else None
+        )
+        if self._explicit_route_specs is not None:
+            slots = list(
+                dict.fromkeys(
+                    (spec.base_url.strip().rstrip("/"), spec.api_key)
+                    for spec in self._explicit_route_specs
+                )
+            )
+            if not slots:
+                raise ValueError("route_specs must contain at least one route")
+            derived_models = list(
+                dict.fromkeys(spec.model for spec in self._explicit_route_specs if spec.model)
+            )
+            if models is None:
+                models = derived_models
         else:
-            urls = [url for url, _key in endpoint_slots]
-            keys = [key for _url, key in endpoint_slots]
-            slots = pair_llm_endpoints(urls, keys)
+            if api_keys is not None and (api_key or endpoint_slots is not None):
+                raise ValueError("Specify only one of api_key, api_keys or endpoint_slots")
+            if endpoint_slots is not None and api_key:
+                raise ValueError("Specify either api_key or endpoint_slots")
+            if endpoint_slots is None:
+                urls = [base_url] if isinstance(base_url, str) else list(base_url)
+                slots = pair_llm_endpoints(urls, [api_key] if api_keys is None else api_keys)
+            else:
+                urls = [url for url, _key in endpoint_slots]
+                keys = [key for _url, key in endpoint_slots]
+                slots = pair_llm_endpoints(urls, keys)
         self.api_key = slots[0][1]
         self.adaptive_start = adaptive_start
         self._quota_namespace = quota_identity
         self._credentials = tuple(sorted({key for _url, key in slots if key}, key=len, reverse=True))
         self.base_urls = list(dict.fromkeys(url for url, _key in slots))
         self.base_url = self.base_urls[0]
-        self.models = models if models is not None else []
+        self.models = list(models) if models is not None else []
         self.timeout = float(timeout) if timeout is not None else None
         self.max_retries = max_retries
         self.retry_until_available = bool(retry_until_available)
@@ -291,14 +392,60 @@ class LLMClient:
             _BaseUrlState(url, key, (url, llm_credential_fingerprint(key)))
             for url, key in slots
         ]
+        self._slot_by_key: Dict[tuple[str, str], _BaseUrlState] = {
+            slot.slot_key: slot for slot in self._base_url_states
+        }
+        slot_limits: Dict[tuple[str, str], tuple[int, int]] = {}
+        if self._explicit_route_specs is not None:
+            for spec in self._explicit_route_specs:
+                url = spec.base_url.strip().rstrip("/")
+                skey = (url, llm_credential_fingerprint(spec.api_key))
+                prov_conc = max(
+                    0,
+                    int(
+                        spec.provider_max_concurrent_requests
+                        if spec.provider_max_concurrent_requests is not None
+                        else self.base_url_max_concurrent_requests
+                    ),
+                )
+                prov_rpm = max(
+                    0,
+                    int(
+                        spec.provider_rate_limit_per_minute
+                        if spec.provider_rate_limit_per_minute is not None
+                        else self.base_url_rate_limit_per_minute
+                    ),
+                )
+                eff_conc = self._strictest_positive_limit(
+                    prov_conc,
+                    self.global_max_concurrent_requests,
+                )
+                if skey not in slot_limits:
+                    slot_limits[skey] = (eff_conc, prov_rpm)
+                else:
+                    prev_c, prev_r = slot_limits[skey]
+                    slot_limits[skey] = (
+                        self._strictest_positive_limit(prev_c, eff_conc),
+                        self._strictest_positive_limit(prev_r, prov_rpm),
+                    )
         self._endpoint_capacity_states = {
             slot.slot_key: self._shared_endpoint_capacity_state(
                 slot.slot_key,
-                self.effective_max_concurrent_requests,
-                self.base_url_rate_limit_per_minute,
+                slot_limits.get(
+                    slot.slot_key,
+                    (self.effective_max_concurrent_requests, self.base_url_rate_limit_per_minute),
+                )[0],
+                slot_limits.get(
+                    slot.slot_key,
+                    (self.effective_max_concurrent_requests, self.base_url_rate_limit_per_minute),
+                )[1],
             )
             for slot in self._base_url_states
         }
+        self._route_states: List[_RouteState] = []
+        self._route_models_snapshot: Tuple[str, ...] = ()
+        self._route_capacity_states: Dict[tuple[str, str, str], _ModelRouteCapacityState] = {}
+        self._build_route_states()
         self._base_url_condition = _ENDPOINT_CAPACITY_CONDITION
         self._last_concurrency_wait_log_at = 0.0
         self._last_rate_wait_log_at = 0.0
@@ -311,6 +458,7 @@ class LLMClient:
         self._usage_lock = threading.Lock()
         self._tool_schema_lock = threading.Lock()
         self._portable_tool_schema_only = False
+        self._unsupported_optional_params: Dict[tuple[str, str], Set[str]] = {}
         self._usage_telemetry = _UsageTelemetryState()
         self.session = self._new_session()
         self._thread_local.session = self.session
@@ -350,15 +498,161 @@ class LLMClient:
                 self._prune_endpoint_requests(old, now)
                 if not old.owners and not old.in_flight and not old.requests_started and old.cooldown_until <= now:
                     del _ENDPOINT_CAPACITY_STATES[key]
+            url = slot_key[0]
+            if not any(existing_key[0] == url for existing_key in _ENDPOINT_CAPACITY_STATES):
+                _BASE_URL_HEALTH_STATES.pop(url, None)
             state = _ENDPOINT_CAPACITY_STATES.setdefault(slot_key, _EndpointCapacityState(slot_key))
             state.owners[self] = (max_concurrent_requests, rate_limit_per_minute)
             self._recompute_endpoint_capacity(state)
+            _BASE_URL_HEALTH_STATES.setdefault(url, _BaseUrlHealthState(url))
             _ENDPOINT_CAPACITY_CONDITION.notify_all()
             return state
+
+    @classmethod
+    def _recompute_route_capacity(cls, state: _ModelRouteCapacityState) -> None:
+        values = list(state.owners.values())
+        state.hard_max_concurrent_requests = cls._strictest_positive_limit(*(v[0] for v in values))
+        state.rate_limit_per_minute = cls._strictest_positive_limit(*(v[1] for v in values))
+
+    def _shared_route_capacity_state(
+        self,
+        endpoint: _EndpointCapacityState,
+        model: str,
+        max_concurrent_requests: int = 0,
+        rate_limit_per_minute: int = 0,
+    ) -> _ModelRouteCapacityState:
+        with _ENDPOINT_CAPACITY_CONDITION:
+            route_key = (endpoint.slot_key[0], endpoint.slot_key[1], model)
+            state = endpoint.model_routes.setdefault(
+                model, _ModelRouteCapacityState(route_key=route_key)
+            )
+            state.owners[self] = (max_concurrent_requests, rate_limit_per_minute)
+            self._recompute_route_capacity(state)
+            _ENDPOINT_CAPACITY_CONDITION.notify_all()
+            return state
+
+    def _build_route_states(self) -> None:
+        routes: List[_RouteState] = []
+        route_caps: Dict[tuple[str, str, str], _ModelRouteCapacityState] = {}
+        if self._explicit_route_specs is not None:
+            for priority, spec in enumerate(self._explicit_route_specs):
+                url = spec.base_url.strip().rstrip("/")
+                slot_key = (url, llm_credential_fingerprint(spec.api_key))
+                slot_state = self._slot_by_key[slot_key]
+                endpoint = self._endpoint_capacity_states[slot_key]
+                model_rpm = max(
+                    0,
+                    int(
+                        spec.model_rate_limit_per_minute
+                        if spec.model_rate_limit_per_minute is not None
+                        else self.model_rate_limits_per_minute.get(spec.model, 0)
+                    ),
+                )
+                model_conc = max(0, int(spec.model_max_concurrent_requests or 0))
+                prov_rpm = max(
+                    0,
+                    int(
+                        spec.provider_rate_limit_per_minute
+                        if spec.provider_rate_limit_per_minute is not None
+                        else self.base_url_rate_limit_per_minute
+                    ),
+                )
+                prov_conc = max(
+                    0,
+                    int(
+                        spec.provider_max_concurrent_requests
+                        if spec.provider_max_concurrent_requests is not None
+                        else self.base_url_max_concurrent_requests
+                    ),
+                )
+                struct_out = (
+                    bool(spec.supports_structured_output)
+                    if spec.supports_structured_output is not None
+                    else None
+                )
+                rstate = _RouteState(
+                    route_key=(slot_key[0], slot_key[1], spec.model),
+                    slot_state=slot_state,
+                    model=spec.model,
+                    priority=priority,
+                    context_window=spec.context_window,
+                    supports_structured_output=struct_out,
+                    provider_rate_limit_per_minute=prov_rpm,
+                    provider_max_concurrent_requests=prov_conc,
+                    model_rate_limit_per_minute=model_rpm,
+                    model_max_concurrent_requests=model_conc,
+                )
+                routes.append(rstate)
+                route_caps[rstate.route_key] = self._shared_route_capacity_state(
+                    endpoint,
+                    spec.model,
+                    max_concurrent_requests=model_conc,
+                    rate_limit_per_minute=model_rpm,
+                )
+        else:
+            priority = 0
+            for model_name in self.models:
+                model_rpm = max(0, int(self.model_rate_limits_per_minute.get(model_name, 0)))
+                for slot_state in self._base_url_states:
+                    endpoint = self._endpoint_capacity_states[slot_state.slot_key]
+                    rstate = _RouteState(
+                        route_key=(slot_state.slot_key[0], slot_state.slot_key[1], model_name),
+                        slot_state=slot_state,
+                        model=model_name,
+                        priority=priority,
+                        context_window=None,
+                        supports_structured_output=None,
+                        provider_rate_limit_per_minute=self.base_url_rate_limit_per_minute,
+                        provider_max_concurrent_requests=self.base_url_max_concurrent_requests,
+                        model_rate_limit_per_minute=model_rpm,
+                        model_max_concurrent_requests=0,
+                    )
+                    priority += 1
+                    routes.append(rstate)
+                    route_caps[rstate.route_key] = self._shared_route_capacity_state(
+                        endpoint,
+                        model_name,
+                        max_concurrent_requests=0,
+                        rate_limit_per_minute=model_rpm,
+                    )
+        self._route_states = routes
+        self._route_capacity_states = route_caps
+        self._route_models_snapshot = tuple(self.models)
+
+    def _ensure_routes_synced(self) -> List[_RouteState]:
+        if self._explicit_route_specs is None and tuple(self.models) != self._route_models_snapshot:
+            self._build_route_states()
+        return self._route_states
+
+    def _route_context_window(self, route: _RouteState) -> int:
+        if route.model in self.model_context_windows:
+            return self.model_context_windows[route.model]
+        if route.context_window is not None:
+            return route.context_window
+        return self.context_window
+
+    def total_endpoint_capacity(self) -> int:
+        """Aggregate in-flight capacity across all configured (base_url, api_key) slots."""
+        with self._base_url_condition:
+            total = 0
+            for slot in self._base_url_states:
+                state = self._endpoint_capacity_states[slot.slot_key]
+                slot_cap = (
+                    state.hard_max_concurrent_requests
+                    or self.effective_max_concurrent_requests
+                    or self.global_max_concurrent_requests
+                )
+                total += max(1, int(slot_cap))
+            global_cap = (
+                self._global_capacity_state.hard_max_concurrent_requests
+                or self.global_max_concurrent_requests
+            )
+            return max(1, min(total, int(global_cap)) if global_cap > 0 else total)
 
     def endpoint_capacity_snapshot(self) -> Dict[str, Dict[str, int]]:
         """Return per-slot telemetry using URLs and, when needed, slot numbers."""
         with self._base_url_condition:
+            routes = self._ensure_routes_synced()
             result = {}
             for number, slot in enumerate(self._base_url_states, start=1):
                 state = self._endpoint_capacity_states[slot.slot_key]
@@ -366,8 +660,12 @@ class LLMClient:
                 if sum(other.url == slot.url for other in self._base_url_states) > 1:
                     label = f"{label}#slot={number}"
                 limit = state.max_concurrent_requests
-                if self.adaptive_start and self.models:
-                    limit = min(limit, self._window(state, self.models[0]).limit)
+                slot_models = [r.model for r in routes if r.slot_key == slot.slot_key]
+                if not slot_models and self.models:
+                    slot_models = [self.models[0]]
+                if self.adaptive_start and slot_models:
+                    model_sum = sum(self._window(state, m).limit for m in dict.fromkeys(slot_models))
+                    limit = min(limit, model_sum) if limit > 0 else model_sum
                 result[label] = {
                     "hard_max_concurrent_requests": state.hard_max_concurrent_requests,
                     "max_concurrent_requests": limit,
@@ -378,6 +676,43 @@ class LLMClient:
                     "overload_events": state.overload_events,
                 }
             return result
+
+    def route_capacity_snapshot(self) -> List[Dict[str, Any]]:
+        """Return per-(base_url, slot, model) routing, RPM, and two-level cooldown telemetry."""
+        now = time.monotonic()
+        with self._base_url_condition:
+            routes = self._ensure_routes_synced()
+            slot_numbers = {
+                slot.slot_key: idx for idx, slot in enumerate(self._base_url_states, start=1)
+            }
+            rows: List[Dict[str, Any]] = []
+            for route in routes:
+                endpoint = self._endpoint_capacity_states[route.slot_key]
+                rcap = self._route_capacity_states[route.route_key]
+                self._prune_route_requests(rcap, now)
+                self._prune_endpoint_requests(endpoint, now)
+                url_health = _BASE_URL_HEALTH_STATES.get(route.url)
+                rows.append(
+                    {
+                        "base_url": route.url,
+                        "slot": slot_numbers.get(route.slot_key, 1),
+                        "model": route.model,
+                        "in_flight": rcap.in_flight,
+                        "rate_limit_per_minute": rcap.rate_limit_per_minute,
+                        "recent_requests": len(rcap.requests_started),
+                        "total_requests": rcap.total_requests,
+                        "overload_events": rcap.overload_events,
+                        "route_cooldown_remaining_s": max(0.0, round(rcap.cooldown_until - now, 3)),
+                        "slot_cooldown_remaining_s": max(
+                            0.0, round(self._cooldown_until(route.slot_state) - now, 3)
+                        ),
+                        "base_url_cooldown_remaining_s": max(
+                            0.0,
+                            round((url_health.cooldown_until if url_health else 0.0) - now, 3),
+                        ),
+                    }
+                )
+            return rows
 
     def global_capacity_snapshot(self) -> Dict[str, int]:
         """Return the process-wide capacity shared by all configured endpoints."""
@@ -674,25 +1009,85 @@ class LLMClient:
         return session
 
     @classmethod
-    def from_profile(cls, config: Any, profile: str) -> "LLMClient":
+    def from_profile(
+        cls,
+        config: Any,
+        profile: str,
+        *,
+        adaptive_start: Optional[bool] = None,
+        timeout: Optional[float] = None,
+        global_max_concurrent_requests: Optional[int] = None,
+        use_request_deadline: bool = False,
+    ) -> "LLMClient":
         """Construct a metered client for a declared project profile."""
         llm_cfg = config.llms.get(profile)
         if llm_cfg is None:
             raise ValueError(f"undeclared LLM profile: {profile}")
+        effective_timeout = (
+            timeout
+            if timeout is not None
+            else (
+                minimum_optional_positive_seconds(
+                    llm_cfg.timeout,
+                    getattr(getattr(config, "analysis", None), "request_deadline_seconds", None),
+                )
+                if use_request_deadline
+                else llm_cfg.timeout
+            )
+        )
+        if global_max_concurrent_requests is not None:
+            effective_global = int(global_max_concurrent_requests)
+        else:
+            configured = int(
+                getattr(getattr(config, "concurrency", None), "llm_max_inflight", 4) or 4
+            )
+            v3_model = getattr(config, "user_config_v3", None)
+            explicit_fields: frozenset[str] = (
+                getattr(v3_model, "explicit_fields", frozenset()) if v3_model else frozenset()
+            )
+            has_max_workers = (
+                bool(getattr(getattr(v3_model, "execution", None), "max_workers", None))
+                if v3_model
+                else False
+            )
+            if (
+                not getattr(config, "adaptive_spec", None)
+                and "concurrency.llm_max_inflight" not in explicit_fields
+                and not has_max_workers
+                and hasattr(llm_cfg, "total_slot_capacity")
+            ):
+                effective_global = max(
+                    configured,
+                    min(64, int(llm_cfg.total_slot_capacity(default_per_slot=16))),
+                )
+            else:
+                effective_global = configured
+        effective_adaptive = (
+            bool(adaptive_start)
+            if adaptive_start is not None
+            else (
+                bool(getattr(config, "adaptive_spec", None))
+                or len(getattr(llm_cfg, "endpoint_slots", ()) or ()) > 1
+                or len(getattr(llm_cfg, "models", ()) or ()) > 1
+            )
+        )
+        route_specs = getattr(llm_cfg, "route_specs", None) or None
         return cls(
-            endpoint_slots=llm_cfg.endpoint_slots,
+            endpoint_slots=None if route_specs else llm_cfg.endpoint_slots,
+            route_specs=route_specs,
             models=llm_cfg.models,
-            timeout=llm_cfg.timeout,
+            timeout=effective_timeout,
             max_retries=llm_cfg.max_retries,
             retry_until_available=getattr(llm_cfg, "retry_until_available", False),
             max_tokens=llm_cfg.max_tokens,
             context_window=llm_cfg.context_window,
             model_context_windows=llm_cfg.model_context_windows,
-            global_max_concurrent_requests=config.concurrency.llm_max_inflight,
+            model_rate_limits_per_minute=getattr(llm_cfg, "model_rate_limits_per_minute", None),
+            global_max_concurrent_requests=effective_global,
             supports_structured_output=getattr(llm_cfg, "supports_structured_output", False),
             token_usage_ledger=ensure_scan_token_usage_ledger(config),
             llm_ref=profile,
-            adaptive_start=bool(getattr(config, "adaptive_spec", None)),
+            adaptive_start=effective_adaptive,
             base_url_rate_limit_per_minute=llm_cfg.base_url_rate_limit_per_minute,
             base_url_max_concurrent_requests=llm_cfg.base_url_max_concurrent_requests,
         )
@@ -735,6 +1130,9 @@ class LLMClient:
             for endpoint in self._endpoint_capacity_states.values():
                 endpoint.owners.pop(self, None)
                 self._recompute_endpoint_capacity(endpoint)
+                for route_cap in endpoint.model_routes.values():
+                    route_cap.owners.pop(self, None)
+                    self._recompute_route_capacity(route_cap)
             self._base_url_condition.notify_all()
             if self._owned_in_flight:
                 return
@@ -821,6 +1219,362 @@ class LLMClient:
             return True
         window = self._window(endpoint, model)
         return window.in_flight < window.limit
+
+    @staticmethod
+    def _prune_route_requests(state: _ModelRouteCapacityState, now: float) -> None:
+        while state.requests_started and now - state.requests_started[0] >= 60.0:
+            state.requests_started.popleft()
+
+    @staticmethod
+    def _route_has_minute_capacity(state: _ModelRouteCapacityState) -> bool:
+        if state.rate_limit_per_minute <= 0:
+            return True
+        return len(state.requests_started) < state.rate_limit_per_minute
+
+    @staticmethod
+    def _route_has_concurrent_capacity(state: _ModelRouteCapacityState) -> bool:
+        if state.hard_max_concurrent_requests <= 0:
+            return True
+        return state.in_flight < state.hard_max_concurrent_requests
+
+    def _base_url_cooldown_until(self, url: str) -> float:
+        health = _BASE_URL_HEALTH_STATES.get(url)
+        return health.cooldown_until if health is not None else 0.0
+
+    def _route_cooldown_until(self, route: _RouteState) -> float:
+        rcap = self._route_capacity_states[route.route_key]
+        return max(
+            rcap.cooldown_until,
+            self._cooldown_until(route.slot_state),
+            self._base_url_cooldown_until(route.url),
+        )
+
+    def _route_rpm_ratio(self, route: _RouteState) -> float:
+        endpoint = self._endpoint_capacity_states[route.slot_key]
+        rcap = self._route_capacity_states[route.route_key]
+        slot_ratio = (
+            len(endpoint.requests_started) / endpoint.rate_limit_per_minute
+            if endpoint.rate_limit_per_minute > 0
+            else 0.0
+        )
+        model_ratio = (
+            len(rcap.requests_started) / rcap.rate_limit_per_minute
+            if rcap.rate_limit_per_minute > 0
+            else 0.0
+        )
+        return max(slot_ratio, model_ratio)
+
+    def _route_weight(self, route: _RouteState) -> float:
+        endpoint = self._endpoint_capacity_states[route.slot_key]
+        rcap = self._route_capacity_states[route.route_key]
+        rate = self._window(endpoint, route.model).rate
+        if (
+            not rate
+            and not rcap.requests_started
+            and not rcap.in_flight
+            and not endpoint.in_flight
+        ):
+            return 0.0
+        speed = rate or 1.0
+        remaining = 1.0
+        if endpoint.rate_limit_per_minute > 0:
+            remaining = min(
+                remaining,
+                max(
+                    0.0,
+                    (endpoint.rate_limit_per_minute - len(endpoint.requests_started))
+                    / endpoint.rate_limit_per_minute,
+                ),
+            )
+        if rcap.rate_limit_per_minute > 0:
+            remaining = min(
+                remaining,
+                max(
+                    0.0,
+                    (rcap.rate_limit_per_minute - len(rcap.requests_started))
+                    / rcap.rate_limit_per_minute,
+                ),
+            )
+        return (1 + rcap.in_flight + endpoint.in_flight + len(rcap.requests_started)) / max(
+            1e-9, speed * max(1e-6, remaining)
+        )
+
+    def _route_next_available_at(self, route: _RouteState, now: float) -> float:
+        endpoint = self._endpoint_capacity_states[route.slot_key]
+        rcap = self._route_capacity_states[route.route_key]
+        available_at = max(self._route_cooldown_until(route), now)
+        if (
+            endpoint.rate_limit_per_minute > 0
+            and len(endpoint.requests_started) >= endpoint.rate_limit_per_minute
+        ):
+            available_at = max(available_at, endpoint.requests_started[0] + 60.0)
+        if (
+            rcap.rate_limit_per_minute > 0
+            and len(rcap.requests_started) >= rcap.rate_limit_per_minute
+        ):
+            available_at = max(available_at, rcap.requests_started[0] + 60.0)
+        if not self._route_has_concurrent_capacity(rcap) or not self._model_capacity_available(
+            endpoint, route.model
+        ):
+            available_at = max(available_at, now + 0.5)
+        if not self._has_global_concurrent_capacity():
+            available_at = max(available_at, now + 0.5)
+        return available_at
+
+    def _select_route(
+        self,
+        *,
+        excluded_routes: Set[tuple[str, str, str]],
+        excluded_slots: Set[tuple[str, str]],
+        preferred_route_key: Optional[tuple[str, str, str]] = None,
+    ) -> Optional[_RouteState]:
+        while True:
+            token = current_cancellation_token()
+            if token is not None:
+                token.raise_if_cancelled()
+            now = time.monotonic()
+            with self._base_url_condition:
+                if self._closed:
+                    raise RuntimeError("LLM client is closed")
+                routes = self._ensure_routes_synced()
+                active_routes = [
+                    route
+                    for route in routes
+                    if route.route_key not in excluded_routes
+                    and route.slot_key not in excluded_slots
+                ]
+                if not active_routes:
+                    return None
+                for slot in self._base_url_states:
+                    self._prune_recent_requests(slot, now)
+                    self._prune_endpoint_requests(self._endpoint_capacity_states[slot.slot_key], now)
+                for route in active_routes:
+                    self._prune_route_requests(self._route_capacity_states[route.route_key], now)
+
+                has_global_capacity = self._has_global_concurrent_capacity()
+                candidates = [
+                    route
+                    for route in active_routes
+                    if (
+                        has_global_capacity
+                        and self._route_cooldown_until(route) <= now
+                        and self._has_minute_capacity(
+                            self._endpoint_capacity_states[route.slot_key]
+                        )
+                        and self._route_has_minute_capacity(
+                            self._route_capacity_states[route.route_key]
+                        )
+                        and self._route_has_concurrent_capacity(
+                            self._route_capacity_states[route.route_key]
+                        )
+                        and self._model_capacity_available(
+                            self._endpoint_capacity_states[route.slot_key], route.model
+                        )
+                    )
+                ]
+                if candidates:
+                    selected = min(
+                        candidates,
+                        key=lambda route: (
+                            0
+                            if (
+                                preferred_route_key is not None
+                                and route.route_key == preferred_route_key
+                            )
+                            else 1,
+                            self._route_weight(route) if self.adaptive_start else 0.0,
+                            self._route_capacity_states[route.route_key].in_flight,
+                            self._endpoint_capacity_states[route.slot_key].in_flight,
+                            self._route_rpm_ratio(route),
+                            len(self._endpoint_capacity_states[route.slot_key].requests_started),
+                            route.priority,
+                        ),
+                    )
+                    selected.slot_state.requests_started.append(now)
+                    endpoint = self._endpoint_capacity_states[selected.slot_key]
+                    endpoint.requests_started.append(now)
+                    endpoint.total_requests += 1
+                    rcap = self._route_capacity_states[selected.route_key]
+                    rcap.requests_started.append(now)
+                    rcap.total_requests += 1
+                    rcap.in_flight += 1
+                    if self.adaptive_start:
+                        self._window(endpoint, selected.model).in_flight += 1
+                    endpoint.in_flight += 1
+                    self._global_capacity_state.in_flight += 1
+                    self._owned_in_flight += 1
+                    thread = threading.get_ident()
+                    self._request_threads[thread] = self._request_threads.get(thread, 0) + 1
+                    return selected
+
+                blocked_by_concurrency_only = (
+                    not has_global_capacity
+                    and any(
+                        self._route_cooldown_until(route) <= now
+                        and self._has_minute_capacity(
+                            self._endpoint_capacity_states[route.slot_key]
+                        )
+                        and self._route_has_minute_capacity(
+                            self._route_capacity_states[route.route_key]
+                        )
+                        for route in active_routes
+                    )
+                ) or any(
+                    self._route_cooldown_until(route) <= now
+                    and self._has_minute_capacity(self._endpoint_capacity_states[route.slot_key])
+                    and self._route_has_minute_capacity(
+                        self._route_capacity_states[route.route_key]
+                    )
+                    and (
+                        not self._route_has_concurrent_capacity(
+                            self._route_capacity_states[route.route_key]
+                        )
+                        or not self._model_capacity_available(
+                            self._endpoint_capacity_states[route.slot_key], route.model
+                        )
+                    )
+                    for route in active_routes
+                )
+                wait_until = min(
+                    self._route_next_available_at(route, now) for route in active_routes
+                )
+                wait_time = max(0.05, min(wait_until - now, 10.0))
+                if token is not None:
+                    wait_time = min(wait_time, 0.05)
+                    remaining = token.remaining_seconds()
+                    if remaining is not None:
+                        wait_time = min(wait_time, max(0.01, remaining))
+                self._log_base_url_wait(blocked_by_concurrency_only, wait_time, now)
+                with self._measure_wait(
+                    "semaphore_wait" if blocked_by_concurrency_only else "cooldown_wait"
+                ):
+                    self._base_url_condition.wait(timeout=wait_time)
+
+    def _release_route(self, route: _RouteState) -> None:
+        with self._base_url_condition:
+            rcap = self._route_capacity_states.get(route.route_key)
+            if rcap is not None:
+                rcap.in_flight = max(0, rcap.in_flight - 1)
+            endpoint = self._endpoint_capacity_states.get(route.slot_key)
+            if endpoint is not None:
+                if self.adaptive_start:
+                    window = self._window(endpoint, route.model)
+                    window.in_flight = max(0, window.in_flight - 1)
+                endpoint.in_flight = max(0, endpoint.in_flight - 1)
+            self._global_capacity_state.in_flight = max(
+                0,
+                self._global_capacity_state.in_flight - 1,
+            )
+            self._owned_in_flight = max(0, self._owned_in_flight - 1)
+            thread = threading.get_ident()
+            if self._request_threads.get(thread, 0) <= 1:
+                self._request_threads.pop(thread, None)
+            else:
+                self._request_threads[thread] -= 1
+            drained = self._closed and not self._owned_in_flight
+            self._base_url_condition.notify_all()
+        if drained:
+            self._close_sessions()
+
+    def _mark_route_cooldown(
+        self,
+        route: _RouteState,
+        seconds: float,
+        *,
+        record_failure: bool = True,
+    ) -> float:
+        """Cool one (base_url, api_key, model) route and escalate to slot/base_url if all fail."""
+        if seconds <= 0:
+            return 0.0
+        now = time.monotonic()
+        with self._base_url_condition:
+            routes = self._ensure_routes_synced()
+            rcap = self._route_capacity_states[route.route_key]
+            if record_failure:
+                rcap.consecutive_failures += 1
+                rcap.overload_events += 1
+            desired_until = now + seconds
+            rcap.cooldown_until = max(rcap.cooldown_until, desired_until)
+
+            # Level 1 -> Slot: if EVERY model on this (base_url, api_key) slot is now cooling,
+            # mirror the earliest recovery time onto the slot state (preserving single-model
+            # slot-cooldown invariants and test-fixture clamping via _mark_base_url_cooldown).
+            slot_routes = [r for r in routes if r.slot_key == route.slot_key]
+            if slot_routes and all(
+                self._route_capacity_states[r.route_key].cooldown_until > now for r in slot_routes
+            ):
+                min_slot_until = min(
+                    self._route_capacity_states[r.route_key].cooldown_until for r in slot_routes
+                )
+                slot_wait = max(0.0, min_slot_until - now)
+                before_slot = route.slot_state.cooldown_until
+                self._mark_base_url_cooldown(route.slot_state, slot_wait)
+                actual_slot_until = route.slot_state.cooldown_until
+                # Honor monkeypatched clamping on _mark_base_url_cooldown in unit tests.
+                if actual_slot_until > before_slot and actual_slot_until < min_slot_until - 1e-6:
+                    for r in slot_routes:
+                        self._route_capacity_states[r.route_key].cooldown_until = min(
+                            self._route_capacity_states[r.route_key].cooldown_until,
+                            actual_slot_until,
+                        )
+                    desired_until = min(desired_until, actual_slot_until)
+
+            # Level 2 -> base_url: if EVERY (api_key, model) route under this base_url is
+            # currently cooling, back off the entire base_url.
+            url_routes = [r for r in routes if r.url == route.url]
+            if url_routes and all(
+                max(
+                    self._route_capacity_states[r.route_key].cooldown_until,
+                    self._cooldown_until(r.slot_state),
+                )
+                > now
+                for r in url_routes
+            ):
+                health = _BASE_URL_HEALTH_STATES.setdefault(
+                    route.url, _BaseUrlHealthState(route.url)
+                )
+                health.consecutive_all_down_events += 1
+                min_url_until = min(
+                    max(
+                        self._route_capacity_states[r.route_key].cooldown_until,
+                        self._cooldown_until(r.slot_state),
+                    )
+                    for r in url_routes
+                )
+                min_remaining = max(0.0, min_url_until - now)
+                # Only escalate base_url backoff beyond route cooldown when multiple routes
+                # actually share the base_url (or repeated all-down waves occur).
+                if len(url_routes) > 1 or health.consecutive_all_down_events > 1:
+                    escalated = min(2 ** min(health.consecutive_all_down_events - 1, 5), 30.0)
+                    # Respect test clamping if min_remaining was clamped to tiny ms.
+                    url_wait = (
+                        min_remaining
+                        if min_remaining <= 0.01 and seconds > 0.1
+                        else max(min_remaining, escalated)
+                    )
+                else:
+                    url_wait = min_remaining
+                health.cooldown_until = max(health.cooldown_until, now + url_wait)
+                if len(url_routes) > 1:
+                    logger.warning(
+                        "All %d route(s) under LLM base_url %s are unavailable; "
+                        "backing off entire base_url for %.1fs",
+                        len(url_routes),
+                        route.url,
+                        url_wait,
+                    )
+            self._base_url_condition.notify_all()
+            return max(0.0, desired_until - now)
+
+    def _record_route_success(self, route: _RouteState, duration: float = 0.0) -> None:
+        with self._base_url_condition:
+            rcap = self._route_capacity_states.get(route.route_key)
+            if rcap is not None:
+                rcap.consecutive_failures = 0
+            health = _BASE_URL_HEALTH_STATES.get(route.url)
+            if health is not None:
+                health.consecutive_all_down_events = 0
+        self._record_endpoint_success(route.slot_state, duration, route.model)
 
     def _select_base_url(self, model: str = "") -> _BaseUrlState:
         while True:
@@ -1214,6 +1968,131 @@ class LLMClient:
     _MESSAGE_STANDARD_KEYS = frozenset(
         {"role", "content", "tool_calls", "tool_call_id", "name", "reasoning_content"}
     )
+    _AUTH_SECRET_PATTERNS: Tuple[tuple[re.Pattern[str], str], ...] = (
+        (
+            re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)([^\s\"',;}\]]+)"),
+            r"\1[redacted]",
+        ),
+        (
+            re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]{6,})"),
+            r"\1[redacted]",
+        ),
+        (
+            re.compile(
+                r"(?i)(\b(?:api[_-]?key|x-api-key|access[_-]?token|secret|password)\s*[:=]\s*[\"']?)([^\s\"',;}\]]+)"
+            ),
+            r"\1[redacted]",
+        ),
+        (
+            re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+            "[redacted]",
+        ),
+    )
+
+    def _sanitize_provider_error_text(
+        self,
+        text: Any,
+        *,
+        messages: Optional[Sequence[Mapping[str, Any]]] = None,
+        max_chars: int = 400,
+    ) -> str:
+        """Sanitize provider error text for logs: redact credentials and echoed prompts."""
+        cleaned = self._redact_credentials(str(text or ""))
+        for pattern, replacement in self._AUTH_SECRET_PATTERNS:
+            cleaned = pattern.sub(replacement, cleaned)
+        if messages:
+            for msg in messages:
+                if not isinstance(msg, Mapping):
+                    continue
+                content = msg.get("content")
+                if not isinstance(content, str):
+                    continue
+                stripped = content.strip()
+                if len(stripped) >= 16 and stripped in cleaned:
+                    cleaned = cleaned.replace(stripped, "[prompt-redacted]")
+                else:
+                    for line in stripped.splitlines():
+                        token = line.strip()
+                        if len(token) >= 24 and token in cleaned:
+                            cleaned = cleaned.replace(token, "[prompt-redacted]")
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > max_chars:
+            cleaned = cleaned[:max_chars] + "..."
+        return cleaned
+
+    def _extract_provider_error_detail(
+        self,
+        body: Any,
+        *,
+        messages: Optional[Sequence[Mapping[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Extract sanitized structured error fields and concise message from 4xx body."""
+        raw = str(body or "").strip()
+        if not raw:
+            return {}
+        parsed: Any = None
+        if raw.startswith("{") or raw.startswith("["):
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+        detail: Dict[str, Any] = {}
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                for key in ("type", "code", "param"):
+                    if err.get(key) is not None and str(err.get(key)).strip():
+                        detail[key] = self._sanitize_provider_error_text(
+                            err.get(key), messages=messages, max_chars=120
+                        )
+                if err.get("message") is not None and str(err.get("message")).strip():
+                    detail["message"] = self._sanitize_provider_error_text(
+                        err.get("message"), messages=messages, max_chars=400
+                    )
+            elif isinstance(err, str) and err.strip():
+                detail["message"] = self._sanitize_provider_error_text(
+                    err, messages=messages, max_chars=400
+                )
+            for key in ("type", "code", "param"):
+                if (
+                    key not in detail
+                    and parsed.get(key) is not None
+                    and str(parsed.get(key)).strip()
+                ):
+                    detail[key] = self._sanitize_provider_error_text(
+                        parsed.get(key), messages=messages, max_chars=120
+                    )
+            if (
+                "message" not in detail
+                and parsed.get("message") is not None
+                and str(parsed.get("message")).strip()
+            ):
+                detail["message"] = self._sanitize_provider_error_text(
+                    parsed.get("message"), messages=messages, max_chars=400
+                )
+            if "message" not in detail and parsed.get("detail") is not None:
+                raw_detail = parsed.get("detail")
+                if isinstance(raw_detail, list):
+                    parts: List[str] = []
+                    for item in raw_detail[:5]:
+                        if isinstance(item, dict):
+                            loc = ".".join(str(x) for x in (item.get("loc") or []))
+                            msg = str(item.get("msg") or "")
+                            parts.append(f"{loc}: {msg}" if loc else msg)
+                        else:
+                            parts.append(str(item))
+                    detail["message"] = self._sanitize_provider_error_text(
+                        "; ".join(parts), messages=messages, max_chars=400
+                    )
+                else:
+                    detail["message"] = self._sanitize_provider_error_text(
+                        raw_detail, messages=messages, max_chars=400
+                    )
+        if not detail:
+            detail["body"] = self._sanitize_provider_error_text(
+                raw, messages=messages, max_chars=400
+            )
+        return detail
 
     @classmethod
     def _collect_json_schema_flags(
@@ -1283,6 +2162,7 @@ class LLMClient:
             role_counts: Dict[str, int] = {}
             extra_message_keys: set = set()
             assistant_with_reasoning = 0
+            prompt_chars = 0
             if isinstance(messages, list):
                 for message in messages:
                     if not isinstance(message, dict):
@@ -1291,6 +2171,9 @@ class LLMClient:
                     role = str(message.get("role") or "<missing>")
                     roles.append(role)
                     role_counts[role] = role_counts.get(role, 0) + 1
+                    content = message.get("content")
+                    if isinstance(content, str):
+                        prompt_chars += len(content)
                     if role == "assistant" and message.get("reasoning_content") is not None:
                         assistant_with_reasoning += 1
                     extra_message_keys.update(
@@ -1321,9 +2204,12 @@ class LLMClient:
                 "payload_fields": sorted(str(key) for key in payload.keys()),
                 "max_tokens": payload.get("max_tokens"),
                 "temperature": payload.get("temperature"),
+                "thinking": payload.get("thinking"),
+                "reasoning_effort": payload.get("reasoning_effort"),
                 "tool_choice": payload.get("tool_choice"),
                 "response_format": response_format_summary,
                 "message_count": len(roles),
+                "prompt_chars": prompt_chars,
                 "role_counts": role_counts,
                 "role_tail": roles[-6:],
                 "assistant_with_reasoning_content": assistant_with_reasoning,
@@ -1344,6 +2230,15 @@ class LLMClient:
                 "[LLM-4xx-DIAG] provider_error: %s",
                 self._provider_error_summary(status, response_body),
             )
+            error_detail = self._extract_provider_error_detail(
+                response_body,
+                messages=messages if isinstance(messages, list) else None,
+            )
+            if error_detail:
+                logger.warning(
+                    "[LLM-4xx-DIAG] provider_error_detail: %s",
+                    json.dumps(error_detail, ensure_ascii=False, default=str),
+                )
         except Exception:
             logger.warning("[LLM-4xx-DIAG] failed to summarize rejected payload", exc_info=True)
 
@@ -1557,16 +2452,90 @@ class LLMClient:
         elif cls._is_tool_schema_rejection(lowered) or "schema" in lowered:
             category = "tool schema rejected"
         elif any(
-            value in lowered for value in ("context_length", "context length", "context window")
+            value in lowered
+            for value in (
+                "context_length",
+                "context length",
+                "context window",
+                "maximum context",
+                "too many tokens",
+                "prompt is too long",
+            )
         ):
             category = "context length exceeded"
         elif "max_tokens" in lowered:
             category = "max_tokens rejected"
+        elif any(
+            value in lowered for value in ("thinking", "enable_thinking", "reasoning_effort")
+        ):
+            category = "thinking/reasoning parameter rejected"
+        elif "stream_options" in lowered:
+            category = "stream_options rejected"
+        elif "temperature" in lowered:
+            category = "temperature parameter rejected"
+        elif any(
+            value in lowered
+            for value in (
+                "extra_forbidden",
+                "extra inputs are not permitted",
+                "unexpected keyword",
+                "unknown parameter",
+                "unrecognized request argument",
+                "unsupported parameter",
+                "additional properties are not allowed",
+            )
+        ):
+            category = "unsupported parameter rejected"
+        elif any(
+            value in lowered for value in ("content_filter", "content_policy", "safety", "sensitive")
+        ):
+            category = "content policy rejected"
         elif status >= 500:
             category = "provider server error"
         else:
             category = "request rejected"
         return f"HTTP {status}: {category}"
+
+    @classmethod
+    def _optional_params_to_strip_on_4xx(
+        cls,
+        payload: Mapping[str, Any],
+        error: ProviderParameterError,
+    ) -> List[str]:
+        """Return optional non-standard fields to strip for one compatibility retry on 400/422."""
+        if error.category in {"400_max_tokens_exceeded", "400_schema_invalid"}:
+            return []
+        lowered = error.raw_body_lower
+        explicit: List[str] = []
+        if "thinking" in payload and (
+            "thinking" in lowered or "enable_thinking" in lowered
+        ):
+            explicit.append("thinking")
+        if "reasoning_effort" in payload and (
+            "reasoning_effort" in lowered or "reasoning" in lowered
+        ):
+            explicit.append("reasoning_effort")
+        if "stream_options" in payload and "stream_options" in lowered:
+            explicit.append("stream_options")
+        if explicit:
+            return explicit
+        thinking_present = [key for key in ("thinking", "reasoning_effort") if key in payload]
+        if thinking_present:
+            return thinking_present
+        if "stream_options" in payload and any(
+            marker in lowered
+            for marker in (
+                "extra_forbidden",
+                "extra inputs are not permitted",
+                "unexpected keyword",
+                "unknown parameter",
+                "unrecognized request argument",
+                "unsupported parameter",
+                "additional properties are not allowed",
+            )
+        ):
+            return ["stream_options"]
+        return []
 
     @complete_session_lifecycle
     def chat_completion(
@@ -1613,708 +2582,831 @@ class LLMClient:
         portable_tools = tools
         with self._tool_schema_lock:
             portable_only = self._portable_tool_schema_only
-        strict_tools_active = bool(self.supports_structured_output and tools and not portable_only)
         strict_fallback_used = False
-        request_tool_schemas = (
-            self._strict_tool_schemas(tools) if strict_tools_active and tools else tools
-        )
 
-        for model in self.models:
-            model_max_tokens = max_tokens or self.max_tokens
-            clamped = False
-            logger.info(f"Using model: {model}")
+        routes = self._ensure_routes_synced()
+        if not routes:
+            raise RuntimeError(f"All models failed. Last error: {last_error}")
 
-            payload = {
+        total_attempts = (self.max_retries + 1) * max(1, len(routes))
+        attempt = 0
+        attempts_by_model: Dict[str, int] = {}
+        clamped_routes: Set[tuple[str, str, str]] = set()
+        route_max_tokens: Dict[tuple[str, str, str], int] = {}
+        route_context_limits: Dict[tuple[str, str, str], int] = {}
+        route_omitted_params: Dict[tuple[str, str, str], Set[str]] = {}
+        pending_persist_omitted: Dict[tuple[str, str, str], Set[str]] = {}
+        excluded_routes: Set[tuple[str, str, str]] = set()
+        excluded_slots: Set[tuple[str, str]] = set()
+        transient_auth_retries_by_slot: Dict[tuple[str, str], int] = {}
+        fallback_recorded_models: Set[str] = set()
+        preferred_route_key: Optional[tuple[str, str, str]] = None
+        last_failed_model: Optional[str] = None
+        retry_transient = False
+        retry_transient_auth = False
+
+        def _maybe_record_model_fallback(
+            failed_model: str,
+            reason: Optional[str],
+            *,
+            force: bool = False,
+        ) -> None:
+            if failed_model in fallback_recorded_models:
+                return
+            remaining_for_model = [
+                r
+                for r in routes
+                if r.model == failed_model
+                and r.route_key not in excluded_routes
+                and r.slot_key not in excluded_slots
+            ]
+            if force or not remaining_for_model:
+                fallback_recorded_models.add(failed_model)
+                self._record_attempt_failure(
+                    trace_session,
+                    trace_iteration,
+                    model=failed_model,
+                    base_url=None,
+                    attempt=attempts_by_model.get(failed_model, 0),
+                    outcome="model_fallback",
+                    error=reason,
+                )
+                logger.info("Falling back from model %s...", failed_model)
+
+        while (
+            attempt < total_attempts
+            or (self.retry_until_available and retry_transient)
+            or retry_transient_auth
+        ):
+            retry_transient = False
+            retry_transient_auth = False
+            token = current_cancellation_token()
+            if token is not None:
+                token.raise_if_cancelled()
+
+            route = self._select_route(
+                excluded_routes=excluded_routes,
+                excluded_slots=excluded_slots,
+                preferred_route_key=preferred_route_key,
+            )
+            preferred_route_key = None
+            if route is None:
+                break
+
+            model = route.model
+            endpoint = route.slot_state
+            if last_failed_model is not None and last_failed_model != model:
+                _maybe_record_model_fallback(last_failed_model, last_error, force=True)
+            model_max_tokens = route_max_tokens.get(route.route_key, max_tokens or self.max_tokens)
+            with self._tool_schema_lock:
+                portable_only = self._portable_tool_schema_only
+                learned_omitted = set(
+                    self._unsupported_optional_params.get((endpoint.url, model), ())
+                )
+            omitted_optional = learned_omitted | route_omitted_params.get(route.route_key, set())
+            route_supports_structured = (
+                route.supports_structured_output
+                if route.supports_structured_output is not None
+                else self.supports_structured_output
+            )
+            strict_tools_active = bool(
+                route_supports_structured and tools and not portable_only
+            )
+            request_tool_schemas = (
+                self._strict_tool_schemas(tools) if strict_tools_active and tools else tools
+            )
+            route_ctx_window = self._route_context_window(route)
+            context_prompt_limit = route_context_limits.get(route.route_key)
+
+            try:
+                messages = self._prepare_messages_for_model(
+                    original_messages,
+                    model=model,
+                    tools=request_tool_schemas,
+                    response_format=response_format,
+                    max_tokens=model_max_tokens,
+                    preserve_reasoning_metadata=True,
+                    input_limit=context_prompt_limit,
+                    context_window_override=route_ctx_window,
+                )
+            except ContextWindowExceeded as exc:
+                self._release_route(route)
+                last_context_error = exc
+                last_error = str(exc)
+                last_failed_model = model
+                excluded_routes.add(route.route_key)
+                self._record_control_event(
+                    trace_session,
+                    trace_iteration or 0,
+                    "context_window_exceeded",
+                    {"model": model, "base_url": route.url, "error": str(exc)},
+                )
+                _maybe_record_model_fallback(model, last_error)
+                continue
+
+            if messages != original_messages:
+                self._record_control_event(
+                    trace_session,
+                    trace_iteration or 0,
+                    "context_compaction",
+                    {
+                        "model": model,
+                        "context_window": route_ctx_window,
+                        "estimated_prompt_tokens": self._estimate_request_prompt_tokens(
+                            messages,
+                            tools=request_tool_schemas,
+                            response_format=response_format,
+                        ),
+                    },
+                )
+
+            attempt += 1
+            model_attempt = attempts_by_model.get(model, 0) + 1
+            attempts_by_model[model] = model_attempt
+            logger.info("Using model: %s via %s", model, endpoint.url)
+
+            payload: Dict[str, Any] = {
                 "model": model,
                 "messages": messages,
                 "temperature": temperature,
                 "max_tokens": model_max_tokens,
+                # Force streaming to bypass middle-proxy timeouts (e.g. 504 on 120s limit)
+                "stream": True,
             }
-
+            if "stream_options" not in omitted_optional:
+                # OpenAI-compatible streaming APIs only include the terminal usage
+                # chunk when explicitly requested.
+                payload["stream_options"] = {"include_usage": True}
             if request_tool_schemas:
                 payload["tools"] = request_tool_schemas
                 payload["tool_choice"] = tool_choice if tool_choice is not None else "auto"
             if response_format:
                 payload["response_format"] = response_format
-            if reasoning_effort:
+            if reasoning_effort and "reasoning_effort" not in omitted_optional:
                 payload["reasoning_effort"] = reasoning_effort
-            if thinking:
-                # Some OpenAI-compatible reasoning providers expose a
-                # request-local thinking switch.  It is intentionally not a
-                # public profile default: callers use it only for bounded
-                # mechanical formatting/repair calls where another long
-                # hidden chain of thought can consume the entire output
-                # allowance before the required terminal JSON is emitted.
+            if thinking and "thinking" not in omitted_optional:
                 payload["thinking"] = dict(thinking)
 
-            # Force streaming to bypass middle-proxy timeouts (e.g. 504 on 120s limit)
-            payload["stream"] = True
-            # OpenAI-compatible streaming APIs only include the terminal usage
-            # chunk when explicitly requested.  Provider-reported usage is a
-            # formal benchmark invariant; incompatible endpoints remain
-            # visible as estimated telemetry instead of being misclassified.
-            payload["stream_options"] = {"include_usage": True}
+            attempt_payload: Dict[str, Any] = dict(payload)
 
-            total_attempts = (self.max_retries + 1) * max(1, len(self._base_url_states))
-            attempt = 0
-            context_prompt_limit: Optional[int] = None
-            retry_transient = False
-            retry_transient_auth = False
-            transient_auth_retries_remaining = self.TRANSIENT_AUTH_RETRY_LIMIT
-            while (
-                attempt < total_attempts
-                or (self.retry_until_available and retry_transient)
-                or retry_transient_auth
-            ):
-                retry_transient = False
-                retry_transient_auth = False
-                try:
-                    messages = self._prepare_messages_for_model(
-                        original_messages,
-                        model=model,
-                        tools=request_tool_schemas,
-                        response_format=response_format,
-                        max_tokens=model_max_tokens,
-                        preserve_reasoning_metadata=True,
-                        input_limit=context_prompt_limit,
-                    )
-                except ContextWindowExceeded as exc:
-                    last_context_error = exc
-                    last_error = str(exc)
-                    self._record_control_event(
-                        trace_session,
-                        trace_iteration or 0,
-                        "context_window_exceeded",
-                        {"model": model, "error": str(exc)},
-                    )
-                    break  # A larger fallback model may fit the same required evidence.
-                payload["messages"] = messages
-                if messages != original_messages:
-                    self._record_control_event(
-                        trace_session,
-                        trace_iteration or 0,
-                        "context_compaction",
-                        {
-                            "model": model,
-                            "context_window": self.model_context_windows.get(
-                                model, self.context_window
-                            ),
-                            "estimated_prompt_tokens": self._estimate_request_prompt_tokens(
-                                messages,
-                                tools=request_tool_schemas,
-                                response_format=response_format,
-                            ),
-                        },
-                    )
-                attempt += 1
-                token = current_cancellation_token()
-                if token is not None:
-                    token.raise_if_cancelled()
-                endpoint = self._select_base_url(model) if self.adaptive_start else self._select_base_url()
-                post_attempt_delay = 0.0
-                response: Optional[requests.Response] = None
-                usage_reservation: Optional[TokenUsageReservation] = None
-                http_profile = getattr(self.token_usage_ledger, "profile", None)
-                category = "transport_error"
-                http_status: Optional[int] = None
-                usage_settled = False
-                request_started: Optional[float] = None
-                http_finished: Optional[float] = None
-                retry_call, repair_call, new_fact_count = self._usage_call_flags(
-                    attempt=attempt,
+            post_attempt_delay = 0.0
+            response: Optional[requests.Response] = None
+            usage_reservation: Optional[TokenUsageReservation] = None
+            http_profile = getattr(self.token_usage_ledger, "profile", None)
+            category = "transport_error"
+            http_status: Optional[int] = None
+            usage_settled = False
+            request_started: Optional[float] = None
+            http_finished: Optional[float] = None
+            retry_call, repair_call, new_fact_count = self._usage_call_flags(
+                attempt=model_attempt,
+                trace_label=trace_label,
+                usage_attribution=usage_attribution,
+            )
+            try:
+                url = self._chat_completion_url(endpoint.url)
+                requested_max_tokens = self._usage_value(
+                    payload.get("max_tokens"),
+                    self.max_tokens,
+                )
+                usage_reservation = self._reserve_scan_usage(
+                    messages,
+                    tools=request_tool_schemas,
+                    response_format=response_format,
+                    max_completion_tokens=requested_max_tokens,
+                    model=model,
+                    trace_agent=trace_agent,
                     trace_label=trace_label,
                     usage_attribution=usage_attribution,
                 )
-                try:
-                    url = self._chat_completion_url(endpoint.url)
-                    requested_max_tokens = self._usage_value(
-                        payload.get("max_tokens"),
-                        self.max_tokens,
-                    )
-                    usage_reservation = self._reserve_scan_usage(
-                        messages,
-                        tools=request_tool_schemas,
-                        response_format=response_format,
-                        max_completion_tokens=requested_max_tokens,
-                        model=model,
-                        trace_agent=trace_agent,
-                        trace_label=trace_label,
-                        usage_attribution=usage_attribution,
-                    )
-                    attempt_payload = dict(payload)
-                    if usage_reservation is not None:
-                        attempt_payload["max_tokens"] = usage_reservation.completion_token_limit
+                attempt_payload = dict(payload)
+                if usage_reservation is not None:
+                    attempt_payload["max_tokens"] = usage_reservation.completion_token_limit
 
-                    if self._transport == "curl":
-                        request_started = time.monotonic()
-                        if http_profile:
-                            http_profile.change("inflight_http_requests", 1)
-                        assembled_message, finish_reason, provider_usage = (
-                            self._curl_chat_completion(
-                                url,
-                                attempt_payload,
-                                api_key=endpoint.api_key,
-                            )
-                        )
-                        http_finished = time.monotonic()
-                        prompt_tokens = self._estimate_request_prompt_tokens(
-                            messages, tools=request_tool_schemas, response_format=response_format
-                        )
-                        completion_tokens = LLMClient.estimate_tokens([assembled_message])
-                        usage: Dict[str, Any] = {
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens,
-                            "estimated": True,
-                        }
-                        normalized_provider_usage = self._normalized_provider_usage(
-                            provider_usage,
-                            estimated_prompt_tokens=prompt_tokens,
-                            estimated_completion_tokens=completion_tokens,
-                        )
-                        if normalized_provider_usage:
-                            usage.update(normalized_provider_usage)
-                        prompt_tokens = usage["prompt_tokens"]
-                        completion_tokens = usage["completion_tokens"]
-                        duration_seconds = time.monotonic() - request_started
-                        self._record_successful_usage(
-                            usage,
-                            duration_seconds=duration_seconds,
-                        )
-                        tool_calls = assembled_message.get("tool_calls")
-                        tool_call_count = len(tool_calls) if isinstance(tool_calls, list) else 0
-                        usage_event = self._settle_scan_usage(
-                            usage_reservation,
-                            usage,
-                            finish_reason=finish_reason,
-                            retry=retry_call,
-                            repair=repair_call,
-                            attempt=attempt,
-                            tool_call_count=tool_call_count,
-                            new_fact_count=new_fact_count,
-                            duration_ms=max(0, int(round(duration_seconds * 1000))),
-                        )
-                        usage_settled = usage_reservation is not None
-                        if usage_event is not None:
-                            usage["usage_event"] = usage_event
-                        logger.info(
-                            f"[LLM API Trace] Model: {model} | "
-                            f"Prompt ~{prompt_tokens:,} tk | "
-                            f"Completion ~{completion_tokens:,} tk | "
-                            f"Total ~{prompt_tokens + completion_tokens:,} tk"
-                        )
-                        self._record_chat_exchange(
-                            recorder,
-                            trace_session,
-                            created_trace_session,
-                            iteration=trace_iteration,
-                            messages=messages,
-                            assembled_message=assembled_message,
-                            finish_reason=finish_reason,
-                            model=model,
-                            prompt_tokens=prompt_tokens,
-                            completion_tokens=completion_tokens,
-                            duration_ms=max(0, int(round(duration_seconds * 1000))),
-                            attempt_count=attempt,
-                            base_url=endpoint.url,
-                            usage_event=usage_event,
-                            usage_attribution=usage_attribution,
-                        )
-                        self._record_endpoint_success(endpoint, duration_seconds, model)
-                        return {
-                            "choices": [
-                                {
-                                    "message": assembled_message,
-                                    "finish_reason": finish_reason,
-                                }
-                            ],
-                            "model": model,
-                            "usage": usage,
-                        }
-
-                    request_timeout = self.timeout
-                    if token is not None:
-                        remaining = token.remaining_seconds()
-                        if remaining is not None:
-                            request_timeout = (
-                                max(0.1, remaining)
-                                if request_timeout is None
-                                else max(0.1, min(request_timeout, remaining))
-                            )
+                if self._transport == "curl":
                     request_started = time.monotonic()
                     if http_profile:
                         http_profile.change("inflight_http_requests", 1)
-                    response = self._session_for_thread().post(
+                    assembled_message, finish_reason, provider_usage = self._curl_chat_completion(
                         url,
-                        json=cast(Any, attempt_payload),
-                        headers={"Authorization": f"Bearer {endpoint.api_key}"},
-                        # A .netrc entry for the host would overwrite the slot's header.
-                        auth=lambda prepared: prepared,
-                        timeout=request_timeout,
-                        stream=True,
+                        attempt_payload,
+                        api_key=endpoint.api_key,
+                    )
+                    http_finished = time.monotonic()
+                    prompt_tokens = self._estimate_request_prompt_tokens(
+                        messages, tools=request_tool_schemas, response_format=response_format
+                    )
+                    completion_tokens = LLMClient.estimate_tokens([assembled_message])
+                    usage: Dict[str, Any] = {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                        "estimated": True,
+                    }
+                    normalized_provider_usage = self._normalized_provider_usage(
+                        provider_usage,
+                        estimated_prompt_tokens=prompt_tokens,
+                        estimated_completion_tokens=completion_tokens,
+                    )
+                    if normalized_provider_usage:
+                        usage.update(normalized_provider_usage)
+                    prompt_tokens = usage["prompt_tokens"]
+                    completion_tokens = usage["completion_tokens"]
+                    duration_seconds = time.monotonic() - request_started
+                    self._record_successful_usage(
+                        usage,
+                        duration_seconds=duration_seconds,
+                    )
+                    tool_calls = assembled_message.get("tool_calls")
+                    tool_call_count = len(tool_calls) if isinstance(tool_calls, list) else 0
+                    usage_event = self._settle_scan_usage(
+                        usage_reservation,
+                        usage,
+                        finish_reason=finish_reason,
+                        retry=retry_call,
+                        repair=repair_call,
+                        attempt=model_attempt,
+                        tool_call_count=tool_call_count,
+                        new_fact_count=new_fact_count,
+                        duration_ms=max(0, int(round(duration_seconds * 1000))),
+                    )
+                    usage_settled = usage_reservation is not None
+                    if usage_event is not None:
+                        usage["usage_event"] = usage_event
+                    logger.info(
+                        f"[LLM API Trace] Model: {model} | "
+                        f"Prompt ~{prompt_tokens:,} tk | "
+                        f"Completion ~{completion_tokens:,} tk | "
+                        f"Total ~{prompt_tokens + completion_tokens:,} tk"
+                    )
+                    self._record_chat_exchange(
+                        recorder,
+                        trace_session,
+                        created_trace_session,
+                        iteration=trace_iteration,
+                        messages=messages,
+                        assembled_message=assembled_message,
+                        finish_reason=finish_reason,
+                        model=model,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        duration_ms=max(0, int(round(duration_seconds * 1000))),
+                        attempt_count=model_attempt,
+                        base_url=endpoint.url,
+                        usage_event=usage_event,
+                        usage_attribution=usage_attribution,
+                    )
+                    self._record_route_success(route, duration_seconds)
+                    stripped_ok = pending_persist_omitted.pop(route.route_key, None)
+                    if stripped_ok:
+                        with self._tool_schema_lock:
+                            self._unsupported_optional_params.setdefault(
+                                (endpoint.url, model), set()
+                            ).update(stripped_ok)
+                    return {
+                        "choices": [
+                            {
+                                "message": assembled_message,
+                                "finish_reason": finish_reason,
+                            }
+                        ],
+                        "model": model,
+                        "usage": usage,
+                    }
+
+                request_timeout = self.timeout
+                if token is not None:
+                    remaining = token.remaining_seconds()
+                    if remaining is not None:
+                        request_timeout = (
+                            max(0.1, remaining)
+                            if request_timeout is None
+                            else max(0.1, min(request_timeout, remaining))
+                        )
+                request_started = time.monotonic()
+                if http_profile:
+                    http_profile.change("inflight_http_requests", 1)
+                response = self._session_for_thread().post(
+                    url,
+                    json=cast(Any, attempt_payload),
+                    headers={"Authorization": f"Bearer {endpoint.api_key}"},
+                    # A .netrc entry for the host would overwrite the slot's header.
+                    auth=lambda prepared: prepared,
+                    timeout=request_timeout,
+                    stream=True,
+                )
+
+                if response.status_code == 200:
+                    assembled_message, finish_reason, provider_usage = (
+                        self._assemble_chat_response_with_usage(response)
+                    )
+                    http_finished = time.monotonic()
+
+                    prompt_tokens = self._estimate_request_prompt_tokens(
+                        messages, tools=request_tool_schemas, response_format=response_format
+                    )
+                    completion_tokens = LLMClient.estimate_tokens([assembled_message])
+                    usage = {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": prompt_tokens + completion_tokens,
+                        "estimated": True,
+                    }
+                    normalized_provider_usage = self._normalized_provider_usage(
+                        provider_usage,
+                        estimated_prompt_tokens=prompt_tokens,
+                        estimated_completion_tokens=completion_tokens,
+                    )
+                    if normalized_provider_usage:
+                        usage.update(normalized_provider_usage)
+                    prompt_tokens = usage["prompt_tokens"]
+                    completion_tokens = usage["completion_tokens"]
+                    duration_seconds = time.monotonic() - request_started
+                    self._record_successful_usage(
+                        usage,
+                        duration_seconds=duration_seconds,
+                    )
+                    tool_calls = assembled_message.get("tool_calls")
+                    tool_call_count = len(tool_calls) if isinstance(tool_calls, list) else 0
+                    usage_event = self._settle_scan_usage(
+                        usage_reservation,
+                        usage,
+                        finish_reason=finish_reason,
+                        retry=retry_call,
+                        repair=repair_call,
+                        attempt=model_attempt,
+                        tool_call_count=tool_call_count,
+                        new_fact_count=new_fact_count,
+                        duration_ms=max(0, int(round(duration_seconds * 1000))),
+                    )
+                    usage_settled = usage_reservation is not None
+                    if usage_event is not None:
+                        usage["usage_event"] = usage_event
+
+                    logger.info(
+                        f"[LLM API Trace] Model: {model} | "
+                        f"Prompt ≈ {prompt_tokens:,} tk | "
+                        f"Completion ≈ {completion_tokens:,} tk | "
+                        f"Total ≈ {prompt_tokens + completion_tokens:,} tk"
+                    )
+                    self._record_chat_exchange(
+                        recorder,
+                        trace_session,
+                        created_trace_session,
+                        iteration=trace_iteration,
+                        messages=messages,
+                        assembled_message=assembled_message,
+                        finish_reason=finish_reason,
+                        model=model,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        duration_ms=max(0, int(round(duration_seconds * 1000))),
+                        attempt_count=model_attempt,
+                        base_url=endpoint.url,
+                        usage_event=usage_event,
+                        usage_attribution=usage_attribution,
                     )
 
-                    if response.status_code == 200:
-                        assembled_message, finish_reason, provider_usage = (
-                            self._assemble_chat_response_with_usage(response)
-                        )
-                        http_finished = time.monotonic()
-
-                        # Estimate single API call cost and log prominently
-                        prompt_tokens = self._estimate_request_prompt_tokens(
-                            messages, tools=request_tool_schemas, response_format=response_format
-                        )
-                        completion_tokens = LLMClient.estimate_tokens([assembled_message])
-                        usage = {
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_tokens": prompt_tokens + completion_tokens,
-                            "estimated": True,
-                        }
-                        normalized_provider_usage = self._normalized_provider_usage(
-                            provider_usage,
-                            estimated_prompt_tokens=prompt_tokens,
-                            estimated_completion_tokens=completion_tokens,
-                        )
-                        if normalized_provider_usage:
-                            usage.update(normalized_provider_usage)
-                        prompt_tokens = usage["prompt_tokens"]
-                        completion_tokens = usage["completion_tokens"]
-                        duration_seconds = time.monotonic() - request_started
-                        self._record_successful_usage(
-                            usage,
-                            duration_seconds=duration_seconds,
-                        )
-                        tool_calls = assembled_message.get("tool_calls")
-                        tool_call_count = len(tool_calls) if isinstance(tool_calls, list) else 0
-                        usage_event = self._settle_scan_usage(
-                            usage_reservation,
-                            usage,
-                            finish_reason=finish_reason,
-                            retry=retry_call,
-                            repair=repair_call,
-                            attempt=attempt,
-                            tool_call_count=tool_call_count,
-                            new_fact_count=new_fact_count,
-                            duration_ms=max(0, int(round(duration_seconds * 1000))),
-                        )
-                        usage_settled = usage_reservation is not None
-                        if usage_event is not None:
-                            usage["usage_event"] = usage_event
-
-                        logger.info(
-                            f"[LLM API Trace] Model: {model} | "
-                            f"Prompt ≈ {prompt_tokens:,} tk | "
-                            f"Completion ≈ {completion_tokens:,} tk | "
-                            f"Total ≈ {prompt_tokens + completion_tokens:,} tk"
-                        )
-                        self._record_chat_exchange(
-                            recorder,
-                            trace_session,
-                            created_trace_session,
-                            iteration=trace_iteration,
-                            messages=messages,
-                            assembled_message=assembled_message,
-                            finish_reason=finish_reason,
-                            model=model,
-                            prompt_tokens=prompt_tokens,
-                            completion_tokens=completion_tokens,
-                            duration_ms=max(0, int(round(duration_seconds * 1000))),
-                            attempt_count=attempt,
-                            base_url=endpoint.url,
-                            usage_event=usage_event,
-                            usage_attribution=usage_attribution,
-                        )
-
-                        self._record_endpoint_success(endpoint, duration_seconds, model)
-                        return {
-                            "choices": [
-                                {"message": assembled_message, "finish_reason": finish_reason}
-                            ],
-                            "model": model,
-                            "usage": usage,
-                        }
-
-                    response_body = self._redact_credentials(response.text)
-                    http_finished = time.monotonic()
-                    error_msg = self._provider_error_summary(response.status_code, response_body)
-                    http_status = response.status_code
-                    category = self._error_category(error_msg)
-                    if (
-                        response.status_code == 400
-                        and error_msg == "HTTP 400: context length exceeded"
-                    ):
-                        raise ProviderContextError(error_msg)
-                    if 400 <= response.status_code < 500:
-                        self._log_http_4xx_diagnostics(
-                            model=model,
-                            base_url=endpoint.url,
-                            status=response.status_code,
-                            response_body=response_body,
-                            payload=attempt_payload,
-                        )
-                    if (
-                        response.status_code == 400
-                        and strict_tools_active
-                        and not strict_fallback_used
-                        and self._is_tool_schema_rejection(response_body)
-                    ):
-                        strict_fallback_used = True
-                        strict_tools_active = False
+                    self._record_route_success(route, duration_seconds)
+                    stripped_ok = pending_persist_omitted.pop(route.route_key, None)
+                    if stripped_ok:
                         with self._tool_schema_lock:
-                            self._portable_tool_schema_only = True
+                            self._unsupported_optional_params.setdefault(
+                                (endpoint.url, model), set()
+                            ).update(stripped_ok)
+                    return {
+                        "choices": [
+                            {"message": assembled_message, "finish_reason": finish_reason}
+                        ],
+                        "model": model,
+                        "usage": usage,
+                    }
+
+                response_body = self._redact_credentials(response.text)
+                http_finished = time.monotonic()
+                error_msg = self._provider_error_summary(response.status_code, response_body)
+                http_status = response.status_code
+                category = self._error_category(error_msg)
+                if (
+                    response.status_code == 400
+                    and error_msg == "HTTP 400: context length exceeded"
+                ):
+                    raise ProviderContextError(error_msg)
+                if 400 <= response.status_code < 500:
+                    self._log_http_4xx_diagnostics(
+                        model=model,
+                        base_url=endpoint.url,
+                        status=response.status_code,
+                        response_body=response_body,
+                        payload=attempt_payload,
+                    )
+                if (
+                    response.status_code == 400
+                    and strict_tools_active
+                    and not strict_fallback_used
+                    and self._is_tool_schema_rejection(response_body)
+                ):
+                    strict_fallback_used = True
+                    with self._tool_schema_lock:
+                        self._portable_tool_schema_only = True
+                    total_attempts += 1
+                    preferred_route_key = route.route_key
+                    last_error = error_msg
+                    logger.warning(
+                        "tool_schema_strict_fallback model=%s endpoint=%s",
+                        model,
+                        endpoint.url,
+                    )
+                    self._record_control_event(
+                        trace_session,
+                        trace_iteration or 0,
+                        "tool_schema_strict_fallback",
+                        {"model": model, "base_url": endpoint.url},
+                    )
+                    continue
+                if response.status_code in (400, 422):
+                    raise ProviderParameterError(error_msg, response_body, response.status_code)
+                _TransientHTTPError.raise_if_transient(response.status_code, error_msg)
+                logger.warning(
+                    "Model %s via %s failed (attempt %d/%s): %s",
+                    model,
+                    endpoint.url,
+                    attempt,
+                    total_attempts,
+                    error_msg,
+                )
+
+                auth_remaining = transient_auth_retries_by_slot.get(
+                    route.slot_key, self.TRANSIENT_AUTH_RETRY_LIMIT
+                )
+                if (
+                    response.status_code == 401
+                    and auth_remaining > 0
+                    and self._has_successful_call()
+                ):
+                    transient_auth_retries_by_slot[route.slot_key] = auth_remaining - 1
+                    retry_transient_auth = True
+                    wait_time = self.TRANSIENT_AUTH_RETRY_DELAY_SECONDS
+                    self._mark_base_url_cooldown(endpoint, wait_time)
+                    post_attempt_delay = wait_time
+                    preferred_route_key = route.route_key
+                    last_error = error_msg
+                    self._record_attempt_failure(
+                        trace_session,
+                        trace_iteration,
+                        model=model,
+                        base_url=endpoint.url,
+                        attempt=model_attempt,
+                        outcome="auth_retry",
+                        error=error_msg,
+                        delay_ms=int(wait_time * 1000),
+                    )
+                    logger.warning(
+                        "Endpoint %s returned an isolated HTTP 401 after prior "
+                        "successful authentication; retrying once after %.1fs",
+                        endpoint.url,
+                        wait_time,
+                    )
+                    continue
+
+                self._record_attempt_failure(
+                    trace_session,
+                    trace_iteration,
+                    model=model,
+                    base_url=endpoint.url,
+                    attempt=model_attempt,
+                    outcome=f"http_{response.status_code}",
+                    error=error_msg,
+                )
+                last_error = error_msg
+                last_failed_model = model
+                if response.status_code in {401, 403}:
+                    excluded_slots.add(route.slot_key)
+                    self._mark_base_url_cooldown(endpoint, 30.0)
+                else:
+                    excluded_routes.add(route.route_key)
+                    if response.status_code == 404:
+                        self._mark_route_cooldown(route, 60.0)
+                _maybe_record_model_fallback(model, last_error)
+                continue
+
+            except _TransientHTTPError as exc:
+                if http_finished is None:
+                    http_finished = time.monotonic()
+                http_status = exc.status
+                last_error = str(exc)
+                last_failed_model = model
+                category = self._error_category(last_error)
+                retry_transient = True
+                if http_status in {429, 502, 503, 504}:
+                    self._record_endpoint_overload(
+                        endpoint, reason=f"http_{http_status}", model=model
+                    )
+                retry_after = (
+                    self._retry_after_seconds(response) if response is not None else None
+                )
+                rcap = self._route_capacity_states[route.route_key]
+                wait_time = retry_after or min(
+                    2 ** min(rcap.consecutive_failures, 4), 10
+                ) + random.uniform(0, 3)
+                effective_wait = self._mark_route_cooldown(route, wait_time)
+                self._record_attempt_failure(
+                    trace_session,
+                    trace_iteration,
+                    model=model,
+                    base_url=endpoint.url,
+                    attempt=model_attempt,
+                    outcome="rate_limited" if http_status == 429 else "http_5xx",
+                    error=last_error,
+                    delay_ms=int(effective_wait * 1000),
+                )
+                logger.warning(
+                    "Model %s via %s failed (attempt %d/%s): %s; cooling down route for %.1fs",
+                    model,
+                    endpoint.url,
+                    attempt,
+                    "unbounded" if self.retry_until_available else total_attempts,
+                    last_error,
+                    effective_wait,
+                )
+                continue
+            except CancellationError:
+                if http_finished is None:
+                    http_finished = time.monotonic()
+                category = "cancelled"
+                raise
+            except Exception as e:
+                if http_finished is None:
+                    http_finished = time.monotonic()
+                if token is not None:
+                    token.raise_if_cancelled()
+                status_match = re.match(r"HTTP (\d{3}):", str(e))
+                if status_match:
+                    http_status = int(status_match[1])
+                category = (
+                    "timeout"
+                    if isinstance(e, (TimeoutError, requests.exceptions.Timeout))
+                    else self._error_category(str(e))
+                )
+                if isinstance(e, ProviderContextError):
+                    prompt_size = self._estimate_request_prompt_tokens(
+                        messages, tools=request_tool_schemas, response_format=response_format
+                    )
+                    if route.route_key not in route_context_limits:
+                        new_limit = max(1, prompt_size // 2)
+                        route_context_limits[route.route_key] = new_limit
                         total_attempts += 1
-                        request_tool_schemas = portable_tools
-                        payload["tools"] = portable_tools
-                        last_error = error_msg
+                        preferred_route_key = route.route_key
+                        self._record_control_event(
+                            trace_session,
+                            trace_iteration or 0,
+                            "provider_context_retry",
+                            {"model": model, "input_limit": new_limit},
+                        )
+                        last_error = str(e)
+                        continue
+                    last_context_error = ContextWindowExceeded(
+                        window=route_ctx_window,
+                        prompt_tokens=prompt_size,
+                        output_tokens=model_max_tokens,
+                        margin=max(256, (route_ctx_window + 19) // 20),
+                        input_limit=route_context_limits[route.route_key],
+                        provider_rejected=True,
+                    )
+                    last_error = str(last_context_error)
+                    last_failed_model = model
+                    excluded_routes.add(route.route_key)
+                    _maybe_record_model_fallback(model, last_error)
+                    continue
+                diagnostic = (
+                    type(e).__name__
+                    if has_images and not isinstance(e, ProviderParameterError)
+                    else self._redact_credentials(str(e))
+                )
+                exception_text = diagnostic
+                if (
+                    exception_text.startswith("HTTP 400:")
+                    and strict_tools_active
+                    and not strict_fallback_used
+                    and self._is_tool_schema_rejection(exception_text)
+                ):
+                    strict_fallback_used = True
+                    with self._tool_schema_lock:
+                        self._portable_tool_schema_only = True
+                    total_attempts += 1
+                    preferred_route_key = route.route_key
+                    last_error = exception_text
+                    logger.warning(
+                        "tool_schema_strict_fallback model=%s endpoint=%s",
+                        model,
+                        endpoint.url,
+                    )
+                    self._record_control_event(
+                        trace_session,
+                        trace_iteration or 0,
+                        "tool_schema_strict_fallback",
+                        {"model": model, "base_url": endpoint.url},
+                    )
+                    continue
+                if isinstance(e, ProviderParameterError) or exception_text.startswith("HTTP 400:"):
+                    error = (
+                        e
+                        if isinstance(e, ProviderParameterError)
+                        else ProviderParameterError(exception_text, "")
+                    )
+                    last_parameter_error = error
+                    last_error = str(error)
+                    last_failed_model = model
+                    self._record_attempt_failure(
+                        trace_session,
+                        trace_iteration,
+                        model=model,
+                        base_url=endpoint.url,
+                        attempt=model_attempt,
+                        outcome=error.category,
+                        error=last_error,
+                    )
+                    if (
+                        route.route_key not in clamped_routes
+                        and 256 <= error.limit < requested_max_tokens
+                    ):
+                        route_max_tokens[route.route_key] = error.limit
+                        total_attempts += 1
+                        clamped_routes.add(route.route_key)
+                        preferred_route_key = route.route_key
                         logger.warning(
-                            "tool_schema_strict_fallback model=%s endpoint=%s",
-                            model,
-                            endpoint.url,
+                            "max_tokens_clamped model=%s limit=%d", model, error.limit
                         )
                         self._record_control_event(
                             trace_session,
                             trace_iteration or 0,
-                            "tool_schema_strict_fallback",
-                            {"model": model, "base_url": endpoint.url},
+                            "max_tokens_clamped",
+                            {"limit": error.limit},
                         )
                         continue
-                    if response.status_code in (400, 422):
-                        raise ProviderParameterError(error_msg, response_body, response.status_code)
-                    _TransientHTTPError.raise_if_transient(response.status_code, error_msg)
+                    already_omitted = route_omitted_params.setdefault(route.route_key, set())
+                    to_strip = [
+                        key
+                        for key in self._optional_params_to_strip_on_4xx(attempt_payload, error)
+                        if key not in already_omitted
+                    ]
+                    if to_strip:
+                        already_omitted.update(to_strip)
+                        pending_persist_omitted.setdefault(route.route_key, set()).update(to_strip)
+                        total_attempts += 1
+                        preferred_route_key = route.route_key
+                        logger.warning(
+                            "LLM optional parameter fallback model=%s endpoint=%s stripping=%s",
+                            model,
+                            endpoint.url,
+                            ",".join(to_strip),
+                        )
+                        self._record_control_event(
+                            trace_session,
+                            trace_iteration or 0,
+                            "optional_param_fallback",
+                            {"model": model, "base_url": endpoint.url, "stripped": to_strip},
+                        )
+                        continue
+                    excluded_routes.add(route.route_key)
+                    _maybe_record_model_fallback(model, last_error)
+                    continue
+                local_fd_exhausted = self._is_too_many_open_files(e)
+                overload_reason = (
+                    None if local_fd_exhausted else self._endpoint_overload_reason(e)
+                )
+                retry_transient = local_fd_exhausted or overload_reason is not None
+                rcap = self._route_capacity_states[route.route_key]
+                wait_time = min(
+                    2 ** min(rcap.consecutive_failures, 4),
+                    10,
+                ) + random.uniform(0, 3)
+                self._record_attempt_failure(
+                    trace_session,
+                    trace_iteration,
+                    model=model,
+                    base_url=endpoint.url,
+                    attempt=model_attempt,
+                    outcome=self._attempt_failure_outcome(e),
+                    error=diagnostic,
+                    delay_ms=int(wait_time * 1000),
+                )
+                if overload_reason is not None:
+                    self._record_endpoint_overload(
+                        endpoint,
+                        reason=overload_reason,
+                        model=model,
+                    )
+                    self._mark_route_cooldown(route, wait_time)
+                elif not local_fd_exhausted:
+                    # Non-transport error on this route: cool briefly so other models/providers
+                    # take over immediately rather than retrying the same broken route back-to-back.
+                    self._mark_route_cooldown(route, min(wait_time, 5.0))
+                if local_fd_exhausted:
+                    wait_time = max(wait_time, self.LOCAL_FD_EXHAUSTION_COOLDOWN_SECONDS)
+                    self._recover_from_local_fd_exhaustion(RuntimeError(diagnostic), wait_time)
+                remaining_routes = [
+                    r
+                    for r in routes
+                    if r.route_key not in excluded_routes and r.slot_key not in excluded_slots
+                ]
+                is_last = attempt >= total_attempts and not (
+                    self.retry_until_available and retry_transient
+                )
+                post_attempt_delay = (
+                    0.0
+                    if is_last or len(remaining_routes) > 1
+                    else wait_time
+                )
+                if is_last:
                     logger.warning(
-                        "Model %s via %s failed (attempt %d/%s): %s",
+                        "Model %s via %s request error (attempt %d/%d, final): %s",
                         model,
                         endpoint.url,
                         attempt,
                         total_attempts,
-                        error_msg,
+                        diagnostic,
                     )
-
-                    if (
-                        response.status_code == 401
-                        and transient_auth_retries_remaining > 0
-                        and self._has_successful_call()
-                    ):
-                        # A provider can occasionally return an isolated 401 while
-                        # concurrent requests using the same credential continue to
-                        # succeed. Retry that condition once, but never turn a bad
-                        # credential into an unbounded retry loop.
-                        transient_auth_retries_remaining -= 1
-                        retry_transient_auth = True
-                        wait_time = self.TRANSIENT_AUTH_RETRY_DELAY_SECONDS
-                        self._mark_base_url_cooldown(endpoint, wait_time)
-                        post_attempt_delay = wait_time
-                        last_error = error_msg
-                        self._record_attempt_failure(
-                            trace_session,
-                            trace_iteration,
-                            model=model,
-                            base_url=endpoint.url,
-                            attempt=attempt,
-                            outcome="auth_retry",
-                            error=error_msg,
-                            delay_ms=int(wait_time * 1000),
-                        )
-                        logger.warning(
-                            "Endpoint %s returned an isolated HTTP 401 after prior "
-                            "successful authentication; retrying once after %.1fs",
-                            endpoint.url,
-                            wait_time,
-                        )
-                        continue
-                    else:
-                        self._record_attempt_failure(
-                            trace_session,
-                            trace_iteration,
-                            model=model,
-                            base_url=endpoint.url,
-                            attempt=attempt,
-                            outcome=f"http_{response.status_code}",
-                            error=error_msg,
-                        )
-                        last_error = error_msg
-                        break  # Try next model
-
-                except _TransientHTTPError as exc:
-                    if http_finished is None:
-                        http_finished = time.monotonic()
-                    http_status = exc.status
-                    last_error = str(exc)
-                    category = self._error_category(last_error)
-                    retry_transient = True
-                    if http_status in {429, 502, 503, 504}:
-                        self._record_endpoint_overload(
-                            endpoint, reason=f"http_{http_status}", model=model
-                        )
-                    retry_after = (
-                        self._retry_after_seconds(response) if response is not None else None
-                    )
-                    wait_time = retry_after or min(
-                        2 ** min(attempt - 1, 4), 10
-                    ) + random.uniform(0, 3)
-                    self._mark_base_url_cooldown(endpoint, wait_time)
-                    self._record_attempt_failure(
-                        trace_session,
-                        trace_iteration,
-                        model=model,
-                        base_url=endpoint.url,
-                        attempt=attempt,
-                        outcome="rate_limited" if http_status == 429 else "http_5xx",
-                        error=last_error,
-                        delay_ms=int(wait_time * 1000),
-                    )
+                else:
                     logger.warning(
-                        "Model %s via %s failed (attempt %d/%s): %s; cooling down for %.1fs",
+                        "Model %s via %s request error "
+                        "(attempt %d/%s, switching/retrying after %.1fs): %s",
                         model,
                         endpoint.url,
                         attempt,
-                        "unbounded" if self.retry_until_available else total_attempts,
-                        last_error,
+                        (
+                            "unbounded"
+                            if (
+                                self.retry_until_available
+                                and retry_transient
+                                and attempt >= total_attempts
+                            )
+                            else str(total_attempts)
+                        ),
                         wait_time,
+                        diagnostic,
                     )
-                    continue
-                except CancellationError:
-                    if http_finished is None:
-                        http_finished = time.monotonic()
-                    category = "cancelled"
-                    raise
-                except Exception as e:
-                    if http_finished is None:
-                        http_finished = time.monotonic()
-                    if token is not None:
-                        token.raise_if_cancelled()
-                    status_match = re.match(r"HTTP (\d{3}):", str(e))
-                    if status_match:
-                        http_status = int(status_match[1])
-                    category = (
-                        "timeout"
-                        if isinstance(e, (TimeoutError, requests.exceptions.Timeout))
-                        else self._error_category(str(e))
+                last_error = diagnostic
+                last_failed_model = model
+                continue
+            finally:
+                if request_started is not None:
+                    record_io_timing(
+                        "llm_http_exec_s",
+                        (http_finished if http_finished is not None else time.monotonic())
+                        - request_started,
+                        http_profile,
                     )
-                    if isinstance(e, ProviderContextError):
-                        prompt_size = self._estimate_request_prompt_tokens(
-                            messages, tools=request_tool_schemas, response_format=response_format
+                if request_started is not None and http_profile:
+                    http_profile.change("inflight_http_requests", -1)
+                if usage_reservation is not None and not usage_settled:
+                    try:
+                        manager = self.token_usage_ledger
+                        if manager is None:
+                            raise ValueError("scan token usage ledger is unavailable")
+                        duration_ms = (
+                            max(0, int(round((time.monotonic() - request_started) * 1000)))
+                            if request_started is not None
+                            else 0
                         )
-                        if context_prompt_limit is None:
-                            context_prompt_limit = max(1, prompt_size // 2)
-                            total_attempts += 1
-                            self._record_control_event(
-                                trace_session,
-                                trace_iteration or 0,
-                                "provider_context_retry",
-                                {"model": model, "input_limit": context_prompt_limit},
-                            )
-                            last_error = str(e)
-                            continue
-                        window = self.model_context_windows.get(model, self.context_window)
-                        last_context_error = ContextWindowExceeded(
-                            window=window,
-                            prompt_tokens=prompt_size,
-                            output_tokens=model_max_tokens,
-                            margin=max(256, (window + 19) // 20),
-                            input_limit=context_prompt_limit,
-                            provider_rejected=True,
+                        manager.forfeit(
+                            usage_reservation,
+                            reason=(str(last_error or "provider_request_failed")[:500]),
+                            attempt=model_attempt,
+                            error_category=category,
+                            http_status=http_status,
+                            retry=retry_call,
+                            repair=repair_call,
+                            duration_ms=duration_ms,
                         )
-                        last_error = str(last_context_error)
-                        break
-                    diagnostic = (
-                        type(e).__name__ if has_images and not isinstance(e, ProviderParameterError)
-                        else self._redact_credentials(str(e))
-                    )
-                    exception_text = diagnostic
-                    if (
-                        exception_text.startswith("HTTP 400:")
-                        and strict_tools_active
-                        and not strict_fallback_used
-                        and self._is_tool_schema_rejection(exception_text)
-                    ):
-                        strict_fallback_used = True
-                        strict_tools_active = False
-                        with self._tool_schema_lock:
-                            self._portable_tool_schema_only = True
-                        total_attempts += 1
-                        request_tool_schemas = portable_tools
-                        payload["tools"] = portable_tools
-                        last_error = exception_text
-                        logger.warning(
-                            "tool_schema_strict_fallback model=%s endpoint=%s",
-                            model,
-                            endpoint.url,
+                    except ValueError:
+                        logger.exception(
+                            "Failed to settle scan usage for provider attempt %d", attempt
                         )
-                        self._record_control_event(
-                            trace_session,
-                            trace_iteration or 0,
-                            "tool_schema_strict_fallback",
-                            {"model": model, "base_url": endpoint.url},
-                        )
-                        continue
-                    if isinstance(e, ProviderParameterError) or exception_text.startswith(
-                        "HTTP 400:"
-                    ):
-                        error = (
-                            e
-                            if isinstance(e, ProviderParameterError)
-                            else ProviderParameterError(exception_text, "")
-                        )
-                        last_parameter_error = error
-                        last_error = str(error)
-                        self._record_attempt_failure(
-                            trace_session,
-                            trace_iteration,
-                            model=model,
-                            base_url=endpoint.url,
-                            attempt=attempt,
-                            outcome=error.category,
-                            error=last_error,
-                        )
-                        if not clamped and 256 <= error.limit < requested_max_tokens:
-                            model_max_tokens = error.limit
-                            payload["max_tokens"] = model_max_tokens
-                            total_attempts = max(total_attempts, attempt + 1)
-                            clamped = True
-                            logger.warning(
-                                "max_tokens_clamped model=%s limit=%d", model, error.limit
-                            )
-                            self._record_control_event(
-                                trace_session,
-                                trace_iteration or 0,
-                                "max_tokens_clamped",
-                                {"limit": error.limit},
-                            )
-                            continue
-                        break  # Parameter rejection is final for this model.
-                    local_fd_exhausted = self._is_too_many_open_files(e)
-                    overload_reason = (
-                        None if local_fd_exhausted else self._endpoint_overload_reason(e)
-                    )
-                    retry_transient = local_fd_exhausted or overload_reason is not None
-                    wait_time = min(
-                        2 ** min(attempt - 1, 4),
-                        10,
-                    ) + random.uniform(0, 3)
-                    self._record_attempt_failure(
-                        trace_session,
-                        trace_iteration,
-                        model=model,
-                        base_url=endpoint.url,
-                        attempt=attempt,
-                        outcome=self._attempt_failure_outcome(e),
-                        error=diagnostic,
-                        delay_ms=int(wait_time * 1000),
-                    )
-                    if overload_reason is not None:
-                        self._record_endpoint_overload(
-                            endpoint,
-                            reason=overload_reason, model=model,
-                        )
-                        self._mark_base_url_cooldown(endpoint, wait_time)
-                    if local_fd_exhausted:
-                        wait_time = max(wait_time, self.LOCAL_FD_EXHAUSTION_COOLDOWN_SECONDS)
-                        self._recover_from_local_fd_exhaustion(RuntimeError(diagnostic), wait_time)
-                    is_last = attempt >= total_attempts and not (
-                        self.retry_until_available and retry_transient
-                    )
-                    post_attempt_delay = (
-                        0.0 if is_last or (overload_reason and len(self._base_url_states) > 1)
-                        else wait_time
-                    )
-                    if is_last:
-                        logger.warning(
-                            "Model %s via %s request error (attempt %d/%d, final): %s",
-                            model,
-                            endpoint.url,
-                            attempt,
-                            total_attempts,
-                            diagnostic,
-                        )
-                    else:
-                        logger.warning(
-                            "Model %s via %s request error "
-                            "(attempt %d/%s, retrying after %.1fs): %s",
-                            model,
-                            endpoint.url,
-                            attempt,
-                            (
-                                "unbounded"
-                                if (
-                                    self.retry_until_available
-                                    and retry_transient
-                                    and attempt >= total_attempts
-                                )
-                                else str(total_attempts)
-                            ),
-                            wait_time,
-                            diagnostic,
-                        )
-                    last_error = diagnostic
-                    continue
-                finally:
-                    if request_started is not None:
-                        record_io_timing(
-                            "llm_http_exec_s",
-                            (http_finished if http_finished is not None else time.monotonic())
-                            - request_started,
-                            http_profile,
-                        )
-                    if request_started is not None and http_profile:
-                        http_profile.change("inflight_http_requests", -1)
-                    if usage_reservation is not None and not usage_settled:
-                        try:
-                            manager = self.token_usage_ledger
-                            if manager is None:
-                                raise ValueError("scan token usage ledger is unavailable")
-                            duration_ms = (
-                                max(0, int(round((time.monotonic() - request_started) * 1000)))
-                                if request_started is not None
-                                else 0
-                            )
-                            manager.forfeit(
-                                usage_reservation,
-                                reason=(str(last_error or "provider_request_failed")[:500]),
-                                attempt=attempt,
-                                error_category=category,
-                                http_status=http_status,
-                                retry=retry_call,
-                                repair=repair_call,
-                                duration_ms=duration_ms,
-                            )
-                        except ValueError:
-                            # A successful response can be settled immediately
-                            # before a downstream recorder/logging failure.
-                            logger.exception(
-                                "Failed to settle scan usage for provider attempt %d", attempt
-                            )
-                    if response is not None:
-                        close_response = getattr(response, "close", None)
-                        if callable(close_response):
-                            close_response()
-                    if self.adaptive_start:
-                        self._release_base_url(endpoint, model)
-                    else:
-                        self._release_base_url(endpoint)
-                    if post_attempt_delay > 0:
-                        token = current_cancellation_token()
-                        with self._measure_wait("backoff_sleep"):
-                            if token is None:
-                                time.sleep(post_attempt_delay)
-                            elif token.wait(post_attempt_delay):
-                                token.raise_if_cancelled()
+                if response is not None:
+                    close_response = getattr(response, "close", None)
+                    if callable(close_response):
+                        close_response()
+                self._release_route(route)
+                if post_attempt_delay > 0:
+                    token = current_cancellation_token()
+                    with self._measure_wait("backoff_sleep"):
+                        if token is None:
+                            time.sleep(post_attempt_delay)
+                        elif token.wait(post_attempt_delay):
+                            token.raise_if_cancelled()
 
-            self._record_attempt_failure(
-                trace_session,
-                trace_iteration,
-                model=model,
-                base_url=None,
-                attempt=attempt,
-                outcome="model_fallback",
-                error=last_error,
-            )
-            logger.info(f"Falling back from model {model}...")
+        if last_failed_model is not None:
+            _maybe_record_model_fallback(last_failed_model, last_error, force=True)
 
         if last_context_error is not None and last_error == str(last_context_error):
             raise last_context_error
-        if response_format and last_parameter_error and last_parameter_error.schema_rejected and last_error == str(last_parameter_error):
+        if (
+            response_format
+            and last_parameter_error
+            and last_parameter_error.schema_rejected
+            and last_error == str(last_parameter_error)
+        ):
             raise last_parameter_error
         raise RuntimeError(f"All models failed. Last error: {last_error}")
 
@@ -2729,6 +3821,7 @@ class LLMClient:
         preserve_reasoning_metadata: bool = True,
         preserve_latest_reasoning_metadata: bool = False,
         input_limit: Optional[int] = None,
+        context_window_override: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         projected = self._project_messages_for_model(
             conversation,
@@ -2736,7 +3829,11 @@ class LLMClient:
             preserve_latest_reasoning_metadata=preserve_latest_reasoning_metadata,
         )
         selected_model = model or (self.models[0] if self.models else "")
-        window = self.model_context_windows.get(selected_model, self.context_window)
+        window = (
+            context_window_override
+            if context_window_override is not None
+            else self.model_context_windows.get(selected_model, self.context_window)
+        )
         fitted = fit_context(
             projected,
             window=window,

@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from ..config.project_semantics import canonical_digest
+from ..framework.llm_client import format_llm_error_label, is_deterministic_llm_error
 from ..retrieval.indexing_identity import atomic_json
 from .primitive_preparation import PreparationCancelled
+
+logger = logging.getLogger(__name__)
+_API_EXPLANATION_CIRCUIT_THRESHOLD = 5
 
 Row = dict[str, Any]
 _VERSION = "api-directory.3"
@@ -280,14 +285,22 @@ def explain(cards: list[Row], client: Any, root: Path, progress: Any = None) -> 
                 return output
             except PreparationCancelled:
                 raise
+            except (ValueError, TypeError, KeyError) as exc:
+                output["last_error"] = format_llm_error_label(exc)
             except Exception as exc:
-                output["last_error"] = type(exc).__name__
+                output["last_error"] = format_llm_error_label(exc)
+                if is_deterministic_llm_error(exc):
+                    output["deterministic_llm_failure"] = True
+                    break
         output["errors"] = 1
         return output
 
     workers = _proposal_llm_workers(client, len(tasks))
     iterator = iter(tasks)
     outcomes: dict[str, Row] = {}
+    live_successes = 0
+    consecutive_deterministic_failures = 0
+    circuit_open_reason = ""
     with ThreadPoolExecutor(max_workers=workers) as executor:
         pending: dict[Future[Row], str] = {}
         while len(outcomes) < len(tasks):
@@ -300,11 +313,50 @@ def explain(cards: list[Row], client: Any, root: Path, progress: Any = None) -> 
                         "remaining": len(tasks) - len(outcomes),
                     },
                 )
-            while len(pending) < workers and (key := next(iterator, "")):
+            if circuit_open_reason and not pending:
+                while key := next(iterator, ""):
+                    outcomes[key] = {
+                        "requests": 0,
+                        "errors": 1,
+                        "last_error": f"model_circuit_open: {circuit_open_reason}",
+                    }
+                break
+            while not circuit_open_reason and len(pending) < workers and (key := next(iterator, "")):
                 pending[executor.submit(process, key)] = key
+            if not pending:
+                break
             done, _ = wait(pending, return_when=FIRST_COMPLETED)
             for current in done:
-                outcomes[pending.pop(current)] = current.result()
+                done_key = pending.pop(current)
+                res = current.result()
+                outcomes[done_key] = res
+                if res.get("cache_hits"):
+                    continue
+                if res.get("deterministic_llm_failure"):
+                    consecutive_deterministic_failures += 1
+                    if (
+                        not circuit_open_reason
+                        and live_successes == 0
+                        and consecutive_deterministic_failures >= _API_EXPLANATION_CIRCUIT_THRESHOLD
+                    ):
+                        circuit_open_reason = str(res.get("last_error") or "HTTP 4xx")
+                        for inflight in list(pending):
+                            if inflight.cancel():
+                                cancelled_key = pending.pop(inflight)
+                                outcomes[cancelled_key] = {
+                                    "requests": 0,
+                                    "errors": 1,
+                                    "last_error": f"model_circuit_open: {circuit_open_reason}",
+                                }
+                        logger.error(
+                            "API directory explanations circuit breaker tripped after %d "
+                            "consecutive deterministic LLM failures: %s",
+                            consecutive_deterministic_failures,
+                            circuit_open_reason,
+                        )
+                elif "result" in res:
+                    live_successes += 1
+                    consecutive_deterministic_failures = 0
     for key in tasks:
         output = outcomes[key]
         for metric in (

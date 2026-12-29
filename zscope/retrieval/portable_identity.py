@@ -21,9 +21,11 @@ import socket
 import sqlite3
 import stat as stat_module
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple
 
 from ..common.layout import (
     compile_commands_dir,
@@ -197,6 +199,69 @@ class LocalContentHashCache:
         self.close()
 
 
+@dataclass
+class _PortablePathPassCache:
+    """Ephemeral per-pass filesystem resolution cache; never persisted across passes."""
+
+    bundle_root_resolved: Optional[Path]
+    resolved_paths: Dict[str, Optional[Path]] = field(default_factory=dict)
+    tokens: Dict[Tuple[str, Optional[str]], str] = field(default_factory=dict)
+    exists_or_symlink: Dict[Path, bool] = field(default_factory=dict)
+    arg_normalized: Dict[Tuple[str, str, Optional[str]], Tuple[str, bool]] = field(
+        default_factory=dict
+    )
+    tool_identities: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+
+_ACTIVE_PORTABLE_PATH_CACHE: ContextVar[Optional[_PortablePathPassCache]] = ContextVar(
+    "zscope_portable_path_pass_cache", default=None
+)
+
+
+@contextmanager
+def portable_path_pass() -> Iterator[None]:
+    """Share ephemeral path resolution within one portable-identity batch."""
+    if _ACTIVE_PORTABLE_PATH_CACHE.get() is not None:
+        yield
+        return
+    token = _ACTIVE_PORTABLE_PATH_CACHE.set(
+        _PortablePathPassCache(bundle_root_resolved=bundle_root())
+    )
+    try:
+        yield
+    finally:
+        _ACTIVE_PORTABLE_PATH_CACHE.reset(token)
+
+
+def _resolve_cached(text: str, cache: Optional[_PortablePathPassCache]) -> Optional[Path]:
+    if cache is not None and text in cache.resolved_paths:
+        return cache.resolved_paths[text]
+    try:
+        resolved: Optional[Path] = Path(text).resolve()
+    except OSError:
+        resolved = None
+    if cache is not None:
+        cache.resolved_paths[text] = resolved
+    return resolved
+
+
+def _normalize_bundle_cached(
+    raw_path: str,
+    b_root: Optional[Path],
+    cache: Optional[_PortablePathPassCache],
+) -> str:
+    if b_root is None or not raw_path:
+        return raw_path
+    resolved = _resolve_cached(raw_path, cache)
+    if resolved is None:
+        return raw_path
+    try:
+        rel = resolved.relative_to(b_root).as_posix()
+        return f"bundle:{rel}"
+    except ValueError:
+        return raw_path
+
+
 def _lexical_posix(value: str) -> str:
     return posixpath.normpath(value.replace("\\", "/"))
 
@@ -216,53 +281,109 @@ def _inside_root_rel(raw_path: str, root: Path, *, check_symlink_escape: Optiona
     if rel == ".." or rel.startswith("../"):
         return None
     if check_symlink_escape is not None:
-        base_resolved = check_symlink_escape.resolve()
+        cache = _ACTIVE_PORTABLE_PATH_CACHE.get()
+        base_resolved = _resolve_cached(str(check_symlink_escape), cache)
+        if base_resolved is None:
+            base_resolved = check_symlink_escape.resolve()
         candidate = base_resolved if rel == "." else base_resolved / rel
-        if candidate.exists() or candidate.is_symlink():
+        if cache is not None:
+            has_entry = cache.exists_or_symlink.get(candidate)
+            if has_entry is None:
+                has_entry = candidate.exists() or candidate.is_symlink()
+                cache.exists_or_symlink[candidate] = has_entry
+        else:
+            has_entry = candidate.exists() or candidate.is_symlink()
+        if has_entry:
+            resolved_candidate = _resolve_cached(str(candidate), cache)
+            if resolved_candidate is None:
+                return None
             try:
-                candidate.resolve().relative_to(base_resolved)
+                resolved_candidate.relative_to(base_resolved)
             except ValueError:
                 return None
     return rel
 
 
-def portable_path_token(raw_path: str | Path, project_root: Optional[Path] = None) -> str:
+def portable_path_token(
+    raw_path: str | Path,
+    project_root: Optional[Path] = None,
+    *,
+    resolved_root: Optional[Path] = None,
+) -> str:
     """Normalize a path into ``bundle:<rel>``, ``<PROJECT_ROOT>/<rel>``, or POSIX path."""
     text = str(raw_path or "")
     if not text:
         return ""
     if text.startswith(("bundle:", PROJECT_ROOT_TOKEN)):
         return text
-    bundled = normalize_bundle_path(text)
-    if bundled.startswith("bundle:"):
-        return bundled
-    if project_root is not None:
-        root = Path(project_root).resolve()
+    cache = _ACTIVE_PORTABLE_PATH_CACHE.get()
+    root = (
+        resolved_root
+        if resolved_root is not None
+        else (
+            _resolve_cached(str(project_root), cache)
+            if project_root is not None
+            else None
+        )
+    )
+    cache_key = (text, str(root) if root is not None else None)
+    if cache is not None:
+        cached = cache.tokens.get(cache_key)
+        if cached is not None:
+            return cached
+    b_root = cache.bundle_root_resolved if cache is not None else bundle_root()
+    resolved: Optional[Path] = None
+    if b_root is not None or root is not None:
+        resolved = _resolve_cached(text, cache)
+    result: Optional[str] = None
+    if resolved is not None and b_root is not None:
         try:
-            resolved = Path(text).resolve()
-            rel = resolved.relative_to(root).as_posix()
-            return PROJECT_ROOT_TOKEN if rel == "." else f"{PROJECT_ROOT_TOKEN}/{rel}"
-        except (OSError, ValueError):
+            rel = resolved.relative_to(b_root).as_posix()
+            result = f"bundle:{rel}"
+        except ValueError:
             pass
-    return text.replace("\\", "/")
+    if result is None and resolved is not None and root is not None:
+        try:
+            rel = resolved.relative_to(root).as_posix()
+            result = PROJECT_ROOT_TOKEN if rel == "." else f"{PROJECT_ROOT_TOKEN}/{rel}"
+        except ValueError:
+            pass
+    if result is None:
+        result = text.replace("\\", "/")
+    if cache is not None:
+        cache.tokens[cache_key] = result
+    return result
 
 
 def portable_executable_identity(identity: Mapping[str, Any]) -> Dict[str, Any]:
     """Normalize a tool identity dict so moving the portable bundle keeps it equal."""
     if not isinstance(identity, Mapping):
         return {}
+    cache = _ACTIVE_PORTABLE_PATH_CACHE.get()
+    cache_key: Optional[str] = None
+    if cache is not None:
+        try:
+            cache_key = _digest_json(identity)
+            cached = cache.tool_identities.get(cache_key)
+            if cached is not None:
+                copied = dict(cached)
+                if isinstance(copied.get("shared_libraries"), dict):
+                    copied["shared_libraries"] = dict(copied["shared_libraries"])
+                return copied
+        except TypeError:
+            cache_key = None
     result: Dict[str, Any] = dict(identity)
-    root = bundle_root()
+    root = cache.bundle_root_resolved if cache is not None else bundle_root()
     for key in ("path", "invocation_path"):
         if isinstance(result.get(key), str) and result[key]:
-            result[key] = normalize_bundle_path(result[key])
+            result[key] = _normalize_bundle_cached(result[key], root, cache)
     libs = identity.get("shared_libraries")
     if isinstance(libs, Mapping):
         normalized_libs: Dict[str, str] = {}
         for lib_path, sha in libs.items():
             lib_str = str(lib_path)
             if root is not None:
-                bundled = normalize_bundle_path(lib_str)
+                bundled = _normalize_bundle_cached(lib_str, root, cache)
                 if bundled.startswith("bundle:"):
                     normalized_libs[bundled] = str(sha)
                     continue
@@ -271,19 +392,42 @@ def portable_executable_identity(identity: Mapping[str, Any]) -> Dict[str, Any]:
             else:
                 normalized_libs[lib_str] = str(sha)
         result["shared_libraries"] = normalized_libs
+    if cache is not None and cache_key is not None:
+        cache.tool_identities[cache_key] = result
+        copied = dict(result)
+        if isinstance(copied.get("shared_libraries"), dict):
+            copied["shared_libraries"] = dict(copied["shared_libraries"])
+        return copied
     return result
 
 
 def _normalize_arg_value(
     value: str, origin_root: Path, *, check_target_root: Optional[Path] = None
 ) -> Tuple[str, bool]:
+    cache = _ACTIVE_PORTABLE_PATH_CACHE.get()
+    cache_key: Optional[Tuple[str, str, Optional[str]]] = None
+    if cache is not None:
+        cache_key = (
+            value,
+            str(origin_root),
+            str(check_target_root) if check_target_root is not None else None,
+        )
+        cached = cache.arg_normalized.get(cache_key)
+        if cached is not None:
+            return cached
     rel = _inside_root_rel(value, origin_root, check_symlink_escape=check_target_root)
     if rel is not None:
-        return (PROJECT_ROOT_TOKEN if rel == "." else f"{PROJECT_ROOT_TOKEN}/{rel}"), True
-    bundled = normalize_bundle_path(value)
-    if bundled.startswith("bundle:"):
-        return bundled, True
-    return value, False
+        outcome = (PROJECT_ROOT_TOKEN if rel == "." else f"{PROJECT_ROOT_TOKEN}/{rel}"), True
+    else:
+        b_root = cache.bundle_root_resolved if cache is not None else bundle_root()
+        bundled = _normalize_bundle_cached(value, b_root, cache)
+        if bundled.startswith("bundle:"):
+            outcome = (bundled, True)
+        else:
+            outcome = (value, False)
+    if cache is not None and cache_key is not None:
+        cache.arg_normalized[cache_key] = outcome
+    return outcome
 
 
 def _replace_root_value(
@@ -419,13 +563,18 @@ def _relocate_arguments(
 
 
 def _normalize_arguments_portable(
-    arguments: Sequence[str], project_root: Path
+    arguments: Sequence[str],
+    project_root: Path,
+    *,
+    resolved_root: Optional[Path] = None,
 ) -> Tuple[List[str], bool]:
     """Normalize compiler args for ``portable_command_identity``; return ``(args, portable_ok)``."""
     out: List[str] = []
     portable_ok = True
     idx = 0
-    resolved_root = project_root.resolve()
+    if resolved_root is None:
+        cache = _ACTIVE_PORTABLE_PATH_CACHE.get()
+        resolved_root = _resolve_cached(str(project_root), cache) or project_root.resolve()
     while idx < len(arguments):
         arg = str(arguments[idx])
         if arg in _MACRO_FLAGS_WITH_ARG and idx + 1 < len(arguments):
@@ -471,30 +620,39 @@ def _normalize_arguments_portable(
 
 
 def portable_command_identity(
-    command: Mapping[str, Any], project_root: Path
+    command: Mapping[str, Any],
+    project_root: Path,
+    *,
+    resolved_root: Optional[Path] = None,
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """Return ``(normalized_command_identity, '')`` or ``(None, reason)`` if non-portable."""
-    root = Path(project_root).resolve()
+    if resolved_root is None:
+        cache = _ACTIVE_PORTABLE_PATH_CACHE.get()
+        root = _resolve_cached(str(project_root), cache) or Path(project_root).resolve()
+    else:
+        root = resolved_root
     source = str(command.get("source") or "")
     directory = str(command.get("directory") or "")
     arguments = command.get("arguments")
     if not source or not isinstance(arguments, list):
         return None, "missing_command_fields"
-    norm_args, ok = _normalize_arguments_portable(arguments, root)
+    norm_args, ok = _normalize_arguments_portable(arguments, root, resolved_root=root)
     if not ok:
         return None, "macro_embeds_project_root"
     responses: Dict[str, str] = {}
     for rsp_path, rsp_digest in (command.get("response_files") or {}).items():
-        responses[portable_path_token(str(rsp_path), root)] = str(rsp_digest)
+        responses[portable_path_token(str(rsp_path), root, resolved_root=root)] = str(rsp_digest)
     env: Dict[str, str] = {}
     for key, val in (command.get("environment") or {}).items():
         env[str(key)] = os.pathsep.join(
-            portable_path_token(part, root) for part in str(val).split(os.pathsep) if part
+            portable_path_token(part, root, resolved_root=root)
+            for part in str(val).split(os.pathsep)
+            if part
         )
     return (
         {
-            "directory": portable_path_token(directory, root),
-            "source": portable_path_token(source, root),
+            "directory": portable_path_token(directory, root, resolved_root=root),
+            "source": portable_path_token(source, root, resolved_root=root),
             "arguments": norm_args,
             "response_files": responses,
             "environment": env,
@@ -503,16 +661,28 @@ def portable_command_identity(
     )
 
 
-def _normalize_nested_keys(value: Any, project_root: Path) -> Any:
+def _normalize_nested_keys(
+    value: Any,
+    project_root: Path,
+    *,
+    resolved_root: Optional[Path] = None,
+) -> Any:
     if isinstance(value, Mapping):
         return {
-            portable_path_token(str(k), project_root): _normalize_nested_keys(v, project_root)
+            (
+                portable_path_token(k, project_root, resolved_root=resolved_root)
+                if isinstance(k, str) and k.startswith("/")
+                else str(k)
+            ): _normalize_nested_keys(v, project_root, resolved_root=resolved_root)
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_normalize_nested_keys(item, project_root) for item in value]
+        return [
+            _normalize_nested_keys(item, project_root, resolved_root=resolved_root)
+            for item in value
+        ]
     if isinstance(value, str) and value.startswith("/"):
-        return portable_path_token(value, project_root)
+        return portable_path_token(value, project_root, resolved_root=resolved_root)
     return value
 
 
@@ -531,32 +701,38 @@ def portable_build_context_id(
         or not isinstance(dependencies, Mapping)
     ):
         return ""
-    root = Path(project_root).resolve()
-    portable_cmd, reason = portable_command_identity(command, root)
-    if portable_cmd is None or reason:
-        return ""
-    portable_deps = {
-        portable_path_token(str(path), root): str(digest)
-        for path, digest in sorted(dependencies.items())
-    }
-    manifest: Dict[str, Any] = {
-        "schema": PORTABLE_SCHEMA,
-        "command": portable_cmd,
-        "tool": portable_executable_identity(tool),
-        "dependencies": portable_deps,
-        "dependencies_complete": True,
-        "target": dict(context.get("target") or {}),
-        "link_target": (
-            _normalize_nested_keys(context["link_target"], root)
-            if context.get("link_target")
-            else None
-        ),
-    }
-    if context.get("include_probes") is not None:
-        manifest["include_probes"] = _normalize_nested_keys(context["include_probes"], root)
-    if context.get("include_lookups") is not None:
-        manifest["include_lookups"] = _normalize_nested_keys(context["include_lookups"], root)
-    return _digest_json(manifest)
+    with portable_path_pass():
+        cache = _ACTIVE_PORTABLE_PATH_CACHE.get()
+        root = _resolve_cached(str(project_root), cache) or Path(project_root).resolve()
+        portable_cmd, reason = portable_command_identity(command, root, resolved_root=root)
+        if portable_cmd is None or reason:
+            return ""
+        portable_deps = {
+            portable_path_token(str(path), root, resolved_root=root): str(digest)
+            for path, digest in sorted(dependencies.items())
+        }
+        manifest: Dict[str, Any] = {
+            "schema": PORTABLE_SCHEMA,
+            "command": portable_cmd,
+            "tool": portable_executable_identity(tool),
+            "dependencies": portable_deps,
+            "dependencies_complete": True,
+            "target": dict(context.get("target") or {}),
+            "link_target": (
+                _normalize_nested_keys(context["link_target"], root, resolved_root=root)
+                if context.get("link_target")
+                else None
+            ),
+        }
+        if context.get("include_probes") is not None:
+            manifest["include_probes"] = _normalize_nested_keys(
+                context["include_probes"], root, resolved_root=root
+            )
+        if context.get("include_lookups") is not None:
+            manifest["include_lookups"] = _normalize_nested_keys(
+                context["include_lookups"], root, resolved_root=root
+            )
+        return _digest_json(manifest)
 
 
 def infer_origin_root(rows: Sequence[Mapping[str, Any]], current_root: Path) -> Optional[Path]:

@@ -209,6 +209,7 @@ const ZSCOPE_UI_LABELS = {
   unknown: '未知',
   supports_vision: '支持图像输入',
   max_tokens: '最大输出长度（token）',
+  context_window: '上下文窗口容量（token）',
   timeout: '超时时间（秒）',
   max_retries: '最多重试次数',
   base_url_rate_limit_per_minute: '每个地址每分钟请求上限',

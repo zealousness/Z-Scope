@@ -334,27 +334,49 @@ scan:
 
 ### 1. 模型连接（`llms`）
 
-至少需要一组名为 `default` 的配置。可以添加其他配置，分别给不同任务使用。
+至少需要一组名为 `default` 的配置。可以添加多个命名 profile，通过 `scan.llm_profiles` 分别绑定不同 Agent 角色。每个 profile 支持**多提供商池（`providers`，推荐）**或**扁平写法（`base_urls` + `models` + `api_key`/`api_keys`）**，二者互斥。
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
-| `base_urls` | 必填 | 兼容 OpenAI 接口的服务地址列表，优先使用较空闲的地址 |
-| `models` | 必填 | 模型名列表，按顺序尝试 |
-| `api_key` / `api_keys` | 二选一 | 一个密钥用 `api_key`，多个密钥用 `api_keys` 列表。支持 `${变量名}` |
+| `providers` | 与扁平写法二选一 | 推荐：以唯一 `base_url` 为索引的提供商列表。每项含 `base_url`、`api_key`/`api_keys`、`models`（字符串或 `{id, rate_limit_per_minute, max_concurrent_requests, context_window}`），以及可选 `rate_limit_per_minute` / `max_concurrent_requests` / `supports_structured_output` |
+| `base_urls` | 扁平写法必填 | 兼容 OpenAI 接口的服务地址列表，优先使用较空闲的地址 |
+| `models` | 扁平写法必填 | 模型名列表；并发与限流/异常退避时在同池内主动切换利用 |
+| `api_key` / `api_keys` | 扁平写法二选一 | 一个密钥用 `api_key`，多个密钥用 `api_keys` 列表。支持 `${变量名}` |
+| `model_rate_limits_per_minute` | `{}` | 按精确模型 ID 配置每分钟请求数上限（如 `{"model-a": 30}`） |
 | `max_tokens` | `8192` | 单次回复最多生成的 token 数 |
 | `context_window` | `192000` | 单次请求中输入和输出合计的容量，请按模型实际限制填写 |
 | `model_context_windows` | `{}` | 用完整模型名单独指定容量 |
 | `timeout` | `120` | 单次请求的超时秒数，`null` 表示不限时 |
-| `max_retries` | `2` | 遇到网络故障、服务过载等临时错误时的重试次数 |
-| `retry_until_available` | `false` | 常规重试用尽后，是否继续等待服务恢复 |
-| `base_url_rate_limit_per_minute` | 不限 | 每组地址和密钥每分钟最多发出的请求数 |
+| `max_retries` | `2` | 遇到网络故障、服务过载等临时错误时每条路由的重试次数 |
+| `retry_until_available` | `false` | 常规重试用尽后，是否在全路由池（所有 `base_url` / `api_key` / `models`）内持续切换等待恢复 |
+| `base_url_rate_limit_per_minute` | 不限 | 每组地址和密钥每分钟最多发出的聚合请求数 |
 | `base_url_max_concurrent_requests` | 不限 | 每组地址和密钥同时处理的请求上限 |
 | `supports_structured_output` | `false` | 模型支持 `response_format` 时可开启 JSON 格式输出 |
 | `supports_vision` | `false` | 模型能否接收图片，识别扫描版 PDF 时需要开启 |
 
-**同一地址有两个密钥时**，把上面示例的 `api_key` 一行替换为 `api_keys: ["${Z_SCOPE_API_KEY_1}", "${Z_SCOPE_API_KEY_2}"]`。假设每个密钥的并发上限是 4，这个地址合计最多同时处理 8 个请求，还会受全局并发上限约束。
+**多提供商 / 多密钥 / 多模型池示例（推荐）**：
 
-一个密钥也可以配多个地址。如果地址和密钥都有多个，两份列表长度必须相同，第一项配第一项，依此类推。
+```yaml
+llms:
+  validator_pool:
+    providers:
+      - base_url: "${PROVIDER_A_URL}"
+        api_keys: ["${PROVIDER_A_KEY_1}", "${PROVIDER_A_KEY_2}"]
+        models:
+          - id: "model-fast-a"
+            rate_limit_per_minute: 30
+          - id: "model-fast-b"
+            rate_limit_per_minute: 60
+        max_concurrent_requests: 8
+      - base_url: "${PROVIDER_B_URL}"
+        api_key: "${PROVIDER_B_KEY}"
+        models: ["provider-b/model-c"]
+    retry_until_available: true
+```
+
+单个模型路由撞 429、限流或临时异常时会主动冷却该 `(base_url, api_key, model)` 并立即切换同池其他可用模型、密钥或提供商；仅当某 `base_url` 下全部模型和密钥均不可用时才触发整个 `base_url` 退避。
+
+**扁平写法配多个密钥时**，把 `api_key` 替换为 `api_keys: ["${Z_SCOPE_API_KEY_1}", "${Z_SCOPE_API_KEY_2}"]`。一个密钥也可以配多个地址；如果地址和密钥都有多个，两份列表长度必须相同并按下标配对。
 
 ### 2. 工程与入口（`project`）
 
@@ -429,7 +451,7 @@ scan:
 |---|---|---|
 | `scan.preset` | `fast` | `fast`、`balanced`、`deep`。Java 只支持 `fast`。命令行的 `--scan-depth` 只覆盖本次选择 |
 | `scan.task` | 空字符串 | 用文字说明本次关注的范围。留空时使用当前语言的全部适用检查 |
-| `scan.llm_profiles` | `default` | 为 `modeling`、`analysis`、`validation` 分别指定模型配置 |
+| `scan.llm_profiles` | `default` | 为 `modeling`、`analysis`、`validation` 以及可选 `wiki_compiler`、`review_memory` 分别指定模型配置 |
 | `scan.reproduction` | `off` | 可选的动态复现功能目前仅适用于部分 Linux C/C++ 工程。未能复现的问题仍需核对 |
 | `scan.focus` | 预留 | 当前不影响实际检查范围 |
 | `execution.timezone` | 未指定 | 时区名，例如 `Asia/Taipei`。填写 `stop_at` 时必填 |

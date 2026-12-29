@@ -101,8 +101,31 @@ def _env_input(raw: str | dict[str, str] | None) -> dict[str, str]:
     return values
 
 
+def _stash_secret(
+    raw_value: Any,
+    *,
+    var_name: str,
+    environment: Mapping[str, str],
+    values: dict[str, str],
+    label: str,
+) -> str:
+    from .support import _expand_env
+
+    expanded = _expand_env(raw_value, environment=environment)
+    if not isinstance(expanded, str) or not expanded.strip():
+        raise ValueError(f"Invalid {label}")
+    values[var_name] = expanded
+    return "${" + var_name + "}"
+
+
 def configure(
-    path: Path, profiles: dict[str, Any] | None, env: str | dict[str, str] | None = None
+    path: Path,
+    profiles: dict[str, Any] | None,
+    env: str | dict[str, str] | None = None,
+    *,
+    llm_profiles: dict[str, str] | None = None,
+    vision_llm_ref: str | None = None,
+    set_vision_llm_ref: bool = False,
 ) -> dict[str, Any]:
     from .editor import save_document_data
     from .semantics_workflow import project_activity
@@ -110,22 +133,109 @@ def configure(
     from .v3 import parse_user_config_v3_document
 
     uploaded = _env_input(env)
-    if profiles is None and not uploaded:
-        raise ValueError("Provide named profiles or env assignments")
+    if profiles is None and not uploaded and llm_profiles is None and not set_vision_llm_ref:
+        raise ValueError("Provide named profiles, llm_profiles, vision_llm_ref, or env assignments")
     if profiles is not None and (not isinstance(profiles, dict) or not profiles):
         raise ValueError("profiles must be a non-empty mapping")
+    if llm_profiles is not None and (
+        not isinstance(llm_profiles, dict)
+        or not all(isinstance(k, str) and isinstance(v, str) and v.strip() for k, v in llm_profiles.items())
+    ):
+        raise ValueError("llm_profiles must map role names to non-empty profile names")
     with project_activity(path.parent, wait_seconds=0.5):
         document = load_yaml_unique(path)
+        llms_doc = document.setdefault("llms", {})
+        if not isinstance(llms_doc, dict):
+            raise ValueError("llms must be a mapping")
         location = env_path(path)
         previous = _read(location) or _read(legacy_env_path(path))
         values = {**previous, **uploaded}
-        updates = document["llms"] if profiles is None else profiles
+        updates = llms_doc if profiles is None and uploaded else (profiles or {})
         environment = {**os.environ, **previous, **uploaded}
         prefix = "ZSCOPE_" + uuid.uuid4().hex[:16].upper()
         for idx, (name, supplied) in enumerate(updates.items()):
             if not isinstance(supplied, dict):
                 raise ValueError(f"Expected an object for profile {name}")
-            profile = {**document["llms"].get(name, {}), **supplied}
+            existing = llms_doc.get(name, {}) if isinstance(llms_doc.get(name), dict) else {}
+            profile = {**existing, **supplied}
+            if "providers" in supplied:
+                for flat_key in ("base_urls", "models", "api_key", "api_keys"):
+                    profile.pop(flat_key, None)
+            elif any(k in supplied for k in ("base_urls", "models", "api_key", "api_keys")):
+                profile.pop("providers", None)
+            if "providers" in profile:
+                raw_providers = profile["providers"]
+                if not isinstance(raw_providers, list) or not raw_providers:
+                    raise ValueError(f"Invalid providers for profile {name}")
+                stashed_providers: list[dict[str, Any]] = []
+                for p_idx, raw_provider in enumerate(raw_providers):
+                    if not isinstance(raw_provider, dict):
+                        raise ValueError(f"Invalid providers[{p_idx}] for profile {name}")
+                    provider = dict(raw_provider)
+                    if "api_key" in provider and "api_keys" in provider:
+                        raise ValueError(
+                            f"Profile {name} providers[{p_idx}] must specify either api_key or api_keys"
+                        )
+                    if "base_url" not in provider:
+                        raise ValueError(f"Missing base_url in profile {name} providers[{p_idx}]")
+                    provider["base_url"] = _stash_secret(
+                        provider["base_url"],
+                        var_name=f"{prefix}_{idx}_P{p_idx}_BASE_URL",
+                        environment=environment,
+                        values=values,
+                        label=f"providers[{p_idx}].base_url",
+                    )
+                    if "api_keys" in provider:
+                        raw_keys = _expand_env(provider["api_keys"], environment=environment)
+                        if (
+                            not isinstance(raw_keys, list)
+                            or not raw_keys
+                            or not all(isinstance(v, str) and v.strip() for v in raw_keys)
+                        ):
+                            raise ValueError(f"Invalid providers[{p_idx}].api_keys")
+                        key_refs = []
+                        for k_idx, key_val in enumerate(raw_keys):
+                            var = f"{prefix}_{idx}_P{p_idx}_API_KEY_{k_idx}"
+                            values[var] = key_val
+                            key_refs.append("${" + var + "}")
+                        provider["api_keys"] = key_refs
+                    elif "api_key" in provider:
+                        provider["api_key"] = _stash_secret(
+                            provider["api_key"],
+                            var_name=f"{prefix}_{idx}_P{p_idx}_API_KEY",
+                            environment=environment,
+                            values=values,
+                            label=f"providers[{p_idx}].api_key",
+                        )
+                    else:
+                        raise ValueError(
+                            f"Missing api_key or api_keys in profile {name} providers[{p_idx}]"
+                        )
+                    raw_models = provider.get("models")
+                    if not isinstance(raw_models, list) or not raw_models:
+                        raise ValueError(f"Invalid providers[{p_idx}].models")
+                    expanded_models: list[Any] = []
+                    for m_idx, item in enumerate(raw_models):
+                        if isinstance(item, str):
+                            expanded = _expand_env(item, environment=environment)
+                            if not isinstance(expanded, str) or not expanded.strip():
+                                raise ValueError(f"Invalid providers[{p_idx}].models[{m_idx}]")
+                            expanded_models.append(expanded)
+                        elif isinstance(item, dict):
+                            model_entry = dict(item)
+                            if "id" in model_entry:
+                                model_entry["id"] = _expand_env(
+                                    model_entry["id"], environment=environment
+                                )
+                            expanded_models.append(model_entry)
+                        else:
+                            raise ValueError(f"Invalid providers[{p_idx}].models[{m_idx}]")
+                    provider["models"] = expanded_models
+                    stashed_providers.append(provider)
+                profile["providers"] = stashed_providers
+                llms_doc[name] = profile
+                continue
+
             if "api_key" in supplied and "api_keys" in supplied:
                 raise ValueError(f"Profile {name} must specify either api_key or api_keys")
             if "api_keys" in supplied:
@@ -154,7 +264,24 @@ def configure(
                     values[var] = value
                     refs.append("${" + var + "}")
                 profile[field] = refs[0] if field == "api_key" else refs
-            document["llms"][name] = profile
+            llms_doc[name] = profile
+        if llm_profiles is not None:
+            scan_doc = document.setdefault("scan", {})
+            if not isinstance(scan_doc, dict):
+                raise ValueError("scan must be a mapping")
+            bindings = dict(scan_doc.get("llm_profiles") or {})
+            bindings.update({k: v.strip() for k, v in llm_profiles.items()})
+            scan_doc["llm_profiles"] = bindings
+        if set_vision_llm_ref:
+            project_doc = document.setdefault("project", {})
+            if not isinstance(project_doc, dict):
+                raise ValueError("project must be a mapping")
+            wiki_doc = dict(project_doc.get("wiki") or {})
+            if vision_llm_ref is None or not str(vision_llm_ref).strip():
+                wiki_doc.pop("vision_llm_ref", None)
+            else:
+                wiki_doc["vision_llm_ref"] = str(vision_llm_ref).strip()
+            project_doc["wiki"] = wiki_doc
         parse_user_config_v3_document(
             path, _expand_env(document, environment={**os.environ, **values})
         )
@@ -169,4 +296,10 @@ def configure(
 
         names = {m.group(1) or m.group(2) for m in ENV_PATTERN.finditer(json.dumps(document))}
         _publish(location, {key: value for key, value in values.items() if key in names})
-    return {"profiles": list(updates), "env_path": str(location)}
+    result: dict[str, Any] = {"profiles": list(llms_doc), "env_path": str(location)}
+    if isinstance(document.get("scan"), dict) and document["scan"].get("llm_profiles"):
+        result["llm_profiles"] = dict(document["scan"]["llm_profiles"])
+    if isinstance(document.get("project"), dict) and isinstance(document["project"].get("wiki"), dict):
+        if "vision_llm_ref" in document["project"]["wiki"]:
+            result["vision_llm_ref"] = document["project"]["wiki"]["vision_llm_ref"]
+    return result

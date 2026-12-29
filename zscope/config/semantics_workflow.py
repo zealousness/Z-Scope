@@ -204,7 +204,38 @@ def project_inputs(root: Path, config_path: Path | None = None) -> dict[str, Any
     }
 
 
-def discovery_snapshot(config: Any, index: Any, document: Mapping[str, Any]) -> dict[str, Any]:
+def native_tool_snapshot(config: Any) -> dict[str, Any]:
+    """Capture the configured native clang indexer with portable bundle normalization."""
+    from ..common.portable import default_tool, normalize_bundle_path
+
+    tool = getattr(getattr(config, "indexing", None), "clang_indexer_path", "")
+    executable = shutil.which(str(tool or default_tool("zscope-clang-indexer")))
+    return {
+        "path": normalize_bundle_path(executable) if executable else None,
+        "sha256": revision(Path(executable)) if executable else None,
+    }
+
+
+def native_tool_current(tool: Mapping[str, Any] | None) -> bool:
+    """Verify a snapshot's native_tool entry, expanding portable bundle tokens."""
+    if not isinstance(tool, Mapping) or not tool.get("path"):
+        return True
+    from ..common.portable import expand_bundle_path
+
+    try:
+        resolved_tool = expand_bundle_path(str(tool["path"]))
+    except (ValueError, OSError):
+        return False
+    return revision(Path(resolved_tool)) == tool.get("sha256")
+
+
+def discovery_snapshot(
+    config: Any,
+    index: Any,
+    document: Mapping[str, Any],
+    *,
+    reuse_snapshot: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     root = Path(config.project.project_root)
     configured_path = getattr(config, "config_path", None)
     path = Path(configured_path) if configured_path else None
@@ -218,35 +249,63 @@ def discovery_snapshot(config: Any, index: Any, document: Mapping[str, Any]) -> 
             for context in contexts
         ):
             raise ProjectSemanticsError("native 编译实例尚未完整或已失效，请重新准备接口目录。")
-    tool = getattr(config.indexing, "clang_indexer_path", "")
-    from ..common.portable import default_tool
+    from ..retrieval.portable_identity import portable_build_context_id, portable_path_pass
 
-    from ..common.portable import normalize_bundle_path
-    from ..retrieval.portable_identity import portable_build_context_id
+    native_tool = native_tool_snapshot(config)
+    reusable_contexts: dict[str, Mapping[str, Any]] = {}
+    reusable_portable: Mapping[str, Any] = {}
+    reusable_lookups: Mapping[str, Any] = {}
+    if (
+        isinstance(reuse_snapshot, Mapping)
+        and reuse_snapshot.get("schema") == WORKFLOW_SCHEMA
+        and reuse_snapshot.get("native_tool") == native_tool
+    ):
+        raw_reusable_contexts = reuse_snapshot.get("contexts")
+        if isinstance(raw_reusable_contexts, list):
+            for ctx in raw_reusable_contexts:
+                if isinstance(ctx, Mapping) and ctx.get("build_context_id"):
+                    reusable_contexts[str(ctx["build_context_id"])] = ctx
+        if isinstance(reuse_snapshot.get("portable_contexts"), Mapping):
+            reusable_portable = reuse_snapshot["portable_contexts"]
+        if isinstance(reuse_snapshot.get("lookup_inputs"), Mapping):
+            reusable_lookups = reuse_snapshot["lookup_inputs"]
 
-    executable = shutil.which(str(tool or default_tool("zscope-clang-indexer")))
     path_state_cache: dict[Path, Any] = {}
     lookup_path_caches: dict[str, dict[Any, Any]] = {}
-    portable_contexts = {
-        str(context.get("build_context_id")): portable_build_context_id(context, root)
-        for context in contexts
-    }
+    portable_contexts: dict[str, str] = {}
+    lookup_inputs: dict[str, str | None] = {}
+    with portable_path_pass():
+        for context in contexts:
+            bid = str(context.get("build_context_id"))
+            matched_reuse = (
+                bid in reusable_contexts and reusable_contexts[bid] == context
+            )
+            reused_pid = reusable_portable.get(bid) if matched_reuse else None
+            if isinstance(reused_pid, str) and reused_pid:
+                portable_contexts[bid] = reused_pid
+            else:
+                pid = portable_build_context_id(context, root)
+                if pid:
+                    portable_contexts[bid] = pid
+
+            reused_lookup = reusable_lookups.get(bid) if matched_reuse else None
+            if isinstance(reused_lookup, str) and reused_lookup:
+                lookup_inputs[bid] = reused_lookup
+            else:
+                lookup_inputs[bid] = _lookup_inputs_digest(
+                    context,
+                    path_state_cache=path_state_cache,
+                    path_caches=lookup_path_caches,
+                )
+
     return {
         "schema": WORKFLOW_SCHEMA,
         "inputs": project_inputs(root, path),
         "contexts": contexts,
-        "portable_contexts": {k: v for k, v in portable_contexts.items() if v},
-        "lookup_inputs": {
-            str(context.get("build_context_id")): _lookup_inputs_digest(
-                context, path_state_cache=path_state_cache, path_caches=lookup_path_caches
-            )
-            for context in contexts
-        },
+        "portable_contexts": portable_contexts,
+        "lookup_inputs": lookup_inputs,
         "roots_digest": roots_digest(document),
-        "native_tool": {
-            "path": normalize_bundle_path(executable) if executable else None,
-            "sha256": revision(Path(executable)) if executable else None,
-        },
+        "native_tool": native_tool,
     }
 
 
@@ -603,12 +662,8 @@ def discovery_current(
                 ):
                     return False, "native 依赖或编译实例已失效，请重新发现。"
         tool = snapshot.get("native_tool") or {}
-        if tool.get("path"):
-            from ..common.portable import expand_bundle_path
-
-            resolved_tool = expand_bundle_path(str(tool["path"]))
-            if revision(Path(resolved_tool)) != tool.get("sha256"):
-                return False, "native 工具已变化，请重新发现。"
+        if not native_tool_current(tool):
+            return False, "native 工具已变化，请重新发现。"
     except (OSError, ValueError, KeyError, TypeError) as exc:
         return False, f"发现证据不可核验：{exc}"
     # Read-only consumers can use the exact archive just verified. Reopening

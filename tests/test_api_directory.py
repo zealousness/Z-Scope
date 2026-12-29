@@ -632,6 +632,24 @@ def test_checked_references_and_retry(tmp_path):
     assert explain(cards, DocsClient(), tmp_path)["requests"] == 1
 
 
+def test_explanations_do_not_retry_deterministic_400_and_trip_circuit_breaker(tmp_path):
+    cards = build_directory(tmp_path, MacroIndex(tmp_path, 8), ["b"], {}, {})["groups"]
+    calls = 0
+
+    class Broken400:
+        effective_max_concurrent_requests = 1
+
+        def chat_completion(self, messages, **kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("All models failed. Last error: HTTP 400: request rejected")
+
+    stats = explain(cards, Broken400(), tmp_path)
+    assert calls == 5
+    assert stats["requests"] == 5
+    assert stats["errors"] == 8
+
+
 def test_decisions_survive_ranking_but_not_definition_or_build_changes(tmp_path):
     index = MacroIndex(tmp_path)
 

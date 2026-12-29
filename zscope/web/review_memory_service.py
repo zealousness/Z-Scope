@@ -620,7 +620,10 @@ class ReviewMemoryService:
                 return evaluate_rebuttal_quality(text, finding)
             if not self.config or not self.settings.llm_enabled:
                 raise ValueError("请先配置并启用模型")
-            client = LLMClient.from_profile(self.config, "default")
+            from ..config.config import resolve_llm_profile_ref
+
+            profile = resolve_llm_profile_ref(self.config, "review_memory")
+            client = LLMClient.from_profile(self.config, profile)
             try:
                 return refine_rebuttal_with_llm(finding, text, client)
             finally:

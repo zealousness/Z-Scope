@@ -2473,3 +2473,234 @@ def test_primitive_tasks_compacts_discovery_result_json(project, monkeypatch):
     assert "function_fact_summaries" not in saved["receipt"]
     assert "behaviour_summaries" not in saved["receipt"]
     assert saved["merge"] == {"added": 1}
+
+
+def test_portable_bundle_native_tool_validation_and_discovery_publish(project, monkeypatch):
+    from zscope.config import semantics_workflow as sw
+    from zscope.orchestration import primitive_discovery as pd
+
+    bundle = project.root.parent / "portable-bundle"
+    (bundle / "bin").mkdir(parents=True)
+    launcher = bundle / "bin" / "zscope-launch"
+    launcher.write_bytes(b"#!/bin/sh\nexit 0\n")
+    launcher.chmod(0o755)
+    indexer = bundle / "bin" / "zscope-clang-indexer"
+    indexer.symlink_to("zscope-launch")
+    (bundle / "bundle.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "zscope.portable.v1",
+                "profile": "cpp",
+                "tools": {
+                    "zscope-clang-indexer": "bin/zscope-clang-indexer",
+                    "clangd": "bin/zscope-clang-indexer",
+                    "gclang": "bin/zscope-clang-indexer",
+                    "get-bc": "bin/zscope-clang-indexer",
+                    "llvm-link": "bin/zscope-clang-indexer",
+                    "wpa": "bin/zscope-clang-indexer",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("Z_SCOPE_BUNDLE_ROOT", str(bundle))
+
+    config = ConfigLoader.load(str(project.config_path), read_only=True)
+    config.indexing.clang_indexer_path = str(indexer)
+    tool_snap = sw.native_tool_snapshot(config)
+    assert tool_snap["path"] == "bundle:bin/zscope-launch"
+    assert tool_snap["sha256"] == revision(launcher)
+    assert sw.native_tool_current(tool_snap) is True
+    assert sw.native_tool_current({"path": "bundle:../outside", "sha256": "abc"}) is False
+
+    # Issue 1: SemanticsService._inventory() must expand bundle: native_tool paths.
+    ctx = {
+        "build_context_id": "b1",
+        "status": "indexed",
+        "dependencies_complete": True,
+        "command": {
+            "source": str(project.root / "unit.c"),
+            "directory": str(project.root),
+            "arguments": ["clang", "-c", str(project.root / "unit.c")],
+            "response_files": {},
+            "environment": {},
+        },
+        "tool": {"path": str(launcher), "sha256": tool_snap["sha256"]},
+        "dependencies": {str(project.root / "unit.c"): revision(project.root / "unit.c")},
+    }
+    inv_snapshot = {
+        "schema": sw.WORKFLOW_SCHEMA,
+        "inputs": sw.project_inputs(project.root, project.config_path),
+        "contexts": [ctx],
+        "portable_contexts": {"b1": "a" * 64},
+        "lookup_inputs": {"b1": "b" * 64},
+        "roots_digest": sw.roots_digest(project.read()[1]),
+        "native_tool": tool_snap,
+    }
+    inv_file = project.tasks.directory / "inv-portable.json"
+    inv_file.parent.mkdir(parents=True, exist_ok=True)
+    inv_file.write_text(
+        json.dumps(
+            {
+                "mode": "inventory",
+                "snapshot": inv_snapshot,
+                "symbols": [
+                    {
+                        "id": "sym-1",
+                        "name": "allocate",
+                        "signature": "void *(unsigned long)",
+                        "usr": "c:@F@allocate",
+                        "file": "unit.c",
+                        "build_context_id": "b1",
+                        "target_id": "main",
+                        "line": 1,
+                        "parameter_count": 1,
+                    }
+                ],
+                "coverage_gaps": [],
+                "skipped_symbol_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with project.tasks.connection() as con:
+        con.execute(
+            "INSERT INTO tasks(id, request_id, payload, data) VALUES (?, ?, ?, ?)",
+            (
+                "inv-portable",
+                "inv-portable",
+                "p",
+                json.dumps(
+                    {
+                        "id": "inv-portable",
+                        "mode": "inventory",
+                        "status": "completed",
+                        "created_at": time.time(),
+                        "result_ref": inv_file.relative_to(project.root).as_posix(),
+                    }
+                ),
+            ),
+        )
+    monkeypatch.setattr(sw, "_discovery_context_current", lambda *a, **k: True)
+    inventory = project._inventory()
+    assert inventory["current"] is True
+    assert len(inventory["symbols"]) == 1
+
+    # Unsetting Z_SCOPE_BUNDLE_ROOT must fail closed.
+    monkeypatch.delenv("Z_SCOPE_BUNDLE_ROOT")
+    assert project._inventory()["current"] is False
+    monkeypatch.setenv("Z_SCOPE_BUNDLE_ROOT", str(bundle))
+
+    # Issue 3: discovery_snapshot reuses matching portable_contexts and lookup_inputs from inventory.
+    class _FakeIndex:
+        def get_build_contexts(self):
+            return [ctx]
+
+    monkeypatch.setattr(
+        "zscope.retrieval.build_context.context_input_status", lambda *a, **k: "current"
+    )
+    monkeypatch.setattr(
+        "zscope.orchestration.instance_semantics_context._native_inputs_current",
+        lambda *a, **k: True,
+    )
+    portable_calls = 0
+    lookup_calls = 0
+
+    def fail_portable(*a, **k):
+        nonlocal portable_calls
+        portable_calls += 1
+        return "recomputed-portable"
+
+    def fail_lookup(*a, **k):
+        nonlocal lookup_calls
+        lookup_calls += 1
+        return "recomputed-lookup"
+
+    monkeypatch.setattr("zscope.retrieval.portable_identity.portable_build_context_id", fail_portable)
+    monkeypatch.setattr(sw, "_lookup_inputs_digest", fail_lookup)
+
+    reused = sw.discovery_snapshot(config, _FakeIndex(), project.read()[1], reuse_snapshot=inv_snapshot)
+    assert portable_calls == 0
+    assert lookup_calls == 0
+    assert reused["portable_contexts"] == {"b1": "a" * 64}
+    assert reused["lookup_inputs"] == {"b1": "b" * 64}
+    assert reused["native_tool"] == tool_snap
+
+    # Changing a context forces recomputation instead of stale reuse.
+    mutated_ctx = {**ctx, "dependencies": {str(project.root / "unit.c"): "different"}}
+    class _MutatedIndex:
+        def get_build_contexts(self):
+            return [mutated_ctx]
+
+    recomputed = sw.discovery_snapshot(
+        config, _MutatedIndex(), project.read()[1], reuse_snapshot=inv_snapshot
+    )
+    assert portable_calls == 1
+    assert lookup_calls == 1
+    assert recomputed["portable_contexts"] == {"b1": "recomputed-portable"}
+    assert recomputed["lookup_inputs"] == {"b1": "recomputed-lookup"}
+
+    # Issue 5: _discover_locked end-to-end publish succeeds under Z_SCOPE_BUNDLE_ROOT
+    # and reuses the completed inventory snapshot's portable_contexts & lookup_inputs.
+    from types import SimpleNamespace
+    from zscope.semantics.contracts import ContractRegistry
+    from zscope.semantics.models import LocalPatternSemantics
+
+    source = project.root / "unit.c"
+    fact_row = _synthetic_program_function(
+        source, name="allocate", usr="c:@F@allocate", line=1, end_line=1
+    )
+
+    class _FullFakeIndex:
+        def get_build_contexts(self):
+            return [ctx]
+
+        def get_compilation_facts(self, build, *, kinds=()):
+            if "macro" in kinds:
+                return []
+            return [fact_row] if "program_function" in kinds else []
+
+    monkeypatch.setattr(
+        "zscope.orchestration.primitive_discovery.freeze_instance_context",
+        lambda **kwargs: SimpleNamespace(
+            unavailable={},
+            snapshots={
+                scope.identity: SimpleNamespace(scope=scope) for scope in kwargs["scopes"]
+            },
+        ),
+    )
+    monkeypatch.setattr(
+        "zscope.orchestration.primitive_discovery.materialize_effect_semantics",
+        lambda snapshot: (LocalPatternSemantics(contracts=ContractRegistry()), {}),
+    )
+    monkeypatch.setattr(
+        "zscope.orchestration.primitive_contract_proposals.propose_contracts",
+        lambda *args, **kwargs: (
+            list(kwargs.get("existing") or []),
+            {"schema": "synthetic", "errors": []},
+        ),
+    )
+    project.post("/api/semantics/declare", {**base(project), "declaration": "none_known"})
+    portable_calls = 0
+    lookup_calls = 0
+    discovered = pd.discover_project_primitives(config, _FullFakeIndex())
+    assert portable_calls == 0
+    assert lookup_calls == 0
+    assert discovered["receipt"]["workflow"]["native_tool"] == tool_snap
+    assert discovered["receipt"]["workflow"]["portable_contexts"] == {"b1": "a" * 64}
+    assert discovered["receipt"]["workflow"]["lookup_inputs"] == {"b1": "b" * 64}
+    assert discovered["receipt"]["evidence_ref"]
+    assert sw.native_tool_current(discovered["receipt"]["workflow"]["native_tool"]) is True
+
+    # Mutating the bundled tool mid-discovery must raise SemanticsConflict naming the tool.
+    def _mutate_tool_during_proposals(*args, **kwargs):
+        launcher.write_bytes(b"#!/bin/sh\nexit 1\n")
+        return list(kwargs.get("existing") or []), {"schema": "synthetic", "errors": []}
+
+    monkeypatch.setattr(
+        "zscope.orchestration.primitive_contract_proposals.propose_contracts",
+        _mutate_tool_during_proposals,
+    )
+    with pytest.raises(sw.SemanticsConflict, match="native 工具已变化"):
+        pd.discover_project_primitives(config, _FullFakeIndex())
+    assert sw.native_tool_current(discovered["receipt"]["workflow"]["native_tool"]) is False

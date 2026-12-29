@@ -341,7 +341,7 @@ window.ZScopeSemantics = {
   semPrimitive: {symbol_id:'', role:'allocator', lock_mode:'exclusive', carrier:'return', argument:0, dereference:0, members:'', resource_family:'malloc', pairs:'', condition:'always'},
   semWorkbook: 'user_config.xlsx', semMigrationReport: null,
   semStageLabel(stage) { return ({checking:'正在核对发现结果',missing:'创建语义文档',undeclared:'声明项目原语',needs_discovery:'需要自动发现',needs_rediscovery:'输入已变化 · 需要重新发现',discovering:'原语准备正在执行',needs_review:'等待人工审阅',ready:'扫描就绪',not_applicable:'Java · 不适用'})[stage] || '读取状态'; },
-  semTaskLabel(stage) { return ({queued:'等待执行',running:'执行中',preparing_index:'准备 native 索引',native_inventory:'整理接口目录',api_directory:'编写接口与宏说明',binding_primitives:'绑定项目原语',discovering_wrappers:'发现包装接口',macros_pointers_dispatchers:'核对宏、指针和 dispatcher',model_contract_proposals:'LLM 契约提取',model_review:'模型初审（仅建议）',model_unavailable:'模型不可用，保留确定性候选',merging:'校验并合并结果',completed:'已完成',failed:'执行失败',cancelled:'已取消',cancelling:'正在取消',publishing:'发布结果'})[stage] || stage; },
+  semTaskLabel(stage) { return ({queued:'等待执行',running:'执行中',preparing_index:'准备 native 索引',native_inventory:'整理接口目录',api_directory:'编写接口与宏说明',binding_primitives:'绑定项目原语',discovering_wrappers:'发现包装接口',macros_pointers_dispatchers:'核对宏、指针和 dispatcher',model_contract_proposals:'LLM 契约提取',model_proposals_failed:'模型提案全部失败（已降级保留确定性候选）',model_review:'模型初审（仅建议）',model_unavailable:'模型不可用，保留确定性候选',merging:'校验并合并结果',completed:'已完成',failed:'执行失败',cancelled:'已取消',cancelling:'正在取消',publishing:'发布结果'})[stage] || stage; },
   semProposalProgress(task) {
     if (!task.proposal_progress) return '';
     const prefix = task.stage === 'model_contract_proposals' ? '' : 'LLM 契约提取 · ';
@@ -349,9 +349,12 @@ window.ZScopeSemantics = {
   },
   semTaskDetails(stage, details) {
     if(stage==='api_directory' && details?.remaining!=null)return '已整理 '+details.completed+'/'+details.eligible+' 组 · 剩余 '+details.remaining;
+    if (stage === 'model_proposals_failed') return `警告：模型提案全部失败（失败 ${details?.failed ?? 0}/${details?.eligible ?? 0}，0 成功）${details?.error ? ' · ' + details.error : ''}`;
     if (stage !== 'model_contract_proposals' || details?.remaining == null) return JSON.stringify(details);
-    const {completed, eligible, cache_hits, failed, remaining} = details;
-    return `已处理 ${completed}/${eligible} · 缓存命中 ${cache_hits} · 失败 ${failed} · 剩余 ${remaining}`;
+    const {completed, eligible, cache_hits, failed, remaining, circuit_open} = details;
+    const succeeded = details.succeeded ?? Math.max(0, (completed || 0) - (failed || 0));
+    const warn = circuit_open ? ' · 已熔断中止剩余请求' : (completed > 0 && failed === completed ? ' · 全部失败' : '');
+    return `已处理 ${completed}/${eligible} · 成功 ${succeeded} · 缓存命中 ${cache_hits} · 失败 ${failed} · 剩余 ${remaining}${warn}`;
   },
   semStatusLabel(status) { return ({pending:'待确认',stale:'已失效',confirmed:'已确认',rejected:'已拒绝'})[status] || status; },
   semRole(role) { return ({allocator:'申请资源',calloc:'清零申请',deallocator:'释放资源',reallocator:'重新分配',ownership_transfer:'所有权移交',reference_retention:'引用留存',io_acquire:'获取句柄/资源',io_release:'关闭句柄/资源',lock:'加锁',unlock:'解锁',lock_init:'初始化锁',lock_destroy:'销毁锁',lock_state:'锁状态',lock_wait:'条件等待/释锁',condition_init:'初始化条件变量',condition_destroy:'销毁条件变量',condition_signal:'通知/唤醒',thread_create:'创建线程',thread_release:'等待/分离线程',callback_register:'注册回调',copy:'拷贝/填充',send_sink:'发送/写出汇点',recv_source:'接收/读取源点',format_sink:'格式化输出汇点',command_sink:'命令执行汇点',standard_operation:'标准系统操作',borrow:'借出对象',return_to_pool:'归还到池',open:'获取句柄',close:'关闭句柄',query:'查询',init:'初始化',destroy:'销毁',reset:'重置',fini:'清理',allocate:'申请内存',release:'释放内存',bulk_reset:'整池重置',bulk_destroy:'整池销毁',resize:'调整大小',get:'可能获取',put:'可能归还',forward:'包装转发'})[role] || role; },

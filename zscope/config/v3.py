@@ -49,8 +49,11 @@ from .config import (
 from .support import (
     CPP_TOOL_KEYS,
     ENTRY_DISCOVERY_KEYS,
+    LLM_MODEL_SPEC_KEYS,
     LLM_PROFILE_KEYS,
+    LLM_PROVIDER_KEYS,
     PROJECT_OPTION_KEYS,
+    SCAN_LLM_PROFILE_ROLES,
     CONCURRENCY_KEYS,
     RULES_KEYS,
     COMPILE_FLAG_KEYS,
@@ -137,6 +140,8 @@ LOADER_ENFORCED_CONSTRAINTS = (
     "time; daylight-saving gaps and folds are rejected at resolution time",
     "project.targets ids must be unique across the list",
     "project.wiki.vision_llm_ref must reference a declared profile with supports_vision: true",
+    "llms.<profile>.providers base_url values must be unique within a profile; "
+    "within flat profiles, base_urls and api_keys must have equal length or one list must have one item",
     "the configuration directory is the only project root and target "
     "compile_commands anchor to that directory (filesystem semantics)",
     "string values are whitespace-normalized (stripped) before validation",
@@ -312,8 +317,22 @@ def _parse_v3_model(
     limits = dict(explicit)
     if execution.max_workers is not None:
         workers = execution.max_workers
-        profile = llms[scan.options.llm_profiles.validation]
-        endpoint_limit = profile.base_url_max_concurrent_requests
+        referenced_refs = {
+            ref
+            for ref in (
+                scan.options.llm_profiles.validation,
+                scan.options.llm_profiles.modeling,
+                scan.options.llm_profiles.analysis,
+                scan.options.llm_profiles.wiki_compiler,
+                scan.options.llm_profiles.review_memory,
+            )
+            if ref and ref in llms
+        } or {"default"}
+        explicit_caps = [
+            cap
+            for ref in referenced_refs
+            if (cap := llms[ref].explicit_slot_capacity()) is not None
+        ]
         limits.setdefault("entry_workers", workers)
         limits.setdefault("validator_workers", workers)
         limits.setdefault("wiki_compiler_workers", workers)
@@ -321,7 +340,7 @@ def _parse_v3_model(
             limits.setdefault("fast_static_workers", workers)
         limits.setdefault("evidence_completion_workers", min(workers, 4))
         # The endpoint cap remains independently enforced on every HTTP attempt.
-        limits.setdefault("llm_max_inflight", endpoint_limit * len(profile.endpoint_slots) if endpoint_limit else workers)
+        limits.setdefault("llm_max_inflight", max(explicit_caps) if explicit_caps else workers)
     concurrency = _parse_concurrency(limits, language=project.language)
     rules = _parse_rules(raw.get("rules"))
     return UserConfigV3(
@@ -1021,39 +1040,135 @@ def public_json_schema() -> Dict[str, Any]:
             "description": "Worker budget for unspecified concurrency fields",
         },
     }
+    model_spec_schema = _section_schema(
+        LLM_MODEL_SPEC_KEYS,
+        {
+            "id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Exact model ID accepted by this provider base_url",
+            },
+            "rate_limit_per_minute": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional per-(base_url, api_key, model) requests-per-minute cap",
+            },
+            "max_concurrent_requests": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional per-(base_url, api_key, model) in-flight request cap",
+            },
+            "context_window": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional input+output context window override for this model",
+            },
+        },
+        required=("id",),
+        description="One model entry with optional per-model rate/concurrency/context limits",
+    )
+    provider_schema = _section_schema(
+        LLM_PROVIDER_KEYS,
+        {
+            "base_url": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Unique OpenAI-compatible provider base_url inside this profile",
+            },
+            "api_key": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Single credential for this base_url (mutually exclusive with api_keys); ${VAR} expansion applies",
+            },
+            "api_keys": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+                "description": "Multiple credentials for this base_url, each tracked with independent RPM/concurrency/backoff; ${VAR} expansion applies",
+            },
+            "models": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "oneOf": [
+                        {"type": "string", "minLength": 1},
+                        model_spec_schema,
+                    ]
+                },
+                "description": "Model IDs served by this base_url (plain string or object with rate_limit_per_minute / max_concurrent_requests / context_window)",
+            },
+            "rate_limit_per_minute": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional aggregate requests-per-minute cap per (base_url, api_key) slot",
+            },
+            "max_concurrent_requests": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Optional aggregate in-flight request cap per (base_url, api_key) slot",
+            },
+            "supports_structured_output": {
+                "type": "boolean",
+                "description": "Optional override for response_format JSON schema support on this provider",
+            },
+        },
+        required=("base_url", "models"),
+        description="One base_url-indexed provider with its own api_key(s) and model list",
+        all_of=({"oneOf": [{"required": ["api_key"]}, {"required": ["api_keys"]}]},),
+    )
     profile_fields: Dict[str, Dict[str, Any]] = {
+        "providers": {
+            "type": "array",
+            "items": provider_schema,
+            "minItems": 1,
+            "description": (
+                "Recommended: list of base_url-indexed providers, each with its own api_key/api_keys, "
+                "models, and optional per-model rate_limit_per_minute. Mutually exclusive with flat "
+                "base_urls/models/api_key/api_keys. Requests spread across all healthy (base_url, api_key, model) "
+                "routes, switching models on 429/errors and backing off a base_url when all its models are unavailable"
+            ),
+        },
         "base_urls": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
             "minItems": 1,
-            "description": "OpenAI-compatible endpoints; least-busy-first routing",
+            "description": "Flat form: OpenAI-compatible endpoints (mutually exclusive with providers)",
         },
         "models": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
             "minItems": 1,
-            "description": "Candidate models in fallback order",
+            "description": "Flat form: model IDs shared across base_urls (mutually exclusive with providers)",
         },
         "api_key": {
             "type": "string",
             "minLength": 1,
-            "description": "Credential; ${VAR} expansion applies",
+            "description": "Flat form credential; ${VAR} expansion applies (mutually exclusive with api_keys/providers)",
         },
         "api_keys": {
             "type": "array",
             "items": {"type": "string", "minLength": 1},
             "minItems": 1,
-            "description": "Credentials in endpoint order; ${VAR} expansion applies",
+            "description": (
+                "Flat form credentials; broadcasts when one base_url is configured, otherwise must match "
+                "base_urls length positionally; ${VAR} expansion applies"
+            ),
+        },
+        "model_rate_limits_per_minute": {
+            "type": "object",
+            "propertyNames": {"minLength": 1},
+            "additionalProperties": {"type": "integer", "minimum": 1},
+            "description": "Optional per-model requests-per-minute overrides keyed by exact model ID",
         },
         "base_url_rate_limit_per_minute": {
             "type": "integer",
             "minimum": 1,
-            "description": "Optional per-endpoint rate limit",
+            "description": "Optional default aggregate per-(base_url, api_key) rate limit",
         },
         "base_url_max_concurrent_requests": {
             "type": "integer",
             "minimum": 1,
-            "description": "Optional per-endpoint in-flight cap",
+            "description": "Optional default aggregate per-(base_url, api_key) in-flight cap",
         },
         "max_tokens": {
             "type": "integer",
@@ -1082,12 +1197,12 @@ def public_json_schema() -> Dict[str, Any]:
             "type": "integer",
             "minimum": 0,
             "default": 2,
-            "description": "Retry count for failed requests",
+            "description": "Retry rounds per route for transient failures",
         },
         "retry_until_available": {
             "type": "boolean",
             "default": False,
-            "description": "Retry indefinitely on transient errors",
+            "description": "Keep retrying transient errors across all healthy routes until available or cancelled",
         },
         "supports_vision": {"type": "boolean", "default": False},
         "supports_structured_output": {
@@ -1178,13 +1293,16 @@ def public_json_schema() -> Dict[str, Any]:
         )
     scan_fields["task"] = {"type": "string", "default": ""}
     scan_fields["llm_profiles"] = _section_schema(
-        ("modeling", "analysis", "validation"),
+        SCAN_LLM_PROFILE_ROLES,
         {
-            key: {"type": "string", "default": "default"}
-            for key in ("modeling", "analysis", "validation")
+            "modeling": {"type": "string", "default": "default", "description": "Semantic modeling & primitive discovery profile"},
+            "analysis": {"type": "string", "default": "default", "description": "Active/hierarchical discovery & interface inference profile"},
+            "validation": {"type": "string", "default": "default", "description": "Validator & decision explanation profile"},
+            "wiki_compiler": {"type": "string", "description": "Optional Wiki compiler profile (falls back to llms.wiki_compiler then default)"},
+            "review_memory": {"type": "string", "description": "Optional Review Memory extraction/refinement profile (falls back to llms.review_memory then default)"},
         },
         required=(),
-        description="Role to named profile bindings; profiles must exist",
+        description="Role to named profile bindings; every referenced profile must exist in llms",
     )
     root_all_of = _preset_availability_conditionals()
     schema: Dict[str, Any] = {
@@ -1214,9 +1332,33 @@ def public_json_schema() -> Dict[str, Any]:
                 "additionalProperties": _section_schema(
                     tuple(LLM_PROFILE_KEYS),
                     profile_fields,
-                    required=("base_urls", "models"),
-                    description="One LLM profile",
-                    all_of=({"oneOf": [{"required": ["api_key"]}, {"required": ["api_keys"]}]},),
+                    required=(),
+                    description="One LLM profile (either base_url-indexed providers list or flat base_urls/models/api_key(s))",
+                    all_of=(
+                        {
+                            "oneOf": [
+                                {
+                                    "required": ["providers"],
+                                    "not": {
+                                        "anyOf": [
+                                            {"required": ["base_urls"]},
+                                            {"required": ["models"]},
+                                            {"required": ["api_key"]},
+                                            {"required": ["api_keys"]},
+                                        ]
+                                    },
+                                },
+                                {
+                                    "required": ["base_urls", "models"],
+                                    "not": {"required": ["providers"]},
+                                    "oneOf": [
+                                        {"required": ["api_key"]},
+                                        {"required": ["api_keys"]},
+                                    ],
+                                },
+                            ]
+                        },
+                    ),
                 ),
             },
             "project": _section_schema(
@@ -1344,9 +1486,28 @@ def reference_config_yaml(language: str = "c_cpp") -> str:
             '    api_key: "${Z_SCOPE_API_KEY}"\n'
             '    # api_keys: ["${Z_SCOPE_API_KEY_1}", "${Z_SCOPE_API_KEY_2}"]  # 与 api_key 二选一\n'
             "    max_tokens: 8192\n"
+            "    # context_window: 192000\n"
+            "    # base_url_rate_limit_per_minute: 60\n"
             "    base_url_max_concurrent_requests: 4\n"
+            "    # model_rate_limits_per_minute: {\"model-a\": 30, \"model-b\": 60}\n"
+            "    # retry_until_available: true\n"
             "    # supports_structured_output: true\n"
-            "    # supports_vision: false\n\n"
+            "    # supports_vision: false\n"
+            "  # 多提供商/多密钥/多模型池写法（推荐，按 base_url 索引，与 base_urls/models/api_key 互斥）：\n"
+            "  # validator_pool:\n"
+            "  #   providers:\n"
+            "  #     - base_url: \"${PROVIDER_A_URL}\"\n"
+            "  #       api_keys: [\"${PROVIDER_A_KEY_1}\", \"${PROVIDER_A_KEY_2}\"]\n"
+            "  #       models:\n"
+            "  #         - id: \"model-a\"\n"
+            "  #           rate_limit_per_minute: 30\n"
+            "  #         - id: \"model-b\"\n"
+            "  #           rate_limit_per_minute: 60\n"
+            "  #       max_concurrent_requests: 8\n"
+            "  #     - base_url: \"${PROVIDER_B_URL}\"\n"
+            "  #       api_key: \"${PROVIDER_B_KEY}\"\n"
+            "  #       models: [\"provider-b/model-c\"]\n"
+            "  #   retry_until_available: true\n\n"
             "project:\n"
             "  language: java\n"
             "  platform: linux_user\n"
@@ -1372,7 +1533,9 @@ def reference_config_yaml(language: str = "c_cpp") -> str:
             "  # llm_profiles:\n"
             "  #   modeling: default\n"
             "  #   analysis: default\n"
-            "  #   validation: default\n\n"
+            "  #   validation: default\n"
+            "  #   wiki_compiler: default\n"
+            "  #   review_memory: default\n\n"
             "# execution:\n"
             "#   timezone: Asia/Shanghai # stop_at 必须与 timezone 同时配置\n"
             "#   stop_at: \"08:00\"\n"
@@ -1392,9 +1555,28 @@ def reference_config_yaml(language: str = "c_cpp") -> str:
         '    api_key: "${Z_SCOPE_API_KEY}"\n'
         '    # api_keys: ["${Z_SCOPE_API_KEY_1}", "${Z_SCOPE_API_KEY_2}"]  # 与 api_key 二选一\n'
         "    max_tokens: 8192\n"
+        "    # context_window: 192000\n"
+        "    # base_url_rate_limit_per_minute: 60\n"
         "    base_url_max_concurrent_requests: 4\n"
+        "    # model_rate_limits_per_minute: {\"model-a\": 30, \"model-b\": 60}\n"
+        "    # retry_until_available: true\n"
         "    # supports_structured_output: true\n"
-        "    # supports_vision: false\n\n"
+        "    # supports_vision: false\n"
+        "  # 多提供商/多密钥/多模型池写法（推荐，按 base_url 索引，与 base_urls/models/api_key 互斥）：\n"
+        "  # validator_pool:\n"
+        "  #   providers:\n"
+        "  #     - base_url: \"${PROVIDER_A_URL}\"\n"
+        "  #       api_keys: [\"${PROVIDER_A_KEY_1}\", \"${PROVIDER_A_KEY_2}\"]\n"
+        "  #       models:\n"
+        "  #         - id: \"model-a\"\n"
+        "  #           rate_limit_per_minute: 30\n"
+        "  #         - id: \"model-b\"\n"
+        "  #           rate_limit_per_minute: 60\n"
+        "  #       max_concurrent_requests: 8\n"
+        "  #     - base_url: \"${PROVIDER_B_URL}\"\n"
+        "  #       api_key: \"${PROVIDER_B_KEY}\"\n"
+        "  #       models: [\"provider-b/model-c\"]\n"
+        "  #   retry_until_available: true\n\n"
         "project:\n"
         "  language: c_cpp\n"
         "  platform: linux_user\n"
@@ -1426,7 +1608,9 @@ def reference_config_yaml(language: str = "c_cpp") -> str:
         "  # llm_profiles:\n"
         "  #   modeling: default\n"
         "  #   analysis: default\n"
-        "  #   validation: default\n\n"
+        "  #   validation: default\n"
+        "  #   wiki_compiler: default\n"
+        "  #   review_memory: default\n\n"
         "# execution:\n"
         "#   timezone: Asia/Shanghai # stop_at 必须与 timezone 同时配置\n"
         "#   stop_at: \"08:00\"\n"

@@ -283,6 +283,7 @@ class SemanticsService:
         from ..config.semantics_workflow import (
             _discovery_context_current,
             evidence_payload_with_digest,
+            native_tool_current,
         )
         from ..retrieval.build_context import input_validation_pass
 
@@ -318,9 +319,7 @@ class SemanticsService:
                     for context in snapshot["contexts"]
                 )
             )
-        current = contexts_ok and (
-            not tool.get("path") or revision(Path(tool["path"])) == tool["sha256"]
-        )
+        current = contexts_ok and native_tool_current(tool)
         gaps = []
         gap_count = 0
         for item in payload.get("coverage_gaps") or []:

@@ -46,7 +46,12 @@ if TYPE_CHECKING:
         RecoveryMiss,
     )
 
-from ..config.config import ZScopeConfig, minimum_optional_positive_seconds, resolve_scan_depth
+from ..config.config import (
+    ZScopeConfig,
+    minimum_optional_positive_seconds,
+    resolve_llm_profile_ref,
+    resolve_scan_depth,
+)
 from ..config.function_entry import FunctionEntry, entry_root_context
 from ..config.user_config_store import UserConfigStore
 from ..core.candidates.evidence import SemanticOverlayCompiler
@@ -3647,9 +3652,14 @@ class ParallelAnalyzer:
         routes = list(getattr(client, "base_urls", []) or [])
         if not routes and getattr(client, "base_url", None):
             routes = [client.base_url]
+        route_topology = [
+            (r.url, r.model)
+            for r in (getattr(client, "_route_states", None) or ())
+        ]
+        routing_payload: Any = route_topology if route_topology else routes
         return {
             "models": list(getattr(client, "models", []) or []),
-            "routing": hashlib.sha256(json.dumps(routes).encode()).hexdigest(),
+            "routing": hashlib.sha256(json.dumps(routing_payload).encode()).hexdigest(),
             "max_tokens": getattr(client, "max_tokens", None),
             "supports_structured_output": getattr(client, "supports_structured_output", False),
             "context_window": getattr(client, "context_window", None),
@@ -3695,8 +3705,14 @@ class ParallelAnalyzer:
         workers = max(1, int(validator_workers or 1))
         endpoint_cap: Optional[int] = None
         clients = getattr(self, "_shared_llm_clients", None)
+        base_config = getattr(self, "base_config", None)
+        val_ref = (
+            resolve_llm_profile_ref(base_config, "validation")
+            if base_config is not None
+            else "validation"
+        )
         val_client = (
-            (clients.get("validation") or clients.get("default"))
+            (clients.get(val_ref) or clients.get("validation") or clients.get("default"))
             if isinstance(clients, Mapping)
             else None
         )
@@ -3802,8 +3818,14 @@ class ParallelAnalyzer:
 
         def _slot_summary() -> str:
             clients = getattr(self, "_shared_llm_clients", None)
+            base_config = getattr(self, "base_config", None)
+            val_ref = (
+                resolve_llm_profile_ref(base_config, "validation")
+                if base_config is not None
+                else "validation"
+            )
             val_client = (
-                (clients.get("validation") or clients.get("default"))
+                (clients.get(val_ref) or clients.get("validation") or clients.get("default"))
                 if isinstance(clients, Mapping)
                 else None
             )
@@ -4331,20 +4353,24 @@ class ParallelAnalyzer:
         }
         portable_by_build: dict[str, str] = {}
         try:
-            from ..retrieval.portable_identity import portable_build_context_id
+            from ..retrieval.portable_identity import (
+                portable_build_context_id,
+                portable_path_pass,
+            )
 
             code_index = state.get("code_index")
             proj_root = getattr(getattr(self.base_config, "project", None), "project_root", None)
             getter = getattr(code_index, "get_build_context", None)
             if callable(getter) and proj_root:
-                for scope, _issues in groups:
-                    b_id = getattr(scope, "build_context_id", "")
-                    if b_id and b_id not in portable_by_build:
-                        ctx = getter(b_id)
-                        if isinstance(ctx, dict):
-                            pid = portable_build_context_id(ctx, Path(proj_root))
-                            if pid:
-                                portable_by_build[b_id] = pid
+                with portable_path_pass():
+                    for scope, _issues in groups:
+                        b_id = getattr(scope, "build_context_id", "")
+                        if b_id and b_id not in portable_by_build:
+                            ctx = getter(b_id)
+                            if isinstance(ctx, dict):
+                                pid = portable_build_context_id(ctx, Path(proj_root))
+                                if pid:
+                                    portable_by_build[b_id] = pid
         except Exception:
             portable_by_build = {}
         previous = (
@@ -6909,36 +6935,12 @@ class ParallelAnalyzer:
     @staticmethod
     def _build_shared_llm_clients(config: ZScopeConfig) -> Dict[str, LLMClient]:
         clients: Dict[str, LLMClient] = {}
-        token_usage_ledger = ensure_scan_token_usage_ledger(config)
-        for name, llm_cfg in config.llms.items():
-            effective_timeout = minimum_optional_positive_seconds(
-                llm_cfg.timeout,
-                getattr(
-                    config.analysis,
-                    "request_deadline_seconds",
-                    None,
-                ),
-            )
-            clients[name] = LLMClient(
-                endpoint_slots=llm_cfg.endpoint_slots,
-                models=llm_cfg.models,
-                timeout=effective_timeout,
-                max_retries=llm_cfg.max_retries,
-                retry_until_available=getattr(llm_cfg, "retry_until_available", False),
-                max_tokens=llm_cfg.max_tokens,
-                context_window=llm_cfg.context_window,
-                model_context_windows=llm_cfg.model_context_windows,
-                base_url_rate_limit_per_minute=getattr(
-                    llm_cfg, "base_url_rate_limit_per_minute", 0
-                ),
-                base_url_max_concurrent_requests=getattr(
-                    llm_cfg, "base_url_max_concurrent_requests", 0
-                ),
+        for name in config.llms:
+            clients[name] = LLMClient.from_profile(
+                config,
+                name,
+                use_request_deadline=True,
                 global_max_concurrent_requests=config.concurrency.llm_max_inflight,
-                adaptive_start=bool(getattr(config, "adaptive_spec", None)),
-                supports_structured_output=getattr(llm_cfg, "supports_structured_output", False),
-                token_usage_ledger=token_usage_ledger,
-                llm_ref=name,
             )
         return _ScanLLMClients(clients)
 

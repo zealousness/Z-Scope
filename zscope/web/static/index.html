@@ -1538,17 +1538,36 @@
                         <p class="wb-muted">每行一个：memory、resources、async_lifecycle。扫描重点已声明，尚未参与执行。</p>
                     </div></details>
                 <section class="wb-card">
-                    <h3>模型设置</h3>
-                    <p class="wb-muted">保留所有已命名的模型配置。密钥留空会保留原设置。填写新密钥或 ${API_KEY} 引用后，该配置原有的密钥列表将替换为这一个密钥。保存时不会测试模型连接。</p>
+                    <h3>模型设置与角色绑定</h3>
+                    <p class="wb-muted">保留所有已命名的模型配置与多提供商池。密钥留空会保留原设置；多提供商（providers）/ 多密钥配置建议通过编程助手 <code>zscope.llm.configure</code> 或直接编辑 YAML 维护。保存时不会测试模型连接。</p>
+                    <div class="wb-config-grid">
+                        <label title="scan.llm_profiles.modeling">建模与原语发现（modeling）<select x-model="v3Form.scan.llm_profiles.modeling" @change="markConfigDirty()"><option value="">默认（default）</option><template x-for="p in v3Form.profiles" :key="p.name"><option :value="p.name" x-text="p.name"></option></template></select></label>
+                        <label title="scan.llm_profiles.analysis">分析与分层发现（analysis）<select x-model="v3Form.scan.llm_profiles.analysis" @change="markConfigDirty()"><option value="">默认（default）</option><template x-for="p in v3Form.profiles" :key="p.name"><option :value="p.name" x-text="p.name"></option></template></select></label>
+                        <label title="scan.llm_profiles.validation">验证与解释（validation）<select x-model="v3Form.scan.llm_profiles.validation" @change="markConfigDirty()"><option value="">默认（default）</option><template x-for="p in v3Form.profiles" :key="p.name"><option :value="p.name" x-text="p.name"></option></template></select></label>
+                        <label title="scan.llm_profiles.wiki_compiler">知识库编译（wiki_compiler）<select x-model="v3Form.scan.llm_profiles.wiki_compiler" @change="markConfigDirty()"><option value="">自动（wiki_compiler 或 default）</option><template x-for="p in v3Form.profiles" :key="p.name"><option :value="p.name" x-text="p.name"></option></template></select></label>
+                        <label title="scan.llm_profiles.review_memory">误报记忆（review_memory）<select x-model="v3Form.scan.llm_profiles.review_memory" @change="markConfigDirty()"><option value="">自动（review_memory 或 default）</option><template x-for="p in v3Form.profiles" :key="p.name"><option :value="p.name" x-text="p.name"></option></template></select></label>
+                    </div>
                     <template x-for="profile in v3Form.profiles" :key="profile.name">
                         <details class="wb-config-profile">
-                            <summary x-text="'模型配置：' + profile.name"></summary>
-                            <div class="wb-config-grid">
-                                <label title="base_urls">服务地址<textarea rows="2" x-model="profile.base_urls" @input="markConfigDirty()" autocomplete="off"></textarea></label>
-                                <label title="models">模型名称<textarea rows="2" x-model="profile.models" @input="markConfigDirty()" autocomplete="off"></textarea></label>
-                                <label>替换 API 密钥<input type="password" x-model="profile.api_key" @input="markConfigDirty()" autocomplete="new-password" placeholder="留空保留已有密钥"></label>
-                            </div>
-                            <p class="wb-muted">地址和模型每行一个；高级字段留空恢复默认。支持已有环境变量引用。</p>
+                            <summary x-text="'模型配置：' + profile.name + (profile.uses_providers ? '（多提供商池）' : '')"></summary>
+                            <template x-if="profile.uses_providers">
+                                <div class="wb-stack">
+                                    <p class="wb-muted">当前配置使用 <code>providers</code>（按 <code>base_url</code> 索引的多密钥/多模型池），保存本页将完整保留全部提供商与限流配置。</p>
+                                    <template x-for="(prov, idx) in profile.providers_summary" :key="idx">
+                                        <p class="wb-path"><strong x-text="prov.base_url"></strong> · <span x-text="prov.key_count + ' 个密钥'"></span> · <span x-text="'模型：' + prov.models"></span></p>
+                                    </template>
+                                </div>
+                            </template>
+                            <template x-if="!profile.uses_providers">
+                                <div>
+                                    <div class="wb-config-grid">
+                                        <label title="base_urls">服务地址<textarea rows="2" x-model="profile.base_urls" @input="markConfigDirty()" autocomplete="off"></textarea></label>
+                                        <label title="models">模型名称<textarea rows="2" x-model="profile.models" @input="markConfigDirty()" autocomplete="off"></textarea></label>
+                                        <label>替换 API 密钥<input type="password" x-model="profile.api_key" @input="markConfigDirty()" autocomplete="new-password" placeholder="留空保留已有密钥"></label>
+                                    </div>
+                                    <p class="wb-muted">地址和模型每行一个；填写新密钥或 ${API_KEY} 引用会把原有密钥列表替换为这一个密钥。</p>
+                                </div>
+                            </template>
                             <details><summary>高级模型参数</summary><div class="wb-config-grid">
                                 <template x-for="field in modelNumberFields" :key="field"><label><span x-text="uiLabel(field)" :title="field"></span><input x-model="profile[field]" @input="markConfigDirty()" autocomplete="off"></label></template>
                                 <template x-for="field in modelBooleanFields" :key="field"><label><span x-text="uiLabel(field)" :title="field"></span><select x-model="profile[field]" @change="markConfigDirty()"><option value="">使用默认值</option><option value="true">是</option><option value="false">否</option><template x-if="!['','true','false'].includes(profile[field])"><option :value="profile[field]" x-text="profile[field]"></option></template></select></label></template>

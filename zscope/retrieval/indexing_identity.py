@@ -257,20 +257,30 @@ def dependency_snapshot(paths: Iterable[Path]) -> Dict[str, str]:
 def include_search_roots(
     arguments: Sequence[str], directory: Path, dependencies: Iterable[str] = (),
     *, dependencies_resolved: bool = False,
+    resolve_cache: dict[Path, Path] | None = None,
 ) -> List[Path]:
+    def _resolve(target: Path) -> Path:
+        if resolve_cache is None:
+            return target.resolve()
+        cached = resolve_cache.get(target)
+        if cached is None:
+            cached = target.resolve()
+            resolve_cache[target] = cached
+        return cached
+
     parents = {Path(path).parent for path in dependencies}
-    roots = parents if dependencies_resolved else {path.resolve() for path in parents}
-    roots.add(directory.resolve())
+    roots = parents if dependencies_resolved else {_resolve(path) for path in parents}
+    roots.add(_resolve(directory))
     for key in ("CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"):
         roots.update(
-            Path(part).resolve() for part in os.environ.get(key, "").split(os.pathsep) if part
+            _resolve(Path(part)) for part in os.environ.get(key, "").split(os.pathsep) if part
         )
     expanded = list(arguments)
     response_seen = set()
     for argument in expanded:
         if argument.startswith("@"):
             path = Path(argument[1:])
-            path = (path if path.is_absolute() else directory / path).resolve()
+            path = _resolve(path if path.is_absolute() else directory / path)
             if path not in response_seen:
                 response_seen.add(path)
                 try:
@@ -291,7 +301,7 @@ def include_search_roots(
                     break
         if value:
             path = Path(value)
-            roots.add((path if path.is_absolute() else directory / path).resolve())
+            roots.add(_resolve(path if path.is_absolute() else directory / path))
     ordered = sorted(roots, key=lambda path: len(path.parts))
     selected: List[Path] = []
     for path in ordered:
@@ -1309,7 +1319,12 @@ def _collect_runtime_lookups(context: Mapping[str, Any], collection: _RuntimeLoo
     if not isinstance(command, dict) or not isinstance(dependencies, dict):
         refuse()
     roots.update(
-        include_search_roots(command["arguments"], Path(command["directory"]), dependencies)
+        include_search_roots(
+            command["arguments"],
+            Path(command["directory"]),
+            dependencies,
+            resolve_cache=resolve_cache,
+        )
     )
     if any(not plain(root) for root in roots):
         refuse()
